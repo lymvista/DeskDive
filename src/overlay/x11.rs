@@ -170,8 +170,10 @@ impl Windows {
         let little = image.byte_order() == ImageOrder::LsbFirst;
         for (rgba, dest) in pixels
             .data()
-            .chunks_exact(4)
-            .zip(image.data_mut().chunks_exact_mut(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(image.data_mut().as_chunks_mut::<4>().0.iter_mut())
         {
             if little {
                 dest.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);

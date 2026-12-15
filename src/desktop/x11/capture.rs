@@ -135,7 +135,7 @@ impl Capture {
                 self.visual.blue_mask,
             ) == (0xff0000, 0xff00, 0xff)
         {
-            for pixel in data.chunks_exact_mut(4) {
+            for pixel in data.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
                 pixel[3] = 255;
             }

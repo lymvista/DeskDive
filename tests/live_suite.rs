@@ -144,8 +144,10 @@ async fn gemini_live_text_and_spoken_turns() {
     assert!(speech.status.success() && !speech.stdout.is_empty());
     let pcm: Vec<i16> = speech
         .stdout
-        .chunks_exact(2)
-        .map(|p| i16::from_le_bytes([p[0], p[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| i16::from_le_bytes(*p))
         .collect();
     for spoken in [false, true] {
         let inputs = if spoken {

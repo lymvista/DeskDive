@@ -202,8 +202,10 @@ async fn read_frames(
         if filled == frame.len() || read == 0 {
             if filled >= 2 {
                 let samples = frame[..filled]
-                    .chunks_exact(2)
-                    .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|bytes| i16::from_le_bytes(*bytes))
                     .collect();
                 tx.send(Ok(samples))
                     .await
@@ -271,8 +273,8 @@ async fn write_frames(
     let mut buffer = [0; 4096];
     loop {
         for samples in frame.chunks(buffer.len() / 2) {
-            for (sample, bytes) in samples.iter().zip(buffer.chunks_exact_mut(2)) {
-                bytes.copy_from_slice(&sample.to_le_bytes());
+            for (sample, bytes) in samples.iter().zip(buffer.as_chunks_mut::<2>().0.iter_mut()) {
+                *bytes = sample.to_le_bytes();
             }
             stdin.write_all(&buffer[..samples.len() * 2]).await?;
         }

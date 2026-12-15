@@ -118,7 +118,10 @@ impl Dib {
         }
         unsafe {
             std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.bits, self.len);
-            for pixel in std::slice::from_raw_parts_mut(self.bits, self.len).chunks_exact_mut(4) {
+            for pixel in std::slice::from_raw_parts_mut(self.bits, self.len)
+                .as_chunks_mut::<4>()
+                .0
+            {
                 pixel.swap(0, 2);
             }
         }
@@ -147,7 +150,7 @@ impl Dib {
             // GdiFlush guarantees the blit is complete before CPU access.
             std::slice::from_raw_parts(dib.bits, dib.len).to_vec()
         };
-        for pixel in data.chunks_exact_mut(4) {
+        for pixel in data.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }

@@ -188,8 +188,10 @@ fn decode_audio(data: &Value) -> Result<Pcm, ModelError> {
         return Err(invalid_response());
     }
     Ok(bytes
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|s| i16::from_le_bytes(*s))
         .collect())
 }
 
@@ -317,5 +319,50 @@ impl Session {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(mime: &str, bytes: &[u8]) -> Value {
+        json!({ "mimeType": mime, "data": STANDARD.encode(bytes) })
+    }
+
+    #[test]
+    fn audio_is_little_endian_16_bit_samples_in_order() {
+        let bytes = [0x01, 0x00, 0xff, 0xff, 0x00, 0x80, 0xff, 0x7f];
+        for mime in ["audio/pcm;rate=24000", "audio/pcm"] {
+            let samples = decode_audio(&pcm(mime, &bytes)).unwrap();
+            assert_eq!(samples, [1, -1, i16::MIN, i16::MAX]);
+        }
+        assert!(decode_audio(&pcm("audio/pcm", &[])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_half_sample_is_rejected_instead_of_silently_dropped() {
+        for len in [1, 3, 101] {
+            assert!(
+                decode_audio(&pcm("audio/pcm", &vec![0; len])).is_err(),
+                "{len}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_formats_and_malformed_events_are_protocol_errors() {
+        let bad = [
+            pcm("audio/pcm;rate=16000", &[0, 0]),
+            json!({ "data": "AAA=" }),
+            json!({ "mimeType": "audio/pcm" }),
+            json!({ "mimeType": "audio/pcm", "data": "not base64!" }),
+        ];
+        for data in bad {
+            assert!(
+                matches!(decode_audio(&data), Err(ModelError::Protocol(_))),
+                "{data}"
+            );
+        }
     }
 }

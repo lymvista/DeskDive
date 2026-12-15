@@ -415,7 +415,12 @@ mod tests {
             let mut buffer = [INPUT::default(); 4];
             let inputs = unicode_pairs(ch, &mut buffer);
             assert_eq!(inputs.len(), ch.len_utf16() * 2);
-            for (pair, unit) in inputs.chunks_exact(2).zip(ch.encode_utf16(&mut [0; 2])) {
+            for (pair, unit) in inputs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(ch.encode_utf16(&mut [0; 2]))
+            {
                 for (input, flags) in pair
                     .iter()
                     .zip([KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP])

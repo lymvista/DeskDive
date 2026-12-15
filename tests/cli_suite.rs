@@ -205,51 +205,150 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
 }
 
 #[cfg(target_os = "linux")]
-struct Display(std::process::Child);
+struct Display {
+    server: std::process::Child,
+    number: u16,
+}
+
+/// Xvfb writes its pid into the lock file of the display number it owns.
+#[cfg(target_os = "linux")]
+fn lock_owner(number: u16) -> Option<u32> {
+    std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
 
 #[cfg(target_os = "linux")]
-impl Drop for Display {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+impl Display {
+    /// False while another server holds the number, as when this one lost a race.
+    fn owns_number(&self) -> bool {
+        lock_owner(self.number) == Some(self.server.id())
     }
 }
 
 #[cfg(target_os = "linux")]
+impl Drop for Display {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
+        // A killed server cannot clean up after itself, so remove what it left
+        // behind. Only when the lock names this server: after losing a race the
+        // files belong to the winner.
+        if self.owns_number() {
+            let _ = std::fs::remove_file(format!("/tmp/.X{}-lock", self.number));
+            let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.number));
+        }
+    }
+}
+
+/// Display numbers below this belong to real desktops: the login manager's X
+/// server, and the XWayland that Wayland compositors start on :0 or :1. Test
+/// servers must never be given a number a person could be using. `xvfb-run -a`
+/// counts down from :99, so this range stays clear of it too.
+#[cfg(target_os = "linux")]
+const PRIVATE_DISPLAYS: std::ops::RangeInclusive<u16> = 50..=98;
+
+#[cfg(target_os = "linux")]
 fn isolated_display() -> Option<(Display, Command)> {
     use std::{
-        io::{BufRead, BufReader},
-        process::Stdio,
+        io::Read, os::unix::net::UnixStream, path::Path, process::Stdio, sync::Mutex,
+        time::Duration,
     };
-    // xvfb-run merges the two output streams on some distributions.
-    let server = Command::new("Xvfb")
-        .args([
-            "-displayfd",
-            "1",
-            "-nolisten",
-            "tcp",
-            "-screen",
-            "0",
-            "800x480x24",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    if matches!(&server, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        eprintln!("Skipping the isolated X11 check because Xvfb is unavailable.");
-        return None;
+    // Tests run in parallel threads. Serialize claiming a number so two of
+    // them cannot race for the same one.
+    static CLAIM: Mutex<()> = Mutex::new(());
+    let _claim = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Never `Xvfb -displayfd`: it picks the first free number, and on a Wayland
+    // desktop that can be :1. Xvfb then replaces the compositor's XWayland
+    // socket, and every new X11 app fails to start until the next login.
+    for number in PRIVATE_DISPLAYS.rev() {
+        let socket = format!("/tmp/.X11-unix/X{number}");
+        if Path::new(&format!("/tmp/.X{number}-lock")).exists() || Path::new(&socket).exists() {
+            continue;
+        }
+        let server = Command::new("Xvfb")
+            .args([
+                &format!(":{number}")[..],
+                "-nolisten",
+                "tcp",
+                "-screen",
+                "0",
+                "800x480x24",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn();
+        if matches!(&server, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping the isolated X11 check because Xvfb is unavailable.");
+            return None;
+        }
+        let mut display = Display {
+            server: server.unwrap(),
+            number,
+        };
+        for _ in 0..400 {
+            if display.owns_number() && UnixStream::connect(&socket).is_ok() {
+                let mut command = Command::new(BIN);
+                command.env("DISPLAY", format!(":{number}"));
+                return Some((display, command));
+            }
+            if let Some(status) = display.server.try_wait().unwrap() {
+                // Another process claimed the number between our check and the
+                // spawn, and the server refused to start. Try the next one.
+                if lock_owner(number).is_some_and(|pid| pid != display.server.id()) {
+                    break;
+                }
+                let mut why = String::new();
+                if let Some(mut stderr) = display.server.stderr.take() {
+                    let _ = stderr.read_to_string(&mut why);
+                }
+                panic!("Xvfb :{number} exited with {status} before it was ready: {why}");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if display.server.try_wait().unwrap().is_none() {
+            panic!("Xvfb :{number} did not accept connections within 10 seconds");
+        }
     }
-    let mut display = Display(server.unwrap());
-    let mut number = String::new();
-    BufReader::new(display.0.stdout.take().unwrap())
-        .read_line(&mut number)
+    panic!("no free private X display number in {PRIVATE_DISPLAYS:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn isolated_displays_use_the_private_range_and_never_touch_anothers_files() {
+    use std::{os::unix::net::UnixStream, path::Path, process::Stdio};
+    let Some((winner, _)) = isolated_display() else {
+        return;
+    };
+    let number = winner.number;
+    assert!(PRIVATE_DISPLAYS.contains(&number), "{number}");
+    assert!(winner.owns_number());
+
+    // A second server for the same number refuses to start, like the loser of
+    // a real race. Dropping it must leave the winner's files and server alone.
+    let loser = Command::new("Xvfb")
+        .args([&format!(":{number}")[..], "-nolisten", "tcp"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
         .unwrap();
-    let mut command = Command::new(BIN);
-    command.env(
-        "DISPLAY",
-        format!(":{}", number.trim().parse::<u16>().unwrap()),
-    );
-    Some((display, command))
+    let mut loser = Display {
+        server: loser,
+        number,
+    };
+    assert!(!loser.server.wait().unwrap().success());
+    assert!(!loser.owns_number());
+    drop(loser);
+    assert!(Path::new(&format!("/tmp/.X{number}-lock")).exists());
+    assert!(UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).is_ok());
+
+    // Dropping the owner removes what a killed server leaves behind.
+    drop(winner);
+    assert!(!Path::new(&format!("/tmp/.X{number}-lock")).exists());
+    assert!(!Path::new(&format!("/tmp/.X11-unix/X{number}")).exists());
 }
 
 #[cfg(target_os = "linux")]

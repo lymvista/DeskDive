@@ -7,8 +7,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+use deskdive::desktop::DesktopBackend;
 use deskdive::{
-    desktop::{CaptureRequest, DesktopBackend},
+    desktop::CaptureRequest,
     models::{
         ModelError,
         routing::{self, RoutingConfig},

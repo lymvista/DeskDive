@@ -779,7 +779,7 @@ mod tests {
     fn os_gui_20_contains_five_observe_move_annotate_and_clear_sequences() {
         let tasks: Vec<_> = gui_tasks().collect();
         assert_eq!(tasks.len(), 20);
-        for sequence in tasks.chunks_exact(4) {
+        for sequence in tasks.as_chunks::<4>().0 {
             assert!(matches!(sequence[0].1, Action::Inspect { target: Some(_) }));
             assert!(matches!(sequence[1].1, Action::Move { .. }));
             assert!(matches!(sequence[2].1, Action::Circle { .. }));

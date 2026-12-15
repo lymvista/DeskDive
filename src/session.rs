@@ -92,7 +92,35 @@ impl Probe for System {
     }
 
     fn x11_reachable(&self, display: &str) -> bool {
-        x11rb::connect(Some(display)).is_ok()
+        x11_answers(Path::new("/tmp/.X11-unix"), display)
+    }
+}
+
+/// The socket a local X server listens on for `display` (`:1`, `:1.0`,
+/// `unix:1`). Remote and unusual forms have none here.
+fn x11_socket(dir: &Path, display: &str) -> Option<PathBuf> {
+    let number = display
+        .strip_prefix("unix:")
+        .or_else(|| display.strip_prefix(':'))?
+        .split('.')
+        .next()?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| dir.join(format!("X{number}")))
+}
+
+/// Whether an X server answers on `display`.
+///
+/// A local server is probed by connecting to its socket and closing it again,
+/// with no X handshake. That is deliberate: an X server resets itself when its
+/// last client disconnects, and one that is still resetting drops the next
+/// connection. Bare Xvfb sessions, as in containers and CI, have no other
+/// clients, so a probe that completed the handshake would break the real
+/// connection made right after it. A connection that never finishes setup is
+/// not a client, so this cannot trigger a reset.
+fn x11_answers(dir: &Path, display: &str) -> bool {
+    match x11_socket(dir, display) {
+        Some(socket) if socket.exists() => std::os::unix::net::UnixStream::connect(socket).is_ok(),
+        _ => x11rb::connect(Some(display)).is_ok(),
     }
 }
 
@@ -791,5 +819,57 @@ mod tests {
         assert_eq!("  WAYLAND ".parse(), Ok(Session::Wayland));
         assert_eq!("Xorg".parse(), Ok(Session::X11));
         assert!("mir".parse::<Session>().is_err());
+    }
+
+    #[test]
+    fn local_displays_map_to_their_socket_and_others_to_none() {
+        let dir = Path::new("/x");
+        for (display, socket) in [
+            (":1", Some("/x/X1")),
+            (":12.0", Some("/x/X12")),
+            ("unix:3", Some("/x/X3")),
+            ("unix:3.1", Some("/x/X3")),
+            ("localhost:10.0", None),
+            ("host:1", None),
+            (":", None),
+            (":a", None),
+            ("unix:/tmp/sock", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                x11_socket(dir, display),
+                socket.map(PathBuf::from),
+                "{display}"
+            );
+        }
+    }
+
+    /// An X server resets itself when its last client leaves, and drops the
+    /// connection that arrives meanwhile. So a probe must never become a client.
+    #[test]
+    fn probing_an_x_server_never_starts_the_handshake() {
+        use std::{io::Read, os::unix::net::UnixListener, time::Duration};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("X7")).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            // A real handshake would send its setup request first.
+            let mut received = [0u8; 64];
+            client.read(&mut received).unwrap_or(0)
+        });
+        assert!(x11_answers(dir.path(), ":7"));
+        assert_eq!(server.join().unwrap(), 0, "the probe must send nothing");
+    }
+
+    #[test]
+    fn a_socket_left_behind_by_a_dead_server_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        // Dropping the listener leaves the file but ends the server.
+        drop(std::os::unix::net::UnixListener::bind(dir.path().join("X8")).unwrap());
+        assert!(dir.path().join("X8").exists());
+        assert!(!x11_answers(dir.path(), ":8"));
     }
 }

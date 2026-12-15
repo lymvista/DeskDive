@@ -92,36 +92,52 @@ impl Probe for System {
     }
 
     fn x11_reachable(&self, display: &str) -> bool {
-        x11_answers(Path::new("/tmp/.X11-unix"), display)
+        x11_answers(Path::new("/tmp"), display)
     }
 }
 
-/// The socket a local X server listens on for `display` (`:1`, `:1.0`,
-/// `unix:1`). Remote and unusual forms have none here.
-fn x11_socket(dir: &Path, display: &str) -> Option<PathBuf> {
+/// The number of a local X display (`:1`, `:1.0`, `unix:1`). Remote and unusual
+/// forms have none.
+fn x11_number(display: &str) -> Option<&str> {
     let number = display
         .strip_prefix("unix:")
         .or_else(|| display.strip_prefix(':'))?
         .split('.')
         .next()?;
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| dir.join(format!("X{number}")))
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
 }
 
-/// Whether an X server answers on `display`.
+/// Whether the process named in an X server's lock file is running. Every local
+/// server (Xorg, Xvfb, Xwayland) writes its pid to `/tmp/.X<N>-lock`.
+fn x11_lock_is_live(lock: &Path) -> bool {
+    std::fs::read_to_string(lock)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .is_some_and(|pid| pid > 0 && Path::new(&format!("/proc/{pid}")).exists())
+}
+
+/// Whether an X server answers on `display`, with `tmp` as the directory that
+/// holds `.X11-unix/` and the lock files (`/tmp`).
 ///
-/// A local server is probed by connecting to its socket and closing it again,
-/// with no X handshake. That is deliberate: an X server resets itself when its
-/// last client disconnects, and one that is still resetting drops the next
-/// connection. Bare Xvfb sessions, as in containers and CI, have no other
-/// clients, so a probe that completed the handshake would break the real
-/// connection made right after it. A connection that never finishes setup is
-/// not a client, so this cannot trigger a reset.
-fn x11_answers(dir: &Path, display: &str) -> bool {
-    match x11_socket(dir, display) {
-        Some(socket) if socket.exists() => std::os::unix::net::UnixStream::connect(socket).is_ok(),
-        _ => x11rb::connect(Some(display)).is_ok(),
+/// This avoids touching the server whenever it can. An X server resets itself
+/// when its last client disconnects, and drops connections that arrive while it
+/// does. A bare Xvfb, as in containers and CI, has no other clients, so a probe
+/// that connects and leaves can break the real connection made just after it.
+/// A live pid in the lock file, with the socket present, is proof enough and
+/// needs no connection. Only without one (an on-demand Xwayland, a lock from
+/// another pid namespace) does it connect, without any X handshake. Stale files
+/// from a dead server fail both ways.
+fn x11_answers(tmp: &Path, display: &str) -> bool {
+    let Some(number) = x11_number(display) else {
+        return x11rb::connect(Some(display)).is_ok();
+    };
+    let socket = tmp.join(".X11-unix").join(format!("X{number}"));
+    if !socket.exists() {
+        // It may listen only in the abstract namespace.
+        return x11rb::connect(Some(display)).is_ok();
     }
+    x11_lock_is_live(&tmp.join(format!(".X{number}-lock")))
+        || std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
 
 /// True when a Wayland compositor answers on this machine's `WAYLAND_DISPLAY`.
@@ -822,13 +838,12 @@ mod tests {
     }
 
     #[test]
-    fn local_displays_map_to_their_socket_and_others_to_none() {
-        let dir = Path::new("/x");
-        for (display, socket) in [
-            (":1", Some("/x/X1")),
-            (":12.0", Some("/x/X12")),
-            ("unix:3", Some("/x/X3")),
-            ("unix:3.1", Some("/x/X3")),
+    fn local_displays_have_a_number_and_others_do_not() {
+        for (display, number) in [
+            (":1", Some("1")),
+            (":12.0", Some("12")),
+            ("unix:3", Some("3")),
+            ("unix:3.1", Some("3")),
             ("localhost:10.0", None),
             ("host:1", None),
             (":", None),
@@ -836,21 +851,48 @@ mod tests {
             ("unix:/tmp/sock", None),
             ("", None),
         ] {
-            assert_eq!(
-                x11_socket(dir, display),
-                socket.map(PathBuf::from),
-                "{display}"
-            );
+            assert_eq!(x11_number(display), number, "{display}");
         }
     }
 
+    /// A scratch `/tmp` with a listening socket for display `number`.
+    fn x_server(number: u32) -> (tempfile::TempDir, std::os::unix::net::UnixListener) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".X11-unix")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(
+            tmp.path().join(".X11-unix").join(format!("X{number}")),
+        )
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        (tmp, listener)
+    }
+
     /// An X server resets itself when its last client leaves, and drops the
-    /// connection that arrives meanwhile. So a probe must never become a client.
+    /// connection that arrives meanwhile. So when a live server can be proven
+    /// without connecting, nothing may connect.
     #[test]
-    fn probing_an_x_server_never_starts_the_handshake() {
-        use std::{io::Read, os::unix::net::UnixListener, time::Duration};
-        let dir = tempfile::tempdir().unwrap();
-        let listener = UnixListener::bind(dir.path().join("X7")).unwrap();
+    fn a_server_with_a_live_lock_is_not_connected_to() {
+        let (tmp, listener) = x_server(5);
+        std::fs::write(
+            tmp.path().join(".X5-lock"),
+            format!("{:>10}\n", std::process::id()),
+        )
+        .unwrap();
+        assert!(x11_answers(tmp.path(), ":5"));
+        let error = listener.accept().unwrap_err();
+        assert_eq!(
+            error.kind(),
+            io::ErrorKind::WouldBlock,
+            "it must not connect"
+        );
+    }
+
+    /// Without that proof it connects, but never starts the X handshake.
+    #[test]
+    fn without_a_lock_the_probe_connects_but_never_starts_the_handshake() {
+        use std::{io::Read, time::Duration};
+        let (tmp, listener) = x_server(7);
+        listener.set_nonblocking(false).unwrap();
         let server = std::thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
             client
@@ -860,16 +902,38 @@ mod tests {
             let mut received = [0u8; 64];
             client.read(&mut received).unwrap_or(0)
         });
-        assert!(x11_answers(dir.path(), ":7"));
+        assert!(x11_answers(tmp.path(), ":7"));
         assert_eq!(server.join().unwrap(), 0, "the probe must send nothing");
     }
 
     #[test]
-    fn a_socket_left_behind_by_a_dead_server_does_not_answer() {
-        let dir = tempfile::tempdir().unwrap();
-        // Dropping the listener leaves the file but ends the server.
-        drop(std::os::unix::net::UnixListener::bind(dir.path().join("X8")).unwrap());
-        assert!(dir.path().join("X8").exists());
-        assert!(!x11_answers(dir.path(), ":8"));
+    fn leftovers_of_a_dead_server_do_not_answer() {
+        // The socket file stays behind when its listener goes away.
+        let (tmp, listener) = x_server(8);
+        drop(listener);
+        assert!(tmp.path().join(".X11-unix/X8").exists());
+        assert!(!x11_answers(tmp.path(), ":8"));
+        // So does a lock naming a process that is gone (above any real pid).
+        std::fs::write(tmp.path().join(".X8-lock"), "4194999\n").unwrap();
+        assert!(!x11_lock_is_live(&tmp.path().join(".X8-lock")));
+        assert!(!x11_answers(tmp.path(), ":8"));
+    }
+
+    #[test]
+    fn lock_files_are_read_leniently_and_never_trusted_blindly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("lock");
+        let me = std::process::id();
+        for (text, live) in [
+            (format!("{me}\n"), true),
+            (format!("{me:>10}\n"), true),
+            ("0\n".to_string(), false),
+            ("garbage".to_string(), false),
+            (String::new(), false),
+        ] {
+            std::fs::write(&lock, &text).unwrap();
+            assert_eq!(x11_lock_is_live(&lock), live, "{text:?}");
+        }
+        assert!(!x11_lock_is_live(&tmp.path().join("missing")));
     }
 }

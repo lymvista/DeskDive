@@ -51,6 +51,8 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
         .env("HOME", dir.path())
         .env("USERPROFILE", dir.path())
         .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
         .env("ANTHROPIC_BASE_URL", "https://private.invalid")
         .output()
         .unwrap();
@@ -112,6 +114,8 @@ endpoint = "http://{}/v1/private-path"
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
         .env_remove("CUSTOM_TEST_KEY")
         .env("DEEPSEEK_API_KEY", "shell-sentinel")
         .env_remove("GEMINI_API_KEY")
@@ -167,6 +171,8 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
         .arg(file)
         .env("HOME", home.path())
         .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
         .env("DEEPSEEK_API_KEY", "private-sentinel")
         .env_remove("GEMINI_API_KEY")
         .env("RUST_LOG", "trace")
@@ -202,6 +208,384 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
             assert!(suggestions.contains(&check["fix"]));
         }
     }
+}
+
+/// A doctor run in a throwaway home with the given display environment.
+#[cfg(target_os = "linux")]
+fn doctor_with(home: &std::path::Path, env: &[(&str, &str)], extra: &[&str]) -> serde_json::Value {
+    let file = home.join("offline.toml");
+    std::fs::write(
+        &file,
+        "[routing]\nspeech='disabled'\nbrain='disabled'\nmotor='direct'\nverify='os'\n",
+    )
+    .unwrap();
+    let mut command = Command::new(BIN);
+    command
+        .args(["doctor", "--json", "--config"])
+        .arg(file)
+        .args(extra)
+        .env("HOME", home)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("XDG_SESSION_TYPE")
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!("{e}: {}", String::from_utf8_lossy(&output.stderr));
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn check<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} check in {report}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_explains_a_display_that_is_set_but_dead() {
+    let home = tempfile::tempdir().unwrap();
+    let report = doctor_with(
+        home.path(),
+        &[("WAYLAND_DISPLAY", "/nonexistent/wayland-9")],
+        &[],
+    );
+    let session = check(&report, "Display session");
+    assert_eq!(session["ok"], false);
+    let detail = session["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("WAYLAND_DISPLAY=/nonexistent/wayland-9"),
+        "{detail}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mistyped_session_override_is_reported_not_ignored_and_never_hangs() {
+    let home = tempfile::tempdir().unwrap();
+    let report = doctor_with(home.path(), &[("DESKDIVE_SESSION", "mir")], &[]);
+    let session = check(&report, "Display session");
+    assert_eq!(session["ok"], false);
+    assert!(session["detail"].as_str().unwrap().contains("'mir'"));
+    assert!(session["fix"].as_str().unwrap().contains("--session"));
+
+    // Without a terminal the CLI must fail with instructions rather than prompt.
+    let output = Command::new(BIN)
+        .args(["run", "--text-only"])
+        .env("HOME", home.path())
+        .env("DESKDIVE_SESSION", "mir")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("'mir'") && stderr.contains("--session wayland"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_session_flag_overrides_detection_and_forgetting_removes_the_saved_choice() {
+    let home = tempfile::tempdir().unwrap();
+    let saved = home.path().join(".config/deskdive/session");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, "wayland\n").unwrap();
+
+    // Forcing X11 with no X server reports X11 problems, not Wayland ones.
+    let report = doctor_with(
+        home.path(),
+        &[("DISPLAY", ":99")],
+        &["--session", "x11", "--forget-session"],
+    );
+    assert!(
+        !saved.exists(),
+        "--forget-session must delete the saved choice"
+    );
+    let session = check(&report, "Display session");
+    assert!(
+        session["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("X11, chosen with --session")
+    );
+}
+
+/// A Wayland socket that accepts connections, so detection sees a compositor.
+#[cfg(target_os = "linux")]
+struct FakeWayland {
+    dir: tempfile::TempDir,
+    _listener: std::os::unix::net::UnixListener,
+}
+
+#[cfg(target_os = "linux")]
+fn fake_wayland() -> FakeWayland {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(dir.path().join("wayland-test")).unwrap();
+    FakeWayland {
+        dir,
+        _listener: listener,
+    }
+}
+
+/// Hyprland, GNOME and KDE all export `DISPLAY` for XWayland beside their own socket.
+#[cfg(target_os = "linux")]
+fn doctor_on_wayland_with_xwayland(extra: &[&str]) -> Option<serde_json::Value> {
+    let (display, _) = isolated_display()?;
+    let home = tempfile::tempdir().unwrap();
+    let wayland = fake_wayland();
+    let runtime = wayland.dir.path().to_str().unwrap().to_string();
+    let xwayland = format!(":{}", display.number);
+    // Nothing on PATH, so `grim` is absent and the result does not depend on
+    // whether the machine running the tests has it (or a compositor to talk to).
+    let no_tools = tempfile::tempdir().unwrap();
+    let path = no_tools.path().to_str().unwrap().to_string();
+    Some(doctor_with(
+        home.path(),
+        &[
+            ("PATH", &path),
+            ("XDG_RUNTIME_DIR", &runtime),
+            ("WAYLAND_DISPLAY", "wayland-test"),
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("DISPLAY", &xwayland),
+        ],
+        extra,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wayland_desktop_with_xwayland_is_reported_as_wayland_but_still_driven_through_x11() {
+    let Some(report) = doctor_on_wayland_with_xwayland(&[]) else {
+        return;
+    };
+    let session = check(&report, "Display session");
+    assert_eq!(session["ok"], true);
+    assert!(
+        session["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Wayland, detected")
+    );
+    // The behavior before sessions were detected: XWayland is the backend,
+    // with or without the wayland feature.
+    let control = check(&report, "Display control");
+    assert_eq!(control["ok"], true);
+    assert!(control["detail"].as_str().unwrap().contains("XWayland"));
+    assert_eq!(check(&report, "DISPLAY")["ok"], true);
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "Wayland capture")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn choosing_wayland_selects_the_native_path_even_beside_xwayland() {
+    let Some(report) = doctor_on_wayland_with_xwayland(&["--session", "wayland"]) else {
+        return;
+    };
+    let session = check(&report, "Display session");
+    assert!(
+        session["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("Wayland, chosen with --session")
+    );
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "Display control" && c["name"] != "DISPLAY")
+    );
+    if cfg!(feature = "wayland") {
+        // The native path was taken, and it says what is missing.
+        let capture = check(&report, "Wayland capture");
+        assert_eq!(capture["ok"], false);
+        assert!(capture["detail"].as_str().unwrap().contains("grim"));
+    } else {
+        let support = check(&report, "Wayland support");
+        assert_eq!(support["ok"], false);
+        assert!(
+            support["detail"]
+                .as_str()
+                .unwrap()
+                .contains("--features wayland")
+        );
+    }
+}
+
+/// Runs `deskdive <args>` on a real pseudo-terminal, so stdin and stderr are
+/// terminals. None when `script` (util-linux) is not installed.
+#[cfg(target_os = "linux")]
+fn on_a_terminal(args: &str, env: &[(&str, &str)]) -> Option<String> {
+    use std::process::Stdio;
+    let mut command = Command::new("script");
+    command
+        .args(["-qefc", &format!("'{BIN}' {args}"), "/dev/null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("XDG_SESSION_TYPE");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = match command.output() {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("{e}"),
+    };
+    Some(format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+/// Before sessions were detected, `mcp` and `run --headless` started on any
+/// desktop where `DISPLAY` was unset, Wayland-only ones included, and offered
+/// their tools without desktop actions. A build that cannot drive the desktop
+/// must not turn that into a startup failure.
+#[cfg(all(target_os = "linux", not(feature = "wayland")))]
+#[test]
+fn mcp_still_starts_on_a_wayland_only_desktop_in_a_build_without_wayland() {
+    use std::{io::Write, process::Stdio};
+    let wayland = fake_wayland();
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", wayland.dir.path())
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env_remove("DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    // The reason is on stderr, where a person can find it.
+    assert!(stderr.contains("--features wayland"), "{stderr}");
+    let frames: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 2);
+    assert!(!frames[1]["result"]["tools"].as_array().unwrap().is_empty());
+}
+
+/// A nested compositor beside the real X server used to work, because DeskDive
+/// simply used `DISPLAY`. With nobody to ask it must still do so.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ambiguous_session_without_anyone_to_ask_still_drives_x11() {
+    use std::{io::Write, process::Stdio};
+    let wayland = fake_wayland();
+    let home = tempfile::tempdir().unwrap();
+    let Some((display, mut bin)) = isolated_display() else {
+        return;
+    };
+    let mut child = bin
+        .arg("mcp")
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", wayland.dir.path())
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("DISPLAY", format!(":{}", display.number))
+        .env_remove("DESKDIVE_SESSION")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"max_size":[80,48]}}}
+"#,
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    // It says what it did and how to be explicit, instead of doing it silently.
+    assert!(stderr.contains("Using X11"), "{stderr}");
+    assert!(stderr.contains("--session"), "{stderr}");
+    let frames: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames[1]["result"]["structuredContent"]["width"], 80);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mcp_never_prompts_on_a_terminal_when_the_session_is_ambiguous() {
+    assert!(!BIN.contains('\''));
+    let home = tempfile::tempdir().unwrap();
+    let wayland = fake_wayland();
+    let Some((display, _)) = isolated_display() else {
+        return;
+    };
+    // A compositor and an X server both answer, and XDG_SESSION_TYPE disagrees
+    // with the compositor: detection cannot decide and would normally ask.
+    let runtime = wayland.dir.path().to_str().unwrap().to_string();
+    let xserver = format!(":{}", display.number);
+    let env = [
+        ("HOME", home.path().to_str().unwrap()),
+        ("XDG_RUNTIME_DIR", runtime.as_str()),
+        ("WAYLAND_DISPLAY", "wayland-test"),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("DISPLAY", xserver.as_str()),
+    ];
+    // Control: an interactive command on the same terminal does ask.
+    let Some(run) = on_a_terminal("run --text-only", &env) else {
+        eprintln!("Skipping the terminal check because `script` is unavailable.");
+        return;
+    };
+    assert!(run.contains("Which one are you using?"), "{run}");
+    // MCP stays silent, because stdin carries the protocol, and says how to choose.
+    let mcp = on_a_terminal("mcp", &env).unwrap();
+    assert!(!mcp.contains("Which one are you using?"), "{mcp}");
+    assert!(mcp.contains("--session"), "{mcp}");
 }
 
 #[cfg(target_os = "linux")]
@@ -314,7 +698,11 @@ fn isolated_display() -> Option<(Display, Command)> {
         for _ in 0..400 {
             if display.owns_number() && UnixStream::connect(&socket).is_ok() {
                 let mut command = Command::new(BIN);
-                command.env("DISPLAY", format!(":{number}"));
+                // The outer desktop may be Wayland, and it would win detection over
+                // this X server. These tests are about X11, so say so.
+                command
+                    .env("DESKDIVE_SESSION", "x11")
+                    .env("DISPLAY", format!(":{number}"));
                 return Some((display, command));
             }
             if let Some(status) = display.server.try_wait().unwrap() {
@@ -456,7 +844,9 @@ fn bench_writes_real_capture_reports_and_only_runs_gui_when_requested() {
                     .trim(),
                 "Xvfb"
             );
-            (None, Command::new(BIN), 1280)
+            let mut command = Command::new(BIN);
+            command.env("DESKDIVE_SESSION", "x11");
+            (None, command, 1280)
         } else {
             let Some((display, command)) = isolated_display() else {
                 return;
@@ -580,6 +970,8 @@ endpoint = "http://{}/v1"
         ])
         .arg(file)
         .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
         .env_remove("MISSING_MIC_KEY")
         .env("HOME", home.path())
         .stdin(Stdio::null())
@@ -629,6 +1021,8 @@ fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
     let mut child = Command::new(BIN)
         .arg("mcp")
         .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -661,6 +1055,8 @@ async fn quit_exits_while_the_input_pipe_is_still_open() {
         .args(["run", "--headless", "--text-only"])
         .kill_on_drop(true)
         .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

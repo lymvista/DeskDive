@@ -19,7 +19,14 @@ fn frame() -> Result<RgbaImage, DesktopError> {
     let output = std::process::Command::new("grim")
         .args(["-t", "png", "-"])
         .output()
-        .map_err(|e| DesktopError::Unavailable(format!("grim: {e}")))?;
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => DesktopError::Unavailable(
+                "screen capture on Wayland needs `grim`. Install it with your package manager \
+                 (pacman -S grim, apt install grim, dnf install grim)"
+                    .into(),
+            ),
+            _ => DesktopError::Unavailable(format!("grim: {e}")),
+        })?;
     if !output.status.success() {
         return Err(DesktopError::Unavailable(
             String::from_utf8_lossy(&output.stderr).into_owned(),

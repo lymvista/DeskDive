@@ -31,16 +31,56 @@ pub use win32::Win32Desktop;
 #[cfg(target_os = "linux")]
 pub use x11::X11Desktop;
 
+/// The backend for an explicit session. Callers that already know the answer,
+/// such as the CLI after asking the user, use this instead of detection.
+#[cfg(target_os = "linux")]
+pub fn desktop_for(
+    session: crate::session::Session,
+) -> Result<Arc<dyn DesktopBackend>, DesktopError> {
+    use crate::session::Session;
+    match session {
+        Session::X11 => Ok(Arc::new(X11Desktop::new()?)),
+        #[cfg(feature = "wayland")]
+        Session::Wayland => wayland::connect(),
+        #[cfg(not(feature = "wayland"))]
+        Session::Wayland => Err(DesktopError::Unavailable(
+            crate::session::NO_WAYLAND_BUILD.into(),
+        )),
+    }
+}
+
 /// A missing display is a real initialization error. Headless clients can opt
 /// into FakeDesktop explicitly without mistaking simulated actions for real ones.
+///
+/// On Linux this follows [`crate::session::resolve`], the same decision `doctor`
+/// and the overlay use.
 pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     #[cfg(target_os = "linux")]
     {
-        #[cfg(feature = "wayland")]
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_none() {
-            return wayland::connect();
+        use crate::session::{Outcome, resolve};
+        match resolve() {
+            Outcome::Ready { control, .. } => {
+                match control.note {
+                    Some(note) => tracing::info!("{note}"),
+                    None if control.backend == crate::session::Session::Wayland => {
+                        tracing::warn!(
+                            "Wayland support is in development: screen capture works, \
+                             but mouse and keyboard control are not available yet."
+                        );
+                    }
+                    None => {}
+                }
+                desktop_for(control.backend)
+            }
+            Outcome::Unsupported { reason, .. } => Err(DesktopError::Unavailable(reason)),
+            Outcome::NeedsChoice { reason, .. } => Err(DesktopError::Unavailable(format!(
+                "{reason}. Choose one with --session wayland or --session x11"
+            ))),
+            Outcome::Unreachable { reason } => Err(DesktopError::Unavailable(reason)),
+            Outcome::Headless => Err(DesktopError::Unavailable(
+                "no display found. Run inside a graphical session".into(),
+            )),
         }
-        Ok(Arc::new(X11Desktop::new()?))
     }
     #[cfg(target_os = "windows")]
     {

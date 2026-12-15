@@ -25,8 +25,64 @@ pub use native::NativeOverlay;
 pub use native::NativeOverlay as X11Overlay;
 pub use render::RenderedScene;
 
+/// The HUD for this machine. On Linux it follows the same session decision as
+/// the desktop backend, so the two can never disagree about which display
+/// server they are on.
 pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    #[cfg(target_os = "linux")]
+    if lacks_native_overlay(&crate::session::resolve()) {
+        // A capture-only session still works, for example over MCP, so run
+        // without a HUD instead of failing.
+        tracing::warn!("No on-screen overlay on native Wayland yet. Continuing without one.");
+        return Ok(std::sync::Arc::new(NoopOverlay));
+    }
     Ok(std::sync::Arc::new(NativeOverlay::new()?))
+}
+
+/// True when DeskDive will drive native Wayland, which has no HUD yet. A Wayland
+/// desktop driven through XWayland uses the X11 HUD like any X11 session.
+#[cfg(target_os = "linux")]
+fn lacks_native_overlay(outcome: &crate::session::Outcome) -> bool {
+    use crate::session::{Outcome, Session};
+    matches!(outcome, Outcome::Ready { control, .. } if control.backend == Session::Wayland)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::session::{Control, How, Outcome, Session};
+
+    fn ready(session: Session, backend: Session) -> Outcome {
+        Outcome::Ready {
+            session,
+            how: How::Remembered,
+            control: Control {
+                backend,
+                note: None,
+            },
+        }
+    }
+
+    #[test]
+    fn only_native_wayland_runs_without_a_hud() {
+        assert!(lacks_native_overlay(&ready(
+            Session::Wayland,
+            Session::Wayland
+        )));
+        assert!(!lacks_native_overlay(&ready(Session::X11, Session::X11)));
+        // Wayland detected, driven through XWayland: the X11 HUD applies.
+        assert!(!lacks_native_overlay(&ready(
+            Session::Wayland,
+            Session::X11
+        )));
+        // Nothing to drive means no decision here; the X11 overlay reports why.
+        assert!(!lacks_native_overlay(&Outcome::Headless));
+        assert!(!lacks_native_overlay(&Outcome::Unsupported {
+            session: Session::Wayland,
+            how: How::Remembered,
+            reason: String::new(),
+        }));
+    }
 }
 
 pub trait Overlay: Send + Sync {

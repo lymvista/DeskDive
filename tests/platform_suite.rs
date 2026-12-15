@@ -558,6 +558,44 @@ printf '\001\200\377\177'"#,
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
+/// Runs only inside a live Wayland session that has `grim`. Everywhere else it
+/// skips itself, as the X11 smoke test does on Wayland-only machines.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod wayland_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_wayland_read_only_smoke() {
+        if !deskdive::session::wayland_reachable() {
+            eprintln!("Skipping Wayland smoke: no compositor answers on WAYLAND_DISPLAY.");
+            return;
+        }
+        if std::process::Command::new("grim")
+            .arg("-h")
+            .output()
+            .is_err()
+        {
+            eprintln!("Skipping Wayland smoke: `grim` is not installed.");
+            return;
+        }
+        let d = desktop_for(deskdive::session::Session::Wayland).unwrap();
+        let o = d
+            .observe(CaptureRequest {
+                monitor_id: None,
+                max_size: Some((480, 270)),
+            })
+            .await
+            .unwrap();
+        let caps = d.capabilities();
+        assert!(caps.capture && !o.monitors.is_empty());
+        assert!(o.frame.width() <= 480 && o.frame.height() <= 270);
+        // Input is not implemented yet. This pins that honesty: nothing may
+        // claim a capability the backend cannot deliver.
+        assert!(!caps.input_injection && !caps.physical_input_monitoring);
+        eprintln!("Wayland {caps:?}, {} monitor(s)", o.monitors.len());
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod x11_tests {
     use super::*;
@@ -618,11 +656,13 @@ mod x11_tests {
 
     #[tokio::test]
     async fn live_display_read_only_smoke() {
-        if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
-            eprintln!("Skipping X11 display smoke because DISPLAY is unset (headless).");
+        // Reachable, not merely set: XWayland exports DISPLAY, and a stale one
+        // outlives its server. Wayland desktops are covered by their own test.
+        if !deskdive::session::x11_reachable() {
+            eprintln!("Skipping X11 display smoke: no X server answers on DISPLAY.");
             return;
         }
-        let d = platform_desktop().unwrap();
+        let d = desktop_for(deskdive::session::Session::X11).unwrap();
         let o = d
             .observe(CaptureRequest {
                 monitor_id: None,

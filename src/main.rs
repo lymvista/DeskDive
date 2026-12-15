@@ -38,6 +38,16 @@ struct Cli {
     #[arg(long, global = true, value_name = "TOML")]
     config: Option<PathBuf>,
 
+    /// Display server to use. Normally detected automatically.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true, value_name = "wayland|x11")]
+    session: Option<deskdive::session::Session>,
+
+    /// Forget a display server choice saved at the prompt, then continue.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true)]
+    forget_session: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -134,24 +144,104 @@ async fn session(
     Ok(control::start_control(Default::default(), desktop, overlay, audio, models).await?)
 }
 
+/// Whether a question may be put to the user. `deskdive mcp` never asks, even
+/// on a terminal: stdin carries the protocol, so a prompt would corrupt it.
+#[cfg(target_os = "linux")]
+fn may_ask(command: &Command, stdin_is_terminal: bool, stderr_is_terminal: bool) -> bool {
+    !matches!(command, Command::Mcp { .. }) && stdin_is_terminal && stderr_is_terminal
+}
+
+/// Picks the display backend with as little user effort as possible: detect it,
+/// else use the remembered answer, else ask, else explain how to choose.
+///
+/// Only the policy lives here: when a missing display is acceptable and when
+/// asking is safe. The decision itself comes from `session::resolve`, which
+/// `platform_desktop`, `doctor` and the overlay share.
+#[cfg(target_os = "linux")]
+fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
+    use deskdive::session::{self, Outcome};
+    use std::io::IsTerminal;
+
+    // These can run without a display, for conversation and tool discovery.
+    let optional_display = matches!(
+        command,
+        Command::Mcp { .. } | Command::Run { headless: true, .. }
+    );
+    let may_ask = may_ask(
+        command,
+        io::stdin().is_terminal(),
+        io::stderr().is_terminal(),
+    );
+    let how_to_choose = "Choose with --session wayland or --session x11, or set DESKDIVE_SESSION.";
+
+    match session::resolve() {
+        Outcome::Ready { session, how, .. } => tracing::info!("{session} session ({how})"),
+        Outcome::Headless if optional_display => {
+            tracing::warn!("No display found. Desktop actions are unavailable.");
+            return Ok(Arc::new(headless::NoDisplay));
+        }
+        Outcome::Headless => {
+            return Err("No display found. Run inside a graphical session, or use \
+                 `deskdive run --headless --text-only` for conversation only."
+                .into());
+        }
+        // A build that cannot drive this desktop is no worse off than having no
+        // display: these commands still offer conversation and tool discovery.
+        Outcome::Unsupported { reason, .. } if optional_display => {
+            tracing::warn!("{reason}. Desktop actions are unavailable.");
+            return Ok(Arc::new(headless::NoDisplay));
+        }
+        Outcome::Unsupported { reason, .. } | Outcome::Unreachable { reason } => {
+            return Err(reason.into());
+        }
+        Outcome::NeedsChoice { reason, .. } if may_ask => {
+            let answer = session::ask(&reason, &mut io::stdin().lock(), &mut io::stderr())?
+                .ok_or(how_to_choose)?;
+            session::set_requested(answer.session);
+            if answer.remember {
+                let path = session::remember(answer.session)?;
+                eprintln!(
+                    "Saved to {}. Run `deskdive --forget-session` to be asked again.",
+                    path.display()
+                );
+            }
+        }
+        // Nobody to ask. Where the signals merely disagree, do what DeskDive did
+        // before it could tell, rather than refuse to start.
+        Outcome::NeedsChoice {
+            reason,
+            fallback: Some(session),
+        } => {
+            tracing::warn!("{reason}. Using {session}. {how_to_choose}");
+            session::set_requested(session);
+        }
+        Outcome::NeedsChoice { reason, .. } => {
+            return Err(format!("{reason}. {how_to_choose}").into());
+        }
+    }
+    Ok(desktop::platform_desktop()?)
+}
+
 async fn execute(cli: Cli) -> Result<(), Error> {
+    #[cfg(target_os = "linux")]
+    {
+        if cli.forget_session {
+            match deskdive::session::forget()? {
+                true => eprintln!("Forgot the saved display server choice."),
+                false => eprintln!("No saved display server choice to forget."),
+            }
+        }
+        if let Some(session) = cli.session {
+            deskdive::session::set_requested(session);
+        }
+    }
     if let Command::Doctor { json } = cli.command {
         return doctor::run(cli.routes(), json).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
     #[cfg(target_os = "linux")]
-    let desktop: Arc<dyn DesktopBackend> = if matches!(
-        cli.command,
-        Command::Mcp { .. } | Command::Run { headless: true, .. }
-    ) && std::env::var_os("DISPLAY")
-        .is_none_or(|d| d.is_empty())
-    {
-        tracing::warn!("DISPLAY is unset. Desktop actions are unavailable.");
-        Arc::new(headless::NoDisplay)
-    } else {
-        desktop::platform_desktop()?
-    };
+    let desktop = linux_desktop(&cli.command)?;
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
     match cli.command {
@@ -252,6 +342,39 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("DeskDive: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_never_asks_even_on_a_terminal_but_interactive_commands_do() {
+        let mcp = Command::Mcp {
+            print_config: false,
+        };
+        let run = Command::Run {
+            prompt: None,
+            text_only: false,
+            headless: false,
+        };
+        let bench = Command::Bench {
+            output: PathBuf::new(),
+            gui: false,
+            json: false,
+        };
+        for (stdin, stderr) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!may_ask(&mcp, stdin, stderr), "{stdin} {stderr}");
+        }
+        for command in [&run, &bench] {
+            assert!(may_ask(command, true, true));
+            assert!(!may_ask(command, false, true), "piped stdin cannot answer");
+            assert!(
+                !may_ask(command, true, false),
+                "nowhere to show the question"
+            );
         }
     }
 }

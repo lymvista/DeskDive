@@ -162,9 +162,97 @@ fn extensions(report: &mut Report) {
     }
 }
 
+/// Wayland has no X11 extensions to probe and no native overlay yet, so it
+/// reports the parts that exist and says plainly which do not.
+#[cfg(target_os = "linux")]
+async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
+    use deskdive::session::Session;
+    let fix = "install grim: pacman -S grim, apt install grim or dnf install grim";
+    let observed = match deskdive::desktop::desktop_for(Session::Wayland) {
+        Ok(desktop) => desktop.observe(CaptureRequest::default()).await,
+        Err(e) => Err(e),
+    };
+    let obs = match observed {
+        Ok(obs) => obs,
+        Err(e) => {
+            report.check("Wayland capture", false, e.to_string(), fix);
+            return Ok(());
+        }
+    };
+    report.check("Wayland capture", true, "via grim", "");
+    for m in &obs.monitors {
+        let b = m.bounds;
+        report.check(
+            format!("Monitor {}", m.id),
+            true,
+            format!("{}x{} at ({}, {})", b.width, b.height, b.x, b.y),
+            "",
+        );
+    }
+    report.check(
+        "Input injection",
+        false,
+        "not available on Wayland yet (in development)",
+        "use --session x11 to drive XWayland windows only",
+    );
+    Ok(())
+}
+
 async fn display(report: &mut Report) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
     let desktop = {
+        use deskdive::session::{self, Outcome, Session};
+        match session::resolve() {
+            Outcome::Headless => {
+                report.check(
+                    "DISPLAY",
+                    false,
+                    "unset. Use a graphical session for desktop control.",
+                    DISPLAY_FIX,
+                );
+                return Ok(());
+            }
+            Outcome::Unreachable { reason } => {
+                report.check("Display session", false, reason, DISPLAY_FIX);
+                return Ok(());
+            }
+            Outcome::NeedsChoice { reason, .. } => {
+                report.check(
+                    "Display session",
+                    false,
+                    reason,
+                    "deskdive doctor --session wayland (or --session x11)",
+                );
+                return Ok(());
+            }
+            Outcome::Unsupported {
+                session,
+                how,
+                reason,
+            } => {
+                report.check("Display session", true, format!("{session}, {how}"), "");
+                report.check(
+                    format!("{session} support"),
+                    false,
+                    reason,
+                    "cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive",
+                );
+                return Ok(());
+            }
+            Outcome::Ready {
+                session,
+                how,
+                control,
+            } => {
+                report.check("Display session", true, format!("{session}, {how}"), "");
+                if let Some(note) = control.note {
+                    report.check("Display control", true, note, "");
+                }
+                if control.backend == Session::Wayland {
+                    return wayland_display(report).await;
+                }
+            }
+        }
         let display = std::env::var("DISPLAY").unwrap_or_default();
         if display.is_empty() {
             report.check(

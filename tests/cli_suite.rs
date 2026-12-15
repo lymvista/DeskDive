@@ -1478,3 +1478,391 @@ async fn quit_exits_while_the_input_pipe_is_still_open() {
         .unwrap();
     assert!(status.success());
 }
+
+/// A desktop file whose capture command prints a PNG written next to it.
+#[cfg(target_os = "linux")]
+fn observe_only_desktop(dir: &std::path::Path) -> std::path::PathBuf {
+    let screen = dir.join("screen.png");
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([1, 2, 3, 255]))
+        .save(&screen)
+        .unwrap();
+    let file = dir.join("desktop with space.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "name = \"test\"\n[observe]\ncapture = [\"cat\", {:?}]\n",
+            screen.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    file
+}
+
+#[cfg(target_os = "linux")]
+fn without_a_display(command: &mut Command, home: &std::path::Path) {
+    command
+        .env("HOME", home)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_observe_only_desktop_is_watched_through_mcp_and_never_driven() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    let mut command = Command::new(BIN);
+    command.args(["mcp", "--desktop-config"]).arg(&file);
+    without_a_display(&mut command, dir.path());
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe"}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_act","arguments":{"action":{"text":"hello"}}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_observe"}}
+"#).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let frames: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 4, "{stderr}");
+    for index in [1, 3] {
+        // Image responses carry their metadata as a text block, not structuredContent.
+        let text = frames[index]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let seen: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(seen["width"], 64, "{}", frames[index]);
+        assert_eq!(seen["height"], 32, "{}", frames[index]);
+    }
+    // Nothing was typed, and it was said why.
+    assert_eq!(frames[2]["error"]["code"], -32000, "{}", frames[2]);
+    let message = frames[2]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("observed"), "{message}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_an_observe_only_desktop_without_asking_for_input_it_cannot_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    let mut command = Command::new(BIN);
+    command
+        .args(["doctor", "--json", "--desktop-config"])
+        .arg(&file);
+    without_a_display(&mut command, dir.path());
+    let output = command.output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let checks = report["checks"].as_array().unwrap();
+    let check = |name: &str| {
+        checks
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} in {report}"))
+    };
+    assert_eq!(check("Desktop config")["ok"], true);
+    assert_eq!(check("Capture command")["detail"], "64x32");
+    assert_eq!(check("Monitor custom")["ok"], true);
+    assert_eq!(check("Input control")["ok"], true);
+    // No X11 or overlay checks were attempted.
+    for check in checks {
+        let name = check["name"].as_str().unwrap();
+        assert!(
+            !name.starts_with("X11") && name != "DISPLAY" && name != "Capture exclusion",
+            "{name}"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_bad_desktop_file_is_explained_wherever_it_is_used() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("bad.toml");
+    std::fs::write(&file, "[observe]\ncapture = [\"a\", \"{width\"]\n").unwrap();
+    for args in [vec!["run", "--text-only"], vec!["mcp"], vec!["doctor"]] {
+        let mut command = Command::new(BIN);
+        command.args(&args).arg("--desktop-config").arg(&file);
+        without_a_display(&mut command, dir.path());
+        let output = command.stdin(std::process::Stdio::null()).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("observe.capture"), "{args:?}: {text}");
+        assert!(text.contains("bad.toml"), "{args:?}: {text}");
+        if args[0] != "doctor" {
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+        }
+    }
+    let output = Command::new(BIN)
+        .args(["mcp", "--desktop-config"])
+        .arg(dir.path().join("missing.toml"))
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn printed_mcp_config_keeps_the_desktop_file_as_an_absolute_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    let output = Command::new(BIN)
+        .args(["mcp", "--print-config", "--desktop-config"])
+        .arg("desktop with space.toml")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    // It still never opens the file or a display.
+    assert!(output.stderr.is_empty());
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command = config["mcp"]["servers"]["deskdive"]["command"]
+        .as_array()
+        .unwrap();
+    let at = command
+        .iter()
+        .position(|a| a == "--desktop-config")
+        .unwrap();
+    assert_eq!(
+        command[at + 1].as_str().map(std::path::Path::new),
+        Some(file.as_path())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_file_and_a_display_server_choice_exclude_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    let output = Command::new(BIN)
+        .args(["doctor", "--session", "x11", "--desktop-config"])
+        .arg(&file)
+        .env("HOME", dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--desktop-config") && stderr.contains("--session"),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_desktop_file_and_session_exclusion_holds_on_either_side_of_a_subcommand() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    let f = file.to_str().unwrap();
+    for args in [
+        vec![
+            "--session",
+            "x11",
+            "mcp",
+            "--desktop-config",
+            f,
+            "--print-config",
+        ],
+        vec![
+            "--desktop-config",
+            f,
+            "mcp",
+            "--session",
+            "x11",
+            "--print-config",
+        ],
+        vec![
+            "--desktop-config",
+            f,
+            "--session",
+            "x11",
+            "mcp",
+            "--print-config",
+        ],
+        vec![
+            "mcp",
+            "--print-config",
+            "--desktop-config",
+            f,
+            "--session",
+            "x11",
+        ],
+        vec!["--session=wayland", "doctor", "--desktop-config", f],
+        vec!["doctor", "--session", "x11", "--desktop-config", f],
+        vec![
+            "run",
+            "--text-only",
+            "--desktop-config",
+            f,
+            "--session",
+            "x11",
+        ],
+    ] {
+        let output = Command::new(BIN)
+            .args(&args)
+            .env("HOME", dir.path())
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains("--desktop-config") && stderr.contains("--session"),
+            "{args:?}: {stderr}"
+        );
+        // Nothing was printed for a client to launch.
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_printed_mcp_command_for_a_desktop_file_can_be_launched() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    let printed = Command::new(BIN)
+        .args(["--desktop-config"])
+        .arg(&file)
+        .args(["mcp", "--print-config"])
+        .env("HOME", dir.path())
+        .env_remove("DESKDIVE_SESSION")
+        .output()
+        .unwrap();
+    assert_eq!(printed.status.code(), Some(0));
+    let config: serde_json::Value = serde_json::from_slice(&printed.stdout).unwrap();
+    let words: Vec<&str> = config["mcp"]["servers"]["deskdive"]["command"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
+        .collect();
+    assert!(!words.contains(&"--session"), "{words:?}");
+    // Run exactly what a client would, and let it end at once on EOF.
+    let mut command = Command::new(words[0]);
+    command.args(&words[1..]).stdin(Stdio::null());
+    without_a_display(&mut command, dir.path());
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{words:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_desktop_file_ignores_the_session_environment_variable() {
+    use std::process::Stdio;
+    let dir = tempfile::tempdir().unwrap();
+    let file = observe_only_desktop(dir.path());
+    // A misspelt or unusable value is no concern of a desktop that is not
+    // X11 or Wayland at all, and it is never copied into the printed command.
+    for value in ["mir", "wayland", "x11"] {
+        let mut command = Command::new(BIN);
+        command
+            .args(["doctor", "--json", "--desktop-config"])
+            .arg(&file);
+        without_a_display(&mut command, dir.path());
+        let output = command.env("DESKDIVE_SESSION", value).output().unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "Capture command" && c["ok"] == true),
+            "{value}: {report}"
+        );
+        let mut command = Command::new(BIN);
+        command.args(["mcp", "--desktop-config"]).arg(&file);
+        without_a_display(&mut command, dir.path());
+        let output = command
+            .env("DESKDIVE_SESSION", value)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{value}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let printed = Command::new(BIN)
+            .args(["mcp", "--print-config", "--desktop-config"])
+            .arg(&file)
+            .env("HOME", dir.path())
+            .env("DESKDIVE_SESSION", value)
+            .output()
+            .unwrap();
+        assert_eq!(printed.status.code(), Some(0), "{value}");
+        assert!(!String::from_utf8_lossy(&printed.stdout).contains("--session"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_labels_a_failure_with_the_command_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let screen = observe_only_desktop(dir.path()).with_file_name("screen.png");
+    let screen = screen.to_str().unwrap();
+    let monitor = r#"[{"id":"A","bounds":{"x":0,"y":0,"width":64,"height":32},"scale_factor":1.0,"primary":true}]"#;
+    let toml = |monitors: &str, window: &str| {
+        format!(
+            "[observe]\ncapture = [\"cat\", {screen:?}]\nmonitors = {monitors}\nactive_window = {window}\n"
+        )
+    };
+    let good_monitors = format!("[\"printf\", \"%s\", {monitor:?}]");
+    let good_window = "[\"printf\", \"null\"]";
+    for (label, monitors, window) in [
+        ("Capture command", good_monitors.as_str(), good_window),
+        (
+            "Monitors command",
+            "[\"sh\", \"-c\", \"echo nope >&2; exit 3\"]",
+            good_window,
+        ),
+        (
+            "Active window command",
+            good_monitors.as_str(),
+            "[\"sh\", \"-c\", \"echo nope >&2; exit 3\"]",
+        ),
+    ] {
+        let file = dir.path().join("labels.toml");
+        let text = if label == "Capture command" {
+            toml(monitors, window).replace(screen, "/nonexistent/screen.png")
+        } else {
+            toml(monitors, window)
+        };
+        std::fs::write(&file, text).unwrap();
+        let mut command = Command::new(BIN);
+        command
+            .args(["doctor", "--json", "--desktop-config"])
+            .arg(&file);
+        without_a_display(&mut command, dir.path());
+        let output = command.output().unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let failed: Vec<&str> = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["ok"] == false)
+            .map(|c| c["name"].as_str().unwrap())
+            // Audio tools, models and keys are not about the desktop file.
+            .filter(|name| name.ends_with("command") || *name == "Observation")
+            .collect();
+        assert_eq!(failed, [label], "{report}");
+    }
+}

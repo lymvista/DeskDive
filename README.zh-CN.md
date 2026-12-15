@@ -8,6 +8,8 @@
 
 # DeskDive
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-lymvista-deskdive-500f6ac2/badge.svg)](https://www.tensorblock.co/mcp/servers/github-lymvista-deskdive-500f6ac2)
+
 **16.3 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案，毫秒级本地点击，支持接入任意模型。**
 
 <p>

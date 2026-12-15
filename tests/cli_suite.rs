@@ -231,11 +231,33 @@ impl Display {
 #[cfg(target_os = "linux")]
 impl Drop for Display {
     fn drop(&mut self) {
-        let _ = self.server.kill();
-        let _ = self.server.wait();
-        // A killed server cannot clean up after itself, so remove what it left
-        // behind. Only when the lock names this server: after losing a race the
-        // files belong to the winner.
+        use std::{process::Stdio, time::Duration};
+        let mut exited = self.server.try_wait().ok().flatten().is_some();
+        if !exited {
+            // Ask first: on SIGTERM Xvfb removes its own lock file and socket.
+            // `Child::kill` is SIGKILL, which leaves both behind. Only signal a
+            // child that has not been reaped, so a recycled pid is never hit.
+            let asked = Command::new("kill")
+                .args(["-TERM", &self.server.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success());
+            for _ in 0..100 {
+                exited = self.server.try_wait().ok().flatten().is_some();
+                if exited || !asked {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        if !exited {
+            let _ = self.server.kill();
+            let _ = self.server.wait();
+        }
+        // After SIGKILL (or a server that died on its own) clean up what it left
+        // behind, but only when the lock names this server: after losing a race
+        // the files belong to the winner.
         if self.owns_number() {
             let _ = std::fs::remove_file(format!("/tmp/.X{}-lock", self.number));
             let _ = std::fs::remove_file(format!("/tmp/.X11-unix/X{}", self.number));
@@ -345,10 +367,27 @@ fn isolated_displays_use_the_private_range_and_never_touch_anothers_files() {
     assert!(Path::new(&format!("/tmp/.X{number}-lock")).exists());
     assert!(UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).is_ok());
 
-    // Dropping the owner removes what a killed server leaves behind.
+    // Dropping the owner releases the number. Tests run in parallel, so a
+    // sibling may claim the same number the instant it is free; compare owners
+    // instead of asserting that the files are gone.
+    let owner = winner.server.id();
     drop(winner);
-    assert!(!Path::new(&format!("/tmp/.X{number}-lock")).exists());
-    assert!(!Path::new(&format!("/tmp/.X11-unix/X{number}")).exists());
+    assert_ne!(lock_owner(number), Some(owner));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn files_left_by_a_killed_server_are_removed_when_its_display_is_dropped() {
+    let Some((mut display, _)) = isolated_display() else {
+        return;
+    };
+    let (number, owner) = (display.number, display.server.id());
+    // SIGKILL gives the server no chance to clean up after itself.
+    display.server.kill().unwrap();
+    display.server.wait().unwrap();
+    assert_eq!(lock_owner(number), Some(owner), "SIGKILL leaves the lock");
+    drop(display);
+    assert_ne!(lock_owner(number), Some(owner));
 }
 
 #[cfg(target_os = "linux")]

@@ -68,6 +68,63 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
+/// The MCP client starts the server later, from its own environment. What was
+/// chosen when the config was printed has to be in the command it prints.
+#[cfg(target_os = "linux")]
+#[test]
+fn printed_mcp_config_keeps_the_chosen_session_and_refuses_to_forget() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("models.toml");
+    let print = |args: &[&str]| {
+        Command::new(BIN)
+            .args(["mcp", "--print-config"])
+            .args(args)
+            .env("HOME", dir.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap()
+    };
+    let command = |output: &std::process::Output| -> Vec<String> {
+        let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap()
+    };
+    // Spelled loosely, stored plainly, and before `--config`.
+    for (given, stored) in [("WL", "wayland"), ("x11", "x11")] {
+        let output = print(&["--session", given]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(command(&output)[1..], ["mcp", "--session", stored]);
+    }
+    let output = print(&["--session", "wayland", "--config", config.to_str().unwrap()]);
+    assert_eq!(
+        command(&output)[1..],
+        [
+            "mcp",
+            "--session",
+            "wayland",
+            "--config",
+            config.to_str().unwrap()
+        ]
+    );
+    // Without a choice there is nothing to carry.
+    assert_eq!(command(&print(&[]))[1..], ["mcp"]);
+
+    // Forgetting is an action, and printing does not perform it.
+    let saved = dir.path().join(".config/deskdive/session");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&saved, "wayland\n").unwrap();
+    let output = print(&["--forget-session"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--forget-session"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(saved.exists(), "it must not forget anything either");
+}
+
 #[test]
 fn usage_and_runtime_errors_have_distinct_exit_codes() {
     let usage = Command::new(BIN).arg("bench").output().unwrap();
@@ -507,6 +564,109 @@ fn mcp_still_starts_on_a_wayland_only_desktop_in_a_build_without_wayland() {
     assert!(!frames[1]["result"]["tools"].as_array().unwrap().is_empty());
 }
 
+/// Starts `command` as an MCP server, sends `requests` and returns what came back.
+#[cfg(target_os = "linux")]
+fn serve_mcp(
+    mut command: Command,
+    requests: &str,
+) -> (std::process::ExitStatus, String, Vec<serde_json::Value>) {
+    use std::{io::Write, process::Stdio};
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(requests.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let frames = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (
+        output.status,
+        String::from_utf8(output.stderr).unwrap(),
+        frames,
+    )
+}
+
+#[cfg(target_os = "linux")]
+const LIST_TOOLS: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#;
+
+/// `DISPLAY` unset and a `WAYLAND_DISPLAY` that nothing answers on, as in a shell
+/// outside the graphical session. Before sessions were detected this started.
+#[cfg(target_os = "linux")]
+#[test]
+fn mcp_still_starts_when_the_only_display_is_dead() {
+    let runtime = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(BIN);
+    command
+        .arg("mcp")
+        .env("HOME", home.path())
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("WAYLAND_DISPLAY", "wayland-gone")
+        .env_remove("DISPLAY")
+        .env_remove("DESKDIVE_SESSION");
+    let (status, stderr, frames) = serve_mcp(command, LIST_TOOLS);
+    assert!(status.success(), "{stderr}");
+    assert!(stderr.contains("wayland-gone"), "{stderr}");
+    assert!(!frames[1]["result"]["tools"].as_array().unwrap().is_empty());
+}
+
+/// Without `grim` a live compositor cannot be captured. That is a reason to
+/// start without a desktop (as before there was a Wayland path), unless the user
+/// named Wayland, in which case they should hear it failed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_wayland_backend_that_cannot_start_only_stops_mcp_when_it_was_asked_for() {
+    let wayland = fake_wayland();
+    let home = tempfile::tempdir().unwrap();
+    let empty_path = tempfile::tempdir().unwrap();
+    let command = |extra: &[&str]| {
+        let mut command = Command::new(BIN);
+        command
+            .arg("mcp")
+            .args(extra)
+            .env("HOME", home.path())
+            .env("PATH", empty_path.path())
+            .env("XDG_RUNTIME_DIR", wayland.dir.path())
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env_remove("DISPLAY")
+            .env_remove("DESKDIVE_SESSION");
+        command
+    };
+    // Detected: carries on with conversation and tool discovery.
+    let (status, stderr, frames) = serve_mcp(command(&[]), LIST_TOOLS);
+    assert!(status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Desktop actions are unavailable"),
+        "{stderr}"
+    );
+    assert!(!frames[1]["result"]["tools"].as_array().unwrap().is_empty());
+    // Named: fails, and says why. A build without Wayland and one without
+    // `grim` have different reasons.
+    let (status, stderr, frames) = serve_mcp(command(&["--session", "wayland"]), LIST_TOOLS);
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(frames.is_empty());
+    let reason = if cfg!(feature = "wayland") {
+        "grim"
+    } else {
+        "--features wayland"
+    };
+    assert!(stderr.contains(reason), "{stderr}");
+}
+
 /// A nested compositor beside the real X server used to work, because DeskDive
 /// simply used `DISPLAY`. With nobody to ask it must still do so.
 #[cfg(target_os = "linux")]
@@ -554,6 +714,121 @@ fn an_ambiguous_session_without_anyone_to_ask_still_drives_x11() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(frames[1]["result"]["structuredContent"]["width"], 80);
+}
+
+/// Like [`on_a_terminal`], answering whatever is asked with `input`. Also
+/// returns the exit code.
+#[cfg(target_os = "linux")]
+fn on_a_terminal_answering(
+    args: &str,
+    env: &[(&str, &str)],
+    input: &str,
+) -> Option<(Option<i32>, String)> {
+    use std::{io::Write, process::Stdio};
+    let mut command = Command::new("script");
+    command
+        .args(["-qefc", &format!("'{BIN}' {args}"), "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("XDG_SESSION_TYPE");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => panic!("{e}"),
+    };
+    // Dropping stdin ends the input, so a command that keeps reading stops.
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    // Some sandboxes have no pseudo-terminals at all.
+    if String::from_utf8_lossy(&output.stderr).contains("failed to create pseudo-terminal") {
+        return None;
+    }
+    Some((
+        output.status.code(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    ))
+}
+
+/// A typo is the user's to fix. Asking which server they meant would hide it,
+/// and at a terminal it used to do exactly that.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mistyped_session_is_an_error_on_a_terminal_too() {
+    assert!(!BIN.contains('\''));
+    let home = tempfile::tempdir().unwrap();
+    let env = [
+        ("HOME", home.path().to_str().unwrap()),
+        ("DESKDIVE_SESSION", "mir"),
+    ];
+    let Some((code, output)) = on_a_terminal_answering("run --text-only", &env, "1\n\n") else {
+        eprintln!("Skipping the terminal check because `script` is unavailable.");
+        return;
+    };
+    assert_eq!(code, Some(1), "{output}");
+    assert!(!output.contains("Which one are you using?"), "{output}");
+    assert!(
+        output.contains("'mir'") && output.contains("--session"),
+        "{output}"
+    );
+}
+
+/// Picking Wayland at the prompt in a build that cannot drive it used to save
+/// the answer and then exit 1, even for `run --headless`, which needs no desktop.
+#[cfg(all(target_os = "linux", not(feature = "wayland")))]
+#[test]
+fn picking_wayland_at_the_prompt_in_a_build_without_it_leaves_run_headless_working() {
+    assert!(!BIN.contains('\''));
+    let home = tempfile::tempdir().unwrap();
+    let wayland = fake_wayland();
+    let Some((display, _)) = isolated_display() else {
+        return;
+    };
+    let runtime = wayland.dir.path().to_str().unwrap().to_string();
+    let xserver = format!(":{}", display.number);
+    let env = [
+        ("HOME", home.path().to_str().unwrap()),
+        ("XDG_RUNTIME_DIR", runtime.as_str()),
+        ("WAYLAND_DISPLAY", "wayland-test"),
+        ("XDG_SESSION_TYPE", "x11"),
+        ("DISPLAY", xserver.as_str()),
+    ];
+    let Some((code, output)) =
+        on_a_terminal_answering("run --headless --text-only", &env, "1\ny\n")
+    else {
+        eprintln!("Skipping the terminal check because `script` is unavailable.");
+        return;
+    };
+    assert!(output.contains("Which one are you using?"), "{output}");
+    assert_eq!(code, Some(0), "{output}");
+    assert!(output.contains("--features wayland"), "{output}");
+    let saved = home.path().join(".config/deskdive/session");
+    assert_eq!(std::fs::read_to_string(saved).unwrap(), "wayland\n");
+    // The hint must be something that runs: a bare `deskdive --forget-session`
+    // is a usage error because a subcommand is required.
+    assert!(output.contains("deskdive run --forget-session"), "{output}");
+    let bare = Command::new(BIN).arg("--forget-session").output().unwrap();
+    assert_eq!(bare.status.code(), Some(2));
+    let hinted = Command::new(BIN)
+        .args(["run", "--forget-session", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(hinted.status.code(), Some(0));
 }
 
 #[cfg(target_os = "linux")]

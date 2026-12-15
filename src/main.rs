@@ -151,12 +151,93 @@ fn may_ask(command: &Command, stdin_is_terminal: bool, stderr_is_terminal: bool)
     !matches!(command, Command::Mcp { .. }) && stdin_is_terminal && stderr_is_terminal
 }
 
+/// What to do about the session decision. Free of I/O so the policy can be tested.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    /// Connect to the desktop the decision describes.
+    Connect,
+    /// Carry on without a display: conversation and tool discovery only.
+    NoDisplay(String),
+    /// Ask the user which display server this is.
+    Ask(String),
+    /// Nobody can be asked, so use what the session itself declares.
+    Assume(deskdive::session::Session, String),
+    Fail(String),
+}
+
+#[cfg(target_os = "linux")]
+const HOW_TO_CHOOSE: &str =
+    "Choose with --session wayland or --session x11, or set DESKDIVE_SESSION.";
+
+/// `optional_display`: the command is useful without a desktop (`mcp`,
+/// `run --headless`). `explicit`: the user named the session with `--session`
+/// or `DESKDIVE_SESSION`, so a problem with it is theirs to hear about rather
+/// than something to work around. `may_ask`: a question can safely be put.
+#[cfg(target_os = "linux")]
+fn plan(
+    outcome: &deskdive::session::Outcome,
+    optional_display: bool,
+    explicit: bool,
+    may_ask: bool,
+) -> Plan {
+    use deskdive::session::Outcome;
+    match outcome {
+        Outcome::Ready { .. } => Plan::Connect,
+        Outcome::Headless if optional_display => {
+            Plan::NoDisplay("No display found. Desktop actions are unavailable.".into())
+        }
+        Outcome::Headless => Plan::Fail(
+            "No display found. Run inside a graphical session, or use \
+             `deskdive run --headless --text-only` for conversation only."
+                .into(),
+        ),
+        // Variables point at a display server that is not there. As without any
+        // display, these commands still offer conversation and tool discovery.
+        Outcome::Unreachable { reason } if optional_display => {
+            Plan::NoDisplay(format!("{reason}. Desktop actions are unavailable."))
+        }
+        Outcome::Unreachable { reason } => Plan::Fail(reason.clone()),
+        // A build that cannot drive the detected desktop is no worse off than
+        // having no display. But if the user asked for exactly this, say so.
+        Outcome::Unsupported { reason, .. } if optional_display && !explicit => {
+            Plan::NoDisplay(format!("{reason}. Desktop actions are unavailable."))
+        }
+        Outcome::Unsupported { reason, .. } => Plan::Fail(reason.clone()),
+        // The user's own input was wrong, for example a mistyped
+        // DESKDIVE_SESSION. Asking would paper over it.
+        Outcome::NeedsChoice {
+            reason,
+            fallback: None,
+        } => Plan::Fail(format!("{reason}. {HOW_TO_CHOOSE}")),
+        Outcome::NeedsChoice { reason, .. } if may_ask => Plan::Ask(reason.clone()),
+        // Where the signals merely disagree, do what DeskDive did before it
+        // could tell, rather than refuse to start.
+        Outcome::NeedsChoice {
+            reason,
+            fallback: Some(session),
+        } => Plan::Assume(*session, reason.clone()),
+    }
+}
+
+/// Whether native Wayland is what the decision needs, so that failing to start
+/// it is the new code's doing and not the user's X11 setup.
+#[cfg(target_os = "linux")]
+fn needs_wayland(outcome: &deskdive::session::Outcome) -> bool {
+    use deskdive::session::{Outcome, Session};
+    match outcome {
+        Outcome::Ready { control, .. } => control.backend == Session::Wayland,
+        Outcome::Unsupported { session, .. } => *session == Session::Wayland,
+        _ => false,
+    }
+}
+
 /// Picks the display backend with as little user effort as possible: detect it,
 /// else use the remembered answer, else ask, else explain how to choose.
 ///
 /// Only the policy lives here: when a missing display is acceptable and when
 /// asking is safe. The decision itself comes from `session::resolve`, which
-/// `platform_desktop`, `doctor` and the overlay share.
+/// `platform_desktop`, `doctor` and the overlay share, so it is made once.
 #[cfg(target_os = "linux")]
 fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
     use deskdive::session::{self, Outcome};
@@ -172,54 +253,68 @@ fn linux_desktop(command: &Command) -> Result<Arc<dyn DesktopBackend>, Error> {
         io::stdin().is_terminal(),
         io::stderr().is_terminal(),
     );
-    let how_to_choose = "Choose with --session wayland or --session x11, or set DESKDIVE_SESSION.";
 
-    match session::resolve() {
-        Outcome::Ready { session, how, .. } => tracing::info!("{session} session ({how})"),
-        Outcome::Headless if optional_display => {
-            tracing::warn!("No display found. Desktop actions are unavailable.");
-            return Ok(Arc::new(headless::NoDisplay));
+    let outcome = session::resolve();
+    let named = matches!(
+        &outcome,
+        Outcome::Ready {
+            how: session::How::Requested(_),
+            ..
+        } | Outcome::Unsupported {
+            how: session::How::Requested(_),
+            ..
         }
-        Outcome::Headless => {
-            return Err("No display found. Run inside a graphical session, or use \
-                 `deskdive run --headless --text-only` for conversation only."
-                .into());
-        }
-        // A build that cannot drive this desktop is no worse off than having no
-        // display: these commands still offer conversation and tool discovery.
-        Outcome::Unsupported { reason, .. } if optional_display => {
-            tracing::warn!("{reason}. Desktop actions are unavailable.");
-            return Ok(Arc::new(headless::NoDisplay));
-        }
-        Outcome::Unsupported { reason, .. } | Outcome::Unreachable { reason } => {
-            return Err(reason.into());
-        }
-        Outcome::NeedsChoice { reason, .. } if may_ask => {
+    );
+    // A question or an assumption settles the session, and the decision is made
+    // again with it. A session settled this way was not named by the user up
+    // front, so it is not held to the strictness of `--session`.
+    let (outcome, explicit, step) = match plan(&outcome, optional_display, named, may_ask) {
+        Plan::Ask(reason) => {
             let answer = session::ask(&reason, &mut io::stdin().lock(), &mut io::stderr())?
-                .ok_or(how_to_choose)?;
+                .ok_or(HOW_TO_CHOOSE)?;
             session::set_requested(answer.session);
             if answer.remember {
                 let path = session::remember(answer.session)?;
                 eprintln!(
-                    "Saved to {}. Run `deskdive --forget-session` to be asked again.",
+                    "Saved to {}. To be asked again, run with --forget-session, \
+                     for example `deskdive run --forget-session`.",
                     path.display()
                 );
             }
+            let outcome = session::resolve();
+            let step = plan(&outcome, optional_display, false, false);
+            (outcome, false, step)
         }
-        // Nobody to ask. Where the signals merely disagree, do what DeskDive did
-        // before it could tell, rather than refuse to start.
-        Outcome::NeedsChoice {
-            reason,
-            fallback: Some(session),
-        } => {
-            tracing::warn!("{reason}. Using {session}. {how_to_choose}");
+        Plan::Assume(session, reason) => {
+            tracing::warn!("{reason}. Using {session}. {HOW_TO_CHOOSE}");
             session::set_requested(session);
+            let outcome = session::resolve();
+            let step = plan(&outcome, optional_display, false, false);
+            (outcome, false, step)
         }
-        Outcome::NeedsChoice { reason, .. } => {
-            return Err(format!("{reason}. {how_to_choose}").into());
+        step => (outcome, named, step),
+    };
+    match step {
+        Plan::NoDisplay(why) => {
+            tracing::warn!("{why}");
+            return Ok(Arc::new(headless::NoDisplay));
         }
+        Plan::Fail(reason) => return Err(reason.into()),
+        Plan::Connect => {}
+        Plan::Ask(_) | Plan::Assume(..) => unreachable!("a settled session needs no question"),
     }
-    Ok(desktop::platform_desktop()?)
+    if let Outcome::Ready { session, how, .. } = &outcome {
+        tracing::info!("{session} session ({how})");
+    }
+    match desktop::platform_desktop() {
+        // The same courtesy once the backend was actually tried: no `grim`, a
+        // compositor that went away, or a build without Wayland.
+        Err(e) if optional_display && !explicit && needs_wayland(&outcome) => {
+            tracing::warn!("{e}. Desktop actions are unavailable.");
+            Ok(Arc::new(headless::NoDisplay))
+        }
+        other => Ok(other?),
+    }
 }
 
 async fn execute(cli: Cli) -> Result<(), Error> {
@@ -300,10 +395,26 @@ fn start(cli: Cli) -> Result<(), Error> {
 fn dispatch(cli: Cli) -> Result<(), Error> {
     // Printing a config must not start AppKit, initialize a desktop, or read credentials.
     if matches!(cli.command, Command::Mcp { print_config: true }) {
+        #[cfg(target_os = "linux")]
+        if cli.forget_session {
+            // Printing changes nothing, so forgetting would silently not happen.
+            return Err(
+                "--forget-session cannot be combined with `mcp --print-config`, \
+                 which only prints. Run `deskdive run --forget-session` on its own first."
+                    .into(),
+            );
+        }
         let mut command = vec![
             std::env::current_exe()?.canonicalize()?,
             PathBuf::from("mcp"),
         ];
+        // The MCP client starts the server later, with its own environment. A
+        // session chosen here must travel with the command, or a mixed desktop
+        // would quietly fall back to XWayland.
+        #[cfg(target_os = "linux")]
+        if let Some(session) = cli.session {
+            command.extend([PathBuf::from("--session"), PathBuf::from(session.id())]);
+        }
         if let Some(file) = cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
         }
@@ -348,6 +459,8 @@ fn main() -> ExitCode {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use deskdive::session::{Control, How, Outcome, Session};
+
     use super::*;
 
     #[test]
@@ -376,5 +489,139 @@ mod tests {
                 "nowhere to show the question"
             );
         }
+    }
+
+    fn ready(session: Session, backend: Session, how: How) -> Outcome {
+        Outcome::Ready {
+            session,
+            how,
+            control: Control {
+                backend,
+                note: None,
+            },
+        }
+    }
+
+    fn unsupported(how: How) -> Outcome {
+        Outcome::Unsupported {
+            session: Session::Wayland,
+            how,
+            reason: "no wayland in this build".into(),
+        }
+    }
+
+    fn unreachable() -> Outcome {
+        Outcome::Unreachable {
+            reason: "WAYLAND_DISPLAY=wayland-9 set, but nothing answers there".into(),
+        }
+    }
+
+    fn disagree() -> Outcome {
+        Outcome::NeedsChoice {
+            reason: "they disagree".into(),
+            fallback: Some(Session::X11),
+        }
+    }
+
+    fn typo() -> Outcome {
+        Outcome::NeedsChoice {
+            reason: "DESKDIVE_SESSION: 'mir' is not 'wayland' or 'x11'".into(),
+            fallback: None,
+        }
+    }
+
+    fn no_display(plan: &Plan) -> bool {
+        matches!(plan, Plan::NoDisplay(_))
+    }
+
+    #[test]
+    fn commands_that_work_without_a_desktop_keep_working_when_none_is_usable() {
+        let detected = || How::Detected("WAYLAND_DISPLAY=wayland-1".into());
+        // No display, a dead one, or a build that cannot drive the one found.
+        for outcome in [
+            Outcome::Headless,
+            unreachable(),
+            unsupported(detected()),
+            unsupported(How::Remembered),
+        ] {
+            for may_ask in [false, true] {
+                assert!(
+                    no_display(&plan(&outcome, true, false, may_ask)),
+                    "{outcome:?}"
+                );
+            }
+            // Commands that need a desktop say why they cannot start.
+            assert!(
+                matches!(plan(&outcome, false, false, true), Plan::Fail(_)),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn naming_a_session_that_cannot_be_driven_is_an_error_even_for_mcp() {
+        let named = unsupported(How::Requested("--session"));
+        assert!(matches!(plan(&named, true, true, false), Plan::Fail(_)));
+        // The same decision, reached by detection, is not.
+        assert!(no_display(&plan(&named, true, false, false)));
+    }
+
+    #[test]
+    fn a_mistyped_session_is_an_error_without_a_question_even_on_a_terminal() {
+        for may_ask in [false, true] {
+            for optional in [false, true] {
+                let Plan::Fail(message) = plan(&typo(), optional, false, may_ask) else {
+                    panic!("a typo must not be asked about");
+                };
+                assert!(message.contains("'mir'") && message.contains("--session"));
+            }
+        }
+    }
+
+    #[test]
+    fn disagreeing_signals_are_asked_about_only_when_someone_can_answer() {
+        assert!(matches!(
+            plan(&disagree(), false, false, true),
+            Plan::Ask(_)
+        ));
+        for optional in [false, true] {
+            assert!(matches!(
+                plan(&disagree(), optional, false, false),
+                Plan::Assume(Session::X11, _)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_decision_that_can_be_driven_is_connected_to() {
+        let wayland = ready(Session::Wayland, Session::Wayland, How::Remembered);
+        for optional in [false, true] {
+            assert_eq!(plan(&wayland, optional, true, false), Plan::Connect);
+        }
+    }
+
+    #[test]
+    fn only_native_wayland_is_forgiven_when_it_fails_to_start() {
+        let detected = || How::Detected("x".into());
+        assert!(needs_wayland(&ready(
+            Session::Wayland,
+            Session::Wayland,
+            detected()
+        )));
+        assert!(needs_wayland(&unsupported(detected())));
+        // XWayland driven as X11, plain X11 and everything else keep failing
+        // loudly, as they always did.
+        assert!(!needs_wayland(&ready(
+            Session::Wayland,
+            Session::X11,
+            detected()
+        )));
+        assert!(!needs_wayland(&ready(
+            Session::X11,
+            Session::X11,
+            detected()
+        )));
+        assert!(!needs_wayland(&Outcome::Headless));
+        assert!(!needs_wayland(&unreachable()));
     }
 }

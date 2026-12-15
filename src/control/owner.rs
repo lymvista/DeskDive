@@ -537,6 +537,20 @@ impl Owner {
             );
             return;
         }
+        // A capture-only desktop can be watched but not driven. This runs before
+        // anything is proposed for review or handed to a motor or the launcher,
+        // so no route to the desktop is left open, semantic actions included.
+        if !self.desktop.capabilities().input_injection && gate::acts_on_desktop(&update) {
+            self.respond(
+                reply,
+                Err(DesktopError::Unavailable(
+                    "Input control is not available on this desktop. It can be observed only"
+                        .into(),
+                )
+                .into()),
+            );
+            return;
+        }
         self.status.next_seq += 1;
         if matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_)) {
             let state = if matches!(update, Update::Cancelled(_)) {

@@ -57,6 +57,35 @@ pub(super) fn destructive(label: &str) -> bool {
         })
 }
 
+/// Whether an update acts on the desktop (moves or clicks the pointer, presses
+/// keys, types, opens or focuses things) as opposed to looking at it, drawing on
+/// the HUD or stopping. Matched exhaustively, so a new kind of update has to be
+/// placed on one side or the other.
+pub(super) fn acts_on_desktop(update: &Update) -> bool {
+    match update {
+        Update::SemanticAction { .. } => true,
+        Update::Ready(action) => match action {
+            Action::Move { .. }
+            | Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. }
+            | Action::Key { .. }
+            | Action::Text(_) => true,
+            Action::Inspect { .. }
+            | Action::Wait(_)
+            | Action::Stop
+            | Action::Circle { .. }
+            | Action::Box { .. }
+            | Action::Arrow { .. }
+            | Action::Label { .. }
+            | Action::Clear => false,
+        },
+        Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_) | Update::SceneDelta { .. } => {
+            false
+        }
+    }
+}
+
 pub(super) fn classify(update: &Update, review_id: u64, timeout: Duration) -> Gate {
     let review = match update {
         Update::Ready(Action::Key { chord }) => {

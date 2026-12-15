@@ -24,7 +24,7 @@ use std::{
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +227,7 @@ pub fn detect_with(probe: &impl Probe) -> Detection {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum How {
     /// `--session` or `DESKDIVE_SESSION`.
     Requested(&'static str),
@@ -246,7 +246,7 @@ impl fmt::Display for How {
 }
 
 /// Which backend drives a desktop, as opposed to what kind of desktop it is.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Control {
     pub backend: Session,
     /// Why `backend` differs from the detected session, for `doctor` and logs.
@@ -274,10 +274,13 @@ pub fn control_with(
             note: None,
         }),
         Session::Wayland => {
-            let xwayland = probe
-                .var("DISPLAY")
-                .is_some_and(|d| probe.x11_reachable(&d));
-            if matches!(how, How::Detected(_)) && xwayland {
+            // Only a guess is second-guessed. When the user chose Wayland, X11
+            // is never consulted: a hung X server must not stall that choice.
+            let xwayland = matches!(how, How::Detected(_))
+                && probe
+                    .var("DISPLAY")
+                    .is_some_and(|d| probe.x11_reachable(&d));
+            if xwayland {
                 Ok(Control {
                     backend: Session::X11,
                     note: Some(XWAYLAND_NOTE),
@@ -294,7 +297,7 @@ pub fn control_with(
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ready {
         session: Session,
@@ -375,22 +378,44 @@ pub fn resolve_with(
 }
 
 static REQUESTED: OnceLock<Session> = OnceLock::new();
+static RESOLVED: Memo = Memo(Mutex::new(None));
+
+/// Holds the one decision. Computing it probes sockets, so it must not repeat.
+struct Memo(Mutex<Option<Outcome>>);
+
+impl Memo {
+    fn get(&self, compute: impl FnOnce() -> Outcome) -> Outcome {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.get_or_insert_with(compute).clone()
+    }
+
+    fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 /// Fixes the session for the whole process: from `--session`, from the user's
 /// answer to [`ask`], or from a fallback nobody could be asked about. Later
 /// calls are ignored.
 pub fn set_requested(session: Session) {
-    let _ = REQUESTED.set(session);
+    if REQUESTED.set(session).is_ok() {
+        // Whatever was decided before no longer stands.
+        RESOLVED.clear();
+    }
 }
 
-/// The decision every part of DeskDive shares.
+/// The decision every part of DeskDive shares. It is made once per process, and
+/// again only after [`set_requested`] changes the question, so probing the
+/// display servers never repeats and every caller sees the same answer.
 pub fn resolve() -> Outcome {
-    resolve_with(
-        &System,
-        REQUESTED.get().copied(),
-        remembered(),
-        cfg!(feature = "wayland"),
-    )
+    RESOLVED.get(|| {
+        resolve_with(
+            &System,
+            REQUESTED.get().copied(),
+            remembered(),
+            cfg!(feature = "wayland"),
+        )
+    })
 }
 
 /// Where the remembered answer lives, next to the credentials file.
@@ -794,6 +819,72 @@ mod tests {
         }
     }
 
+    /// Fails the test if anything asks whether X11 is up.
+    struct NoXProbe(Fake);
+
+    impl Probe for NoXProbe {
+        fn var(&self, name: &str) -> Option<String> {
+            self.0.var(name)
+        }
+        fn wayland_reachable(&self, display: &str) -> bool {
+            self.0.wayland_reachable(display)
+        }
+        fn x11_reachable(&self, display: &str) -> bool {
+            panic!("probed X11 at {display}");
+        }
+    }
+
+    #[test]
+    fn choosing_wayland_never_consults_x11() {
+        // DISPLAY is set and would answer, but an unresponsive X server must not
+        // be able to stall a choice that does not depend on it.
+        let probe = NoXProbe(Fake::new(
+            &[("WAYLAND_DISPLAY", "wayland-1"), ("DISPLAY", ":1")],
+            true,
+            true,
+        ));
+        for built in [false, true] {
+            // Flag, then the environment variable.
+            let outcome = resolve_with(&probe, Some(Session::Wayland), None, built);
+            assert!(matches!(
+                outcome,
+                Outcome::Ready { .. } | Outcome::Unsupported { .. }
+            ));
+        }
+        let probe = NoXProbe(Fake::new(
+            &[
+                ("DESKDIVE_SESSION", "wayland"),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("DISPLAY", ":1"),
+            ],
+            true,
+            true,
+        ));
+        let (session, control) = ready(resolve_with(&probe, None, None, true));
+        assert_eq!(
+            (session, control.backend),
+            (Session::Wayland, Session::Wayland)
+        );
+    }
+
+    #[test]
+    fn the_decision_is_made_once_until_the_question_changes() {
+        use std::cell::Cell;
+        let memo = Memo(Mutex::new(None));
+        let computed = Cell::new(0);
+        let compute = || {
+            computed.set(computed.get() + 1);
+            Outcome::Headless
+        };
+        for _ in 0..3 {
+            assert_eq!(memo.get(compute), Outcome::Headless);
+        }
+        assert_eq!(computed.get(), 1, "later callers reuse the first answer");
+        memo.clear();
+        memo.get(compute);
+        assert_eq!(computed.get(), 2);
+    }
+
     fn answer(text: &str) -> (Option<Answer>, String) {
         let mut output = Vec::new();
         let result = ask("because", &mut text.as_bytes(), &mut output).unwrap();
@@ -867,6 +958,27 @@ mod tests {
         (tmp, listener)
     }
 
+    /// What a dead X server leaves behind: a socket file nothing serves.
+    ///
+    /// It is bound as a datagram socket, never a listening stream socket. Tests
+    /// run in parallel, and a child spawned by another test briefly holds a copy
+    /// of every descriptor in the process between `fork` and `exec`, before the
+    /// close-on-exec flag takes effect. A copy of a *listening* socket would keep
+    /// the dead server answering for that moment; a copy of a datagram socket
+    /// cannot accept stream connections whoever holds it. The copy is returned
+    /// so the test holds it the way such a child would, on every run.
+    fn dead_server(number: u32) -> (tempfile::TempDir, std::os::unix::net::UnixDatagram) {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".X11-unix")).unwrap();
+        let socket = std::os::unix::net::UnixDatagram::bind(
+            tmp.path().join(".X11-unix").join(format!("X{number}")),
+        )
+        .unwrap();
+        let held = socket.try_clone().unwrap();
+        drop(socket);
+        (tmp, held)
+    }
+
     /// An X server resets itself when its last client leaves, and drops the
     /// connection that arrives meanwhile. So when a live server can be proven
     /// without connecting, nothing may connect.
@@ -908,9 +1020,9 @@ mod tests {
 
     #[test]
     fn leftovers_of_a_dead_server_do_not_answer() {
-        // The socket file stays behind when its listener goes away.
-        let (tmp, listener) = x_server(8);
-        drop(listener);
+        // The socket file stays behind when its server goes away, and a copy of
+        // the descriptor may still be open elsewhere in the process.
+        let (tmp, _held_elsewhere) = dead_server(8);
         assert!(tmp.path().join(".X11-unix/X8").exists());
         assert!(!x11_answers(tmp.path(), ":8"));
         // So does a lock naming a process that is gone (above any real pid).

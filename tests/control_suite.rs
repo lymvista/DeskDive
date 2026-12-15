@@ -117,6 +117,109 @@ async fn native_focus_and_paste_bypass_motor_and_use_the_source_observation() {
     assert!(trace.contains(&"verify"));
 }
 
+/// A desktop that can be captured but not driven, such as native Wayland for
+/// now, has no physical-takeover monitoring and no HUD. Nothing may reach the
+/// desktop from it: not input, and not the launchers behind semantic actions.
+#[tokio::test]
+async fn a_capture_only_desktop_can_be_watched_but_never_driven() {
+    let io = Arc::new(Harness::default());
+    io.capture_only.store(true, Ordering::Relaxed);
+    let control = io.start().await;
+    control.observe(CaptureRequest::default()).await.unwrap();
+    let before = control.status().await.unwrap();
+    let query = || Target::Query("OK".into());
+    let point = NormPoint { x: 0.5, y: 0.5 };
+    let acting = [
+        Update::Ready(Action::Move { target: query() }),
+        Update::Ready(Action::Click {
+            target: query(),
+            button: MouseButton::Left,
+            count: 1,
+        }),
+        Update::Ready(Action::Drag {
+            from: query(),
+            to: query(),
+        }),
+        Update::Ready(Action::Scroll {
+            target: query(),
+            delta: 3,
+        }),
+        Update::Ready(Action::Key {
+            chord: vec!["Ctrl".into(), "a".into()],
+        }),
+        Update::Ready(Action::Text("hello".into())),
+        // Each of these would start a process or send input.
+        semantic("open_url", "deskdive-test://never"),
+        semantic("launch_app", "deskdive-no-such-app"),
+        semantic("focus_window", "Editor"),
+        semantic("clipboard_paste", "hello"),
+        semantic("click", "OK"),
+        // Even one that would otherwise be held for review first.
+        Update::SemanticAction {
+            intent: "click".into(),
+            target: "OK".into(),
+            expected_effect: "Submit payment".into(),
+        },
+    ];
+    for update in acting {
+        let result = submit(&control, update.clone()).await;
+        assert!(
+            matches!(&result, Err(ControlError::Desktop(DesktopError::Unavailable(m)))
+                if m.contains("not available")),
+            "{update:?} -> {result:?}"
+        );
+    }
+    let after = control.status().await.unwrap();
+    assert_eq!(
+        (after.state, after.next_seq),
+        (before.state, before.next_seq)
+    );
+    assert!(io.applied.lock().unwrap().is_empty() && io.goals.lock().unwrap().is_empty());
+    assert!(!matches!(
+        io.scenes
+            .lock()
+            .unwrap()
+            .last()
+            .map(|scene| scene.pill.clone()),
+        Some(PillState::Reviewing(_))
+    ));
+
+    // Looking, drawing and stopping stay available.
+    let drawn = submit(
+        &control,
+        Update::Ready(Action::Circle {
+            center: point,
+            radius_px: 10.0,
+        }),
+    )
+    .await;
+    assert!(drawn.is_ok(), "{drawn:?}");
+    let waited = submit(
+        &control,
+        Update::Ready(Action::Wait(Duration::from_millis(1))),
+    )
+    .await;
+    assert!(waited.is_ok(), "{waited:?}");
+    control.observe(CaptureRequest::default()).await.unwrap();
+    let stopped = submit(&control, Update::Ready(Action::Stop)).await;
+    assert!(stopped.is_ok(), "{stopped:?}");
+}
+
+/// The same updates are not refused where input is available.
+#[tokio::test]
+async fn the_capture_only_check_leaves_a_driveable_desktop_alone() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    for update in [
+        semantic("clipboard_paste", "hello"),
+        Update::Ready(Action::Text("typed".into())),
+    ] {
+        let result = submit(&control, update).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 2);
+}
+
 async fn until_state(control: &ControlHandle, state: SessionState) -> ControlStatus {
     timeout(Duration::from_secs(2), async {
         loop {

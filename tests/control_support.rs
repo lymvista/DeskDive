@@ -65,6 +65,8 @@ pub struct Harness {
     pub pixel: AtomicU8,
     pub window: AtomicU64,
     pub fail_capture: AtomicBool,
+    /// Capture works, but nothing can be injected, as on native Wayland today.
+    pub capture_only: AtomicBool,
     pub stall_capture: AtomicBool,
     pub stall_prompt: AtomicBool,
     pub stall_canvas: AtomicBool,
@@ -212,7 +214,7 @@ impl DesktopBackend for Harness {
         Capabilities {
             capture: true,
             capture_exclusion: true,
-            input_injection: true,
+            input_injection: !self.capture_only.load(Ordering::Relaxed),
             physical_input_monitoring: true,
         }
     }

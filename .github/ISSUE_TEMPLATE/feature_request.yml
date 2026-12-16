@@ -3,6 +3,10 @@ description: Propose a new model adapter, backend capability, or workflow improv
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        **Please wait for a maintainer to add the `accepted` label before opening a PR.** Unsolicited feature, backend, or large PRs may be labeled `needs-issue-approval` and closed without review.
   - type: textarea
     id: problem
     attributes:

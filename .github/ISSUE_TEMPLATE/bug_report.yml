@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please sanitize any API keys, private screen text, usernames, or local paths before submitting.
+        Please sanitize any API keys, private screen text, usernames, or local paths before submitting. For installation or routing setup help, please use [Discussions](https://github.com/lymvista/DeskDive/discussions).
   - type: input
     id: version
     attributes:
@@ -46,3 +46,10 @@ body:
       label: Sanitized `deskdive doctor --json` output
       description: Run `deskdive doctor --json` and remove any private hostnames or paths if present.
       render: json
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirmation
+      options:
+        - label: I searched existing issues and Discussions, and stripped any API keys, private text, or local paths.
+          required: true

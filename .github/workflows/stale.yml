@@ -1,0 +1,48 @@
+name: Close Inactive Triage Items
+
+"on":
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+  pull-requests: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Close inactive needs-info items
+        uses: actions/stale@v9
+        with:
+          days-before-issue-stale: 7
+          days-before-issue-close: 7
+          days-before-pr-stale: 7
+          days-before-pr-close: 7
+          only-issue-labels: "needs-info"
+          only-pr-labels: "needs-info"
+          exempt-issue-labels: "accepted,deferred"
+          exempt-pr-labels: "accepted,deferred"
+          stale-issue-label: "stale"
+          stale-pr-label: "stale"
+          remove-stale-when-updated: true
+          close-issue-reason: "not_planned"
+          stale-issue-message: "Closing in 7 days unless the requested reproduction/verification details are added."
+          close-issue-message: "Closed as inactive while waiting for required details. Feel free to reopen with the requested info."
+          stale-pr-message: "Closing in 7 days unless the missing PR template/verification items are completed."
+          close-pr-message: "Closed as inactive while waiting for required verification details. Feel free to reopen once updated."
+
+      - name: Close inactive needs-issue-approval PRs
+        uses: actions/stale@v9
+        with:
+          days-before-issue-stale: -1
+          days-before-pr-stale: 7
+          days-before-pr-close: 7
+          only-pr-labels: "needs-issue-approval"
+          exempt-pr-labels: "accepted,deferred"
+          stale-pr-label: "stale"
+          remove-stale-when-updated: true
+          stale-pr-message: "This PR is still waiting on a linked `accepted` issue per `CONTRIBUTING.md` and will close automatically in 7 days if unchanged."
+          close-pr-message: "Closed automatically after 14 days without a linked `accepted` issue per `CONTRIBUTING.md`. Please open an issue to align on scope first."

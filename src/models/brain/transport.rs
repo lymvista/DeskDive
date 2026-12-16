@@ -1,5 +1,5 @@
 //! Shared transport for model streams. Dropping a stream drops its producer and socket.
-use std::{future::Future, io};
+use std::{future::Future, io, net::SocketAddr, time::Duration};
 
 use futures::{FutureExt, SinkExt, StreamExt, TryStreamExt, io::AsyncBufReadExt, stream};
 use reqwest::{
@@ -10,7 +10,10 @@ use serde_json::Value;
 use tokio::{net::TcpStream, sync::mpsc, time::sleep_until};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls,
-    tungstenite::{Message, client::IntoClientRequest, protocol::frame::coding::CloseCode},
+    tungstenite::{
+        Error as WsError, Message, client::IntoClientRequest, error::ProtocolError,
+        protocol::frame::coding::CloseCode,
+    },
 };
 use url::Url;
 
@@ -69,8 +72,12 @@ where
 
 pub type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Don't wait for every IPv6 address to time out before trying IPv4, or vice versa.
 pub(in crate::models) async fn connect_tcp(url: &Url) -> io::Result<TcpStream> {
+    let (preferred, other) = resolve_tcp(url).await?;
+    connect_addresses(&preferred, &other).await
+}
+
+async fn resolve_tcp(url: &Url) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
     let host = url
         .host_str()
         .ok_or(io::ErrorKind::InvalidInput)?
@@ -83,8 +90,15 @@ pub(in crate::models) async fn connect_tcp(url: &Url) -> io::Result<TcpStream> {
         .peek()
         .ok_or(io::ErrorKind::AddrNotAvailable)?
         .is_ipv4();
-    let (preferred, other): (Vec<_>, Vec<_>) = addrs.partition(|a| a.is_ipv4() == first);
-    let connect = TcpStream::connect(preferred.as_slice());
+    Ok(addrs.partition(|addr| addr.is_ipv4() == first))
+}
+
+/// Don't wait for every IPv6 address to time out before trying IPv4, or vice versa.
+async fn connect_addresses(
+    preferred: &[SocketAddr],
+    other: &[SocketAddr],
+) -> io::Result<TcpStream> {
+    let connect = TcpStream::connect(preferred);
     if other.is_empty() {
         return connect.await;
     }
@@ -92,10 +106,10 @@ pub(in crate::models) async fn connect_tcp(url: &Url) -> io::Result<TcpStream> {
     tokio::select! {
         result = &mut connect => match result {
             Ok(socket) => Ok(socket),
-            Err(_) => TcpStream::connect(other.as_slice()).await,
+            Err(_) => TcpStream::connect(other).await,
         },
-        _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-            let fallback = TcpStream::connect(other.as_slice());
+        _ = tokio::time::sleep(Duration::from_millis(200)) => {
+            let fallback = TcpStream::connect(other);
             tokio::pin!(fallback);
             futures::future::select_ok([connect, fallback]).await.map(|(socket, _)| socket)
         }
@@ -175,27 +189,76 @@ impl Transport {
     }
 
     pub async fn connect(&self, path: &str) -> Result<Socket, ModelError> {
-        let mut request = self
-            .url(path)
-            .into_client_request()
-            .map_err(|_| ModelError::Config("Invalid WebSocket endpoint".into()))?;
-        request.headers_mut().extend(self.headers.clone());
-        let socket = connect_tcp(&self.base)
-            .await
-            .map_err(|_| ModelError::Transport("Cannot reach WebSocket endpoint".into()))?;
-        let _ = socket.set_nodelay(true);
-        client_async_tls(request, socket)
-            .await
-            .map(|(socket, _)| socket)
-            .map_err(|_| ModelError::Transport("WebSocket handshake failed".into()))
+        self.connect_with_retry(path, false).await
     }
+
+    pub(in crate::models) async fn connect_with_retry(
+        &self,
+        path: &str,
+        retry_once: bool,
+    ) -> Result<Socket, ModelError> {
+        let url = self.url(path);
+        let mut retry = retry_once;
+        loop {
+            let mut request = url
+                .as_str()
+                .into_client_request()
+                .map_err(|_| ModelError::Config("Invalid WebSocket endpoint".into()))?;
+            request.headers_mut().extend(self.headers.clone());
+            let (preferred, other) = resolve_tcp(&self.base).await.map_err(|_| {
+                ModelError::Transport("DNS lookup failed for WebSocket endpoint".into())
+            })?;
+            let socket = connect_addresses(&preferred, &other)
+                .await
+                .map_err(|_| ModelError::Transport("Cannot reach WebSocket endpoint".into()))?;
+            let _ = socket.set_nodelay(true);
+            let error = match client_async_tls(request, socket).await {
+                Ok((socket, _)) => return Ok(socket),
+                Err(error) => error,
+            };
+            let (message, retryable) = handshake_error(error);
+            if !retry || !retryable {
+                return Err(ModelError::Transport(message));
+            }
+            retry = false;
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+}
+
+fn handshake_error(error: WsError) -> (String, bool) {
+    if let WsError::Http(response) = error {
+        let code = response.status().as_u16();
+        let message = match code {
+            401 | 403 => format!("WebSocket handshake rejected (HTTP {code}). Check your API key."),
+            _ => format!("WebSocket handshake failed (HTTP {code})"),
+        };
+        return (message, code == 503);
+    }
+    let reset = match error {
+        WsError::Io(error) => matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::UnexpectedEof
+        ),
+        WsError::ConnectionClosed
+        | WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => true,
+        _ => false,
+    };
+    let message = if reset {
+        "WebSocket connection was reset before handshake completed"
+    } else {
+        "WebSocket handshake failed"
+    };
+    (message.into(), reset)
 }
 
 pub fn invalid_response() -> ModelError {
     ModelError::Protocol("Malformed model event".into())
 }
 
-fn ws_error(_: tokio_tungstenite::tungstenite::Error) -> ModelError {
+fn ws_error(_: WsError) -> ModelError {
     ModelError::Transport("WebSocket connection failed".into())
 }
 

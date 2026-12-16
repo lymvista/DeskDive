@@ -60,7 +60,7 @@ impl Live {
         mut input: Input<BrainInput>,
         destination: Destination,
     ) -> Result<(), ModelError> {
-        let mut socket = self.transport.connect("").await?;
+        let mut socket = self.transport.connect_with_retry("", true).await?;
         let mut setup = json!({
             "model":self.model, "generationConfig":{"responseModalities":["AUDIO"]},
             "inputAudioTranscription":{}, "outputAudioTranscription":{}

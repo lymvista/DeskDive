@@ -20,8 +20,9 @@ use tokio::{
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async,
     tungstenite::{
-        Message,
-        handshake::server::{Request as WsRequest, Response as WsResponse},
+        Error as WsError, Message,
+        handshake::server::{ErrorResponse, Request as WsRequest, Response as WsResponse},
+        http::StatusCode,
     },
 };
 
@@ -667,9 +668,17 @@ async fn send(ws: &mut TestSocket, value: Value) {
     ws.send(Message::text(value.to_string())).await.unwrap();
 }
 
-async fn live_server(listener: TcpListener, tools: bool) -> TestSocket {
+async fn accept_live_connection(listener: &TcpListener) -> TcpStream {
+    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("expected a Live connection")
+        .unwrap()
+        .0
+}
+
+async fn live_server(listener: &TcpListener, tools: bool) -> TestSocket {
     let mut ws = accept_hdr_async(
-        listener.accept().await.unwrap().0,
+        accept_live_connection(listener).await,
         |req: &WsRequest, res: WsResponse| {
             assert_eq!(
                 req.uri().path(),
@@ -696,6 +705,188 @@ async fn live_server(listener: TcpListener, tools: bool) -> TestSocket {
     ws
 }
 
+async fn reset_live_upgrade(listener: &TcpListener) {
+    let mut socket = accept_live_connection(listener).await;
+    // The first request byte confirms TCP connect completed before the reset.
+    let mut first = [0];
+    socket.read_exact(&mut first).await.unwrap();
+    assert_eq!(first, *b"G");
+    socket.set_zero_linger().unwrap();
+    drop(socket);
+}
+
+async fn reject_live_upgrade(listener: &TcpListener, status: StatusCode) -> TcpStream {
+    let mut socket = accept_live_connection(listener).await;
+    let result = accept_hdr_async(&mut socket, |req: &WsRequest, _: WsResponse| {
+        assert_eq!(req.headers()["x-goog-api-key"], "live-test");
+        let mut response = ErrorResponse::new(Some("private-response-body live-test".into()));
+        *response.status_mut() = status;
+        response.headers_mut().insert(
+            "location",
+            "https://example.invalid/upgrade?key=live-test"
+                .parse()
+                .unwrap(),
+        );
+        Err(response)
+    })
+    .await;
+    assert!(matches!(result, Err(WsError::Http(_))));
+    socket
+}
+
+async fn assert_no_live_connection(listener: &TcpListener) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "unexpected additional Live connection"
+    );
+}
+
+fn assert_live_transport_error(error: ModelError, expected: &str) {
+    let ModelError::Transport(message) = error else {
+        panic!("expected a transport error, got {error:?}");
+    };
+    assert_eq!(message, expected);
+}
+
+async fn assert_live_upgrade_recovers(
+    listener: &TcpListener,
+    first_attempt: impl Future<Output = ()>,
+) {
+    let live = brain::build(&live_profile(listener), Some("live-test")).unwrap();
+    let server = async {
+        first_attempt.await;
+        let mut ws = live_server(listener, true).await;
+        // live_server reads the setup frame. The next frame must be input.
+        assert_eq!(
+            receive(&mut ws).await,
+            json!({"realtimeInput":{"text":"go"}})
+        );
+        send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+        assert!(matches!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Close(_)
+        ));
+    };
+    let (events, ()) = tokio::join!(run(&*live, vec![BrainInput::Text("go".into())]), server);
+    assert_eq!(events, [BrainEvent::Finished]);
+    assert_no_live_connection(listener).await;
+}
+
+#[tokio::test]
+async fn gemini_live_retries_a_pre_open_reset_and_sends_setup_once() {
+    let listener = bind().await;
+    assert_live_upgrade_recovers(&listener, reset_live_upgrade(&listener)).await;
+}
+
+#[tokio::test]
+async fn gemini_live_retries_an_http_503_upgrade() {
+    let listener = bind().await;
+    assert_live_upgrade_recovers(&listener, async {
+        drop(reject_live_upgrade(&listener, StatusCode::SERVICE_UNAVAILABLE).await);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn gemini_live_shares_one_retry_between_http_503_and_reset() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let client = tokio::spawn(
+        live.open(context(), stream::pending().boxed())
+            .try_collect::<Vec<_>>(),
+    );
+    drop(reject_live_upgrade(&listener, StatusCode::SERVICE_UNAVAILABLE).await);
+    reset_live_upgrade(&listener).await;
+    assert_live_transport_error(
+        client.await.unwrap().unwrap_err(),
+        "WebSocket connection was reset before handshake completed",
+    );
+    assert_no_live_connection(&listener).await;
+}
+
+#[tokio::test]
+async fn gemini_live_cancellation_during_backoff_prevents_a_second_connection() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let ctx = context();
+    let cancel = ctx.cancellation_token.clone();
+    let client = tokio::spawn(
+        live.open(ctx, stream::pending().boxed())
+            .try_collect::<Vec<_>>(),
+    );
+    let mut rejected = reject_live_upgrade(&listener, StatusCode::SERVICE_UNAVAILABLE).await;
+    // EOF confirms the client has processed the rejection and released the first socket.
+    assert_eq!(rejected.read(&mut [0]).await.unwrap(), 0);
+    cancel.cancel();
+    assert!(matches!(client.await.unwrap(), Err(ModelError::Cancelled)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), listener.accept())
+            .await
+            .is_err(),
+        "unexpected additional Live connection"
+    );
+}
+
+#[tokio::test]
+async fn gemini_live_does_not_retry_a_disconnect_after_setup_complete() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let input = stream::iter([BrainInput::Text("go".into())]).boxed();
+    let client = tokio::spawn(live.open(context(), input).try_collect::<Vec<_>>());
+    let mut ws = live_server(&listener, true).await;
+    assert_eq!(
+        receive(&mut ws).await,
+        json!({"realtimeInput":{"text":"go"}})
+    );
+    drop(ws);
+    assert_live_transport_error(
+        client.await.unwrap().unwrap_err(),
+        "WebSocket connection failed",
+    );
+    assert_no_live_connection(&listener).await;
+}
+
+#[tokio::test]
+async fn gemini_live_reports_http_401_without_retry_or_private_details() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let client = tokio::spawn(
+        live.open(context(), stream::pending().boxed())
+            .try_collect::<Vec<_>>(),
+    );
+    drop(reject_live_upgrade(&listener, StatusCode::UNAUTHORIZED).await);
+    assert_live_transport_error(
+        client.await.unwrap().unwrap_err(),
+        "WebSocket handshake rejected (HTTP 401). Check your API key.",
+    );
+    assert_no_live_connection(&listener).await;
+}
+
+#[tokio::test]
+async fn gemini_live_reports_dns_failure_without_private_details() {
+    let profile = ProfileConfig {
+        adapter: "gemini-live".into(),
+        model: None,
+        api_key_env: None,
+        endpoint: Some("wss://nonexistent.invalid.".into()),
+        thinking: None,
+        reasoning_effort: None,
+    };
+    let live = brain::build(&profile, Some("live-test")).unwrap();
+    let ctx = Ctx {
+        deadline: Instant::now() + Duration::from_secs(30),
+        ..context()
+    };
+    let error = live
+        .open(ctx, stream::pending().boxed())
+        .try_next()
+        .await
+        .unwrap_err();
+    assert_live_transport_error(error, "DNS lookup failed for WebSocket endpoint");
+}
+
 fn audio_part(samples: &[i16]) -> Value {
     let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
     json!({"inlineData":{"mimeType":"audio/pcm;rate=24000","data":STANDARD.encode(bytes)}})
@@ -707,7 +898,7 @@ async fn gemini_duplex_pcm_transcripts_and_tool_round_trip() {
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
     let server = tokio::spawn(async move {
-        let mut ws = live_server(listener, true).await;
+        let mut ws = live_server(&listener, true).await;
         assert_eq!(receive(&mut ws).await["realtimeInput"]["text"], "go");
         let upload = receive(&mut ws).await;
         let audio = &upload["realtimeInput"]["audio"];
@@ -763,7 +954,7 @@ async fn gemini_samples_30_fps_at_one_jpeg_per_second_without_throttling_audio()
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
     let client = tokio::spawn(live.open(context(), rx.boxed()).try_collect::<Vec<_>>());
-    let mut ws = live_server(listener, true).await;
+    let mut ws = live_server(&listener, true).await;
     tokio::time::pause();
     let mut frames = Vec::new();
     for index in 0..=60u64 {
@@ -816,7 +1007,7 @@ async fn live_speech_filters_speaker_leakage_but_allows_real_barge_in_during_pla
     let stt = speech::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
     let server = tokio::spawn(async move {
-        let mut ws = live_server(listener, false).await;
+        let mut ws = live_server(&listener, false).await;
         send(
             &mut ws,
             json!({"serverContent":{"modelTurn":{"parts":[audio_part(&vec![3000;24000])]}}}),
@@ -876,7 +1067,7 @@ async fn live_brain_accepts_one_genuine_interruption_and_rejects_invalid_pcm() {
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
     let server = tokio::spawn(async move {
-        let mut ws = live_server(listener, true).await;
+        let mut ws = live_server(&listener, true).await;
         send(
             &mut ws,
             json!({"serverContent":{"modelTurn":{"parts":[audio_part(&vec![1000;12000])]}}}),
@@ -921,7 +1112,7 @@ async fn live_flushes_an_in_flight_jpeg_before_audio_end_and_binds_actions_to_se
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let server = tokio::spawn(async move {
-        let mut ws = live_server(listener, true).await;
+        let mut ws = live_server(&listener, true).await;
         let audio = receive(&mut ws).await;
         assert!(audio["realtimeInput"]["audio"].is_object());
         let frame = receive(&mut ws).await;
@@ -963,7 +1154,7 @@ async fn live_barge_in_starts_a_distinct_utterance_before_earlier_turn_complete(
     let stt = speech::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
     let server = tokio::spawn(async move {
-        let mut ws = live_server(listener, false).await;
+        let mut ws = live_server(&listener, false).await;
         let _ = receive(&mut ws).await;
         send(
             &mut ws,
@@ -1061,7 +1252,7 @@ async fn websocket_provider_close_code_is_reported_without_private_reason() {
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let server = tokio::spawn(async move {
-        let mut ws = live_server(listener, true).await;
+        let mut ws = live_server(&listener, true).await;
         ws.close(Some(CloseFrame {
             code: CloseCode::Policy,
             reason: "private-error-detail".into(),
@@ -1086,7 +1277,7 @@ async fn live_cancellation_keeps_the_original_scene_after_new_video() {
         notify.unbounded_send(event.unwrap()).unwrap();
         futures::future::ready(())
     }));
-    let mut ws = live_server(listener, true).await;
+    let mut ws = live_server(&listener, true).await;
     tx.unbounded_send(frame(10, 4, 4)).unwrap();
     assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
     send(

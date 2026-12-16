@@ -59,6 +59,7 @@ pub(super) struct Chat {
     protocol: Protocol,
     transport: Transport,
     model: String,
+    reasoning_effort: Option<String>,
     transcripts: Arc<TranscriptStore>,
 }
 
@@ -82,6 +83,8 @@ struct Transcript {
 pub(super) struct Reply {
     pub text: String,
     pub reasoning: Option<String>,
+    /// Opaque Responses reasoning items, replayed verbatim next turn.
+    pub reasoning_items: Vec<Value>,
     pub calls: BTreeMap<u64, Call>,
 }
 
@@ -90,6 +93,10 @@ pub(super) struct Call {
     pub id: String,
     /// Responses item ID, used only to match argument deltas to a call.
     pub item_id: String,
+    /// Responses output index this call was bound to, if streamed.
+    pub output_index: Option<u64>,
+    /// Final arguments received; late deltas after this are an error.
+    pub arguments_done: bool,
     pub name: String,
     pub arguments: String,
 }
@@ -182,6 +189,7 @@ impl Chat {
             protocol,
             transport,
             model: profile.model.as_deref().unwrap_or(model).to_owned(),
+            reasoning_effort: profile.reasoning_effort.clone(),
             transcripts: Arc::default(),
         })
     }
@@ -203,11 +211,14 @@ impl Chat {
             Protocol::Anthropic => anthropic::request(&self.transport, payload),
             Protocol::Responses => {
                 let history: Vec<Value> = messages.iter().chain(turn).cloned().collect();
-                let payload = json!({
+                let mut payload = json!({
                     "model": self.model, "stream": true,
                     "input": responses::input(&history)?,
                     "tools": responses::declarations(),
                 });
+                if let Some(effort) = &self.reasoning_effort {
+                    payload["reasoning"] = json!({"effort": effort});
+                }
                 self.transport.post("/responses").json(&payload)
             }
             _ => {
@@ -244,7 +255,12 @@ impl Chat {
                 return Ok(reply);
             }
         }
-        if records.done && (!reply.text.is_empty() || !reply.calls.is_empty()) {
+        // Responses actions are released only by response.completed; a
+        // bare [DONE] after a truncated stream must not commit them.
+        if records.done
+            && !matches!(self.protocol, Protocol::Responses)
+            && (!reply.text.is_empty() || !reply.calls.is_empty())
+        {
             return Ok(reply);
         }
         Err(ModelError::Protocol(
@@ -268,6 +284,11 @@ impl Chat {
         };
         if let Protocol::DeepSeek(mode) = &self.protocol {
             mode.remember(&mut assistant, reply.reasoning)?;
+        }
+        if matches!(self.protocol, Protocol::Responses) && !reply.reasoning_items.is_empty() {
+            // Reasoning models require their opaque reasoning items replayed
+            // alongside the function calls they produced.
+            assistant["responses_reasoning"] = Value::Array(reply.reasoning_items.clone());
         }
         // Validate the whole batch before publishing any action. Indices, not
         // network fragment order, define the serialized command order.

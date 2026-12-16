@@ -1592,6 +1592,7 @@ async fn openai_responses_streams_text_and_round_trips_tool_results() {
         );
         // Responses tools are flattened, not nested under "function".
         assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["strict"], false);
         assert!(body["tools"][0]["name"].is_string());
         assert!(body["tools"][0].get("function").is_none());
         req.respond(
@@ -1668,5 +1669,133 @@ async fn openai_responses_surfaces_failed_response_code() {
         events.try_next().await,
         Err(ModelError::Protocol(msg)) if msg.contains("unsupported_endpoint")
     ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn openai_responses_never_surfaces_raw_error_messages() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-responses"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"upstream echoed sk-synthetic-secret-token\"}}}\n\n",
+        )
+        .await;
+    });
+    let mut events = model.open(
+        context(),
+        stream::iter([BrainInput::Text("hi".into())]).boxed(),
+    );
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::Protocol(msg))
+            if msg.contains("server_error") && !msg.contains("sk-synthetic-secret-token")
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn openai_responses_done_without_completed_releases_no_actions() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-responses"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"t1\",\"name\":\"text\",\"arguments\":\"{\\\"text\\\":\\\"go\\\"}\"}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+    });
+    let mut events = model.open(
+        context(),
+        stream::iter([BrainInput::Text("hi".into())]).boxed(),
+    );
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::Protocol(_))
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn openai_responses_rejects_mismatched_argument_bindings() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-responses"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        // Message at output_index 0, call at 1; a delta naming an unknown
+        // item must not be appended onto the one known call.
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"t1\",\"name\":\"text\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_unknown\",\"delta\":\"{}\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+        )
+        .await;
+    });
+    let mut events = model.open(
+        context(),
+        stream::iter([BrainInput::Text("hi".into())]).boxed(),
+    );
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::Protocol(_))
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn openai_responses_replays_reasoning_and_surfaces_refusals() {
+    let listener = bind().await;
+    let mut profile = profile(&listener, "openai-responses");
+    profile.reasoning_effort = Some("high".into());
+    let model = brain::build(&profile, None).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        assert_eq!(req.json()["reasoning"]["effort"], "high");
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"opaque\"}}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"t1\",\"name\":\"text\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"t1\",\"name\":\"text\",\"arguments\":\"{\\\"text\\\":\\\"go\\\"}\"}}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+        )
+        .await;
+        let req = Request::read(&listener).await;
+        let input = req.json()["input"].clone();
+        let items = input.as_array().unwrap();
+        let reasoning_at = items
+            .iter()
+            .position(|item| item["type"] == "reasoning" && item["id"] == "rs_1")
+            .expect("reasoning item replayed");
+        let call_at = items
+            .iter()
+            .position(|item| item["type"] == "function_call" && item["call_id"] == "t1")
+            .expect("function call replayed");
+        assert!(
+            reasoning_at < call_at,
+            "reasoning precedes its call: {input}"
+        );
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.refusal.delta\",\"delta\":\"I cannot do that.\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+        )
+        .await;
+    });
+    let output = run(
+        &*model,
+        vec![BrainInput::Text("start".into()), tool_result("t1")],
+    )
+    .await;
+    assert!(matches!(
+        &output[0],
+        BrainEvent::Update { update: Update::Ready(Action::Text(text)), .. } if text == "go"
+    ));
+    assert_eq!(output[1], BrainEvent::TextDelta("I cannot do that.".into()));
+    assert_eq!(output[2], BrainEvent::Finished);
     server.await.unwrap();
 }

@@ -15,7 +15,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.1.1"><img alt="Release v0.1.1" src="https://img.shields.io/badge/release-v0.1.1-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
@@ -64,7 +64,7 @@ irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
-GitHub Releases `v0.1.1` 已发布以下五个目标架构的预编译归档包。
+GitHub Releases `v0.2.0` 已发布以下五个目标架构的预编译归档包。
 
 | 目标架构 | 发布包文件名 | 平台 |
 | --- | --- | --- |
@@ -151,7 +151,7 @@ deskdive register --overwrite                   # 更新已有桌面项，同时
 
 *以下对比项核对于 2026 年 12 月。*
 
-| 对比项 | DeskDive (`v0.1.1`) | OpenAI Skydive |
+| 对比项 | DeskDive (`v0.2.0`) | OpenAI Skydive |
 | --- | --- | --- |
 | **开源协议** | `MIT OR Apache-2.0` | 闭源专有软件 |
 | **可用模型** | **支持任意模型**（DeepSeek、Gemini 4 Live、Ollama、OpenAI 兼容 API、本地 CUDA Dexter-1-0.8B 与 VLX-Decide-1.0-2B） | 仅限 OpenAI 自家模型 |
@@ -197,7 +197,7 @@ DeskDive 是原生 Rust 编写的 OpenAI Skydive 开源替代方案，把桌面�
 支持接入 DeepSeek（极速档与低档思考模式）、Google Gemini 4 Live、OpenAI 兼容或本地 Whisper 语音识别（`openai-transcribe` / `openai-stt`，自定义端点默认免密钥）、本地 Ollama、任意兼容 OpenAI 接口的服务以及自建网关路由，还可以按需挂载 RTX 4090 上的 Dexter-1-0.8B 和 VLX-Decide-1.0-2B。
 
 **不用 macOS 或 ChatGPT Pro 订阅能用吗？**
-可以。OpenAI Skydive 仅限 macOS 客户端及高价 Pro 订阅，而 DeskDive 已发布 Linux、Windows 和 macOS 三端 v0.1.1 安装包，模型按你自己在 `~/.config/deskdive/env` 或 TOML 文件里的密钥和本地显卡运行。
+可以。OpenAI Skydive 仅限 macOS 客户端及高价 Pro 订阅，而 DeskDive 已发布 Linux、Windows 和 macOS 三端 v0.2.0 安装包，模型按你自己在 `~/.config/deskdive/env` 或 TOML 文件里的密钥和本地显卡运行。
 
 **DeskDive 有多快？**
 在 i9-14900KF + RTX 4090 的 Linux X11 环境实测中，`1080p` 抓帧中位数只要 `5.74 ms`，X11 窗口焦点校验只需 `2.3 us`，完整 20 步桌面操作循环每步 `49.32 ms`（约每秒 20 次操作），Dexter-1-0.8B 缓存步速 `24.83 ms`（约每秒 40 步），HUD `Stop` 急停响应 `10.74 ms`。

@@ -150,6 +150,8 @@ impl Cli {
         return self.desktop_config.as_deref();
         #[cfg(not(target_os = "linux"))]
         None
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn needs_appkit(&self) -> bool {
         match self.command {
@@ -401,7 +403,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return Ok(());
     }
     if let Command::Doctor { json } = cli.command {
-        return doctor::run(cli.routes(), json, cli.hud_top_offset).await;
+        return doctor::run(cli.routes(), json, cli.desktop_file(), cli.hud_top_offset).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
@@ -431,8 +433,15 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only, hud_top_offset).await?;
-            let result = interactive::run(&control, prompt).await;
+            let control = session(
+                desktop,
+                models,
+                headless || observe_only,
+                !text_only,
+                hud_top_offset,
+            )
+            .await?;
+            let result = interactive::run(&control, prompt, !observe_only).await;
             control.stop().await?;
             result?;
         }
@@ -466,7 +475,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             }
         }
         Command::Mcp { headless, .. } => {
-            let headless = headless || !desktop.capabilities().capture;
+            let headless = headless || observe_only || !desktop.capabilities().capture;
             let control = session(desktop, models, headless, false, hud_top_offset).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
@@ -516,6 +525,12 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         }
         if let Some(file) = &cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
+        }
+        if let Some(file) = cli.desktop_file() {
+            command.extend([
+                PathBuf::from("--desktop-config"),
+                std::path::absolute(file)?,
+            ]);
         }
         if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
             command.extend([

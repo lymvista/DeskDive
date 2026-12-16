@@ -137,7 +137,7 @@ deskdive mcp --print-config --session wayland   # 生成的 MCP 配置命令会�
 
 传统截图循环 Agent 每次点击都得等云端来回一趟。DeskDive 把规划思考拆出去，本地只保留高速抓屏、原生键鼠点击、系统层校验与安全确认，所有模型都能在 [`deskdive.example.toml`](deskdive.example.toml) 里按需切换。
 
-- **任意模型与语音直连**。默认配置已经写好 `deepseek-chat` 极速档（`fast`）与低档思考模式（`reason`）、`models/gemini-4-live` 实时双向语音（`live`）、OpenAI 兼容接口、本地 Ollama 以及自建网关路由（`router`，读取 `DESKDIVE_ROUTER_KEY`）。
+- **任意模型与语音直连**。默认配置已经写好 `deepseek-chat` 极速档（`fast`）与低档思考模式（`reason`）、`models/gemini-4-live` 实时双向语音（`live`）、OpenAI 兼容或本地 Whisper 语音识别（`openai-transcribe` / `openai-stt`，本地和自定义接口默认免密钥，且会自动回退到非流式模式）、OpenAI 兼容文本接口、本地 Ollama 以及自建网关路由（`router`，读取 `DESKDIVE_ROUTER_KEY`）。
 - **截屏自动剔除的点击穿透 HUD**。悬浮控制条自动居中停靠在工作区顶部并绘制点击穿透高亮框，同时在 `MIT-SHM` 抓屏画面里被完整排除，视觉模型完全看不到浮窗本身。
 - **微秒级系统校验加可选 RTX 4090 本地动作模型（`engine/`）**。拿到坐标后直接触发原生点击并瞬间用系统层窗口焦点校验结果，遇到连续高精度微调指针场景可挂载 [`engine/dexter`](engine/dexter) 加载 `SteelmanLabs/Dexter-1-0.8B`（步长 `24.83 ms`），复杂界面状态兜底复核可挂载 [`engine/vlx`](engine/vlx) 加载 `omlab/VLX-Decide-1.0-2B`（`12/12` 全对）。
 
@@ -192,7 +192,7 @@ deskdive mcp --print-config --session wayland   # 生成的 MCP 配置命令会�
 DeskDive 是原生 Rust 编写的 OpenAI Skydive 开源替代方案，把桌面画面和语音或文字指令流式送给自选大模型，在本机完成悬浮框标注、毫秒级键鼠动作执行与高危拦截，整套核心只打包成一个 16.3 MB 二进制文件。
 
 **DeskDive 可以接哪些大模型？**
-支持接入 DeepSeek（极速档与低档思考模式）、Google Gemini 4 Live、本地 Ollama、任意兼容 OpenAI 接口的服务以及自建网关路由，还可以按需挂载 RTX 4090 上的 Dexter-1-0.8B 和 VLX-Decide-1.0-2B。
+支持接入 DeepSeek（极速档与低档思考模式）、Google Gemini 4 Live、OpenAI 兼容或本地 Whisper 语音识别（`openai-transcribe` / `openai-stt`，自定义端点默认免密钥）、本地 Ollama、任意兼容 OpenAI 接口的服务以及自建网关路由，还可以按需挂载 RTX 4090 上的 Dexter-1-0.8B 和 VLX-Decide-1.0-2B。
 
 **不用 macOS 或 ChatGPT Pro 订阅能用吗？**
 可以。OpenAI Skydive 仅限 macOS 客户端及高价 Pro 订阅，而 DeskDive 已发布 Linux、Windows 和 macOS 三端 v0.1.1 安装包，模型按你自己在 `~/.config/deskdive/env` 或 TOML 文件里的密钥和本地显卡运行。

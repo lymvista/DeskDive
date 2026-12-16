@@ -51,7 +51,7 @@ pub fn build(
         "gemini-live" => Ok(Arc::new(super::brain::gemini_live::Live::new(
             profile, api_key,
         )?)),
-        "openai-transcription" | "openai-stt" => {
+        "openai-transcription" | "openai-transcribe" | "openai-stt" => {
             Ok(Arc::new(openai::Transcriber::new(profile, api_key)?))
         }
         _ => Err(ModelError::Config("Unknown speech adapter".into())),

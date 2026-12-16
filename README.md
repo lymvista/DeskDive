@@ -139,7 +139,7 @@ Until that lands, a Wayland desktop that also offers XWayland keeps being driven
 
 Traditional screenshot-loop computer-use agents stall between every click on cloud round-trips. DeskDive separates planning from high-speed local execution, OS state verification, and safety gating while keeping every stage hot-swappable in [`deskdive.example.toml`](deskdive.example.toml):
 
-- **Any-model planner & voice routing**: Preconfigured profiles support `deepseek-chat` fast mode (`fast`), low-thinking mode (`reason`), bidirectional voice over `models/gemini-4-live` (`live`), OpenAI-compatible endpoints, local Ollama, and custom gateway routing (`router` via `DESKDIVE_ROUTER_KEY`).
+- **Any-model planner & voice routing**: Preconfigured profiles support `deepseek-chat` fast mode (`fast`), low-thinking mode (`reason`), bidirectional voice over `models/gemini-4-live` (`live`), OpenAI-compatible or local Whisper STT (`openai-transcribe` / `openai-stt`, keyless on local/custom endpoints with automatic non-streaming fallback), OpenAI-compatible chat endpoints, local Ollama, and custom gateway routing (`router` via `DESKDIVE_ROUTER_KEY`).
 - **Capture-excluded click-through Rust HUD**: The floating top pill docks centered over your workspace, renders click-through focus rectangles, and is excluded from DeskDive's own `MIT-SHM` screen capture frames (verified pixel-identical).
 - **Microsecond OS checks + optional RTX 4090 CUDA workers (`engine/`)**: Fast local window-focus predicates verify routine actions in microseconds, while optional local GPU workers deliver `Dexter-1-0.8B` pointer steps in `24.83 ms` ([`engine/dexter`](engine/dexter)) and `VLX-Decide-1.0-2B` post-action visual verification at `12/12` accuracy ([`engine/vlx`](engine/vlx)).
 
@@ -194,7 +194,7 @@ Local Rust execution adds almost zero overhead, so real responsiveness is bounde
 DeskDive is a native Rust open-source alternative to OpenAI Skydive that streams screen frames and voice or text commands to AI models you choose. It ships as a single 16.3 MB binary with click-through screen overlays, physical cursor takeover, and an MCP stdio server.
 
 **Which AI models can I use with DeskDive?**
-DeskDive supports DeepSeek (`deepseek-chat` fast or low reasoning), Google Gemini 4 Live, local Ollama instances, OpenAI-compatible HTTP endpoints, and custom routing gateways, plus optional RTX 4090 CUDA workers for Dexter-1-0.8B and VLX-Decide-1.0-2B.
+DeskDive supports DeepSeek (`deepseek-chat` fast or low reasoning), Google Gemini 4 Live, OpenAI-compatible or local Whisper STT (`openai-transcribe` / `openai-stt`, keyless on custom endpoints), local Ollama instances, OpenAI-compatible HTTP endpoints, and custom routing gateways, plus optional RTX 4090 CUDA workers for Dexter-1-0.8B and VLX-Decide-1.0-2B.
 
 **Does DeskDive require macOS or a ChatGPT Pro subscription?**
 No. While OpenAI Skydive requires the macOS ChatGPT desktop app and a ChatGPT Pro or Business Premium subscription, DeskDive ships standalone v0.1.1 builds for Linux, Windows, and macOS and uses whichever API key or local model you configure in `~/.config/deskdive/env` or TOML.

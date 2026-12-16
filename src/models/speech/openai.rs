@@ -1,5 +1,10 @@
 //! Transcriptions take a file, not an unbounded microphone stream. End a WAV
 //! on trailing silence or at the segment limit, and flush the final partial WAV.
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use futures::StreamExt;
 use uuid::Uuid;
 
@@ -14,6 +19,7 @@ const SILENCE: usize = RATE * 2 / 5;
 pub(super) struct Transcriber {
     transport: Transport,
     model: String,
+    streaming: Arc<AtomicBool>,
 }
 
 impl Transcriber {
@@ -25,12 +31,14 @@ impl Transcriber {
                 "Transcription requires an HTTP endpoint".into(),
             ));
         }
+        let model = profile
+            .model
+            .clone()
+            .unwrap_or_else(|| "gpt-4o-mini-transcribe".into());
         Ok(Self {
             transport,
-            model: profile
-                .model
-                .clone()
-                .unwrap_or_else(|| "gpt-4o-mini-transcribe".into()),
+            streaming: Arc::new(AtomicBool::new(model != "whisper-1")),
+            model,
         })
     }
 
@@ -39,17 +47,28 @@ impl Transcriber {
         pcm: &[i16],
         events: &Events<SpeechEvent>,
     ) -> Result<(), ModelError> {
-        let boundary = Uuid::new_v4().simple().to_string();
-        let body = multipart(&boundary, &self.model, pcm);
-        let request = self
-            .transport
-            .post("/audio/transcriptions")
-            .header(
-                "content-type",
-                format!("multipart/form-data; boundary={boundary}"),
-            )
-            .body(body);
-        let mut records = Records::send(request).await?;
+        let try_stream = self.streaming.load(Ordering::Relaxed);
+        let send = |stream| {
+            let boundary = Uuid::new_v4().simple().to_string();
+            let request = self
+                .transport
+                .post("/audio/transcriptions")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(multipart(&boundary, &self.model, pcm, stream));
+            Records::send(request)
+        };
+        let (mut records, retried_without_streaming) = match send(try_stream).await {
+            Ok(records) => (records, false),
+            Err(ModelError::Transport(ref msg))
+                if try_stream && matches!(msg.as_str(), "HTTP 400" | "HTTP 422" | "HTTP 501") =>
+            {
+                (send(false).await?, true)
+            }
+            Err(error) => return Err(error),
+        };
         let mut text = String::new();
         while let Some(record) = records.next().await? {
             match record["type"].as_str() {
@@ -59,6 +78,9 @@ impl Transcriber {
                 }
                 Some("transcript.text.done") | None => {
                     let final_text = record["text"].as_str().ok_or_else(invalid_response)?;
+                    if retried_without_streaming {
+                        self.streaming.store(false, Ordering::Relaxed);
+                    }
                     events.emit(SpeechEvent::Final(final_text.into())).await?;
                     return events.emit(SpeechEvent::SpeechEnded).await;
                 }
@@ -114,13 +136,13 @@ impl Speech for Transcriber {
     }
 }
 
-// The frozen reqwest feature set omits multipart. This upload has two fixed
-// fields plus one little-endian PCM WAV, with a fresh boundary per request.
-fn multipart(boundary: &str, model: &str, pcm: &[i16]) -> Vec<u8> {
+// The frozen reqwest feature set omits multipart. Each upload has a fresh
+// boundary, a model field, an optional stream field, and a little-endian PCM WAV.
+fn multipart(boundary: &str, model: &str, pcm: &[i16], stream: bool) -> Vec<u8> {
     let field =
         |name: &str| format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
     let mut bytes = format!("{}\r\n\r\n{model}\r\n", field("model")).into_bytes();
-    if model != "whisper-1" {
+    if stream {
         bytes.extend(format!("{}\r\n\r\ntrue\r\n", field("stream")).bytes());
     }
     bytes.extend(

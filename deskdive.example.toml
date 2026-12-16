@@ -13,6 +13,14 @@ adapter = "gemini-live"
 model = "gemini-4-live"
 api_key_env = "GEMINI_API_KEY"
 
+# Or pair local/OpenAI-compatible STT (whisper.cpp, faster-whisper, LocalAI) with any brain:
+# Set speech = "whisper" and brain = "fast" (or a local Ollama profile).
+# Custom/local endpoints skip API keys unless api_key_env is set.
+# [profiles.whisper]
+# adapter = "openai-transcribe"
+# model = "whisper-1"
+# endpoint = "http://127.0.0.1:8080/v1"
+
 [profiles.fast]
 adapter = "deepseek-chat"
 model = "deepseek-chat"

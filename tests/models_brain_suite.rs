@@ -101,9 +101,13 @@ impl Request {
         serde_json::from_slice(&self.body).unwrap()
     }
 
-    async fn respond(mut self, mime: &str, data: &str) {
+    async fn respond(self, mime: &str, data: &str) {
+        self.respond_with_status("200 OK", mime, data).await;
+    }
+
+    async fn respond_with_status(mut self, status: &str, mime: &str, data: &str) {
         let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             data.len()
         );
         self.stream.write_all(headers.as_bytes()).await.unwrap();
@@ -559,6 +563,90 @@ data: {"type":"transcript.text.done","text":"hello"}
             SpeechEvent::SpeechEnded
         ]
     );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn transcription_remembers_a_successful_non_streaming_retry_across_utterances() {
+    for status in [
+        "400 Bad Request",
+        "422 Unprocessable Content",
+        "501 Not Implemented",
+    ] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "openai-transcription");
+        p.model = Some("large-v3".into());
+        let stt = speech::build(&p, None).unwrap();
+        let server = tokio::spawn(async move {
+            let probe = Request::read(&listener).await;
+            assert!(
+                String::from_utf8_lossy(&probe.body).contains("name=\"stream\"\r\n\r\ntrue\r\n")
+            );
+            let probe_boundary = probe.body.split(|&b| b == b'\r').next().unwrap().to_vec();
+            probe
+                .respond_with_status(status, "text/plain", "unsupported stream")
+                .await;
+            for text in ["first", "second"] {
+                let request = Request::read(&listener).await;
+                assert!(!String::from_utf8_lossy(&request.body).contains("name=\"stream\""));
+                assert!(!request.body.starts_with(&probe_boundary));
+                let response = json!({"text": text}).to_string();
+                request.respond("application/json", &response).await;
+            }
+        });
+        for text in ["first", "second"] {
+            let events = stt
+                .open(context(), stream::iter([vec![1024]]).boxed())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                events,
+                [
+                    SpeechEvent::SpeechStarted,
+                    SpeechEvent::Final(text.into()),
+                    SpeechEvent::SpeechEnded,
+                ]
+            );
+        }
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn transcription_surfaces_a_failed_retry_and_probes_streaming_again() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "openai-transcription");
+    p.model = Some("large-v3".into());
+    let stt = speech::build(&p, None).unwrap();
+    let server = tokio::spawn(async move {
+        for (stream, status) in [
+            (true, "422 Unprocessable Content"),
+            (false, "503 Service Unavailable"),
+            (true, "422 Unprocessable Content"),
+            (false, "503 Service Unavailable"),
+        ] {
+            let request = Request::read(&listener).await;
+            assert_eq!(
+                String::from_utf8_lossy(&request.body).contains("name=\"stream\""),
+                stream
+            );
+            request
+                .respond_with_status(status, "text/plain", "retry failed")
+                .await;
+        }
+    });
+    for _ in 0..2 {
+        let mut events = stt.open(context(), stream::iter([vec![1024]]).boxed());
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(SpeechEvent::SpeechStarted)
+        );
+        assert!(
+            matches!(events.try_next().await, Err(ModelError::Transport(msg)) if msg == "HTTP 503")
+        );
+        assert!(events.next().await.is_none());
+    }
     server.await.unwrap();
 }
 

@@ -13,7 +13,7 @@ use futures::{SinkExt, StreamExt, TryStreamExt, stream};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     time::Instant,
 };
 use tokio_tungstenite::{
@@ -94,19 +94,13 @@ fn screen(id: u64) -> Observation {
     }
 }
 
-async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Value {
+async fn read_request(listener: &TcpListener, role: &str) -> (TcpStream, String, Vec<u8>) {
     let mut socket = BufReader::new(listener.accept().await.unwrap().0);
     let mut header = String::new();
     while !header.ends_with("\r\n\r\n") {
         assert_ne!(socket.read_line(&mut header).await.unwrap(), 0);
     }
     assert!(header.starts_with(&format!("POST /v1/{role} HTTP/1.1")));
-    let auth = if role == "messages" {
-        format!("x-api-key: {key}")
-    } else {
-        format!("authorization: Bearer {key}")
-    };
-    assert!(header.lines().any(|l| l == auth));
     let size = header
         .lines()
         .find_map(|l| l.strip_prefix("content-length: "))
@@ -115,6 +109,25 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
         .unwrap();
     let mut body = vec![0; size];
     socket.read_exact(&mut body).await.unwrap();
+    (socket.into_inner(), header, body)
+}
+
+async fn respond(mut socket: TcpStream, mime: &str, reply: &str) {
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Value {
+    let (socket, header, body) = read_request(listener, role).await;
+    let auth = if role == "messages" {
+        format!("x-api-key: {key}")
+    } else {
+        format!("authorization: Bearer {key}")
+    };
+    assert!(header.lines().any(|l| l == auth));
     let body: Value = serde_json::from_slice(&body).unwrap();
     if matches!(role, "chat/completions" | "messages" | "api/chat") {
         assert_eq!(body["model"], "fixture");
@@ -123,12 +136,78 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
         assert_eq!(body["session_id"], "test");
         assert_eq!(body["generation_id"], 7);
     }
-    let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-        reply.len()
-    );
-    socket.write_all(response.as_bytes()).await.unwrap();
+    respond(socket, "application/x-ndjson", reply).await;
     body["input"].clone()
+}
+
+#[test]
+fn openai_speech_credentials_follow_the_endpoint_host() {
+    for adapter in ["openai-transcribe", "openai-transcription", "openai-stt"] {
+        let mut profile: ProfileConfig = toml::from_str(&format!("adapter='{adapter}'")).unwrap();
+        for endpoint in [None, Some("https://api.openai.com/v1")] {
+            profile.endpoint = endpoint.map(str::to_owned);
+            assert_eq!(profile.endpoint_url().unwrap(), "https://api.openai.com/v1");
+            assert_eq!(profile.credential_env(), Some("OPENAI_API_KEY"));
+        }
+        for endpoint in [
+            "http://127.0.0.1:8080/v1",
+            "http://192.168.1.10:8080/v1",
+            "https://api.openai.com.example.test/v1",
+        ] {
+            profile.endpoint = Some(endpoint.into());
+            assert_eq!(profile.credential_env(), None);
+        }
+        profile.api_key_env = Some("CUSTOM_KEY".into());
+        assert_eq!(profile.credential_env(), Some("CUSTOM_KEY"));
+    }
+}
+
+#[tokio::test]
+async fn local_openai_speech_aliases_transcribe_without_authorization() {
+    for adapter in ["openai-transcribe", "openai-transcription", "openai-stt"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = RoutingConfig::from_toml_str(&format!(
+            r#"
+[routing]
+speech = "local"
+brain = "disabled"
+motor = "direct"
+verify = "os"
+
+[profiles.local]
+adapter = "{adapter}"
+model = "large-v3"
+endpoint = "http://{}/v1"
+"#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let models = build_models(&config).unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, header, body) = read_request(&listener, "audio/transcriptions").await;
+            assert!(!header.lines().any(|line| {
+                line.split_once(':')
+                    .is_some_and(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            }));
+            assert!(String::from_utf8_lossy(&body).contains("name=\"stream\"\r\n\r\ntrue\r\n"));
+            respond(socket, "application/json", r#"{"text":"local transcript"}"#).await;
+        });
+        let events = models
+            .speech
+            .open(ctx(), stream::iter([vec![1024]]).boxed())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            [
+                SpeechEvent::SpeechStarted,
+                SpeechEvent::Final("local transcript".into()),
+                SpeechEvent::SpeechEnded,
+            ]
+        );
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

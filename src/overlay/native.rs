@@ -17,6 +17,12 @@ pub(super) trait Surfaces {
         Ok(false)
     }
     fn workspace(&self) -> ResultOf<Rect>;
+    /// The physical display hosting the Pill. Defaults to the whole
+    /// workspace; platforms with several displays report the primary one
+    /// so docking never lands in dead space between displays.
+    fn pill_dock(&self) -> ResultOf<Rect> {
+        self.workspace()
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
@@ -261,6 +267,7 @@ impl<S: Surfaces> Hud<S> {
 
     fn present(&mut self, scene: Scene) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
+        let dock = self.windows.pill_dock()?;
         let editing = scene.pill == PillState::Editing;
         if !editing {
             self.command.clear();
@@ -271,14 +278,14 @@ impl<S: Surfaces> Hud<S> {
                 .as_ref()
                 .is_some_and(|old| old.bounds == scene.bounds && old.shapes == scene.shapes)
         {
-            let layout = PillLayout::with_top_offset(&scene, workspace, self.top_offset);
+            let layout = PillLayout::with_top_offset(&scene, dock, self.top_offset);
             let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
             self.windows.draw(None, &pill, workspace, layout.bounds)?;
             layout
         } else {
-            let frame = self
-                .renderer
-                .render(&scene, workspace, &self.command, self.top_offset)?;
+            let frame =
+                self.renderer
+                    .render(&scene, workspace, dock, &self.command, self.top_offset)?;
             self.windows.draw(
                 Some(&frame.canvas),
                 &frame.pill,

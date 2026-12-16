@@ -28,7 +28,13 @@ pub use render::RenderedScene;
 /// The HUD for this machine. On Linux it follows the same session decision as
 /// the desktop backend, so the two can never disagree about which display
 /// server they are on.
-pub fn platform_overlay(top_offset: u32) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    platform_overlay_with_top_offset(DEFAULT_TOP_OFFSET)
+}
+
+pub fn platform_overlay_with_top_offset(
+    top_offset: u32,
+) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
     #[cfg(target_os = "linux")]
     if lacks_native_overlay(&crate::session::resolve()) {
         // A capture-only session still works, for example over MCP, so run

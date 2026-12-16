@@ -100,6 +100,16 @@ impl Surfaces for Panels {
             .map_err(|e| OverlayError::Backend(e.to_string()))
     }
 
+    fn pill_dock(&self) -> Result<Rect, OverlayError> {
+        let screens = screens().map_err(|e| OverlayError::Backend(e.to_string()))?;
+        let primary = screens
+            .iter()
+            .find(|s| s.info().primary)
+            .or_else(|| screens.first())
+            .ok_or_else(|| OverlayError::Backend("no screens".into()))?;
+        Ok(primary.info().bounds)
+    }
+
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,

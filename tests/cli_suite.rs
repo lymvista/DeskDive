@@ -5,7 +5,10 @@ const BIN: &str = env!("CARGO_BIN_EXE_deskdive");
 #[test]
 fn help_describes_all_four_commands_and_their_options() {
     for (args, options) in [
-        (vec!["--help"], vec!["run", "doctor", "bench", "mcp"]),
+        (
+            vec!["--help"],
+            vec!["run", "doctor", "bench", "mcp", "--hud-top-offset"],
+        ),
         (
             vec!["run", "--help"],
             vec!["--config", "--prompt", "--text-only", "--headless"],
@@ -66,6 +69,23 @@ fn mcp_config_preserves_arguments_and_never_opens_the_host() {
         }}}})
     );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn printed_mcp_config_keeps_the_hud_top_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(BIN)
+        .args(["--hud-top-offset", "72", "mcp", "--print-config"])
+        .env("HOME", dir.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let command: Vec<String> =
+        serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone()).unwrap();
+    assert_eq!(command[1..], ["mcp", "--hud-top-offset", "72"]);
 }
 
 /// The MCP client starts the server later, from its own environment. What was

@@ -228,12 +228,18 @@ fn scene_origin_is_independent_of_workspace_origin() {
         radius_px: 15.0,
     }];
     let mut renderer = Renderer::new();
-    let image = renderer.render(&s, SCREEN, "", DEFAULT_TOP_OFFSET).unwrap();
+    let image = renderer
+        .render(&s, SCREEN, SCREEN, "", DEFAULT_TOP_OFFSET)
+        .unwrap();
     assert!(image.canvas.pixel(135, 100).unwrap().alpha() > 0);
     assert_eq!(image.canvas.pixel(15, 0).unwrap().alpha(), 0);
     s.shapes.push(OverlayShape::Arrow {
         from: NormPoint { x: -1.0, y: 0.0 },
         to: NormPoint { x: 0.0, y: 0.0 },
     });
-    assert!(renderer.render(&s, SCREEN, "", DEFAULT_TOP_OFFSET).is_err());
+    assert!(
+        renderer
+            .render(&s, SCREEN, SCREEN, "", DEFAULT_TOP_OFFSET)
+            .is_err()
+    );
 }

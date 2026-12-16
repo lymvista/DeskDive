@@ -46,10 +46,14 @@ impl PillLayout {
         Self::with_top_offset(scene, workspace, DEFAULT_TOP_OFFSET)
     }
 
-    /// Dock the Pill `top_offset` pixels below the top of the workspace.
-    /// The offset is clamped so the Pill stays fully inside the workspace,
-    /// which lets notched displays move it below the camera housing.
-    pub fn with_top_offset(scene: &Scene, workspace: Rect, top_offset: u32) -> Self {
+    /// Dock the Pill `top_offset` pixels below the top of its host display.
+    /// `host` is the physical display hosting the Pill, not the combined
+    /// virtual desktop: on asymmetric multi-monitor layouts the union has
+    /// dead space where no display exists. The offset is clamped so the
+    /// Pill stays fully inside `host`, which lets notched displays move it
+    /// below the camera housing.
+    pub fn with_top_offset(scene: &Scene, host: Rect, top_offset: u32) -> Self {
+        let workspace = host;
         let paused = scene.pill == PillState::Paused;
         let review = matches!(scene.pill, PillState::Reviewing(_));
         let stopped = scene.pill == PillState::Terminated;
@@ -227,6 +231,23 @@ mod tests {
                 .y,
             72
         );
+    }
+
+    #[test]
+    fn pill_docks_on_the_host_display_not_the_virtual_desktop() {
+        // A 1920x1080 primary beside a taller portrait display: the union
+        // is 3000x1920, but the Pill must stay on the primary even with a
+        // large offset, never in the dead space below it.
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let layout = PillLayout::with_top_offset(&scene(), host, 10_000);
+        assert_eq!(layout.bounds.y + layout.bounds.height as i32, 1080);
+        assert!(layout.bounds.x >= host.x);
+        assert!(layout.bounds.x + layout.bounds.width as i32 <= host.x + host.width as i32);
     }
 
     #[test]

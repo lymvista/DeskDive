@@ -351,7 +351,7 @@ async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::
             "",
         );
     }
-    let overlay = overlay::platform_overlay(hud_top_offset)?;
+    let overlay = overlay::platform_overlay_with_top_offset(hud_top_offset)?;
     overlay
         .present(Scene {
             revision: 0,

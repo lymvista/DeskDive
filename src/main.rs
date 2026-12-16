@@ -148,7 +148,7 @@ async fn session(
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
     } else {
-        overlay::platform_overlay(hud_top_offset)?
+        overlay::platform_overlay_with_top_offset(hud_top_offset)?
     };
     let audio =
         if sound && (models.capabilities.speech_input || models.capabilities.brain_audio_output) {

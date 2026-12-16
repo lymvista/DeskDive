@@ -3,7 +3,9 @@
 import argparse
 import base64
 import inspect
+import json
 import logging
+import math
 from io import BytesIO
 from threading import Lock
 from time import perf_counter_ns
@@ -66,6 +68,54 @@ def chat_inputs(processor, messages):
     )
 
 
+def generation_eos_ids(model, processor) -> list[int]:
+    ids = []
+    config = getattr(model, "config", None)
+    tokenizer = getattr(processor, "tokenizer", None)
+
+    def can_add(token_id):
+        return type(token_id) is int and token_id >= 0 and token_id not in ids
+
+    sources = (
+        getattr(model, "generation_config", None), config,
+        getattr(config, "text_config", None), tokenizer,
+    )
+    for source in sources:
+        value = getattr(source, "eos_token_id", None)
+        candidates = value if isinstance(value, (list, tuple)) else (value,)
+        for token_id in candidates:
+            if can_add(token_id):
+                ids.append(token_id)
+
+    marker = "<|im_end|>"
+    lookup = getattr(tokenizer, "convert_tokens_to_ids", None)
+    token_id = lookup(marker) if callable(lookup) else None
+    if can_add(token_id) and token_id != getattr(tokenizer, "unk_token_id", None):
+        special = getattr(tokenizer, "all_special_tokens", None) or ()
+        added = getattr(tokenizer, "added_tokens_decoder", None) or {}
+        if marker in special or getattr(added.get(token_id), "special", False) is True:
+            ids.append(token_id)
+    return ids
+
+
+def normalize_answer(messages, answer: str) -> str:
+    content = next((m["content"] for m in reversed(messages) if m["role"] == "user"), [])
+    text = content if isinstance(content, str) else "\n".join(
+        part["text"] for part in content if part["type"] == "text"
+    )
+    if "Localize the UI element" not in text or '"space":"norm1000"' not in text:
+        return answer
+    try:
+        point = json.loads(answer.strip())
+    except ValueError:
+        return answer
+    if not isinstance(point, dict) or point.keys() != {"x", "y"}:
+        return answer
+    if not all(type(v) is int or (isinstance(v, float) and math.isfinite(v)) for v in point.values()):
+        return answer
+    return json.dumps({"x": point["x"], "y": point["y"], "space": "norm1000"}, separators=(",", ":"))
+
+
 def create_app(model_id, generate, memory):
     app = FastAPI(title="DeskDive Grounder")
     lock = Lock()
@@ -85,6 +135,7 @@ def create_app(model_id, generate, memory):
             raise HTTPException(422, "Expected chat messages with an inline PNG") from exc
         with lock:
             answer = generate(messages)
+        answer = normalize_answer(messages, answer)
         elapsed = (perf_counter_ns() - start) / 1_000_000
         return {
             "model": model_id,
@@ -106,11 +157,14 @@ def load(model_id, max_new_tokens):
     model = AutoModelForImageTextToText.from_pretrained(
         model_id, dtype=torch.bfloat16, device_map="cuda:0", **options,
     ).eval()
+    generation_options = {"max_new_tokens": max_new_tokens, "do_sample": False}
+    if eos_ids := generation_eos_ids(model, processor):
+        generation_options["eos_token_id"] = eos_ids
 
     @torch.inference_mode()
     def generate(messages):
         inputs = chat_inputs(processor, messages).to(device="cuda:0", dtype=torch.bfloat16)
-        output = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+        output = model.generate(**inputs, **generation_options)
         new_tokens = output[0, inputs["input_ids"].shape[1]:]
         return processor.decode(new_tokens, skip_special_tokens=True)
 

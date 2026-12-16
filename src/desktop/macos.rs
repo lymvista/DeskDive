@@ -197,9 +197,14 @@ impl Driver for MacDesktop {
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
         let current = screens()?;
-        let monitors = current.iter().map(Screen::info).collect();
-        *self.screens.write().unwrap() = current;
-        self.input.lock().unwrap().moved = None;
+        let monitors: Vec<MonitorInfo> = current.iter().map(Screen::info).collect();
+        let mut guard = self.screens.write().unwrap();
+        let changed = guard.iter().map(Screen::info).ne(monitors.iter().cloned());
+        *guard = current;
+        drop(guard);
+        if changed {
+            self.input.lock().unwrap().moved = None;
+        }
         Ok(monitors)
     }
 

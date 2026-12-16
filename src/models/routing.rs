@@ -321,10 +321,13 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         verify: match &verify_route.gateway {
             Some(g) => g.verify.clone(),
             None if verify_route.profile.adapter == "disabled" => Arc::new(DisabledVerify),
-            None if let Some(roi) = config.verify_roi => {
-                verify::build_with_roi(&verify_route.profile, verify_route.key(), roi)?
+            None => {
+                if let Some(roi) = config.verify_roi {
+                    verify::build_with_roi(&verify_route.profile, verify_route.key(), roi)?
+                } else {
+                    verify::build(&verify_route.profile, verify_route.key())?
+                }
             }
-            None => verify::build(&verify_route.profile, verify_route.key())?,
         },
         capabilities: ModelCapabilities {
             speech_input: speech_route.profile.adapter != "disabled",

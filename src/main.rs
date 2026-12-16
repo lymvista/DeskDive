@@ -38,6 +38,12 @@ struct Cli {
     #[arg(long, global = true, value_name = "TOML")]
     config: Option<PathBuf>,
 
+    /// Distance in pixels from the top of the display to the HUD pill.
+    /// Raise it on notched displays so the pill clears the camera housing
+    /// (for example 72 on a 2x MacBook Pro). Clamped inside the display.
+    #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
+    hud_top_offset: u32,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -137,11 +143,12 @@ async fn session(
     models: ModelBundle,
     headless: bool,
     sound: bool,
+    hud_top_offset: u32,
 ) -> Result<ControlHandle, Error> {
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
     } else {
-        overlay::platform_overlay()?
+        overlay::platform_overlay(hud_top_offset)?
     };
     let audio =
         if sound && (models.capabilities.speech_input || models.capabilities.brain_audio_output) {
@@ -345,7 +352,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return Ok(());
     }
     if let Command::Doctor { json } = cli.command {
-        return doctor::run(cli.routes(), json).await;
+        return doctor::run(cli.routes(), json, cli.hud_top_offset).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
@@ -353,6 +360,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     let desktop = linux_desktop(&cli.command)?;
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
+    let hud_top_offset = cli.hud_top_offset;
     match cli.command {
         Command::Run {
             prompt,
@@ -364,14 +372,23 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only).await?;
+            let control = session(desktop, models, headless, !text_only, hud_top_offset).await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
         }
         Command::Bench { output, gui, json } => {
             let control = if gui {
-                Some(session(desktop.clone(), models.clone(), false, false).await?)
+                Some(
+                    session(
+                        desktop.clone(),
+                        models.clone(),
+                        false,
+                        false,
+                        hud_top_offset,
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -391,7 +408,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Mcp { .. } => {
             let headless = !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false).await?;
+            let control = session(desktop, models, headless, false, hud_top_offset).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;
@@ -433,6 +450,12 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         }
         if let Some(file) = cli.config {
             command.extend([PathBuf::from("--config"), std::path::absolute(file)?]);
+        }
+        if cli.hud_top_offset != overlay::DEFAULT_TOP_OFFSET {
+            command.extend([
+                PathBuf::from("--hud-top-offset"),
+                PathBuf::from(cli.hud_top_offset.to_string()),
+            ]);
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?

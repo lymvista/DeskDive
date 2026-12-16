@@ -38,8 +38,18 @@ pub struct PillLayout {
     pub(super) status: Rect,
 }
 
+/// Default distance from the top of the workspace to the Pill, in pixels.
+pub const DEFAULT_TOP_OFFSET: u32 = 18;
+
 impl PillLayout {
     pub fn new(scene: &Scene, workspace: Rect) -> Self {
+        Self::with_top_offset(scene, workspace, DEFAULT_TOP_OFFSET)
+    }
+
+    /// Dock the Pill `top_offset` pixels below the top of the workspace.
+    /// The offset is clamped so the Pill stays fully inside the workspace,
+    /// which lets notched displays move it below the camera housing.
+    pub fn with_top_offset(scene: &Scene, workspace: Rect, top_offset: u32) -> Self {
         let paused = scene.pill == PillState::Paused;
         let review = matches!(scene.pill, PillState::Reviewing(_));
         let stopped = scene.pill == PillState::Terminated;
@@ -67,7 +77,7 @@ impl PillLayout {
                 .saturating_add_unsigned((workspace.width - width) / 2),
             y: workspace
                 .y
-                .saturating_add_unsigned(18.min(workspace.height.saturating_sub(height))),
+                .saturating_add_unsigned(top_offset.min(workspace.height.saturating_sub(height))),
             width,
             height,
         };
@@ -180,5 +190,54 @@ impl PillLayout {
             return Some(BeginEdit);
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene() -> Scene {
+        Scene {
+            revision: 0,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1512,
+                height: 982,
+            },
+            shapes: vec![],
+            pill: PillState::Ready,
+        }
+    }
+
+    #[test]
+    fn top_offset_moves_the_pill_below_a_notch() {
+        let workspace = Rect {
+            x: 0,
+            y: 0,
+            width: 1512,
+            height: 982,
+        };
+        assert_eq!(PillLayout::new(&scene(), workspace).bounds.y, 18);
+        // ~32pt notch at 2x plus a small gap.
+        assert_eq!(
+            PillLayout::with_top_offset(&scene(), workspace, 72)
+                .bounds
+                .y,
+            72
+        );
+    }
+
+    #[test]
+    fn top_offset_is_clamped_inside_the_workspace() {
+        let workspace = Rect {
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 100,
+        };
+        let layout = PillLayout::with_top_offset(&scene(), workspace, 10_000);
+        assert_eq!(layout.bounds.y + layout.bounds.height as i32, 120);
     }
 }

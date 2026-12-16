@@ -240,6 +240,74 @@ fn render(argv: &[String], vars: &[(&str, String)]) -> Vec<String> {
 /// goes unnoticed.
 const TICK: Duration = Duration::from_millis(2);
 
+/// `fcntl`, `poll`, and `kill` for this file. The numbers and the `pollfd`
+/// layout are copied from libc 0.2.191 for Linux x86_64 and aarch64 (glibc
+/// and musl). Any other architecture fails to compile instead of guessing.
+mod linux_sys {
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    compile_error!(
+        "O_NONBLOCK and pollfd are defined only for x86_64 and aarch64; other architectures are not guessed"
+    );
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    mod known {
+        use std::ffi::{c_int, c_short, c_ulong};
+        use std::mem::{align_of, offset_of, size_of};
+
+        // `unix/linux_like/mod.rs`, shared by both arches.
+        pub const F_GETFL: c_int = 3;
+        pub const F_SETFL: c_int = 4;
+        // `unix/linux_like/mod.rs`: `POLLIN: c_short = 0x1`.
+        pub const POLLIN: c_short = 0x1;
+        // glibc `bits/signum_generic.rs`, and the same 9 in
+        // `unix/linux_like/mod.rs` for musl.
+        #[cfg(test)]
+        pub const SIGKILL: c_int = 9;
+
+        // Both glibc and musl: `linux/{gnu,musl}/b64/x86_64/mod.rs`.
+        #[cfg(target_arch = "x86_64")]
+        pub const O_NONBLOCK: c_int = 2048;
+        // Both glibc and musl: `linux/{gnu,musl}/b64/aarch64/mod.rs`.
+        #[cfg(target_arch = "aarch64")]
+        pub const O_NONBLOCK: c_int = 2048;
+
+        // `linux/mod.rs`: `nfds_t = c_ulong` (u64 on these LP64 targets).
+        pub type Nfds = c_ulong;
+
+        // `unix/mod.rs` `pollfd`, `#[repr(C)]`, with no arch-specific override
+        // for x86_64 or aarch64: `fd: c_int`, `events: c_short`, `revents: c_short`.
+        #[repr(C)]
+        pub struct PollFd {
+            pub fd: c_int,
+            pub events: c_short,
+            // `poll` writes this. Nothing here reads it.
+            #[allow(dead_code)]
+            pub revents: c_short,
+        }
+
+        const _: () = {
+            assert!(size_of::<PollFd>() == 8);
+            assert!(align_of::<PollFd>() == 4);
+            assert!(offset_of!(PollFd, fd) == 0);
+            assert!(offset_of!(PollFd, events) == 4);
+            assert!(offset_of!(PollFd, revents) == 6);
+        };
+
+        unsafe extern "C" {
+            pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
+            pub fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+            // `unix/mod.rs`: `kill(pid: pid_t, sig: c_int)`, and `pid_t = i32`.
+            #[cfg(test)]
+            pub fn kill(pid: i32, sig: c_int) -> c_int;
+        }
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub use known::{F_GETFL, F_SETFL, Nfds, O_NONBLOCK, POLLIN, PollFd, fcntl, poll};
+    #[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub use known::{SIGKILL, kill};
+}
+
 /// The read end of one of a command's pipes, read without ever blocking: the
 /// supervising thread waits on both pipes with `poll(2)`, so no thread has to
 /// sit in a `read` that something else holding the pipe could keep open
@@ -268,10 +336,15 @@ impl Pipe {
             // SAFETY: plain `fcntl(2)` calls on a descriptor that `file` owns.
             // The flag belongs to this end's open file description only, not
             // to the command's write end.
-            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            let flags = unsafe { linux_sys::fcntl(file.as_raw_fd(), linux_sys::F_GETFL) };
             if flags < 0
-                || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
-                    < 0
+                || unsafe {
+                    linux_sys::fcntl(
+                        file.as_raw_fd(),
+                        linux_sys::F_SETFL,
+                        flags | linux_sys::O_NONBLOCK,
+                    )
+                } < 0
             {
                 return Err(std::io::Error::last_os_error());
             }
@@ -323,9 +396,9 @@ fn wait_readable(pipes: [&Pipe; 2], wait: Duration) {
     let mut fds = pipes
         .iter()
         .filter_map(|pipe| pipe.file.as_ref())
-        .map(|file| libc::pollfd {
+        .map(|file| linux_sys::PollFd {
             fd: file.as_raw_fd(),
-            events: libc::POLLIN,
+            events: linux_sys::POLLIN,
             revents: 0,
         })
         .collect::<Vec<_>>();
@@ -335,7 +408,7 @@ fn wait_readable(pipes: [&Pipe; 2], wait: Duration) {
     // the descriptors stay open because the pipes outlive it. With no entries
     // this is just a sleep. An interrupted wait only ends early, which the
     // caller's loop absorbs.
-    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
+    unsafe { linux_sys::poll(fds.as_mut_ptr(), fds.len() as linux_sys::Nfds, millis) };
 }
 
 /// Kills the child and collects it, so it is never left running or a zombie.
@@ -349,7 +422,9 @@ fn stop(child: &mut Child) {
 /// can fill up and stall the command. Whatever way this returns, the child has
 /// been reaped or has exited, and our ends of both pipes are closed: a
 /// background process that outlives the command and holds its output or error
-/// stream open is left holding nothing of ours.
+/// stream open is left holding nothing of ours. Cancellation does the same at
+/// once, including during the grace period after the command has exited, so a
+/// grandchild holding a pipe cannot keep the worker waiting that period out.
 fn await_output(
     key: &str,
     program: &str,
@@ -373,6 +448,16 @@ fn await_output(
     // grace period for pipes that something else still holds.
     let mut exited: Option<(ExitStatus, Instant)> = None;
     let status = loop {
+        // Checked before the wait, and after the command has exited too. The
+        // grace period is only for a command that finished while its
+        // observation is still wanted. An abandoned one must not sit out
+        // PIPE_GRACE because a grandchild still holds a pipe.
+        if cancel.is_cancelled() {
+            if exited.is_none() {
+                stop(&mut child);
+            }
+            return Err(DesktopError::Cancelled);
+        }
         let wait = match exited {
             None => deadline.saturating_duration_since(Instant::now()),
             Some((_, at)) => PIPE_GRACE.saturating_sub(at.elapsed()),
@@ -388,11 +473,6 @@ fn await_output(
                 "{key}: `{program}` printed more than {} MiB",
                 MAX_OUTPUT >> 20
             )));
-        }
-        // An abandoned observation stops its command at once.
-        if exited.is_none() && cancel.is_cancelled() {
-            stop(&mut child);
-            return Err(DesktopError::Cancelled);
         }
         if exited.is_none() {
             match child.try_wait() {
@@ -882,7 +962,7 @@ mod tests {
     /// Whether a process (or an unreaped zombie of it) still has this pid.
     fn exists(pid: i32) -> bool {
         // SAFETY: signal 0 only checks that the pid can be signalled.
-        unsafe { libc::kill(pid, 0) == 0 }
+        unsafe { super::linux_sys::kill(pid, 0) == 0 }
     }
 
     /// The helper processes a test script recorded in a file, one pid per
@@ -908,7 +988,7 @@ mod tests {
         fn kill(&self) {
             for pid in self.pids() {
                 // SAFETY: plain `kill(2)` on a pid the script recorded.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                unsafe { super::linux_sys::kill(pid, super::linux_sys::SIGKILL) };
             }
         }
     }
@@ -1871,38 +1951,58 @@ mod tests {
         coded_png(&f);
         f.text("layout.json", LAYOUT_A);
         let (started, hold) = (f.fifo("started"), f.fifo("hold"));
-        let d = f.desktop(&format!(
-            "capture = {}\nmonitors = {}\nactive_window = {}",
-            argv(&[
-                "sh",
-                "-c",
-                r#"echo x >> "$0"; cat "$1""#,
-                &f.path("captures"),
-                &f.path("whole.png")
-            ]),
-            argv(&[
-                "sh",
-                "-c",
-                r#"echo x >> "$0"; echo > "$1"; read _ < "$2"; cat "$3""#,
-                &f.path("monitor-runs"),
-                &started,
-                &hold,
-                &f.path("layout.json")
-            ]),
-            argv(&[
-                "sh",
-                "-c",
-                r#"echo x >> "$0"; echo null"#,
-                &f.path("windows")
-            ])
-        ));
+        // Far longer than the wait below. The desktop default is 5s, and a
+        // worker that ignores cancellation would otherwise die on that
+        // timeout and still look like it had stopped in time.
+        let d = CustomDesktop::new(
+            config(&format!(
+                "timeout_ms = 60000\n[observe]\ncapture = {}\nmonitors = {}\nactive_window = {}",
+                argv(&[
+                    "sh",
+                    "-c",
+                    r#"echo x >> "$0"; cat "$1""#,
+                    &f.path("captures"),
+                    &f.path("whole.png")
+                ]),
+                argv(&[
+                    "sh",
+                    "-c",
+                    r#"echo $$ > "$0"; echo x >> "$1"; echo > "$2"; read _ < "$3"; cat "$4""#,
+                    &f.path("helper.pid"),
+                    &f.path("monitor-runs"),
+                    &started,
+                    &hold,
+                    &f.path("layout.json")
+                ]),
+                argv(&[
+                    "sh",
+                    "-c",
+                    r#"echo x >> "$0"; echo null"#,
+                    &f.path("windows")
+                ])
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let helpers = Helpers::new(f.path("helper.pid"));
         let rt = runtime();
         // observe.monitors is held, and the session is stopped meanwhile.
+        // The fifo stays closed until the worker has ended, so the only way
+        // out of `read` is the cancellation killing that command.
         start_then_interrupt(&rt, &d, &started);
-        // Only now is observe.monitors let go, as in the report.
-        release(&hold);
         let waited = join_workers(rt);
-        assert!(waited < PROMPT, "the worker did not end: {waited:?}");
+        let alive = helpers
+            .pids()
+            .iter()
+            .map(|&pid| exists(pid))
+            .collect::<Vec<_>>();
+        release(&hold);
+        helpers.kill();
+        assert!(
+            waited < Duration::from_secs(2),
+            "the worker did not end on cancellation: {waited:?}"
+        );
+        assert_eq!(alive, [false], "the monitors command was not reaped");
         assert_eq!(lines(&f.path("monitor-runs")), 1);
         assert_eq!(lines(&f.path("captures")), 0, "observe.capture was started");
         assert_eq!(
@@ -1980,6 +2080,85 @@ mod tests {
             .status();
         assert!(waited < PROMPT, "the worker kept waiting: {waited:?}");
         assert!(!lingers, "the helper {pid} was not killed and reaped");
+    }
+
+    #[test]
+    fn cancelling_during_pipe_grace_does_not_wait_on_a_grandchild() {
+        let f = Fixture::new();
+        let exited = f.fifo("exited");
+        // The shell exits 0 and leaves a grandchild holding stdout. That is
+        // the grace period. Cancelling then must not sit it out, and must not
+        // come back as the inherited-stdout error.
+        let script = r#"echo $$ > "$0"
+            sleep 30 &
+            echo $! > "$1"
+            echo > "$2"
+            exit 0"#;
+        let d = CustomDesktop::new(
+            config(&format!(
+                "timeout_ms = 60000\n[observe]\ncapture = {}",
+                argv(&[
+                    "sh",
+                    "-c",
+                    script,
+                    &f.path("shell-pid"),
+                    &f.path("sleeper-pid"),
+                    &exited,
+                ])
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let shells = Helpers::new(f.path("shell-pid"));
+        let sleepers = Helpers::new(f.path("sleeper-pid"));
+        let cancel = CancellationToken::new();
+        let driver = d.for_observation(cancel.clone());
+        let (done, result) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = done.send(driver.monitors());
+        });
+        wait_for(&exited);
+        // `exists` stays true for a zombie, so this is the worker's `try_wait`
+        // having reaped the shell: the grace period, not the still-running path.
+        let shell = std::fs::read_to_string(f.path("shell-pid"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        let give_up = Instant::now() + Duration::from_secs(2);
+        while exists(shell) {
+            assert!(
+                Instant::now() < give_up,
+                "the worker never reaped the shell, so it never reached the grace period"
+            );
+            thread::yield_now();
+        }
+        let sleeper = std::fs::read_to_string(f.path("sleeper-pid"))
+            .unwrap()
+            .trim()
+            .parse::<i32>()
+            .unwrap();
+        assert!(
+            exists(sleeper),
+            "the grandchild must still be holding stdout"
+        );
+        cancel.cancel();
+        let started = Instant::now();
+        let result = result.recv_timeout(Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        // Before the assertions, so a failure does not leave the sleeper.
+        sleepers.kill();
+        shells.kill();
+        let result = result.expect("the worker stayed blocked after cancellation");
+        let _ = worker.join();
+        assert!(
+            matches!(result, Err(DesktopError::Cancelled)),
+            "cancellation during grace became {result:?}"
+        );
+        assert!(
+            elapsed < PIPE_GRACE / 2,
+            "cancellation waited inside the grace period: {elapsed:?}"
+        );
     }
 
     /// Threads and open descriptors of this process.

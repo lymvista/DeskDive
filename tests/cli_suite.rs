@@ -1551,6 +1551,129 @@ fn an_observe_only_desktop_is_watched_through_mcp_and_never_driven() {
     assert!(message.contains("observed"), "{message}");
 }
 
+/// `session_stop` while `observe.monitors` is held must end the observation for
+/// good: letting the command go afterwards starts no capture for the stopped
+/// session. The next observation is the only capture there is.
+#[cfg(target_os = "linux")]
+#[test]
+fn session_stop_ends_an_observation_held_in_its_monitors_command() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+        sync::mpsc,
+        time::Duration,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let lines = |name: &str| std::fs::read_to_string(path(name)).map_or(0, |t| t.lines().count());
+    let (started, hold) = (path("started"), path("hold"));
+    for fifo in [&started, &hold] {
+        assert!(Command::new("mkfifo").arg(fifo).status().unwrap().success());
+    }
+    let screen = path("screen.png");
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([1, 2, 3, 255]))
+        .save(&screen)
+        .unwrap();
+    std::fs::write(
+        path("layout.json"),
+        r#"[{"id":"A","bounds":{"x":0,"y":0,"width":64,"height":32},"scale_factor":1.0,"primary":true}]"#,
+    )
+    .unwrap();
+    // Only the first run of observe.monitors is held.
+    let monitors = [
+        "sh",
+        "-c",
+        r#"n=$(cat "$0" 2>/dev/null | wc -l); echo x >> "$0"; if [ "$n" -eq 0 ]; then echo > "$1"; read _ < "$2"; fi; cat "$3""#,
+        &path("monitor-runs"),
+        &started,
+        &hold,
+        &path("layout.json"),
+    ];
+    let capture = [
+        "sh",
+        "-c",
+        r#"echo x >> "$0"; cat "$1""#,
+        &path("captures"),
+        &screen,
+    ];
+    let file = dir.path().join("held.toml");
+    std::fs::write(
+        &file,
+        format!("[observe]\ncapture = {capture:?}\nmonitors = {monitors:?}\n"),
+    )
+    .unwrap();
+    let mut command = Command::new(BIN);
+    command.args(["mcp", "--desktop-config"]).arg(&file);
+    without_a_display(&mut command, dir.path());
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let (frames, incoming) = mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if frames
+                .send(serde_json::from_str::<serde_json::Value>(&line).unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::<serde_json::Value>::new();
+    let await_ids = |seen: &mut Vec<serde_json::Value>, ids: &[u64]| {
+        while !ids
+            .iter()
+            .all(|id| seen.iter().any(|frame| frame["id"] == *id))
+        {
+            seen.push(
+                incoming
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the server answered"),
+            );
+        }
+    };
+    let mut send = |text: &str| writeln!(stdin, "{text}").unwrap();
+    send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#);
+    send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe"}}"#);
+    // observe.monitors is running and held.
+    let (reached, wait) = mpsc::channel();
+    std::thread::spawn(move || reached.send(std::fs::read(started).is_ok()));
+    assert_eq!(wait.recv_timeout(Duration::from_secs(20)), Ok(true));
+    send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_stop"}}"#);
+    await_ids(&mut seen, &[1, 2, 3]);
+    let stop = seen.iter().find(|f| f["id"] == 3).unwrap();
+    assert!(stop["result"].to_string().contains("terminated"), "{stop}");
+    assert!(seen.iter().find(|f| f["id"] == 2).unwrap()["error"].is_object());
+    // The held command is let go only now, after the session was terminated.
+    drop(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hold)
+            .unwrap(),
+    );
+    send(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session_resume"}}"#);
+    send(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_observe"}}"#);
+    await_ids(&mut seen, &[4, 5]);
+    assert!(
+        seen.iter().find(|f| f["id"] == 5).unwrap()["result"].is_object(),
+        "{:?}",
+        seen.last()
+    );
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    // The stopped observation started no capture. Only the new one did.
+    // The held run, then the two of the new observation.
+    assert_eq!(lines("monitor-runs"), 3);
+    assert_eq!(lines("captures"), 1, "a stopped observation kept working");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn doctor_reports_an_observe_only_desktop_without_asking_for_input_it_cannot_have() {

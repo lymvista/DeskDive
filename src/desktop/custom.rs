@@ -14,11 +14,12 @@
 //! corrected quickly.
 
 use std::{
+    fs::File,
     io::Read,
+    os::fd::{AsRawFd, OwnedFd},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::Mutex,
-    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -234,44 +235,243 @@ fn render(argv: &[String], vars: &[(&str, String)]) -> Vec<String> {
         .collect()
 }
 
-/// Reads at most `limit` bytes, plus one so that overflow can be noticed. With
-/// `discard_rest` anything beyond that is read and thrown away, so a chatty
-/// command is never cut off by a closed pipe. Without it the pipe is closed
-/// after the limit, so a runaway command stops with a broken pipe.
-fn drain(
-    mut source: impl Read + Send + 'static,
-    limit: u64,
+/// How often a command that has not closed its pipes is checked for having
+/// exited. Output wakes the wait at once, so this only bounds how long an exit
+/// goes unnoticed.
+const TICK: Duration = Duration::from_millis(2);
+
+/// The read end of one of a command's pipes, read without ever blocking: the
+/// supervising thread waits on both pipes with `poll(2)`, so no thread has to
+/// sit in a `read` that something else holding the pipe could keep open
+/// forever. Dropping it closes the pipe, which is what lets go of it.
+struct Pipe {
+    file: Option<File>,
+    data: Vec<u8>,
+    /// Bytes kept. At most this many are held in `data`.
+    limit: usize,
+    /// Read and throw away what is beyond `limit`, so a chatty command is
+    /// never cut off by a closed pipe. Without it the pipe is closed at the
+    /// limit and `overflowed` is set, so a runaway command stops with a
+    /// broken pipe.
     discard_rest: bool,
-) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut buffer = Vec::new();
-        let _ = (&mut source).take(limit + 1).read_to_end(&mut buffer);
-        if discard_rest {
-            let _ = std::io::copy(&mut source, &mut std::io::sink());
+    overflowed: bool,
+}
+
+impl Pipe {
+    fn new(
+        end: Option<impl Into<OwnedFd>>,
+        limit: u64,
+        discard_rest: bool,
+    ) -> std::io::Result<Self> {
+        let file = end.map(|end| File::from(end.into()));
+        if let Some(file) = &file {
+            // SAFETY: plain `fcntl(2)` calls on a descriptor that `file` owns.
+            // The flag belongs to this end's open file description only, not
+            // to the command's write end.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0
+                || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) }
+                    < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
         }
-        buffer
-    })
+        Ok(Self {
+            file,
+            data: Vec::new(),
+            limit: usize::try_from(limit).unwrap_or(usize::MAX),
+            discard_rest,
+            overflowed: false,
+        })
+    }
+
+    fn is_open(&self) -> bool {
+        self.file.is_some()
+    }
+
+    /// Takes what is available now, one read at a time so that a command that
+    /// never stops writing cannot keep the caller from checking its deadline.
+    fn fill(&mut self) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        let mut chunk = [0u8; 64 * 1024];
+        match file.read(&mut chunk) {
+            Ok(0) => self.file = None,
+            Ok(n) => {
+                let kept = n.min(self.limit - self.data.len());
+                self.data.extend_from_slice(&chunk[..kept]);
+                if kept < n && !self.discard_rest {
+                    self.overflowed = true;
+                    self.file = None;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            // A pipe that cannot be read is as good as closed.
+            Err(_) => self.file = None,
+        }
+    }
 }
 
-/// Waits for a drained pipe to close. `None` when it stays open past
-/// `PIPE_GRACE`, which means something still holds the other end.
-fn collect(handle: JoinHandle<Vec<u8>>) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + PIPE_GRACE;
-    while !handle.is_finished() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(1));
-    }
-    if handle.is_finished() {
-        Some(handle.join().unwrap_or_default())
-    } else {
-        None
-    }
+/// Sleeps until one of the pipes has something to read or has closed, or for
+/// `wait`, whichever is first. Closed pipes are not watched.
+fn wait_readable(pipes: [&Pipe; 2], wait: Duration) {
+    let mut fds = pipes
+        .iter()
+        .filter_map(|pipe| pipe.file.as_ref())
+        .map(|file| libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
+    // Rounded up, so a sub-millisecond wait is not a busy loop.
+    let millis = wait.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+    // SAFETY: `fds` is a valid array of `fds.len()` entries for the call, and
+    // the descriptors stay open because the pipes outlive it. With no entries
+    // this is just a sleep. An interrupted wait only ends early, which the
+    // caller's loop absorbs.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) };
 }
 
-#[derive(Clone)]
+/// Kills the child and collects it, so it is never left running or a zombie.
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Waits for a spawned command and gathers its output, never longer than
+/// `timeout`. Both pipes are drained at once from this one thread, so neither
+/// can fill up and stall the command. Whatever way this returns, the child has
+/// been reaped or has exited, and our ends of both pipes are closed: a
+/// background process that outlives the command and holds its output or error
+/// stream open is left holding nothing of ours.
+fn await_output(
+    key: &str,
+    program: &str,
+    mut child: Child,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, DesktopError> {
+    let pipes = Pipe::new(child.stdout.take(), MAX_OUTPUT, false)
+        .and_then(|out| Pipe::new(child.stderr.take(), MAX_STDERR, true).map(|err| (out, err)));
+    let (mut stdout, mut stderr) = match pipes {
+        Ok(pipes) => pipes,
+        Err(e) => {
+            stop(&mut child);
+            return Err(DesktopError::Backend(format!(
+                "{key}: cannot read the output of `{program}`: {e}"
+            )));
+        }
+    };
+    let deadline = Instant::now() + timeout;
+    // Set when the command exits: its status, and when, which starts the
+    // grace period for pipes that something else still holds.
+    let mut exited: Option<(ExitStatus, Instant)> = None;
+    let status = loop {
+        let wait = match exited {
+            None => deadline.saturating_duration_since(Instant::now()),
+            Some((_, at)) => PIPE_GRACE.saturating_sub(at.elapsed()),
+        };
+        wait_readable([&stdout, &stderr], wait.min(TICK));
+        stdout.fill();
+        stderr.fill();
+        // A runaway command is stopped by closing its pipe. Say it printed
+        // too much, not that it was signalled.
+        if stdout.overflowed {
+            stop(&mut child);
+            return Err(DesktopError::Backend(format!(
+                "{key}: `{program}` printed more than {} MiB",
+                MAX_OUTPUT >> 20
+            )));
+        }
+        // An abandoned observation stops its command at once.
+        if exited.is_none() && cancel.is_cancelled() {
+            stop(&mut child);
+            return Err(DesktopError::Cancelled);
+        }
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some((status, Instant::now())),
+                Ok(None) if Instant::now() < deadline => {}
+                Ok(None) => {
+                    stop(&mut child);
+                    return Err(DesktopError::Backend(format!(
+                        "{key}: `{program}` timed out after {} ms. Raise timeout_ms if it \
+                         is just slow",
+                        timeout.as_millis()
+                    )));
+                }
+                Err(e) => {
+                    stop(&mut child);
+                    return Err(DesktopError::Backend(format!("{key}: {e}")));
+                }
+            }
+        }
+        if let Some((status, at)) = exited {
+            // A successful command's stderr is not needed, so a helper
+            // holding it open costs nothing. Everything else is waited for,
+            // but only for the grace period.
+            let done = !stdout.is_open() && (status.success() || !stderr.is_open());
+            if done || at.elapsed() >= PIPE_GRACE {
+                break status;
+            }
+        }
+    };
+    if !status.success() {
+        // Only the start of stderr is wanted, and whatever still holds the
+        // pipe open must not hide the real failure.
+        let stderr = String::from_utf8_lossy(&stderr.data)
+            .trim()
+            .chars()
+            .take(300)
+            .collect::<String>();
+        return Err(DesktopError::Backend(format!(
+            "{key}: `{program}` {status}{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr}")
+            }
+        )));
+    }
+    // The command succeeded, so a pipe that does not close means a child it
+    // started is still holding the output. What was read may be cut short,
+    // so it is not used, and never passed on as an empty answer.
+    if stdout.is_open() {
+        return Err(DesktopError::Backend(format!(
+            "{key}: `{program}` exited but a background process still holds its output \
+             open. Start background helpers with their output redirected \
+             (`>/dev/null 2>&1`) or detach them, so the command ends when it is done"
+        )));
+    }
+    Ok(stdout.data)
+}
+
+/// Clones share the desktop's history and the file's settings, and nothing
+/// else. What an observation has measured lives in the driver it runs on, so
+/// two observations, one of them abandoned, can never read each other's.
 pub struct CustomDesktop {
     core: Arc<DesktopCore>,
     config: Arc<CustomConfig>,
-    observing: Arc<Mutex<Observing>>,
+    observing: Mutex<Observing>,
+    /// Cancelled when the observation this driver runs is abandoned.
+    cancel: CancellationToken,
+}
+
+impl Clone for CustomDesktop {
+    fn clone(&self) -> Self {
+        Self {
+            core: self.core.clone(),
+            config: self.config.clone(),
+            observing: Mutex::default(),
+            cancel: self.cancel.clone(),
+        }
+    }
 }
 
 /// Where the driver is in `driver::observe()`, which calls `monitors()`,
@@ -310,7 +510,8 @@ impl CustomDesktop {
         Ok(Self {
             core: Arc::default(),
             config: Arc::new(config),
-            observing: Arc::default(),
+            observing: Mutex::default(),
+            cancel: CancellationToken::new(),
         })
     }
 
@@ -326,7 +527,11 @@ impl CustomDesktop {
     /// `timeout_ms`. On timeout the child is killed and reaped.
     fn run(&self, key: &str, args: &[String]) -> Result<Vec<u8>, DesktopError> {
         let program = &args[0];
-        let mut child = Command::new(program)
+        // Nothing is started for an observation that was abandoned.
+        if self.cancel.is_cancelled() {
+            return Err(DesktopError::Cancelled);
+        }
+        let child = Command::new(program)
             .args(&args[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -338,76 +543,13 @@ impl CustomDesktop {
                 )),
                 _ => DesktopError::Backend(format!("{key}: cannot start `{program}`: {e}")),
             })?;
-        let stdout = child
-            .stdout
-            .take()
-            .map(|pipe| drain(pipe, MAX_OUTPUT, false));
-        let stderr = child
-            .stderr
-            .take()
-            .map(|pipe| drain(pipe, MAX_STDERR, true));
-        let timeout = Duration::from_millis(self.config.timeout_ms);
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(DesktopError::Backend(format!(
-                        "{key}: `{program}` timed out after {} ms. Raise timeout_ms if it \
-                         is just slow",
-                        timeout.as_millis()
-                    )));
-                }
-                Err(e) => return Err(DesktopError::Backend(format!("{key}: {e}"))),
-            }
-        };
-        let output = stdout.map(collect);
-        // A runaway command is stopped by closing its pipe, so it usually dies
-        // of SIGPIPE. Say it printed too much, not that it was signalled.
-        if output
-            .as_ref()
-            .is_some_and(|bytes| bytes.as_ref().is_some_and(|b| b.len() as u64 > MAX_OUTPUT))
-        {
-            return Err(DesktopError::Backend(format!(
-                "{key}: `{program}` printed more than {} MiB",
-                MAX_OUTPUT >> 20
-            )));
-        }
-        if !status.success() {
-            // Only the start of stderr is wanted, and whatever still holds the
-            // pipe open must not hide the real failure.
-            let stderr = String::from_utf8_lossy(&stderr.and_then(collect).unwrap_or_default())
-                .trim()
-                .chars()
-                .take(300)
-                .collect::<String>();
-            return Err(DesktopError::Backend(format!(
-                "{key}: `{program}` {status}{}",
-                if stderr.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {stderr}")
-                }
-            )));
-        }
-        // The command succeeded, so a pipe that does not close means a child it
-        // started is still holding the output. What was read may be cut short,
-        // so it is not used, and never passed on as an empty answer.
-        let output = match output {
-            None => Vec::new(),
-            Some(Some(output)) => output,
-            Some(None) => {
-                return Err(DesktopError::Backend(format!(
-                    "{key}: `{program}` exited but a background process still holds its output \
-                     open. Start background helpers with their output redirected \
-                     (`>/dev/null 2>&1`) or detach them, so the command ends when it is done"
-                )));
-            }
-        };
-        Ok(output)
+        await_output(
+            key,
+            program,
+            child,
+            Duration::from_millis(self.config.timeout_ms),
+            &self.cancel,
+        )
     }
 
     /// Runs `observe.monitors` and checks the answer. Every problem names the
@@ -574,6 +716,13 @@ impl Driver for CustomDesktop {
         &self.core
     }
 
+    fn for_observation(&self, cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            ..self.clone()
+        }
+    }
+
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
         // The closing call of an observation only checks that nothing moved.
         let verifying = {
@@ -596,8 +745,19 @@ impl Driver for CustomDesktop {
             return Ok(monitors);
         };
         let monitors = self.listed_monitors(argv)?;
-        if !verifying {
-            let mut state = self.observing.lock().unwrap();
+        let mut state = self.observing.lock().unwrap();
+        if verifying {
+            // The closing check. A layout that moved while the screenshot was
+            // taken is reported here, naming the key, rather than as a
+            // geometry mismatch further on.
+            if state.monitors != monitors {
+                return Err(DesktopError::Backend(
+                    "observe.monitors: the layout changed while the desktop was being \
+                     captured. Try again once the monitors are stable"
+                        .into(),
+                ));
+            }
+        } else {
             state.phase = Phase::Started;
             state.monitors = monitors.clone();
             state.frame = None;
@@ -609,7 +769,7 @@ impl Driver for CustomDesktop {
         let started = {
             let mut state = self.observing.lock().unwrap();
             (std::mem::replace(&mut state.phase, Phase::Idle) == Phase::Started)
-                .then(|| (std::mem::take(&mut state.monitors), state.frame.take()))
+                .then(|| (state.monitors.clone(), state.frame.take()))
         };
         let begun = started.is_some();
         let image = self.capture_from(bounds, started)?;
@@ -665,6 +825,8 @@ impl Driver for CustomDesktop {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use futures::{FutureExt, StreamExt};
     use image::{Rgba, RgbaImage};
 
@@ -714,6 +876,46 @@ mod tests {
         fn desktop(&self, observe: &str) -> CustomDesktop {
             CustomDesktop::new(config(&format!("timeout_ms = 5000\n[observe]\n{observe}")).unwrap())
                 .unwrap()
+        }
+    }
+
+    /// Whether a process (or an unreaped zombie of it) still has this pid.
+    fn exists(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks that the pid can be signalled.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// The helper processes a test script recorded in a file, one pid per
+    /// line. They are killed by pid, never found by name, and also when an
+    /// assertion fails before the test gets to clean up.
+    struct Helpers(String);
+
+    impl Helpers {
+        fn new(pid_file: String) -> Self {
+            Self(pid_file)
+        }
+
+        fn pids(&self) -> Vec<i32> {
+            std::fs::read_to_string(&self.0)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| line.trim().parse::<i32>().ok())
+                // Never 0 or 1, which would signal a whole group or init.
+                .filter(|&pid| pid > 1)
+                .collect()
+        }
+
+        fn kill(&self) {
+            for pid in self.pids() {
+                // SAFETY: plain `kill(2)` on a pid the script recorded.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    impl Drop for Helpers {
+        fn drop(&mut self) {
+            self.kill();
         }
     }
 
@@ -967,6 +1169,30 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_is_reported_even_if_a_helper_holds_stderr_open() {
+        let f = Fixture::new();
+        // The explanation is written by a helper, after the command has exited,
+        // while another helper keeps stderr open for good.
+        let script = r#"sleep 30 >/dev/null & echo $! > "$0"
+            (sleep 0.1; echo boom >&2) >/dev/null &
+            exit 3"#;
+        let d = f.desktop(&format!(
+            "capture = {}",
+            argv(&["sh", "-c", script, &f.path("helper.pid")])
+        ));
+        let helpers = Helpers::new(f.path("helper.pid"));
+        let started = Instant::now();
+        let error = d.monitors().unwrap_err().to_string();
+        let elapsed = started.elapsed();
+        helpers.kill();
+        assert!(
+            error.contains("boom") && error.contains("exit status: 3"),
+            "{error}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    #[test]
     fn braces_are_plain_characters_outside_the_capture_command() {
         let f = Fixture::new();
         let d = f.desktop(&format!(
@@ -979,39 +1205,38 @@ mod tests {
     #[test]
     fn a_command_that_never_answers_is_killed_and_reaped() {
         let f = Fixture::new();
+        // `exec` makes the recorded pid the sleeper's own, so exactly this
+        // process can be checked, with no search of the process table.
+        let script = r#"echo $$ > "$0.tmp" && mv "$0.tmp" "$0"; exec sleep 61.25"#;
         let d = CustomDesktop::new(
             config(&format!(
-                "timeout_ms = 200\n[observe]\ncapture = {}",
-                argv(&["sleep", "61.25"])
+                "timeout_ms = 500\n[observe]\ncapture = {}",
+                argv(&["sh", "-c", script, &f.path("helper.pid")])
             ))
             .unwrap(),
         )
         .unwrap();
+        let helpers = Helpers::new(f.path("helper.pid"));
         let started = Instant::now();
-        let error = d
-            .capture(Rect {
-                x: 0,
-                y: 0,
-                width: 1,
-                height: 1,
-            })
-            .unwrap_err();
+        let result = d.capture(Rect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        });
+        let elapsed = started.elapsed();
+        // Read before cleaning up: `run` has already reaped the child, so it
+        // must be gone right now, not eventually.
+        let alive = helpers
+            .pids()
+            .iter()
+            .map(|&pid| exists(pid))
+            .collect::<Vec<_>>();
+        helpers.kill();
+        let error = result.unwrap_err();
         assert!(error.to_string().contains("timed out"), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(5));
-        // Killed, not left running.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let running = || {
-            std::fs::read_dir("/proc")
-                .unwrap()
-                .flatten()
-                .filter_map(|e| std::fs::read(e.path().join("cmdline")).ok())
-                .any(|c| String::from_utf8_lossy(&c).contains("sleep\u{0}61.25"))
-        };
-        while running() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!running(), "the child must not outlive the timeout");
-        drop(f);
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(alive, [false], "the child must not outlive the timeout");
     }
 
     #[test]
@@ -1093,14 +1318,28 @@ mod tests {
         );
         // No input events, and no error that would end the session.
         assert!(d.events().next().now_or_never().is_none());
+        // A real observation first, so that the refusal is what stops the input
+        // and not an unknown observation id or an unreadable screen.
+        f.png("screen.png", 20, 10);
+        let d = f.desktop(&format!(
+            "capture = {}",
+            argv(&["cat", &f.path("screen.png")])
+        ));
+        let id = d.observe(request(None)).await.unwrap().observation_id;
         for primitive in [
             Primitive::Text("hi".into()),
             Primitive::Key {
                 chord: vec!["a".into()],
             },
         ] {
-            let result = d.apply(0, primitive, CancellationToken::new()).await;
-            assert!(result.is_err());
+            let error = d
+                .apply(id, primitive, CancellationToken::new())
+                .await
+                .expect_err("a custom desktop has no input");
+            assert!(
+                matches!(&error, DesktopError::Unavailable(m) if m.contains("can only be observed")),
+                "{error:?}"
+            );
         }
     }
 
@@ -1240,7 +1479,12 @@ mod tests {
         // The first query and the closing check disagree, and the crop in
         // between did not ask a third time.
         let error = result.expect_err("a shifted layout must fail the observation");
-        assert!(error.to_string().contains("capture geometry"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("observe.monitors: the layout changed"),
+            "{error}"
+        );
         assert_eq!(lines(&f.path("monitor-runs")), 2);
         // A steady layout observes fine, with two queries per observation.
         let o = d.observe(request(Some("B"))).await.unwrap();
@@ -1279,18 +1523,18 @@ mod tests {
 
     /// Runs `script` as the observe.active_window command, with a background
     /// sleeper that outlives it holding the output open. The sleeper is killed
-    /// afterwards.
+    /// before anything is asserted.
     fn with_lingering_child(f: &Fixture, script: &str) -> Result<Option<WindowInfo>, DesktopError> {
         let d = f.desktop(&format!(
             "capture = [\"true\"]\nactive_window = {}",
             argv(&["sh", "-c", script, "sh", &f.path("sleeper")])
         ));
+        let helpers = Helpers::new(f.path("sleeper"));
         let started = Instant::now();
         let result = d.active_window();
-        assert!(started.elapsed() < Duration::from_secs(2));
-        if let Ok(pid) = std::fs::read_to_string(f.path("sleeper")) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
-        }
+        let elapsed = started.elapsed();
+        helpers.kill();
+        assert!(elapsed < Duration::from_secs(2));
         result
     }
 
@@ -1319,12 +1563,12 @@ mod tests {
                 &f.path("sleeper2")
             ])
         ));
+        let helpers = Helpers::new(f.path("sleeper2"));
         let started = Instant::now();
         let error = d.monitors().unwrap_err().to_string();
-        assert!(started.elapsed() < Duration::from_secs(2));
-        if let Ok(pid) = std::fs::read_to_string(f.path("sleeper2")) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
-        }
+        let elapsed = started.elapsed();
+        helpers.kill();
+        assert!(elapsed < Duration::from_secs(2));
         assert!(
             error.contains("background process") && !error.contains("0 bytes"),
             "{error}"
@@ -1397,5 +1641,408 @@ mod tests {
         );
         let d = f.desktop(&format!("capture = {}", argv(&["sh", "-c", &script])));
         assert_eq!(d.monitors().unwrap()[0].bounds.width, 20);
+    }
+
+    // ---- Observations that overlap, are interrupted, or are cancelled ----
+
+    impl Fixture {
+        /// A named pipe: a script that reads it stays blocked until the test
+        /// releases it, and a script that writes it tells the test it got there.
+        fn fifo(&self, name: &str) -> String {
+            let path = self.path(name);
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            path
+        }
+    }
+
+    /// Lets every reader of the pipe go. Opening it for reading and writing
+    /// never blocks, even when its reader was killed.
+    fn release(fifo: &str) {
+        drop(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(fifo)
+                .unwrap(),
+        );
+    }
+
+    /// Blocks until a script writes to the pipe, so that the test only goes on
+    /// once the command really is where it should be.
+    fn wait_for(fifo: &str) {
+        let (done, wait) = std::sync::mpsc::channel();
+        let fifo = fifo.to_string();
+        thread::spawn(move || done.send(std::fs::read(fifo).is_ok()));
+        assert_eq!(
+            wait.recv_timeout(Duration::from_secs(20)),
+            Ok(true),
+            "the command never got there"
+        );
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Stops the runtime once its blocking workers have ended, and says how
+    /// long that took. A worker still stuck in a command shows as a long wait.
+    fn join_workers(rt: tokio::runtime::Runtime) -> Duration {
+        let started = Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(8));
+        started.elapsed()
+    }
+
+    const PROMPT: Duration = Duration::from_secs(6);
+
+    /// Observes until `started` is written by one of its commands, then drops
+    /// the observation, as `session_stop` does with the owner's job.
+    fn start_then_interrupt(rt: &tokio::runtime::Runtime, d: &CustomDesktop, started: &str) {
+        rt.block_on(async {
+            let mut observation = Box::pin(d.observe(request(None)));
+            let started = started.to_string();
+            let reached = tokio::task::spawn_blocking(move || wait_for(&started));
+            tokio::select! {
+                result = &mut observation => panic!("it finished early: {result:?}"),
+                reached = reached => reached.unwrap(),
+            }
+            drop(observation);
+        });
+    }
+
+    /// A column-coded picture of a 300x100 desktop: red is half the column.
+    fn coded_png(f: &Fixture) {
+        RgbaImage::from_fn(300, 100, |x, _| Rgba([(x / 2) as u8, 0, 0, 255]))
+            .save(f.path("whole.png"))
+            .unwrap();
+    }
+
+    const LAYOUT_LEFT: &str = r#"[{"id":"A","bounds":{"x":-100,"y":0,"width":100,"height":100},"scale_factor":1.0,"primary":false},
+        {"id":"B","bounds":{"x":0,"y":0,"width":200,"height":100},"scale_factor":1.0,"primary":true}]"#;
+
+    #[test]
+    fn clones_never_share_what_an_observation_has_measured() {
+        let f = Fixture::new();
+        coded_png(&f);
+        f.text("left.json", LAYOUT_LEFT);
+        f.text("right.json", LAYOUT_A);
+        // The first query sees the desktop with B at x=0, every later one with
+        // B at x=100.
+        let script = r#"n=$(cat "$0" 2>/dev/null | wc -l); echo x >> "$0"; if [ "$n" -eq 0 ]; then cat "$1"; else cat "$2"; fi"#;
+        let d = f.desktop(&format!(
+            "capture = {}\nmonitors = {}",
+            argv(&["cat", &f.path("whole.png")]),
+            argv(&[
+                "sh",
+                "-c",
+                script,
+                &f.path("monitor-runs"),
+                &f.path("left.json"),
+                &f.path("right.json")
+            ])
+        ));
+        // Two observations in flight, as an interrupted one and its successor
+        // are: `a` measured first, `b` after it.
+        let (a, b) = (d.clone(), d.clone());
+        let a_monitors = a.monitors().unwrap();
+        let b_monitors = b.monitors().unwrap();
+        let a_bounds = a_monitors.iter().find(|m| m.id == "B").unwrap().bounds;
+        let b_bounds = b_monitors.iter().find(|m| m.id == "B").unwrap().bounds;
+        assert_eq!((a_bounds.x, b_bounds.x), (0, 100));
+        // `a` goes on with its own desktop. Cropped by `b`'s, B would start at
+        // column 0 instead of column 100 and still look like a success.
+        let a_frame = a.capture(a_bounds).unwrap();
+        assert_eq!(a_frame.dimensions(), (200, 100));
+        assert_eq!(
+            a_frame.get_pixel(0, 0).0,
+            [50, 0, 0, 255],
+            "pixels of A's B"
+        );
+        let b_frame = b.capture(b_bounds).unwrap();
+        assert_eq!(
+            b_frame.get_pixel(0, 0).0,
+            [50, 0, 0, 255],
+            "pixels of B's B"
+        );
+        // Each asked for the monitors once, and the captures reused them.
+        assert_eq!(lines(&f.path("monitor-runs")), 2);
+    }
+
+    #[test]
+    fn a_resumed_observation_is_not_disturbed_by_the_one_that_ran_meanwhile() {
+        let f = Fixture::new();
+        f.png("screen.png", 64, 32);
+        let (started, hold) = (f.fifo("started"), f.fifo("hold"));
+        let d = Arc::new(f.desktop(&format!(
+            "capture = {}\nactive_window = {}",
+            argv(&[
+                "sh",
+                "-c",
+                r#"echo x >> "$0"; cat "$1""#,
+                &f.path("captures"),
+                &f.path("screen.png")
+            ]),
+            // Only the first observation is held in its window command.
+            argv(&[
+                "sh",
+                "-c",
+                r#"n=$(cat "$0" 2>/dev/null | wc -l); echo x >> "$0"; if [ "$n" -eq 0 ]; then echo > "$1"; read _ < "$2"; fi; echo null"#,
+                &f.path("windows"),
+                &started,
+                &hold
+            ])
+        )));
+        let rt = runtime();
+        rt.block_on(async {
+            let first = tokio::spawn({
+                let d = d.clone();
+                async move { d.observe(request(None)).await }
+            });
+            tokio::task::spawn_blocking(move || wait_for(&started))
+                .await
+                .unwrap();
+            // The first is waiting in its window command. A second one runs
+            // through while it waits.
+            let second = tokio::time::timeout(PROMPT, d.observe(request(None)))
+                .await
+                .expect("the second observation is not blocked by the first")
+                .expect("the second observation succeeds");
+            assert_eq!(second.frame.dimensions(), (64, 32));
+            release(&hold);
+            let first = first
+                .await
+                .unwrap()
+                .expect("the first resumes and succeeds");
+            assert_eq!(first.frame.dimensions(), (64, 32));
+        });
+        join_workers(rt);
+        // One screenshot per observation. The resumed one asked for none extra.
+        assert_eq!(lines(&f.path("captures")), 2);
+    }
+
+    #[test]
+    fn an_interrupted_observation_leaves_the_next_one_a_clean_slate() {
+        let f = Fixture::new();
+        f.png("screen.png", 64, 32);
+        let (started, hold) = (f.fifo("started"), f.fifo("hold"));
+        let d = f.desktop(&format!(
+            "capture = {}\nactive_window = {}",
+            argv(&[
+                "sh",
+                "-c",
+                r#"echo x >> "$0"; cat "$1""#,
+                &f.path("captures"),
+                &f.path("screen.png")
+            ]),
+            argv(&[
+                "sh",
+                "-c",
+                r#"n=$(cat "$0" 2>/dev/null | wc -l); echo x >> "$0"; if [ "$n" -eq 0 ]; then echo > "$1"; read _ < "$2"; fi; echo null"#,
+                &f.path("windows"),
+                &started,
+                &hold
+            ])
+        ));
+        let rt = runtime();
+        // Interrupted while asking for the window. Then observed again.
+        start_then_interrupt(&rt, &d, &started);
+        let second = rt
+            .block_on(d.observe(request(None)))
+            .expect("the observation after an interrupted one succeeds");
+        assert_eq!(second.frame.dimensions(), (64, 32));
+        // Letting go of what the interrupted one waited for changes nothing.
+        release(&hold);
+        join_workers(rt);
+        assert_eq!(lines(&f.path("captures")), 2, "no extra screenshot");
+        assert_eq!(lines(&f.path("windows")), 2);
+    }
+
+    #[test]
+    fn a_cancelled_observation_starts_no_further_command_and_its_worker_ends() {
+        let f = Fixture::new();
+        coded_png(&f);
+        f.text("layout.json", LAYOUT_A);
+        let (started, hold) = (f.fifo("started"), f.fifo("hold"));
+        let d = f.desktop(&format!(
+            "capture = {}\nmonitors = {}\nactive_window = {}",
+            argv(&[
+                "sh",
+                "-c",
+                r#"echo x >> "$0"; cat "$1""#,
+                &f.path("captures"),
+                &f.path("whole.png")
+            ]),
+            argv(&[
+                "sh",
+                "-c",
+                r#"echo x >> "$0"; echo > "$1"; read _ < "$2"; cat "$3""#,
+                &f.path("monitor-runs"),
+                &started,
+                &hold,
+                &f.path("layout.json")
+            ]),
+            argv(&[
+                "sh",
+                "-c",
+                r#"echo x >> "$0"; echo null"#,
+                &f.path("windows")
+            ])
+        ));
+        let rt = runtime();
+        // observe.monitors is held, and the session is stopped meanwhile.
+        start_then_interrupt(&rt, &d, &started);
+        // Only now is observe.monitors let go, as in the report.
+        release(&hold);
+        let waited = join_workers(rt);
+        assert!(waited < PROMPT, "the worker did not end: {waited:?}");
+        assert_eq!(lines(&f.path("monitor-runs")), 1);
+        assert_eq!(lines(&f.path("captures")), 0, "observe.capture was started");
+        assert_eq!(
+            lines(&f.path("windows")),
+            0,
+            "observe.active_window was started"
+        );
+    }
+
+    #[test]
+    fn nothing_is_started_for_an_observation_that_was_cancelled_between_commands() {
+        let f = Fixture::new();
+        f.text("layout.json", LAYOUT_A);
+        // The capture and window programs do not exist, so a command that was
+        // started anyway shows as `not installed` and not as a cancellation,
+        // however quickly it would have been stopped.
+        let d = f.desktop(&format!(
+            "capture = [\"deskdive-no-such-capture\"]\nmonitors = {}\nactive_window = [\"deskdive-no-such-window\"]",
+            argv(&["cat", &f.path("layout.json")])
+        ));
+        let cancel = CancellationToken::new();
+        let driver = d.for_observation(cancel.clone());
+        let monitors = driver.monitors().unwrap();
+        // The session stops between two commands of the same observation.
+        cancel.cancel();
+        let bounds = monitors[1].bounds;
+        assert!(matches!(
+            driver.capture(bounds),
+            Err(DesktopError::Cancelled)
+        ));
+        assert!(matches!(
+            driver.active_window(),
+            Err(DesktopError::Cancelled)
+        ));
+        assert!(matches!(driver.monitors(), Err(DesktopError::Cancelled)));
+        // The desktop itself, and any observation after it, is unaffected.
+        assert!(d.monitors().is_ok());
+        assert!(matches!(
+            d.capture(bounds),
+            Err(DesktopError::Unavailable(_))
+        ));
+    }
+
+    #[test]
+    fn cancelling_kills_and_reaps_the_command_that_is_running() {
+        let f = Fixture::new();
+        let started = f.fifo("started");
+        // A timeout that would not be reached, so only the cancel can stop it.
+        let d = CustomDesktop::new(
+            config(&format!(
+                "timeout_ms = 60000\n[observe]\ncapture = {}",
+                argv(&[
+                    "sh",
+                    "-c",
+                    r#"echo $$ > "$0"; echo > "$1"; exec sleep 61"#,
+                    &f.path("helper-pid"),
+                    &started
+                ])
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let rt = runtime();
+        start_then_interrupt(&rt, &d, &started);
+        let waited = join_workers(rt);
+        let pid = std::fs::read_to_string(f.path("helper-pid")).unwrap();
+        let pid = pid.trim();
+        // A process that was killed but not waited for stays as a zombie, which
+        // still has its entry.
+        let lingers = Path::new("/proc").join(pid).exists();
+        // Whatever the outcome, do not leave it behind.
+        let _ = Command::new("kill")
+            .args(["-9", pid])
+            .stderr(Stdio::null())
+            .status();
+        assert!(waited < PROMPT, "the worker kept waiting: {waited:?}");
+        assert!(!lingers, "the helper {pid} was not killed and reaped");
+    }
+
+    /// Threads and open descriptors of this process.
+    fn footprint() -> (usize, usize) {
+        let count = |dir| std::fs::read_dir(dir).unwrap().count();
+        (count("/proc/self/task"), count("/proc/self/fd"))
+    }
+
+    #[test]
+    fn normal_observations_leave_no_threads_or_descriptors_behind() {
+        const PROBE: &str = "DESKDIVE_PIPE_LEAK_PROBE";
+        const NAME: &str = "normal_observations_leave_no_threads_or_descriptors_behind";
+        if std::env::var_os(PROBE).is_none() {
+            // The test harness runs other tests on other threads, so the
+            // counts are only meaningful in a process that runs this alone.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--test-threads=1", "--nocapture"])
+                .env(PROBE, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("probe ran"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let f = Fixture::new();
+        f.png("screen.png", 4, 3);
+        // A successful command whose background helper inherits stderr and
+        // outlives it, as a compositor helper or `notify-send` might.
+        let script = r#"sleep 30 >/dev/null & echo $! >> "$0"; cat "$1""#;
+        let d = f.desktop(&format!(
+            "capture = {}",
+            argv(&[
+                "sh",
+                "-c",
+                script,
+                &f.path("helpers"),
+                &f.path("screen.png")
+            ])
+        ));
+        let helpers = Helpers::new(f.path("helpers"));
+        let observe = || assert_eq!(d.monitors().unwrap()[0].bounds.width, 4);
+        observe();
+        let (threads, fds) = footprint();
+        let started = Instant::now();
+        for _ in 0..8 {
+            observe();
+        }
+        let elapsed = started.elapsed();
+        let after = footprint();
+        helpers.kill();
+        // A stderr that a helper holds open is not waited for after success.
+        assert!(elapsed < PIPE_GRACE * 4, "8 observations took {elapsed:?}");
+        println!("probe ran: before {threads} threads / {fds} fds, after {after:?}");
+        assert_eq!(
+            after,
+            (threads, fds),
+            "8 more observations changed (threads, fds) from {:?} to {after:?}",
+            (threads, fds)
+        );
     }
 }

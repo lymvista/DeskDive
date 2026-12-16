@@ -1,6 +1,31 @@
 use super::*;
 use crate::ui_copy::*;
 
+// Keep AppKit's bottom-left point coordinates out of the pixel layout.
+#[cfg(any(target_os = "macos", test))]
+pub(super) mod appkit_geometry {
+    pub fn top_inset(
+        (y, height): (f64, f64),
+        (visible_y, visible_height): (f64, f64),
+        safe_top: f64,
+        scale: f64,
+    ) -> u32 {
+        let menu = (y + height) - (visible_y + visible_height);
+        (menu.max(safe_top).max(0.0) * scale.max(0.0)).ceil() as u32
+    }
+
+    pub fn flip_y(primary_height: f64, top: f64, height: f64) -> f64 {
+        primary_height - top - height
+    }
+
+    pub fn local_pixel(x: f64, y: f64, height: f64, scale: f64) -> (i32, i32) {
+        (
+            (x * scale).floor() as i32,
+            ((height - y) * scale).floor() as i32,
+        )
+    }
+}
+
 impl PillState {
     pub fn status(&self) -> &'static str {
         match self {

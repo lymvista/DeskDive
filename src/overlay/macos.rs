@@ -88,6 +88,16 @@ impl Drop for Panels {
     }
 }
 
+fn dock_screen() -> Result<crate::desktop::MonitorInfo, OverlayError> {
+    let screens = screens().map_err(|e| OverlayError::Backend(e.to_string()))?;
+    screens
+        .iter()
+        .find(|s| s.info().primary)
+        .or_else(|| screens.first())
+        .map(|s| s.info())
+        .ok_or_else(|| OverlayError::Backend("no screens".into()))
+}
+
 impl Surfaces for Panels {
     fn capture_excluded(&self) -> Result<bool, OverlayError> {
         self.call(|windows| Ok(windows.excluded))
@@ -101,13 +111,15 @@ impl Surfaces for Panels {
     }
 
     fn pill_dock(&self) -> Result<Rect, OverlayError> {
-        let screens = screens().map_err(|e| OverlayError::Backend(e.to_string()))?;
-        let primary = screens
-            .iter()
-            .find(|s| s.info().primary)
-            .or_else(|| screens.first())
-            .ok_or_else(|| OverlayError::Backend("no screens".into()))?;
-        Ok(primary.info().bounds)
+        Ok(dock_screen()?.bounds)
+    }
+
+    fn pill_top_inset(&self) -> Result<u32, OverlayError> {
+        let display_id = dock_screen()?
+            .id
+            .parse::<u32>()
+            .map_err(|e| OverlayError::Backend(e.to_string()))?;
+        self.call(move |_| Ok(appkit::pill_top_inset(display_id)))
     }
 
     fn draw(

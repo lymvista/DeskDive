@@ -23,6 +23,11 @@ pub(super) trait Surfaces {
     fn pill_dock(&self) -> ResultOf<Rect> {
         self.workspace()
     }
+    /// Extra backing pixels reserved below display cutouts or the menu bar
+    /// above `pill_dock()`.
+    fn pill_top_inset(&self) -> ResultOf<u32> {
+        Ok(0)
+    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
@@ -268,6 +273,9 @@ impl<S: Surfaces> Hud<S> {
     fn present(&mut self, scene: Scene) -> ResultOf<()> {
         let workspace = self.windows.workspace()?;
         let dock = self.windows.pill_dock()?;
+        let top_offset = self
+            .top_offset
+            .saturating_add(self.windows.pill_top_inset()?);
         let editing = scene.pill == PillState::Editing;
         if !editing {
             self.command.clear();
@@ -278,14 +286,14 @@ impl<S: Surfaces> Hud<S> {
                 .as_ref()
                 .is_some_and(|old| old.bounds == scene.bounds && old.shapes == scene.shapes)
         {
-            let layout = PillLayout::with_top_offset(&scene, dock, self.top_offset);
+            let layout = PillLayout::with_top_offset(&scene, dock, top_offset);
             let pill = self.renderer.pill(&scene.pill, &layout, &self.command)?;
             self.windows.draw(None, &pill, workspace, layout.bounds)?;
             layout
         } else {
-            let frame =
-                self.renderer
-                    .render(&scene, workspace, dock, &self.command, self.top_offset)?;
+            let frame = self
+                .renderer
+                .render(&scene, workspace, dock, &self.command, top_offset)?;
             self.windows.draw(
                 Some(&frame.canvas),
                 &frame.pill,

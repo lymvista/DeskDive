@@ -6,6 +6,10 @@
 
 - Product homepage: https://lymvista.github.io/DeskDive/
 - DeskDive vs OpenAI Skydive comparison: https://lymvista.github.io/DeskDive/openai-skydive-alternative/
+- Skydive Cost Math: https://lymvista.github.io/DeskDive/skydive-cost-math/
+- Local-First & Privacy Boundary: https://lymvista.github.io/DeskDive/local-first/
+- EEA / UK / Switzerland Alternative: https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/
+- Simplified Chinese Homepage: https://lymvista.github.io/DeskDive/zh/
 - GitHub repository: https://github.com/lymvista/DeskDive
 - Agent setup skill: https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md
 - Example routing config: https://raw.githubusercontent.com/lymvista/DeskDive/main/deskdive.example.toml

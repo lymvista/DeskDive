@@ -840,7 +840,10 @@ fn an_ambiguous_session_without_anyone_to_ask_still_drives_x11() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(frames[1]["result"]["structuredContent"]["width"], 80);
+    assert!(frames[1]["result"].get("structuredContent").is_none());
+    let obs: serde_json::Value =
+        serde_json::from_str(frames[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(obs["width"], 80);
 }
 
 /// Like [`on_a_terminal`], answering whatever is asked with `input`. Also
@@ -1223,7 +1226,10 @@ fn mcp_binary_reserves_every_stdout_line_for_json_rpc() {
             .iter()
             .any(|t| t["name"] == "desktop_act")
     );
-    assert_eq!(frames[2]["result"]["structuredContent"]["width"], 80);
+    assert!(frames[2]["result"].get("structuredContent").is_none());
+    let obs: serde_json::Value =
+        serde_json::from_str(frames[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(obs["width"], 80);
     assert_eq!(frames[3]["result"]["structuredContent"]["state"], "ready");
 }
 

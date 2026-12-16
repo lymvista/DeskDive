@@ -80,6 +80,7 @@ async fn observe_returns_a_png_and_an_envelope_that_fences_act_and_annotate() {
     let control = io.start().await;
     let replies = exchange(&control, &[call(1, "desktop_observe", json!({}))]).await;
     let result = &replies[0]["result"];
+    assert!(result.get("structuredContent").is_none());
     assert_eq!(result["content"][1]["mimeType"], "image/png");
     let png = STANDARD
         .decode(result["content"][1]["data"].as_str().unwrap())
@@ -91,7 +92,7 @@ async fn observe_returns_a_png_and_an_envelope_that_fences_act_and_annotate() {
             .dimensions(),
         (64, 48)
     );
-    let meta = &result["structuredContent"];
+    let meta: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(meta["bounds"]["x"], -20);
     let header = &meta["envelope"];
     assert_eq!(header["observation_id"], 1);

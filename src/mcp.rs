@@ -175,24 +175,39 @@ fn tools() -> Value {
         "properties":{"session_id":text,"generation_id":number,"seq":number,"command_id":text,
             "observation_id":{"type":["integer","null"]},"scene_revision":number}
     });
+    let circle = json!({"type":"object","required":["center","radius_px"],"properties":{"center":point,"radius_px":{"type":"number","exclusiveMinimum":0}}});
+    let box_shape = json!({"type":"object","required":["bounds"],"properties":{"bounds":rect}});
+    let arrow =
+        json!({"type":"object","required":["from","to"],"properties":{"from":point,"to":point}});
+    let label =
+        json!({"type":"object","required":["at","text"],"properties":{"at":point,"text":text}});
     let shape = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
-        "circle":{"type":"object","required":["center","radius_px"],"properties":{"center":point,"radius_px":{"type":"number","exclusiveMinimum":0}}},
-        "box":{"type":"object","required":["bounds"],"properties":{"bounds":rect}},
-        "arrow":{"type":"object","required":["from","to"],"properties":{"from":point,"to":point}},
-        "label":{"type":"object","required":["at","text"],"properties":{"at":point,"text":text}}
+        "circle":circle,
+        "box":box_shape,
+        "arrow":arrow,
+        "label":label
     }});
-    let action = json!({"oneOf":[{"enum":["stop","clear"]},shape,
-        {"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{
+    let action = json!({
+        "type":"object",
+        "description":"Exactly one action key (for stopping or clearing overlays, use session_stop or overlay_annotate with shapes: []).",
+        "minProperties":1,
+        "maxProperties":1,
+        "additionalProperties":false,
+        "properties":{
             "text":text,
             "key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
-            "click":{"type":"object","required":["target","button","count"],"properties":{"target":target,"button":{"enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
+            "click":{"type":"object","required":["target","button","count"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
             "inspect":{"type":"object","properties":{"target":target}},
-            "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}}
-        }}
-    ]});
+            "wait":{"type":"object","required":["secs","nanos"],"properties":{"secs":number,"nanos":number}},
+            "circle":circle,
+            "box":box_shape,
+            "arrow":arrow,
+            "label":label
+        }
+    });
     let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
         "properties":{"ready":action,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
             "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
@@ -200,9 +215,8 @@ fn tools() -> Value {
     json!([
         {"name":"desktop_observe","description":"Capture a PNG and source display geometry without the HUD.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{"monitor_id":{"type":"string","minLength":1},"max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2}}}},
-        {"name":"desktop_act","description":"Submit one action or semantic update. Pass the observed envelope to fence stale actions. Destructive actions require local confirmation.","inputSchema":{
-            "type":"object","properties":{"envelope":envelope,"action":action,"update":update},"additionalProperties":false,
-            "oneOf":[{"required":["action"]},{"required":["update"]}]}},
+        {"name":"desktop_act","description":"Submit one action or semantic update (provide either action or update, not both). Pass the observed envelope to fence stale actions. Destructive actions require local confirmation.","inputSchema":{
+            "type":"object","properties":{"envelope":envelope,"action":action,"update":update},"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop. An empty list clears the canvas.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
         {"name":"session_status","description":"Read the current session state and revision counters.","inputSchema":empty},
@@ -404,24 +418,84 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
     .map_err(|_| error(-32603, "Image encoder unavailable"))?
     .map_err(|err| error(-32603, err.to_string()))?;
     header.observation_id = Some(observation.observation_id);
-    let mut result = tool_result(
-        json!({
-            "observation_id":observation.observation_id,"envelope":header,
-            "bounds":observation.bounds,"monitors":observation.monitors,"active_window":observation.active_window,
-            "pointer":observation.pointer,"width":width,"height":height,
-        }),
-        false,
-    );
-    result["content"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"type":"image","mimeType":"image/png","data":data}));
-    Ok(result)
+    // Omit structuredContent on image-bearing responses: clients such as Codex
+    // CLI serialize structuredContent alone and drop the sibling image block.
+    let meta = json!({
+        "observation_id": observation.observation_id,
+        "envelope": header,
+        "bounds": observation.bounds,
+        "monitors": observation.monitors,
+        "active_window": observation.active_window,
+        "pointer": observation.pointer,
+        "width": width,
+        "height": height,
+    });
+    Ok(json!({
+        "content": [
+            {"type": "text", "text": meta.to_string()},
+            {"type": "image", "mimeType": "image/png", "data": data},
+        ],
+        "isError": false,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn contains_key(value: &Value, needle: &str) -> bool {
+        match value {
+            Value::Object(map) => {
+                map.contains_key(needle) || map.values().any(|entry| contains_key(entry, needle))
+            }
+            Value::Array(items) => items.iter().any(|entry| contains_key(entry, needle)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn tool_schemas_avoid_one_of_and_keep_action_wire_compatibility() {
+        let list = tools();
+        assert!(!contains_key(&list, "oneOf"));
+        let act = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "desktop_act")
+            .unwrap();
+        let action = &act["inputSchema"]["properties"]["action"];
+        assert_eq!(action["type"], "object");
+        let props = action["properties"].as_object().unwrap();
+        for key in [
+            "text", "key", "click", "move", "drag", "scroll", "inspect", "wait", "circle", "box",
+            "arrow", "label",
+        ] {
+            assert!(props.contains_key(key), "missing action schema key {key}");
+        }
+        assert_eq!(props["click"]["properties"]["button"]["type"], "string");
+        assert!(
+            params::<Act>(json!({
+                "action": {
+                    "click": {
+                        "target": {"point": {"x": 0.5, "y": 0.5}},
+                        "button": "left",
+                        "count": 1
+                    }
+                }
+            }))
+            .is_ok()
+        );
+        assert!(
+            params::<Act>(json!({
+                "action": {
+                    "circle": {"center": {"x": 0.25, "y": 0.25}, "radius_px": 10.0}
+                }
+            }))
+            .is_ok()
+        );
+        assert!(params::<Act>(json!({"action": "stop"})).is_ok());
+        assert!(params::<Act>(json!({"action": "clear"})).is_ok());
+    }
 
     #[test]
     fn capture_arguments_preserve_monitor_and_resolution() {

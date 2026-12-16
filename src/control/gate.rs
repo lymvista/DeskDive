@@ -1,6 +1,58 @@
 //! Destructive proposals are held before any motor or native action runs.
 use super::*;
 
+const REPEAT_ACTION_LIMIT: usize = 4;
+const REPEAT_CLICK_TOLERANCE: f64 = 0.008 + 1e-9;
+
+#[derive(Default)]
+pub(super) struct RepeatGuard {
+    last: Option<Update>,
+    streak: usize,
+}
+
+impl RepeatGuard {
+    pub(super) fn blocks(&mut self, update: &Update) -> bool {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|last| identical(last, update))
+        {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.streak = 1;
+        }
+        self.last = Some(update.clone());
+        self.streak >= REPEAT_ACTION_LIMIT
+    }
+
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn identical(a: &Update, b: &Update) -> bool {
+    match (a, b) {
+        (
+            Update::Ready(Action::Click {
+                target: Target::Point(a),
+                button: a_button,
+                count: a_count,
+            }),
+            Update::Ready(Action::Click {
+                target: Target::Point(b),
+                button: b_button,
+                count: b_count,
+            }),
+        ) => {
+            a_button == b_button
+                && a_count == b_count
+                && (a.x - b.x).abs() <= REPEAT_CLICK_TOLERANCE
+                && (a.y - b.y).abs() <= REPEAT_CLICK_TOLERANCE
+        }
+        _ => a == b,
+    }
+}
+
 fn shell(text: &str) -> bool {
     text.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
@@ -172,5 +224,55 @@ pub(super) fn recheck(before: &Observation, after: &Observation) -> Gate {
         Gate::Block(crate::ui_copy::ERR_DRIFT_CANCELLED.into())
     } else {
         Gate::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click(x: f64, y: f64, button: MouseButton, count: u8) -> Update {
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x, y }),
+            button,
+            count,
+        })
+    }
+
+    #[test]
+    fn neighboring_point_clicks_keep_the_streak_even_after_a_block() {
+        let mut guard = RepeatGuard::default();
+        for step in 0..5 {
+            let offset = f64::from(step) * 0.004;
+            let update = click(0.25 + offset, 0.5 - offset, MouseButton::Left, 1);
+            assert_eq!(guard.blocks(&update), step >= 3);
+        }
+
+        let mut boundary = RepeatGuard::default();
+        for step in 0..4 {
+            let x = if step < 3 { 0.25 } else { 0.258 };
+            assert_eq!(
+                boundary.blocks(&click(x, 0.5, MouseButton::Left, 1)),
+                step == 3
+            );
+        }
+    }
+
+    #[test]
+    fn either_axis_button_or_count_can_break_a_point_click_streak() {
+        let original = click(0.25, 0.5, MouseButton::Left, 1);
+        for different in [
+            click(0.259, 0.5, MouseButton::Left, 1),
+            click(0.25, 0.509, MouseButton::Left, 1),
+            click(0.25, 0.5, MouseButton::Right, 1),
+            click(0.25, 0.5, MouseButton::Left, 2),
+        ] {
+            let mut guard = RepeatGuard::default();
+            for _ in 0..3 {
+                assert!(!guard.blocks(&original));
+            }
+            assert!(!guard.blocks(&different));
+            assert!(!guard.blocks(&original));
+        }
     }
 }

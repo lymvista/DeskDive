@@ -757,6 +757,182 @@ async fn until_inputs(io: &Harness, count: usize) {
     .expect("brain input timed out");
 }
 
+async fn queue_brain_update(io: &Harness, control: &ControlHandle, update: Update) -> String {
+    let envelope = envelope(&control.status().await.unwrap());
+    let command_id = envelope.command_id.clone();
+    io.brains
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .1
+        .unbounded_send(BrainEvent::Update { envelope, update })
+        .unwrap();
+    command_id
+}
+
+async fn brain_submit(io: &Harness, control: &ControlHandle, update: Update) -> ResultMsg {
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let id = queue_brain_update(io, control, update).await;
+    until_inputs(io, offset + 2).await;
+    let status = control.status().await.unwrap();
+    let inputs = io.brain_inputs.lock().unwrap();
+    let BrainInput::ToolResult { command_id, result } = &inputs[offset] else {
+        panic!("expected Brain tool result");
+    };
+    assert_eq!(command_id, &id);
+    assert!(matches!(&inputs[offset + 1],
+        BrainInput::Observation { observation, scene_revision }
+        if Some(observation.observation_id) == status.observation_id
+            && *scene_revision == status.scene_revision));
+    result.clone()
+}
+
+fn repeat_nack(status: &ControlStatus) -> ResultMsg {
+    ResultMsg::Nack {
+        reason: "Repeated identical desktop action blocked. Inspect the screen or try a different approach.".into(),
+        current_generation: status.generation_id,
+        current_revision: status.scene_revision,
+    }
+}
+
+#[tokio::test]
+async fn brain_waits_can_repeat_without_injecting_input() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("wait".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    for _ in 0..6 {
+        let update = Update::Ready(Action::Wait(Duration::from_millis(1)));
+        assert!(matches!(
+            brain_submit(&io, &control, update).await,
+            ResultMsg::Executed { .. }
+        ));
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+}
+
+#[tokio::test]
+async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execute() {
+    let clicks = [0.25, 0.254, 0.258, 0.262].map(|x| {
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    });
+    let texts = ["repeat"; 4].map(|text| Update::Ready(Action::Text(text.into())));
+    for [first, second, third, fourth] in [clicks, texts] {
+        let io = Arc::new(Harness::default());
+        let control = io.start().await;
+        control.command("repeat".into()).await.unwrap();
+        until_inputs(&io, 2).await;
+        for (index, update) in [first, second, third].into_iter().enumerate() {
+            assert!(matches!(
+                brain_submit(&io, &control, update).await,
+                ResultMsg::Executed { .. } | ResultMsg::Verified(_)
+            ));
+            assert_eq!(io.applied.lock().unwrap().len(), index + 1);
+        }
+        for action in [Action::Inspect { target: None }, Action::Clear] {
+            assert!(matches!(
+                brain_submit(&io, &control, Update::Ready(action)).await,
+                ResultMsg::Executed { .. }
+            ));
+        }
+        let invalid = Update::Ready(Action::Key { chord: vec![] });
+        assert_eq!(
+            brain_submit(&io, &control, invalid).await,
+            ResultMsg::Failed("Empty key chord".into())
+        );
+        let before = control.status().await.unwrap();
+        assert_eq!(
+            brain_submit(&io, &control, fourth).await,
+            repeat_nack(&before)
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), 3);
+        let after = control.status().await.unwrap();
+        assert_eq!(after.state, SessionState::Running);
+        assert_eq!(after.generation_id, before.generation_id);
+        assert_eq!(after.observation_id, before.observation_id);
+
+        let different = Update::Ready(Action::Text("different".into()));
+        assert!(matches!(
+            brain_submit(&io, &control, different).await,
+            ResultMsg::Executed { .. }
+        ));
+        assert_eq!(io.applied.lock().unwrap().len(), 4);
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    }
+}
+
+#[tokio::test]
+async fn a_new_command_gets_its_own_repeat_streak() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let update = Update::Ready(Action::Text("repeat".into()));
+    for command in ["first", "second"] {
+        let inputs = io.brain_inputs.lock().unwrap().len();
+        let before = control.status().await.unwrap().generation_id;
+        control.command(command.into()).await.unwrap();
+        until_inputs(&io, inputs + 2).await;
+        assert!(control.status().await.unwrap().generation_id > before);
+        for _ in 0..3 {
+            assert!(matches!(
+                brain_submit(&io, &control, update.clone()).await,
+                ResultMsg::Executed { .. }
+            ));
+        }
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn direct_desktop_submissions_are_exempt_from_the_repeat_guard() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    for _ in 0..6 {
+        assert!(matches!(
+            submit(&control, Update::Ready(Action::Text("repeat".into()))).await,
+            Ok(ResultMsg::Executed { .. })
+        ));
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn each_physically_confirmed_brain_action_counts_once() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("review each action".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    for applied in 0..3 {
+        io.trace.lock().unwrap().clear();
+        let command_id = queue_brain_update(&io, &control, delete()).await;
+        until_logged(&io, "present").await;
+        let reviewing = control.status().await.unwrap();
+        assert_eq!(reviewing.state, SessionState::Reviewing);
+        assert_eq!(io.applied.lock().unwrap().len(), applied);
+        io.hud
+            .push(OverlayEvent::ConfirmClicked(reviewing.review_id.unwrap()));
+        let result_index = 2 + applied * 2;
+        until_inputs(&io, result_index + 2).await;
+        assert!(matches!(&io.brain_inputs.lock().unwrap()[result_index],
+            BrainInput::ToolResult { command_id: id, result: ResultMsg::Executed { .. } }
+            if id == &command_id));
+    }
+    let before = control.status().await.unwrap();
+    assert_eq!(
+        brain_submit(&io, &control, delete()).await,
+        repeat_nack(&before)
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    let after = control.status().await.unwrap();
+    assert_eq!(after.state, SessionState::Running);
+    assert_eq!(after.review_id, None);
+}
+
 #[tokio::test]
 async fn new_command_fences_old_brain_and_tool_result_returns_to_active_stream() {
     let io = Arc::new(Harness::default());

@@ -45,6 +45,7 @@ pub(super) struct Owner {
     models: ModelBundle,
     shapes: Vec<OverlayShape>,
     last_escape: Option<Instant>,
+    repeats: gate::RepeatGuard,
     pending: Option<Pending>,
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
@@ -81,6 +82,7 @@ impl Owner {
             models,
             shapes: Vec::new(),
             last_escape: None,
+            repeats: gate::RepeatGuard::default(),
             pending: None,
             dialogue: None,
             speech: None,
@@ -308,6 +310,7 @@ impl Owner {
     }
 
     fn retire_generation(&mut self) {
+        self.repeats.reset();
         self.token.cancel();
         self.dialogue = None;
         self.speech = None;
@@ -562,23 +565,34 @@ impl Owner {
             self.respond(reply, result);
             return;
         }
-        match gate::classify(
+        let gate = gate::classify(
             &update,
             self.status.next_seq - 1,
             self.config.review_timeout,
-        ) {
-            Gate::Allow => {}
-            Gate::Block(reason) => {
-                self.respond(reply, Ok(ResultMsg::Failed(reason)));
-                return;
-            }
-            Gate::Review {
-                deadline,
-                review_id,
-            } => {
-                self.propose(update, reply, review_id, deadline);
-                return;
-            }
+        );
+        if let Gate::Block(reason) = gate {
+            self.respond(reply, Ok(ResultMsg::Failed(reason)));
+            return;
+        }
+        if reply.command_id.is_some()
+            && gate::acts_on_desktop(&update)
+            && self.repeats.blocks(&update)
+        {
+            self.respond(
+                reply,
+                Ok(self.nack(
+                    "Repeated identical desktop action blocked. Inspect the screen or try a different approach.",
+                )),
+            );
+            return;
+        }
+        if let Gate::Review {
+            deadline,
+            review_id,
+        } = gate
+        {
+            self.propose(update, reply, review_id, deadline);
+            return;
         }
         self.execute(update, reply);
     }

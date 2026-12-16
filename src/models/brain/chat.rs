@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use super::{
     Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig, anthropic,
-    deepseek, media, ollama, openai_compat, tools,
+    deepseek, media, ollama, openai_compat, responses, tools,
     transport::{Events, Records, Transport, invalid_response, output},
 };
 use crate::control::Update;
@@ -20,6 +20,7 @@ use crate::control::Update;
 enum Protocol {
     DeepSeek(deepseek::Mode),
     OpenAI,
+    Responses,
     Anthropic,
     Ollama,
 }
@@ -41,7 +42,7 @@ impl Protocol {
         };
         // Chat Completions only permits text on tools, while DeepSeek
         // supports an image part directly alongside the tool result.
-        if matches!(self, Self::OpenAI) && last["role"] == "tool" {
+        if matches!(self, Self::OpenAI | Self::Responses) && last["role"] == "tool" {
             turn.push(json!({"role":"user","content":[part]}));
         } else if let Some(blocks) = last["content"].as_array_mut() {
             blocks.push(part);
@@ -87,6 +88,8 @@ pub(super) struct Reply {
 #[derive(Default)]
 pub(super) struct Call {
     pub id: String,
+    /// Responses item ID, used only to match argument deltas to a call.
+    pub item_id: String,
     pub name: String,
     pub arguments: String,
 }
@@ -158,6 +161,7 @@ impl Chat {
                 "deepseek-flash",
             ),
             "openai-compat" => (Protocol::OpenAI, "gpt-4o-mini"),
+            "openai-responses" => (Protocol::Responses, "gpt-4o-mini"),
             "cerebras" => (Protocol::OpenAI, "gpt-oss-120b"),
             "anthropic" => (Protocol::Anthropic, "claude-sonnet-4-5"),
             "ollama" => (Protocol::Ollama, "llama3.2"),
@@ -197,6 +201,15 @@ impl Chat {
         }
         let request = match self.protocol {
             Protocol::Anthropic => anthropic::request(&self.transport, payload),
+            Protocol::Responses => {
+                let history: Vec<Value> = messages.iter().chain(turn).cloned().collect();
+                let payload = json!({
+                    "model": self.model, "stream": true,
+                    "input": responses::input(&history)?,
+                    "tools": responses::declarations(),
+                });
+                self.transport.post("/responses").json(&payload)
+            }
             _ => {
                 payload["tools"] = Value::Array(
                     tools::declarations()
@@ -219,6 +232,7 @@ impl Chat {
             let complete = match self.protocol {
                 Protocol::Anthropic => anthropic::absorb(&mut reply, &record)?,
                 Protocol::Ollama => ollama::absorb(&mut reply, &record)?,
+                Protocol::Responses => responses::absorb(&mut reply, &record)?,
                 _ => openai_compat::absorb(&mut reply, &record)?,
             };
             if reply.text.len() > offset {

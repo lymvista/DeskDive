@@ -7,6 +7,7 @@ pub(super) mod gemini_live;
 pub(super) mod media;
 mod ollama;
 mod openai_compat;
+mod responses;
 pub(super) mod tools;
 pub(super) mod transport;
 

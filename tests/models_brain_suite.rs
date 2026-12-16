@@ -1565,3 +1565,108 @@ async fn tool_actions_require_a_completion_marker_not_just_a_broken_stream() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn openai_responses_streams_text_and_round_trips_tool_results() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-responses"), Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        assert!(req.head.starts_with("POST /v1/responses "));
+        let body = req.json();
+        assert_eq!(body["model"], "fixture");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("messages").is_none());
+        let input = &body["input"];
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(
+            input[0]["content"][0],
+            json!({"type": "input_text", "text": "start"})
+        );
+        assert_eq!(input[0]["content"][1]["type"], "input_image");
+        assert!(
+            input[0]["content"][1]["image_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/jpeg;base64,")
+        );
+        // Responses tools are flattened, not nested under "function".
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert!(body["tools"][0]["name"].is_string());
+        assert!(body["tools"][0].get("function").is_none());
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.created\",\"response\":{}}\n\n\
+             data: {\"type\":\"response.output_text.delta\",\"delta\":\"look\"}\n\n\
+             data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"t1\",\"name\":\"text\",\"arguments\":\"\"}}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"text\\\":\"}\n\n\
+             data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"\\\"go\\\"}\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+        )
+        .await;
+        let req = Request::read(&listener).await;
+        let input = req.json()["input"].clone();
+        assert!(
+            input.as_array().unwrap().iter().any(|item| {
+                item["type"] == "function_call"
+                    && item["call_id"] == "t1"
+                    && item["name"] == "text"
+                    && item["arguments"] == "{\"text\":\"go\"}"
+            }),
+            "function_call replayed: {input}"
+        );
+        assert!(
+            input
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| { item["type"] == "function_call_output" && item["call_id"] == "t1" }),
+            "function_call_output sent: {input}"
+        );
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done\"}\n\n\
+             data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n",
+        )
+        .await;
+    });
+    let output = run(
+        &*model,
+        vec![
+            frame(9, 8, 8),
+            BrainInput::Text("start".into()),
+            tool_result("t1"),
+        ],
+    )
+    .await;
+    assert_eq!(output[0], BrainEvent::TextDelta("look".into()));
+    assert!(
+        matches!(&output[1], BrainEvent::Update { update: Update::Ready(Action::Text(text)), .. } if text == "go")
+    );
+    assert_eq!(output[2], BrainEvent::TextDelta("done".into()));
+    assert_eq!(output[3], BrainEvent::Finished);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn openai_responses_surfaces_failed_response_code() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-responses"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"unsupported_endpoint\",\"type\":\"invalid_request_error\"}}}\n\n",
+        )
+        .await;
+    });
+    let mut events = model.open(
+        context(),
+        stream::iter([BrainInput::Text("hi".into())]).boxed(),
+    );
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::Protocol(msg)) if msg.contains("unsupported_endpoint")
+    ));
+    server.await.unwrap();
+}

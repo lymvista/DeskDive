@@ -10,17 +10,20 @@ enum {
     CaptureDisplayError,
     CaptureHidePanel,
     CaptureMissingPanel,
+    CaptureLateContent,
+    CaptureConcurrent,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
 typedef struct {
-    uint32_t lookups, starts, excluded[2], completed, late, failure;
+    uint32_t lookups, starts, excluded[2], completed, late, failure, waitTimedOut;
 } CaptureStats;
 
 typedef struct {
     CaptureStats *stats;
     const CGImageRef *images;
     CaptureCompletion callbacks[2];
+    dispatch_block_t afterWait;
     dispatch_time_t now;
     uint32_t scenario;
     uint32_t delivered;
@@ -64,7 +67,11 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
     other.windowID = 3;
     content.windows = fixture->scenario == CaptureMissingPanel || fixture->delivered
         ? @[pill, canvas] : @[pill, other, canvas];
-    handler(content, nil);
+    if (fixture->scenario == CaptureLateContent) {
+        fixture->afterWait = ^{ handler(content, nil); };
+    } else {
+        handler(content, nil);
+    }
 }
 @end
 
@@ -122,23 +129,57 @@ static dispatch_time_t fixture_time(dispatch_time_t when, int64_t delta) {
     return (when == DISPATCH_TIME_NOW ? fixture->now : when) + delta;
 }
 
+static long fixture_signal(dispatch_semaphore_t done) {
+    if (fixture->scenario == CaptureLateSignal) {
+        fixture->afterWait = ^{ dispatch_semaphore_signal(done); };
+        return 0;
+    }
+    return dispatch_semaphore_signal(done);
+}
+
+static void deliver_concurrently(void) {
+    Fixture *state = fixture;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_group_t ready = dispatch_group_create();
+    dispatch_group_enter(ready);
+    dispatch_group_enter(ready);
+    state->now = start + onTime;
+    for (size_t i = 0; i < 2; ++i) {
+        CaptureCompletion callback = state->callbacks[i];
+        state->callbacks[i] = nil;
+        ++state->delivered;
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            fixture = state;
+            dispatch_group_leave(ready);
+            dispatch_group_wait(ready, DISPATCH_TIME_FOREVER);
+            callback(state->images[i], nil);
+            fixture = NULL;
+        });
+    }
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+}
+
 // Both requests must be in flight. A fresh capture budget would admit the late image.
 static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
     if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
     if (fixture->callbacks[0] && fixture->callbacks[1]) {
-        bool forward = fixture->scenario == CaptureLateImage || fixture->scenario == CaptureDisplayError;
-        for (size_t order = 0; order < 2; ++order) {
-            size_t index = forward ? order : 1 - order;
-            dispatch_time_t ready = start + (fixture->scenario == CaptureLateImage && index == 1 ? late : onTime);
-            if (ready >= deadline) break;
-            fixture->now = ready;
-            deliver(index);
-            // The final image reached the batch before the waiter saw its signal.
-            if (fixture->scenario == CaptureLateSignal && order == 1) break;
+        if (fixture->scenario == CaptureConcurrent) {
+            deliver_concurrently();
             if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
+        } else {
+            bool forward = fixture->scenario == CaptureLateImage || fixture->scenario == CaptureDisplayError;
+            for (size_t order = 0; order < 2; ++order) {
+                size_t index = forward ? order : 1 - order;
+                dispatch_time_t ready = start + (fixture->scenario == CaptureLateImage && index == 1 ? late : onTime);
+                if (ready >= deadline) break;
+                fixture->now = ready;
+                deliver(index);
+                if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
+            }
         }
     }
     fixture->now = deadline;
+    fixture->stats->waitTimedOut = 1;
     return 1;
 }
 
@@ -155,6 +196,7 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
 #define dd_screenshots dd_fixture_screenshots
 #define dispatch_time fixture_time
 #define dispatch_semaphore_wait fixture_wait
+#define dispatch_semaphore_signal fixture_signal
 #include "../../src/desktop/macos/screenshot.m"
 
 int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const uint32_t *ids,
@@ -180,11 +222,15 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
                 }
             }
             stats->completed = state.delivered;
-            // An expired callback can run after the caller has already received an error.
+            // Deferred callbacks and signals can outlive the caller's wait.
             state.now = start + late;
+            if (state.afterWait) {
+                state.afterWait();
+                ++stats->late;
+            }
             deliver(0);
             deliver(1);
-            stats->late = state.delivered - stats->completed;
+            stats->late += state.delivered - stats->completed;
             filters = nil;
             fixture = NULL;
             return status;

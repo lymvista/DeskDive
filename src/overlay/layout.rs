@@ -163,60 +163,50 @@ impl PillLayout {
         Self::logical(&scene.pill, width, height, stacked).physical(host, bounds, scale)
     }
 
-    /// The emergency button owns a fixed physical slot at the right edge
-    /// of the nominal 672px live frame. Only the content to its left scales.
-    /// This keeps even a DPI change from moving Stop under a resting pointer.
+    /// Uniformly scale the constant live frame around the center of the host.
+    /// Stop stays on the same physical rectangle across active states at a
+    /// fixed scale, while a DPI change rescales the whole frame together.
     pub(super) fn live(scene: &Scene, host: Rect, options: HudOptions) -> Self {
         if scene.pill == PillState::Terminated {
             return Self::with_options(scene, host, options);
         }
-        let right = host.width - (host.width.saturating_sub(672) / 2);
-        let base = (host.width as f32 / 280.)
-            .min(host.height as f32 / 120.)
-            .min(1.);
-        let fixed = |n: f32| (n * base).round() as u32;
-        let slot = fixed(86.);
-        let room = right - slot;
         let requested = options
             .scale
             .filter(|s| s.is_finite())
             .unwrap_or(1.)
             .clamp(0.5, 3.);
         let scale = requested
-            .min(room as f32 / 194.)
+            .min(host.width as f32 / 280.)
             .min(host.height as f32 / 120.);
-        let content = ((room as f32 / scale).floor() as u32).clamp(194, 586);
-        let stacked = content < 514;
-        let rows = if stacked { 120 } else { 76 };
+        let available = ((host.width as f32 / scale).floor() as u32).max(280);
+        let width = available.min(672);
+        let stacked = width < 600;
+        let height = if stacked { 120 } else { 76 };
+        let scale = scale.min(host.height as f32 / height as f32);
         let px = |n: u32| (n as f32 * scale).round() as u32;
-        let w = px(content).min(room) + slot;
-        let h = px(rows).max(fixed(76.)).min(host.height);
-        let top = options.top_offset.min(host.height - h);
+        let w = px(width).min(host.width);
+        let h = px(height).min(host.height);
         let bounds = Rect {
-            x: host.x.saturating_add_unsigned(right - w),
-            y: host.y.saturating_add_unsigned(top),
+            x: host
+                .x
+                .saturating_add_unsigned((host.width.saturating_sub(w)) / 2),
+            y: host
+                .y
+                .saturating_add_unsigned(options.top_offset.min(host.height.saturating_sub(h))),
             width: w,
             height: h,
         };
-        let mut logical = Self::logical(&scene.pill, content + 86, rows, stacked);
+        let mut logical = Self::logical(&scene.pill, width, height, stacked);
         // Reserve the entire Stop column, including above stacked controls.
         if stacked {
-            logical.status.width = content.saturating_sub(54);
+            logical.status.width = width.saturating_sub(140);
         }
         if let Some(editor) = &mut logical.editor
             && !stacked
         {
             editor.y = 20;
         }
-        let mut result = logical.physical(host, bounds, scale);
-        let stop_top = options.top_offset.min(host.height - fixed(76.)) + fixed(20.);
-        result.stop = Some(Rect {
-            x: (w - slot) as i32,
-            y: (stop_top - top) as i32,
-            width: fixed(76.),
-            height: fixed(36.),
-        });
-        result
+        logical.physical(host, bounds, scale)
     }
 
     fn physical(self, host: Rect, bounds: Rect, scale: f32) -> Self {
@@ -632,7 +622,7 @@ mod tests {
         let host = Rect {
             x: 0,
             y: 0,
-            width: 800,
+            width: 840,
             height: 480,
         };
         let s = Scene {

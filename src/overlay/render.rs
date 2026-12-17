@@ -421,11 +421,6 @@ impl Renderer {
             (layout.cancel, BTN_CANCEL, Color::rgb(39, 42, 48), INK),
         ] {
             let Some(rect) = rect else { continue };
-            let s = if label == BTN_STOP {
-                rect.height as f32 / 36.
-            } else {
-                s
-            };
             if let Some(bg) = rounded(rect, 12.0 * s) {
                 fill(p, &bg, background);
                 self.text(

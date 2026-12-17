@@ -15,7 +15,7 @@ DeskDive ships prebuilt archives for macOS Apple Silicon (`aarch64-apple-darwin`
 ## Display capture (`ScreenCaptureKit` and Quartz fallback)
 
 - Prebuilt `v0.3.0`+ release archives and source builds use `ScreenCaptureKit` (`SCScreenshotManager`) on macOS 14 and later, and fall back to Quartz on older macOS releases.
-- Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to a `11.0` deployment target, matching the release workflow.
+- Build from source with the macOS 14 SDK or newer. The Objective-C bridge (`build.rs`) defaults to an `11.0` deployment target, matching the release workflow.
 - If you override `MACOSX_DEPLOYMENT_TARGET`, keep it below `14.0` to retain the runtime Quartz fallback on older systems.
 
 ## Multi-display opt-in verification

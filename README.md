@@ -15,6 +15,24 @@
 </p>
 
 <p>
+  <a href="#download">Download</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#models-and-cost">Models &amp; Cost</a> ·
+  <a href="#use-deskdive-from-coding-agents-mcp">MCP</a> ·
+  <a href="#safety-and-what-leaves-your-computer">Safety</a> ·
+  <a href="#measured-benchmarks">Benchmarks</a> ·
+  <a href="#faq">FAQ</a>
+</p>
+
+<p>
+  <a href="https://github.com/lymvista/DeskDive/discussions">Discussions</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="GOVERNANCE.md">Governance</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="https://lymvista.github.io/DeskDive/">Website</a>
+</p>
+
+<p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20binary-111214?style=flat-square">
@@ -30,78 +48,71 @@
 
 DeskDive compiles to a single **16.3 MB** native Rust binary with no Electron or Chromium shell. Local desktop operations run in milliseconds: **under 6 ms** 1080p capture (`5.74 ms` p50), **10–15 ms** real-desktop clicks and emergency stop (`10.74 ms`), **49 ms/step (~20 actions/sec)** full desktop control loops, and **under 25 ms/step (~40 steps/sec)** local GPU pointer control with `Dexter-1-0.8B` on an RTX 4090.
 
-Bring **any model**: `DeepSeek`, `Gemini 4 Live`, `Ollama`, local CUDA workers, or any OpenAI-compatible endpoint, plus a native `deskdive mcp` stdio server for Claude Code, Codex, Cursor, and OpenCode. Move your mouse or press a key to take control back immediately, press `Escape` twice or click `Stop` to halt in `10.74 ms`, and keep destructive clicks paused behind a local `Confirm` button that MCP calls cannot bypass.
+Bring **any model** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, local GPU workers, or any OpenAI-compatible API), or attach `deskdive mcp` straight to Claude Code, Codex, Cursor, or OpenCode. Common everyday tasks:
+
+- Ask by voice or text to inspect an open window, summarize a UI error, or fill out a form across desktop apps.
+- Point a coding agent at your live browser via MCP to reproduce a layout bug, apply a fix, and verify the rendered result.
+- Run fully offline with local `Ollama` + local Whisper STT (`openai-transcribe`) so screen frames and audio never leave your machine.
+- Step in physically with your mouse or keyboard at any time to pause, or lock destructive clicks behind a local `Confirm` button.
 
 ---
 
-## Try it in 60 seconds
+## Download
 
-### Let your AI agent install and wire it
+### Let your coding agent install and wire it
 
-Paste this into Claude Code, Codex, Cursor, or OpenCode:
+Paste this into Claude Code, Codex, Cursor, or OpenCode (or install the skill directly with `npx skills add lymvista/DeskDive`):
 
 ```text
 Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and add the `deskdive` stdio entry from `deskdive mcp --print-config` without modifying existing providers or environment variables.
 ```
 
-You can also install the skill directly with `npx skills add lymvista/DeskDive`.
-
-### Install the binary directly
-
-**Linux or macOS**
+### Install directly or download a release binary
 
 ```sh
+# Linux or macOS
 curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
-```
 
-**Windows (PowerShell)**
-
-```powershell
-irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
-```
-
-**From source (Rust 1.89+)**
-
-```sh
+# From source (Rust 1.89+)
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
-Prebuilt `v0.2.0` archives published on GitHub Releases:
-
-| Target | Archive | Platform |
-| --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | `deskdive-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 |
-| `aarch64-unknown-linux-gnu` | `deskdive-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64 |
-| `aarch64-apple-darwin` | `deskdive-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon |
-| `x86_64-apple-darwin` | `deskdive-x86_64-apple-darwin.tar.gz` | macOS Intel |
-| `x86_64-pc-windows-msvc` | `deskdive-x86_64-pc-windows-msvc.zip` | Windows x64 |
-
-Primary tested on Linux X11; prebuilt macOS and Windows archives ship on every release with `SHA256SUMS`.
-
-### macOS display capture
-
-The source build uses ScreenCaptureKit on macOS 14 and later. Older systems
-use Quartz. Build with the macOS 14 SDK or newer. The Objective-C bridge
-defaults to a macOS 11.0 deployment target, matching the release workflow.
-If you set `MACOSX_DEPLOYMENT_TARGET`, keep it below 14.0 to retain the
-runtime fallback. The upstream v0.2.0 downloads predate this change.
-
-With two extended displays connected and screen recording permission granted,
-leave a window visible and run the live tests from the repository root. They
-check each display, the combined desktop and incomplete HUD exclusion
-without writing screenshots to disk.
-
-```sh
-cargo test --locked --lib screen_capture_kit_ -- --ignored --test-threads=1
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
 ```
 
-If a display disappears or ScreenCaptureKit cannot identify every requested
-HUD window, capture fails to avoid stale coordinates or a visible HUD.
-Request a fresh observation with `monitor_id` to capture one display.
+Direct [`v0.2.0` release](https://github.com/lymvista/DeskDive/releases/tag/v0.2.0) downloads ([`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/SHA256SUMS)):
 
-### Run and connect
+| Platform | Direct download | Target triple |
+| --- | --- | --- |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-1. Save API keys locally outside git, or point [`deskdive.example.toml`](deskdive.example.toml) at Ollama or any OpenAI-compatible endpoint:
+- **Windows first run**: Binaries are not Authenticode-signed yet. Verify the archive against `SHA256SUMS` if desired, and click **More info -> Run anyway** if SmartScreen prompts.
+- **macOS setup**: See [docs/macos.md](docs/macos.md) for Gatekeeper clearance (`xattr -d com.apple.quarantine`), Screen Recording + Accessibility permissions, notch placement, and macOS 14+ `ScreenCaptureKit` details on `main`.
+- **Linux X11 / Wayland**: Primary tested on Linux X11; Wayland desktops with XWayland work automatically, and `--features wayland` capture is documented in [docs/wayland.md](docs/wayland.md).
+
+---
+
+## Quick start
+
+### Try it first with zero API keys
+
+You can inspect display/audio readiness, print your local MCP entry, and benchmark local capture with no accounts or keys:
+
+```sh
+deskdive doctor --json
+deskdive mcp --print-config
+deskdive bench --output runs/local --json
+```
+
+### Connect a model and run
+
+1. Store API keys locally outside git (skip this step if using local `Ollama` + [`deskdive.example.toml`](deskdive.example.toml)):
 
    ```sh
    mkdir -p ~/.config/deskdive && chmod 700 ~/.config/deskdive
@@ -109,14 +120,7 @@ Request a fresh observation with `monitor_id` to capture one display.
    chmod 600 ~/.config/deskdive/env
    ```
 
-2. Check display capture, audio tooling, and model readiness:
-
-   ```sh
-   deskdive doctor
-   deskdive doctor --json
-   ```
-
-3. Start an interactive session or wire into your coding agent:
+2. Launch an interactive session:
 
    ```sh
    # Voice + screen session (uses Gemini 4 Live when GEMINI_API_KEY is set)
@@ -125,34 +129,68 @@ Request a fresh observation with `monitor_id` to capture one display.
    # Typed session without microphone (prefers DeepSeek when DEEPSEEK_API_KEY is set)
    deskdive run --text-only --prompt "Describe the active window."
 
-   # Load explicit profiles from TOML (DeepSeek fast/reasoning, local CUDA, or custom router)
+   # Explicit TOML routing (Ollama, DeepSeek fast/reason, local GPU workers, or gateway router)
    deskdive run --config deskdive.example.toml
-
-   # Print a non-destructive stdio snippet for Claude Code, Codex, Cursor, or OpenCode
-   deskdive mcp --print-config
-
-   # Measure local capture and configured models
-   deskdive bench --output runs/local --json
    ```
 
-### Wayland or X11?
+---
 
-On Linux, DeskDive detects your display server by itself and checks that it actually answers, so a Wayland desktop that also offers XWayland is recognised as Wayland. Run `deskdive doctor` to see what it found and why.
+## Models and cost
 
-In the rare case it cannot tell (for example a nested compositor), it asks once. Answer `y` to "Remember this choice?" to stop being asked. Where nobody can be asked (no terminal, or `deskdive mcp`, which never prompts because its stdin carries the protocol), it uses what the session itself declares, as DeskDive did before it could tell, and logs which one and how to choose. An invalid choice, such as a mistyped `DESKDIVE_SESSION`, is an error even at a terminal, and so is a session you named with `--session` or `DESKDIVE_SESSION` that cannot be started. `deskdive mcp` and `deskdive run --headless` need no desktop, so when the one DeskDive found is unusable (a dead socket, a build without Wayland, no capture helper) they start without desktop actions and say why.
+DeskDive's default runtime (`motor = "direct"`, `verify = "os"`) has **zero CUDA dependency** and works on AMD GPUs, Apple Silicon, Intel integrated graphics, and CPU-only machines. Local PyTorch workers in `engine/` are strictly optional.
 
-```sh
-deskdive run --session wayland     # choose explicitly; also: --session x11
-DESKDIVE_SESSION=x11 deskdive run  # same, from the environment
-deskdive run --forget-session      # clear a remembered answer
-deskdive mcp --print-config --session wayland  # the printed command keeps --session
-deskdive register                  # on KDE Plasma: add KWin permissions to ~/.local/share/applications/deskdive.desktop
-deskdive register --overwrite      # update an existing desktop entry, preserving unrelated keys
-```
+| Use case | Recommended setup | Cost vs. Skydive (`$100–$500/mo`) | Required env / config |
+| --- | --- | --- | --- |
+| **Free & fully offline** | Local `Ollama` + local Whisper (`openai-transcribe`) + `direct` / `os` | **$0** (runs on your hardware; zero CUDA required) | Point `[profiles.*]` in [`deskdive.example.toml`](deskdive.example.toml) at `127.0.0.1` (no key needed on localhost) |
+| **Low-cost daily driver** | `DeepSeek` (`deepseek-chat` fast or low reasoning) + `direct` / `os` | **Pennies per hour** of typical token usage (pay-as-you-go) | `DEEPSEEK_API_KEY` |
+| **Real-time voice + screen** | `Gemini 4 Live` (`models/gemini-4-live`) + `passthrough` | **Per-minute API billing** while a live session is active | `GEMINI_API_KEY` |
+| **High-rate local GPU** | `Dexter-1-0.8B` (`24.83 ms` pointer) + `VLX-Decide-1.0-2B` | **$0** API fees (`~3.1 GiB` / `~5.7 GiB` VRAM) | Optional [`engine/dexter`](engine/dexter) & [`engine/vlx`](engine/vlx) (`OPENAI_API_KEY` / `DESKDIVE_ROUTER_KEY` for cloud planners) |
 
-Wayland support is in development and feature-gated: build with `--features wayland` (`cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive`). Native Wayland can capture the screen today (with `grim` on wlroots compositors such as Sway and Hyprland, or KWin's `org.kde.KWin.ScreenShot2` interface on KDE Plasma, with `spectacle` as a startup or runtime fallback). On KDE Plasma, run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry) so KWin authorizes ScreenShot2; `doctor` only reports whether that entry is present. KDE captures each output at its native resolution and reports its real scale factor. Native Wayland cannot move the mouse or press keys yet, and it has no HUD. Because nothing could take control back or show what is happening, a session without input control refuses every action that acts on the desktop (clicks, typing, and also opening URLs, launching apps and focusing windows) and allows only observing, annotating and stopping.
+---
 
-Until that lands, a Wayland desktop that also offers XWayland keeps being driven through XWayland, exactly as before, and `doctor` says so. Choose native Wayland with `--session wayland`. Without the feature, that option explains how to rebuild.
+## Use DeskDive from coding agents (MCP)
+
+`deskdive mcp` exposes desktop observation, gated actions, and overlays over newline-delimited JSON-RPC on `stdin`/`stdout` (pass `deskdive mcp --headless` on `main` to keep desktop tools active without rendering the HUD pill). Run `deskdive mcp --print-config` to get your canonical binary path:
+
+- **OpenCode**: Paste the `mcp.servers.deskdive` block printed by `deskdive mcp --print-config`.
+- **Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`)**:
+  ```json
+  { "mcpServers": { "deskdive": { "command": "/abs/path/to/deskdive", "args": ["mcp"] } } }
+  ```
+- **Codex (`~/.codex/config.toml`)**:
+  ```toml
+  [mcp_servers.deskdive]
+  command = "/abs/path/to/deskdive"
+  args = ["mcp"]
+  ```
+
+| MCP tool | Purpose |
+| --- | --- |
+| `desktop_observe` | Capture a HUD-excluded PNG screenshot and display geometry (`monitor_id`, `max_size` optional). |
+| `desktop_act` | Submit one pointer/key/wait action or semantic update (`envelope` fences stale coordinates; destructive clicks pause at `Confirm`). |
+| `overlay_annotate` | Draw temporary click-through highlights (`circle`, `box`, `arrow`, `label`) or clear the canvas with an empty list. |
+| `session_status` | Read the current control state (`Active`, `Paused`, `Reviewing`, etc.) and revision counters. |
+| `session_resume` | Resume a paused or stopped session explicitly. |
+| `session_stop` | Halt automation, release held keys/buttons, and flush pending audio immediately. |
+
+---
+
+## Safety and what leaves your computer
+
+- **Physical takeover**: Moving your physical mouse past the deadband or pressing any key pauses automation immediately.
+- **Instant kill switch**: Pressing `Escape` twice or clicking HUD `Stop` halts the session and releases held inputs (`10.74 ms` measured).
+- **Local `Confirm` lock**: Destructive clicks freeze in `Reviewing` until you physically click `Confirm` on the local desktop overlay; MCP calls and synthetic inputs cannot bypass it.
+- **HUD exclusion**: The floating overlay is excluded from DeskDive's own screenshot frames.
+
+| Mode | What leaves your computer | Sent to | When |
+| --- | --- | --- | --- |
+| `deskdive doctor` / `bench` (local) | Nothing | Local machine only | Local checks (`doctor` only TCP-probes configured model hosts) |
+| Local `Ollama` + Whisper + `os` | Nothing | `127.0.0.1` / LAN endpoint you configure | Only during active commands |
+| Cloud turn-based (`DeepSeek` / OpenAI-compat) | HUD-excluded screenshots + text prompts/history | Configured API endpoint | Once per turn when you submit a command |
+| Live audio + screen (`Gemini 4 Live`) | Microphone PCM audio + periodic screenshots | Google Gemini Live API | Continuously while the live session is active |
+
+> [!IMPORTANT]
+> When running **Gemini Live**, your microphone audio and periodic screen captures stream continuously while the session is active. Close sensitive windows beforehand, and press `Escape` twice or click `Stop` to cut capture and audio immediately. Local `Ollama` + Whisper setups send zero frames or audio off-device.
 
 ---
 
@@ -160,11 +198,7 @@ Until that lands, a Wayland desktop that also offers XWayland keeps being driven
 
 ![DeskDive four-step capture, planner/router, safety gate, and local executor loop](assets/deskdive-how-it-works.png)
 
-Traditional screenshot-loop computer-use agents stall between every click on cloud round-trips. DeskDive separates planning from high-speed local execution, OS state verification, and safety gating while keeping every stage hot-swappable in [`deskdive.example.toml`](deskdive.example.toml):
-
-- **Any-model planner & voice routing**: Preconfigured profiles support `deepseek-chat` fast mode (`fast`), low-thinking mode (`reason`), bidirectional voice over `models/gemini-4-live` (`live`), OpenAI-compatible or local Whisper STT (`openai-transcribe` / `openai-stt`, keyless on local/custom endpoints with automatic non-streaming fallback), OpenAI-compatible chat endpoints, local Ollama, and custom gateway routing (`router` via `DESKDIVE_ROUTER_KEY`).
-- **Capture-excluded click-through Rust HUD**: The floating top pill docks centered over your workspace (pass `--hud-top-offset <px>` to move it down, for example below a MacBook camera notch), renders click-through focus rectangles, and is excluded from DeskDive's own `MIT-SHM` screen capture frames (verified pixel-identical).
-- **Microsecond OS checks + optional RTX 4090 CUDA workers (`engine/`)**: Fast local window-focus predicates verify routine actions in microseconds, while optional local GPU workers deliver `Dexter-1-0.8B` pointer steps in `24.83 ms` ([`engine/dexter`](engine/dexter)) and `VLX-Decide-1.0-2B` post-action visual verification at `12/12` accuracy ([`engine/vlx`](engine/vlx)).
+Traditional screenshot loops stall between clicks on cloud round-trips. DeskDive keeps planning swappable in [`deskdive.example.toml`](deskdive.example.toml) while running capture, OS window-focus checks, and safety gating locally in Rust.
 
 ---
 
@@ -174,22 +208,20 @@ Traditional screenshot-loop computer-use agents stall between every click on clo
 
 *Comparison verified as of December 2026.*
 
-| Dimension | DeskDive (`v0.2.0`) | OpenAI Skydive |
+| Dimension | DeskDive | OpenAI Skydive |
 | --- | --- | --- |
 | **License** | `MIT OR Apache-2.0` | Proprietary |
-| **Models** | **Any model** (DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible APIs, local CUDA Dexter-1-0.8B and VLX-Decide-1.0-2B) | OpenAI models only |
+| **Models** | **Any model** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, OpenAI-compatible APIs, optional CUDA `Dexter` / `VLX`) | OpenAI models only |
 | **Platforms** | Linux (X11 live-tested; Wayland feature-gated), Windows, and macOS | ChatGPT macOS desktop app only |
-| **Distribution & cost** | Single **16.3 MB** Rust binary; bring your own API keys or local GPU | ChatGPT Pro (`$100 to $500/mo`) or Business Premium (`$125/mo`); weekly time cap; personal Pro unavailable in EEA/UK/Switzerland |
+| **Cost & limits** | Single **16.3 MB** binary; $0 local or bring your own API keys | ChatGPT Pro (`$100 to $500/mo`) or Business Premium (`$125/mo`); weekly cap; personal Pro unavailable in EEA/UK/Switzerland |
 | **MCP & scripting** | Native `deskdive mcp` stdio JSON-RPC server + `doctor --json` + `bench --json` | Consumer desktop UI |
-| **Safety controls** | Instant mouse/keystroke takeover, double-`Escape` / HUD `Stop` (`10.74 ms`), local-only `Confirm` gate unreachable via MCP | Managed inside the ChatGPT desktop app |
+| **Safety controls** | Physical mouse/key takeover, double-`Escape` / `Stop` (`10.74 ms`), local `Confirm` unreachable via MCP | Managed inside the ChatGPT desktop app |
 
 ---
 
 ## Measured benchmarks
 
-Local Rust execution adds almost zero overhead, so real responsiveness is bounded mainly by whichever planner model you plug in. All measurements below come directly from `deskdive bench --output runs/...` and real-desktop captures on **Intel Core i9-14900KF (24c/32t) + NVIDIA RTX 4090 (24 GiB VRAM)** running Linux X11 (`kernel 5.15.0-204-generic`, driver `615.71.09`).
-
-### Runtime, capture, and safety latency
+Measured with `deskdive bench --output runs/...` and real-desktop captures on **Intel Core i9-14900KF (24c/32t) + NVIDIA RTX 4090 (24 GiB VRAM)** running Linux X11 (`kernel 5.15.0-204-generic`, driver `615.71.09`).
 
 | Measurement | Condition | Result |
 | --- | --- | --- |
@@ -197,42 +229,23 @@ Local Rust execution adds almost zero overhead, so real responsiveness is bounde
 | Live `1920x1080` screen capture (`MIT-SHM`) | Live X11 desktop (`n = 20`) | **5.74 ms p50** / 8.71 ms p95 |
 | OS window-focus predicate (`FocusChanged`) | Active X11 display (`n = 19`) | **2.3 us p50** (`0.0023 ms`) |
 | Isolated `os_gui_20` control loop | `1280x720` Xvfb (`n = 20`) | **49.32 ms p50** (~20 actions/sec) / 78.09 ms p95 |
-| Real Chrome + Excalidraw HUD `Stop` acknowledgement | `1440x900`, 30 fps live demo (`284` frames) | **10.74 ms** (`Cancel` ack: **15.89 ms**) |
-
-### Local GPU and cloud models
-
-| Component / Model | Hardware / Setup | Measured latency & notes |
-| --- | --- | --- |
+| Real Chrome + Excalidraw HUD `Stop` ack | `1440x900`, 30 fps live demo (`284` frames) | **10.74 ms** (`Cancel` ack: **15.89 ms**) |
 | `SteelmanLabs/Dexter-1-0.8B` (`engine/dexter`) | RTX 4090 (`3,082 MiB` peak VRAM) | Cold RTT **40.97 ms** -> paired-cache **24.83 ms** (**-39.4%**, ~40 steps/sec); warm handshake **41.79 ms** |
 | `omlab/VLX-Decide-1.0-2B` (`engine/vlx`) | RTX 4090 (`5,700 MiB` peak VRAM) | **403.71 ms p50** (`12/12` verdicts accurate across closed-dialog & unchanged UI checks) |
-| `deepseek-chat` (fast profile, `deepseek-flash` backend) | API session (`n = 5`) | **1,358.83 ms p50** TTFT (live turn: `1,451.0 ms`) |
-| `deepseek-chat` (low reasoning: `thinking=true`, `low`) | API session (`n = 5`) | **1,489.22 ms p50** TTFT (multi-turn tool call: `2,785.21 ms`) |
-| `models/gemini-4-live` (16 kHz PCM in / 24 kHz out) | Live bidirectional WebSocket | Text prompt: setup `1,622.71 ms`, first audio `2,426.12 ms`; audio prompt: setup `1,281.46 ms`, first audio `2,983.55 ms` |
+| `deepseek-chat` (`fast` / `reason` low thinking) | API session (`n = 5`) | **1,358.83 ms p50** TTFT (fast) / **1,489.22 ms p50** TTFT (`thinking=true`, `low`) |
+| `models/gemini-4-live` (16 kHz in / 24 kHz out) | Live bidirectional WebSocket | Text prompt: setup `1,622.71 ms`, first audio `2,426.12 ms`; audio prompt: setup `1,281.46 ms`, first audio `2,983.55 ms` |
 
 ---
 
 ## FAQ
 
-**What is DeskDive?**
-DeskDive is a native Rust open-source alternative to OpenAI Skydive that streams screen frames and voice or text commands to AI models you choose. It ships as a single 16.3 MB binary with click-through screen overlays, physical cursor takeover, and an MCP stdio server.
-
-**Which AI models can I use with DeskDive?**
-DeskDive supports DeepSeek (`deepseek-chat` fast or low reasoning), Google Gemini 4 Live, OpenAI-compatible or local Whisper STT (`openai-transcribe` / `openai-stt`, keyless on custom endpoints), local Ollama instances, OpenAI-compatible HTTP endpoints, and custom routing gateways, plus optional RTX 4090 CUDA workers for Dexter-1-0.8B and VLX-Decide-1.0-2B.
+**Does DeskDive require an NVIDIA GPU or CUDA?**
+No. Default pointer execution (`motor = "direct"`) and verification (`verify = "os"`) run without CUDA on AMD GPUs, Apple Silicon, or CPU-only machines using DeepSeek, Gemini, or Ollama. CUDA (`--device cuda:0`) only applies if you run the optional Python workers in `engine/dexter` or `engine/vlx`.
 
 **Does DeskDive require macOS or a ChatGPT Pro subscription?**
-No. While OpenAI Skydive requires the macOS ChatGPT desktop app and a ChatGPT Pro or Business Premium subscription, DeskDive ships standalone v0.2.0 builds for Linux, Windows, and macOS and uses whichever API key or local model you configure in `~/.config/deskdive/env` or TOML.
+No. DeskDive ships standalone Linux, Windows, and macOS builds and works with local models or whichever API key you configure in `~/.config/deskdive/env` or TOML.
 
-**How fast is DeskDive?**
-On an i9-14900KF and RTX 4090 running Linux X11, 1080p screen capture takes `5.74 ms` p50, OS window-focus checks take `2.3 us`, full 20-step GUI control loops run at `49.32 ms` per step (~20 actions/sec), Dexter-1-0.8B pointer steps run in `24.83 ms` (~40 steps/sec), and HUD `Stop` acknowledgement completes in `10.74 ms`.
-
-**How does DeskDive handle safety and MCP integration?**
-Moving the physical mouse past the deadband or pressing any key pauses execution immediately, pressing `Escape` twice or clicking `Stop` halts the session, and destructive actions freeze in `Reviewing` until you physically click `Confirm` on the local desktop overlay (MCP calls cannot clear `Reviewing`). Run `deskdive mcp --print-config` or point your coding agent at [`skills/deskdive/SKILL.md`](skills/deskdive/SKILL.md) to connect Claude Code, Codex, Cursor, or OpenCode without changing existing provider configs.
-
----
-
-## Docs, security, and license
-
-- Website & comparison page: [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/) · [AI crawler index `llms.txt`](llms.txt)
-- Upstream protocol & model credits: [NOTICE](NOTICE) · [THIRD_PARTY_LICENSES/](THIRD_PARTY_LICENSES)
-- Contributing, governance & security: [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) (macOS, Wayland, and Windows collaborators welcome) · [SECURITY.md](SECURITY.md)
-- License: Dual-licensed under [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE).
+**Where do platform guides and contribution docs live?**
+- Platform guides: [macOS guide](docs/macos.md) · [Linux Wayland & X11 guide](docs/wayland.md) · [Website](https://lymvista.github.io/DeskDive/) · [AI crawler index `llms.txt`](llms.txt)
+- Community & governance: [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [SECURITY.md](SECURITY.md)
+- Credits & license: [NOTICE](NOTICE) · [THIRD_PARTY_LICENSES/](THIRD_PARTY_LICENSES) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

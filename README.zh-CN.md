@@ -15,6 +15,24 @@
 </p>
 
 <p>
+  <a href="#下载与安装">下载安装</a> ·
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#模型选型与成本">模型与成本</a> ·
+  <a href="#在-coding-agent-中接入-mcp">MCP 接入</a> ·
+  <a href="#安全门控与数据出境说明">安全与隐私</a> ·
+  <a href="#实测基准数据">实测基准</a> ·
+  <a href="#常见问题">常见问题</a>
+</p>
+
+<p>
+  <a href="https://github.com/lymvista/DeskDive/discussions">Discussions</a> ·
+  <a href="CONTRIBUTING.md">参与贡献</a> ·
+  <a href="GOVERNANCE.md">社区治理</a> ·
+  <a href="SECURITY.md">安全声明</a> ·
+  <a href="https://lymvista.github.io/DeskDive/">在线主页</a>
+</p>
+
+<p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-111214?style=flat-square">
@@ -30,55 +48,71 @@
 
 DeskDive 编译后只有一个 **16.3 MB** 的原生 Rust 二进制文件，不带 Electron 或内置 Chromium 壳。本地底座全部做到毫秒级响应，1080p 截屏 **不到 6 ms**（p50 `5.74 ms`），真机点击加系统校验只要 **10 到 15 ms**，急停响应 **`10.74 ms`**，隔离桌面完整操控循环 **每步 49 ms**（约每秒 20 步），挂 RTX 4090 跑 `Dexter-1-0.8B` 做连续指针微调单步 **不到 25 ms**（约每秒 40 步）。
 
-你可以自由接入**任意模型**，包括 `DeepSeek`、`Gemini 4 Live`、`Ollama`、本地 CUDA 动作模型以及任意 OpenAI 兼容接口，同时内置 `deskdive mcp` 原生标准输入输出服务，直接连进 Claude Code、Codex、Cursor 和 OpenCode。实机使用时动一下鼠标或按键盘就能立刻夺回控制权，连按两次 `Escape` 或点 `Stop` 在 `10.74 ms` 内终止，涉及删改的高危点击会冻结在本地 `Confirm` 按钮，MCP 远程调用无法绕过。
+你可以自由接入**任意模型**（`DeepSeek`、`Gemini 4 Live`、`Ollama`、本地 GPU 动作模型或任意 OpenAI 兼容接口），也可以通过 `deskdive mcp` 直接挂进 Claude Code、Codex、Cursor 或 OpenCode。常见日常用法如下。
+
+- 语音或文字直接吩咐整理窗口内容、查报错或跨应用填表。
+- 让 Coding Agent 通过 MCP 实时看浏览器画面、复现前端 Bug、改完代码后刷新核验。
+- 用本地 `Ollama` 配本地 Whisper（`openai-transcribe`）完全离线运行，屏幕画面和录音不出本机。
+- 执行中途动一下鼠标或键盘立刻接管暂停，高危操作停在本地 `Confirm` 按钮等待亲手确认。
 
 ---
 
-## 60 秒上手
+## 下载与安装
 
 ### 让你的 Coding Agent 一句话安装并接入 MCP
 
-把下面这段发给 Claude Code、Codex、Cursor 或 OpenCode，它会自动完成二进制安装与 MCP 配置（也可以先用 `npx skills add lymvista/DeskDive` 安装技能目录）。
+把下面这段发给 Claude Code、Codex、Cursor 或 OpenCode（也可以先执行 `npx skills add lymvista/DeskDive` 安装技能目录）。
 
 ```text
-请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 deskdive doctor --json 检查环境，再用 deskdive mcp --print-config 把 deskdive stdio MCP 项写进宿主配置，不要改动现有任何模型供应商或环境变量。
+请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive，完成二进制安装后运行 deskdive doctor --json 检查环境，再用 deskdive mcp --print-config 把 deskdive stdio MCP 项写进宿主配置，不要改动现有任何模型供应商或环境变量。
 ```
 
-### 一键下载或源码编译
-
-**Linux 或 macOS**
+### 一键脚本或直接下载预编译包
 
 ```sh
+# Linux 或 macOS
 curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh
-```
 
-**Windows (PowerShell)**
-
-```powershell
-irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
-```
-
-**从源码编译（需要 Rust 1.89+）**
-
-```sh
+# 从源码编译（需要 Rust 1.89+）
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
-GitHub Releases `v0.2.0` 已发布以下五个目标架构的预编译归档包。
+```powershell
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
+```
 
-| 目标架构 | 发布包文件名 | 平台 |
+以下是 [`v0.2.0` Release](https://github.com/lymvista/DeskDive/releases/tag/v0.2.0) 五端预编译包直链与校验文件 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/SHA256SUMS)。
+
+| 运行平台 | 直链下载 | 目标架构 |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | `deskdive-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 |
-| `aarch64-unknown-linux-gnu` | `deskdive-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64 |
-| `aarch64-apple-darwin` | `deskdive-aarch64-apple-darwin.tar.gz` | macOS Apple Silicon |
-| `x86_64-apple-darwin` | `deskdive-x86_64-apple-darwin.tar.gz` | macOS Intel |
-| `x86_64-pc-windows-msvc` | `deskdive-x86_64-pc-windows-msvc.zip` | Windows x64 |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-主力在 Linux X11 环境完成实机验证，每个正式版本都会同步发布带 `SHA256SUMS` 校验清单的 macOS 与 Windows 预编译包。
+- **Windows 首次运行**，二进制暂未做商业代码签名，若 SmartScreen 弹窗拦住，核对 `SHA256SUMS` 后点「更多信息 -> 仍要运行」即可。
+- **macOS 放行与权限**，下载后若遇 Gatekeeper 提示或需要屏幕录制/辅助功能权限、刘海屏避让与 macOS 14+ `ScreenCaptureKit` 说明，见 [docs/macos.md](docs/macos.md)。
+- **Linux X11 / Wayland**，主力在 Linux X11 验证；Wayland 桌面默认经 XWayland 驱动，原生 `--features wayland` 特性说明见 [docs/wayland.md](docs/wayland.md)。
 
-### 运行与连接
+---
 
-1. 把 API 密钥存在本地配置文件，或通过 [`deskdive.example.toml`](deskdive.example.toml) 指向本地 Ollama 与兼容接口。
+## 快速上手
+
+### 零密钥先自检与体验
+
+不用配置任何 API Key，就能直接体检本机环境、导出 MCP 配置并实测抓屏耗时。
+
+```sh
+deskdive doctor --json
+deskdive mcp --print-config
+deskdive bench --output runs/local --json
+```
+
+### 配置模型并启动
+
+1. 把 API 密钥存在本地目录（如改用本地 `Ollama`，直接在 [`deskdive.example.toml`](deskdive.example.toml) 里改端点即可，无需填 Key）。
 
    ```sh
    mkdir -p ~/.config/deskdive && chmod 700 ~/.config/deskdive
@@ -86,14 +120,7 @@ GitHub Releases `v0.2.0` 已发布以下五个目标架构的预编译归档包�
    chmod 600 ~/.config/deskdive/env
    ```
 
-2. 先做环境体检，输出缺漏项和单行修复命令。
-
-   ```sh
-   deskdive doctor
-   deskdive doctor --json
-   ```
-
-3. 启动会话、接入 MCP 或运行本地基准测试。
+2. 启动交互会话。
 
    ```sh
    # 语音 + 屏幕交互（检测到 GEMINI_API_KEY 时默认走 Gemini 4 Live）
@@ -102,34 +129,68 @@ GitHub Releases `v0.2.0` 已发布以下五个目标架构的预编译归档包�
    # 纯文字交互，不占麦克风（优先使用 DEEPSEEK_API_KEY）
    deskdive run --text-only --prompt "Describe the active window."
 
-   # 指定模型路由（如 DeepSeek 极速/低档思考、本地 CUDA、自建聚合网关）
+   # 使用 TOML 自定义路由（Ollama、DeepSeek 极速/低档思考、本地 GPU 动作模型、自建网关）
    deskdive run --config deskdive.example.toml
-
-   # 输出最小化 MCP stdio JSON 配置片段
-   deskdive mcp --print-config
-
-   # 实测抓屏耗时与已配置模型延迟
-   deskdive bench --output runs/local --json
    ```
 
-### Wayland 还是 X11？
+---
 
-在 Linux 上，DeskDive 会自动探测并验证显示服务是否真实响应，因此同时提供 XWayland 的 Wayland 桌面也会被准确识别为 Wayland。运行 `deskdive doctor` 可以查看探测结果与判定依据。
+## 模型选型与成本
 
-遇到少数无法直接判定的场景（例如嵌套合成器）时，交互式命令行会询问一次；在“是否记住此次选择？”（`Remember this choice?`）提示下回答 `y` 即可免去后续重复确认。在无法提问的场景下（非交互终端，或标准输入承载 JSON-RPC 协议的 `deskdive mcp`），程序会沿用桌面会话自身声明的类型，并在日志中写明选用的后端与手动覆盖方式。输入无效的选项（例如拼写错误的 `DESKDIVE_SESSION`）即使在终端上也会直接报错，通过 `--session` 或 `DESKDIVE_SESSION` 显式指定了无法启动的会话同样如此。`deskdive mcp` 与 `deskdive run --headless` 无需图形桌面也能使用，因此当自动探测到的桌面不可用时（套接字失活、未启用 Wayland 编译特性或缺少截屏工具），仍会退化启动并禁用桌面动作，同时说明原因。
+DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA**，AMD 显卡、Apple Silicon、核显或纯 CPU 机器都能开箱使用；只有手动挂接 `engine/` 里的本地 PyTorch 动作或复核模型时才会用到 GPU 设备参数。
 
-```sh
-deskdive run --session wayland                  # 显式指定后端；也支持 --session x11
-DESKDIVE_SESSION=x11 deskdive run               # 通过环境变量指定
-deskdive run --forget-session                   # 清除已记住的会话选择
-deskdive mcp --print-config --session wayland   # 生成的 MCP 配置命令会保留 --session
-deskdive register                               # 在 KDE Plasma 上向 ~/.local/share/applications/deskdive.desktop 写入 KWin 权限
-deskdive register --overwrite                   # 更新已有桌面项，同时保留无关字段
-```
+| 常见场景 | 推荐组合 | 对比 Skydive（每月 `$100–$500`） | 对应环境变量或配置 |
+| --- | --- | --- | --- |
+| **完全免费离线** | 本地 `Ollama` + 本地 Whisper（`openai-transcribe`）+ `direct` / `os` | **$0**（全程跑在自己机器上，免 CUDA） | 在 [`deskdive.example.toml`](deskdive.example.toml) 指向 `127.0.0.1`（本地端点免密钥） |
+| **低成本日常主力** | `DeepSeek`（`deepseek-chat` 极速或低档思考）+ `direct` / `os` | 按量计费，**每小时通常仅几美分** | `DEEPSEEK_API_KEY` |
+| **实时语音看屏** | `Gemini 4 Live`（`models/gemini-4-live`）+ `passthrough` | 按实时会话分钟计费 | `GEMINI_API_KEY` |
+| **本地 GPU 极速微调** | `Dexter-1-0.8B`（`24.83 ms`）+ `VLX-Decide-1.0-2B` | **$0** 接口费（峰值显存约 `3.1 GiB` / `5.7 GiB`） | 可选 [`engine/dexter`](engine/dexter) 与 [`engine/vlx`](engine/vlx)（云端规划按需配 `OPENAI_API_KEY` / `DESKDIVE_ROUTER_KEY`） |
 
-原生 Wayland 支持仍在开发中，目前受 `--features wayland` 编译特性开关控制（可通过 `cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive` 安装）。启用后原生 Wayland 已经支持抓屏（在 Sway、Hyprland 等 wlroots 合成器上使用 `grim`，在 KDE Plasma 上通过 KWin 的 `org.kde.KWin.ScreenShot2` 接口抓屏；`spectacle` 可作为启动时或运行时的回退）。在 KDE Plasma 上请先运行一次 `deskdive register`（已有桌面项时使用 `deskdive register --overwrite`）以授权 ScreenShot2；`doctor` 只检查并报告桌面项是否就绪，不会修改桌面项。KDE 会按每个显示器的原生分辨率抓屏并报告真实缩放比例。原生 Wayland 暂不支持移动鼠标、按键以及桌面悬浮 HUD。由于此时无法通过物理键鼠接管或悬浮窗展示状态，不具备输入控制能力的会话会拒绝所有会改动桌面的动作（点击、输入，以及打开链接、启动应用与切换窗口焦点），仅允许截屏观察、画框标注、等待与急停。
+---
 
-在原生控制与 HUD 补齐前，同时提供 XWayland 的 Wayland 桌面默认仍通过 XWayland 驱动（与此前行为一致），`deskdive doctor` 也会给出明确说明。如需强制试用原生 Wayland，请加上 `--session wayland`；若当前二进制未开启 Wayland 编译特性，系统会提示如何重新编译启用。
+## 在 Coding Agent 中接入 MCP
+
+`deskdive mcp` 通过标准输入输出提供换行分隔 JSON-RPC 服务（`main` 上另提供 `deskdive mcp --headless` 参数，可在不弹悬浮条的情况下保留桌面工具）。先执行 `deskdive mcp --print-config` 拿到实际可执行文件路径，再按宿主粘贴最小片段。
+
+- **OpenCode**，直接把 `deskdive mcp --print-config` 输出的 `mcp.servers.deskdive` 段贴入配置。
+- **Claude Code（`.mcp.json`）/ Cursor（`.cursor/mcp.json`）**
+  ```json
+  { "mcpServers": { "deskdive": { "command": "/abs/path/to/deskdive", "args": ["mcp"] } } }
+  ```
+- **Codex（`~/.codex/config.toml`）**
+  ```toml
+  [mcp_servers.deskdive]
+  command = "/abs/path/to/deskdive"
+  args = ["mcp"]
+  ```
+
+| MCP 工具名 | 用途 |
+| --- | --- |
+| `desktop_observe` | 截取剔除悬浮窗的 PNG 桌面画面与显示器几何信息（支持 `monitor_id`、`max_size`）。 |
+| `desktop_act` | 下发单次键鼠/等待动作或语义更新（带 `envelope` 防止陈旧坐标误点，高危点击会停在 `Confirm`）。 |
+| `overlay_annotate` | 在桌面绘制点击穿透的高亮标注（`circle`、`box`、`arrow`、`label`），传空数组清空画布。 |
+| `session_status` | 读取当前会话状态与版本号。 |
+| `session_resume` | 显式恢复被暂停或停止的会话。 |
+| `session_stop` | 立刻停止自动化、释放按住的键鼠按键并清空音频队列。 |
+
+---
+
+## 安全门控与数据出境说明
+
+- **物理键鼠即刻接管**，实体鼠标移出死区或按下任意键会立刻暂停执行。
+- **毫秒级急停**，连按两次 `Escape` 或点击悬浮条 `Stop` 会立即终止并释放按键（实测 `10.74 ms`）。
+- **本地 `Confirm` 硬锁**，涉及删改或外发等破坏性操作会冻结在本地确认框，必须亲手点击 `Confirm` 才放行，MCP 调用无法绕过。
+- **抓帧避让悬浮窗**，自身截屏会自动隐藏或排除悬浮条，避免视觉模型误点浮窗本身。
+
+| 运行模式 | 离开本机的数据 | 发送目标 | 发送时机 |
+| --- | --- | --- | --- |
+| `deskdive doctor` / `bench` | 无 | 仅本机（`doctor` 仅对配置端点做 TCP 连通探测） | 本地命令执行期间 |
+| 本地 `Ollama` + Whisper + `os` | 无 | 仅本机或你指定的内网地址 | 仅在交互命令运行期间 |
+| 云端对话模式（`DeepSeek` / OpenAI 兼容） | 剔除浮窗后的截图 + 文字指令 | 你配置的 API 地址 | 每次你发出指令、每轮请求时发送 |
+| 实时语音看屏（`Gemini 4 Live`） | 麦克风 PCM 音频 + 周期性桌面截图 | Google Gemini Live 接口 | 实时会话开启期间持续流式传输 |
+
+> [!IMPORTANT]
+> 开启 **Gemini Live** 期间，麦克风音频和周期性桌面截图会持续上传；开始前请先关闭含敏感信息的窗口，不需要时连按两次 `Escape` 或点 `Stop` 即可立刻切断传输。采用本地 `Ollama` + Whisper 模式时，没有任何画面或声音会离开本机。
 
 ---
 
@@ -137,11 +198,7 @@ deskdive register --overwrite                   # 更新已有桌面项，同时
 
 ![DeskDive 四步工作流，包含采集语音与画面、任意模型路由、安全门槛与本地执行校验](assets/deskdive-how-it-works.png)
 
-传统截图循环 Agent 每次点击都得等云端来回一趟。DeskDive 把规划思考拆出去，本地只保留高速抓屏、原生键鼠点击、系统层校验与安全确认，所有模型都能在 [`deskdive.example.toml`](deskdive.example.toml) 里按需切换。
-
-- **任意模型与语音直连**。默认配置已经写好 `deepseek-chat` 极速档（`fast`）与低档思考模式（`reason`）、`models/gemini-4-live` 实时双向语音（`live`）、OpenAI 兼容或本地 Whisper 语音识别（`openai-transcribe` / `openai-stt`，本地和自定义接口默认免密钥，且会自动回退到非流式模式）、OpenAI 兼容文本接口、本地 Ollama 以及自建网关路由（`router`，读取 `DESKDIVE_ROUTER_KEY`）。
-- **截屏自动剔除的点击穿透 HUD**。悬浮控制条自动居中停靠在工作区顶部并绘制点击穿透高亮框，同时在 `MIT-SHM` 抓屏画面里被完整排除，视觉模型完全看不到浮窗本身。
-- **微秒级系统校验加可选 RTX 4090 本地动作模型（`engine/`）**。拿到坐标后直接触发原生点击并瞬间用系统层窗口焦点校验结果，遇到连续高精度微调指针场景可挂载 [`engine/dexter`](engine/dexter) 加载 `SteelmanLabs/Dexter-1-0.8B`（步长 `24.83 ms`），复杂界面状态兜底复核可挂载 [`engine/vlx`](engine/vlx) 加载 `omlab/VLX-Decide-1.0-2B`（`12/12` 全对）。
+传统截图循环 Agent 每次点击都要等云端来回往返。DeskDive 把模型路由留在 [`deskdive.example.toml`](deskdive.example.toml) 按需替换，把高速抓屏、系统窗口焦点校验和安全确认全留在本地 Rust 执行。
 
 ---
 
@@ -151,65 +208,44 @@ deskdive register --overwrite                   # 更新已有桌面项，同时
 
 *以下对比项核对于 2026 年 12 月。*
 
-| 对比项 | DeskDive (`v0.2.0`) | OpenAI Skydive |
+| 对比项 | DeskDive | OpenAI Skydive |
 | --- | --- | --- |
 | **开源协议** | `MIT OR Apache-2.0` | 闭源专有软件 |
-| **可用模型** | **支持任意模型**（DeepSeek、Gemini 4 Live、Ollama、OpenAI 兼容 API、本地 CUDA Dexter-1-0.8B 与 VLX-Decide-1.0-2B） | 仅限 OpenAI 自家模型 |
+| **可用模型** | **支持任意模型**（`DeepSeek`、`Gemini 4 Live`、`Ollama`、OpenAI 兼容接口，可选 CUDA `Dexter` / `VLX`） | 仅限 OpenAI 自家模型 |
 | **运行平台** | Linux（X11 实机验证，Wayland 带特性开关）、Windows 与 macOS | 仅限 macOS ChatGPT 桌面端 |
-| **获取与成本** | **16.3 MB** 单文件原生 Rust 程序，自备密钥或本地显卡 | ChatGPT Pro（每月 `$100` 至 `$500`）或 Business Premium（每月 `$125`），受每周额度限制，EEA/英国/瑞士个人 Pro 不支持 |
+| **获取与成本** | **16.3 MB** 单文件原生 Rust 程序；本地 $0 或自备 API 密钥 | ChatGPT Pro（每月 `$100` 至 `$500`）或 Business Premium（每月 `$125`），有每周额度限制且 EEA/英国/瑞士个人 Pro 不支持 |
 | **MCP 与自动化** | 原生 `deskdive mcp` stdio 服务、`doctor --json` 与 `bench --json` | 面向普通用户的桌面聊天客户端 |
-| **急停与安全确认** | 实体键鼠直接接管暂停、双 `Escape` / `Stop` 急停（`10.74 ms`）、本地 `Confirm` 防 MCP 绕过 | 由 ChatGPT 客户端统一托管 |
+| **急停与安全确认** | 实体键鼠接管、双 `Escape` / `Stop` 急停（`10.74 ms`）、本地 `Confirm` 防 MCP 绕过 | 由 ChatGPT 客户端统一托管 |
 
 ---
 
 ## 实测基准数据
 
-本地 Rust 底座几乎没有额外开销，整体响应速度上限主要由你挂接的云端或本地规划模型决定。下列数据全部来自实机运行的 `deskdive bench --output runs/...` 与实拍录制，测试平台为 **Intel Core i9-14900KF（24 核 32 线程）+ NVIDIA RTX 4090（24 GiB 显存）**，Linux X11（内核 `5.15.0-204-generic`，驱动 `615.71.09`）。
+下列数据全部来自实机运行的 `deskdive bench --output runs/...` 与实拍录制，测试平台为 **Intel Core i9-14900KF（24 核 32 线程）+ NVIDIA RTX 4090（24 GiB 显存）**，Linux X11（内核 `5.15.0-204-generic`，驱动 `615.71.09`）。
 
-### 运行时、采帧与急停延迟
-
-| 测试项 | 测试条件 | 实测结果 |
+| 测试项 | 测试条件与硬件 | 实测结果 |
 | --- | --- | --- |
 | Release 二进制体积（`cargo build --release --locked`） | 已裁剪 ELF（`target/release/deskdive`） | **16,306,952 字节（16.3 MB）** |
 | `1920x1080` 实时抓屏（`MIT-SHM`） | 真实 X11 桌面（`n = 20`） | **5.74 ms p50** / 8.71 ms p95 |
 | 系统窗口焦点谓词（`FocusChanged`） | 真实 X11 会话（`n = 19`） | **2.3 us p50**（`0.0023 ms`） |
 | 隔离桌面 `os_gui_20` 控制循环耗时 | `1280x720` Xvfb（`n = 20`） | **49.32 ms p50**（约每秒 20 步）/ 78.09 ms p95 |
 | 实机 Chrome + Excalidraw 急停确认 | `1440x900` 30 fps 录制（`284` 帧） | `Stop` 响应 **10.74 ms**，`Cancel` 响应 **15.89 ms** |
-
-### 本地 GPU 与云端模型表现
-
-| 组件 / 模型 | 硬件与模式 | 实测延迟与显存 |
-| --- | --- | --- |
 | `SteelmanLabs/Dexter-1-0.8B`（`engine/dexter`） | RTX 4090（峰值显存 `3,082 MiB`） | 冷帧往返 **40.97 ms** -> 精确配对缓存 **24.83 ms**（降幅 **39.4%**，约每秒 40 步），热握手 **41.79 ms** |
 | `omlab/VLX-Decide-1.0-2B`（`engine/vlx`） | RTX 4090（峰值显存 `5,700 MiB`） | **403.71 ms p50**，关窗与无变化用例 **12/12** 全部判准 |
-| `deepseek-chat`（极速档，`deepseek-flash` 后端） | 云端对话（`n = 5`） | 首 Token 延迟 **1,358.83 ms p50**（单轮实测 `1,451.0 ms`） |
-| `deepseek-chat`（低档思考，`thinking=true`, `low`） | 云端对话（`n = 5`） | 首 Token 延迟 **1,489.22 ms p50**（多轮工具调用 `2,785.21 ms`） |
+| `deepseek-chat`（极速 / 低档思考） | 云端对话（`n = 5`） | 首 Token 延迟 **1,358.83 ms p50**（极速）/ **1,489.22 ms p50**（`thinking=true`, `low`） |
 | `models/gemini-4-live`（16 kHz 入 / 24 kHz 出） | 双向语音 WebSocket | 文字输入建连 `1,622.71 ms` / 首包音频 `2,426.12 ms`，语音输入建连 `1,281.46 ms` / 首包音频 `2,983.55 ms` |
 
 ---
 
 ## 常见问题
 
-**DeskDive 是什么？**
-DeskDive 是原生 Rust 编写的 OpenAI Skydive 开源替代方案，把桌面画面和语音或文字指令流式送给自选大模型，在本机完成悬浮框标注、毫秒级键鼠动作执行与高危拦截，整套核心只打包成一个 16.3 MB 二进制文件。
+**运行 DeskDive 必须有 NVIDIA 显卡或装 CUDA 吗？**
+不需要。默认点击（`motor = "direct"`）和系统校验（`verify = "os"`）完全不依赖 CUDA，AMD 显卡、Apple Silicon 或纯 CPU 配 DeepSeek、Gemini、Ollama 都能直接跑。只有单独启动 `engine/dexter` 或 `engine/vlx` 本地 Python 推理服务时才涉及 GPU 设备参数。
 
-**DeskDive 可以接哪些大模型？**
-支持接入 DeepSeek（极速档与低档思考模式）、Google Gemini 4 Live、OpenAI 兼容或本地 Whisper 语音识别（`openai-transcribe` / `openai-stt`，自定义端点默认免密钥）、本地 Ollama、任意兼容 OpenAI 接口的服务以及自建网关路由，还可以按需挂载 RTX 4090 上的 Dexter-1-0.8B 和 VLX-Decide-1.0-2B。
+**不用 macOS 客户端或 ChatGPT Pro 订阅能用吗？**
+可以。DeskDive 提供 Linux、Windows 和 macOS 独立程序，模型按你自己在 `~/.config/deskdive/env` 或 TOML 文件里的配置运行。
 
-**不用 macOS 或 ChatGPT Pro 订阅能用吗？**
-可以。OpenAI Skydive 仅限 macOS 客户端及高价 Pro 订阅，而 DeskDive 已发布 Linux、Windows 和 macOS 三端 v0.2.0 安装包，模型按你自己在 `~/.config/deskdive/env` 或 TOML 文件里的密钥和本地显卡运行。
-
-**DeskDive 有多快？**
-在 i9-14900KF + RTX 4090 的 Linux X11 环境实测中，`1080p` 抓帧中位数只要 `5.74 ms`，X11 窗口焦点校验只需 `2.3 us`，完整 20 步桌面操作循环每步 `49.32 ms`（约每秒 20 次操作），Dexter-1-0.8B 缓存步速 `24.83 ms`（约每秒 40 步），HUD `Stop` 急停响应 `10.74 ms`。
-
-**如何防止误点并接入 Claude Code、Codex、Cursor 或 OpenCode？**
-实体鼠标移出死区或按下任意键会立刻暂停执行，连按两次 `Escape` 或点悬浮窗 `Stop` 立即终止，破坏性动作会停在 `Reviewing` 确认态，必须本机亲手点击 `Confirm` 才能放行（MCP 无法绕过）。运行 `deskdive mcp --print-config` 或让 Agent 读取 [`skills/deskdive/SKILL.md`](skills/deskdive/SKILL.md) 即可无损接入宿主配置，不会改动原有服务商环境变量。
-
----
-
-## 文档、安全与开源协议
-
-- [在线主页与对比说明](https://lymvista.github.io/DeskDive/) · [AI 索引 `llms.txt`](llms.txt)
-- [上游协议与模型致谢 `NOTICE`](NOTICE) · [第三方依赖许可 `THIRD_PARTY_LICENSES/`](THIRD_PARTY_LICENSES)
-- [参与贡献 `CONTRIBUTING.md`](CONTRIBUTING.md) · [社区治理与平台维护者 `GOVERNANCE.md`](GOVERNANCE.md)（欢迎 macOS、Wayland 与 Windows 实机开发者共同维护） · [安全声明 `SECURITY.md`](SECURITY.md)
-- 开源许可采用 [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE) 双许可
+**平台文档、贡献与许可协议在哪里？**
+- 平台文档见 [macOS 使用指南](docs/macos.md) · [Linux Wayland 与 X11 指南](docs/wayland.md) · [在线主页](https://lymvista.github.io/DeskDive/) · [AI 索引 `llms.txt`](llms.txt)
+- 社区协作见 [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) · [参与贡献 `CONTRIBUTING.md`](CONTRIBUTING.md) · [社区治理与平台维护者 `GOVERNANCE.md`](GOVERNANCE.md) · [安全声明 `SECURITY.md`](SECURITY.md)
+- 致谢与协议见 [上游协议与模型致谢 `NOTICE`](NOTICE) · [第三方依赖许可 `THIRD_PARTY_LICENSES/`](THIRD_PARTY_LICENSES) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

@@ -146,16 +146,36 @@ def create_app(model_id, generate, memory):
     return app
 
 
-def load(model_id, max_new_tokens):
+def model_dtype(torch_mod, target_device):
+    return torch_mod.float32 if getattr(target_device, "type", None) == "cpu" else torch_mod.bfloat16
+
+
+def memory_stats(torch_mod, target_device):
+    if getattr(target_device, "type", None) == "cuda":
+        return {
+            "device": str(target_device),
+            "allocated_mib": torch_mod.cuda.memory_allocated(target_device) / 2**20,
+            "reserved_mib": torch_mod.cuda.memory_reserved(target_device) / 2**20,
+            "max_allocated_mib": torch_mod.cuda.max_memory_allocated(target_device) / 2**20,
+        }
+    return {"device": str(target_device)}
+
+
+def load(model_id, max_new_tokens, device="cuda:0"):
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor, PreTrainedConfig
 
+    device = device.strip()
+    if not device:
+        raise ValueError("--device must not be empty")
+    target_device = torch.device(device)
+    dtype = model_dtype(torch, target_device)
     config, _ = PreTrainedConfig.get_config_dict(model_id)
     options = {"trust_remote_code": remote_code(config), "revision": config.get("_commit_hash")}
-    logging.info("Using %s at %s", model_id, options["revision"])
+    logging.info("Using %s at %s on %s", model_id, options["revision"], target_device)
     processor = AutoProcessor.from_pretrained(model_id, **options)
     model = AutoModelForImageTextToText.from_pretrained(
-        model_id, dtype=torch.bfloat16, device_map="cuda:0", **options,
+        model_id, dtype=dtype, device_map=str(target_device), **options,
     ).eval()
     generation_options = {"max_new_tokens": max_new_tokens, "do_sample": False}
     if eos_ids := generation_eos_ids(model, processor):
@@ -163,32 +183,34 @@ def load(model_id, max_new_tokens):
 
     @torch.inference_mode()
     def generate(messages):
-        inputs = chat_inputs(processor, messages).to(device="cuda:0", dtype=torch.bfloat16)
+        inputs = chat_inputs(processor, messages).to(device=target_device, dtype=dtype)
         output = model.generate(**inputs, **generation_options)
         new_tokens = output[0, inputs["input_ids"].shape[1]:]
         return processor.decode(new_tokens, skip_special_tokens=True)
 
-    def memory():
-        return {
-            "allocated_mib": torch.cuda.memory_allocated() / 2**20,
-            "reserved_mib": torch.cuda.memory_reserved() / 2**20,
-            "max_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
-        }
-
-    return create_app(model_id, generate, memory)
+    return create_app(model_id, generate, lambda: memory_stats(torch, target_device))
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--host", default="127.0.0.1", choices=["127.0.0.1"])
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--max-new-tokens", type=int, default=128)
-    args = parser.parse_args()
+    parser.add_argument("--device", default="cuda:0")
+    args = parser.parse_args(argv)
     if args.max_new_tokens <= 0:
         parser.error("--max-new-tokens must be positive")
+    args.device = args.device.strip()
+    if not args.device:
+        parser.error("--device must not be empty")
+    return args
+
+
+def main():
+    args = parse_args()
     logging.basicConfig(level=logging.INFO)
-    app = load(args.model, args.max_new_tokens)
+    app = load(args.model, args.max_new_tokens, args.device)
     uvicorn.run(app, host=args.host, port=args.port, ws="none")
 
 

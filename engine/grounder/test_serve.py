@@ -7,7 +7,17 @@ import httpx
 import pytest
 from PIL import Image
 
-from serve import chat_inputs, create_app, generation_eos_ids, normalize_answer, remote_code
+from serve import (
+    chat_inputs,
+    create_app,
+    generation_eos_ids,
+    load,
+    memory_stats,
+    model_dtype,
+    normalize_answer,
+    parse_args,
+    remote_code,
+)
 
 
 GROUNDING_PROMPT = 'Localize the UI element "Close". Return {"x":0,"y":0,"space":"norm1000"}.'
@@ -174,3 +184,157 @@ def test_disable_thinking_for_compatible_templates():
 
     for processor in [Current(), Older()]:
         assert chat_inputs(processor, ["unchanged"]) == ["unchanged"]
+
+
+def test_parse_args_device_defaults_and_validation():
+    default = parse_args(["--model", "Qwen/Qwen3.5-4B"])
+    assert default.device == "cuda:0"
+    assert parse_args(["--model", "m", "--device", " cuda:1 "]).device == "cuda:1"
+    assert parse_args(["--model", "m", "--device", "cpu"]).device == "cpu"
+
+    for bad in [
+        ["--model", "m", "--device", "   "],
+        ["--model", "m", "--max-new-tokens", "0"],
+    ]:
+        with pytest.raises(SystemExit):
+            parse_args(bad)
+
+
+def test_model_dtype_and_memory_stats():
+    torch_stub = SimpleNamespace(
+        bfloat16="bf16",
+        float32="f32",
+        cuda=SimpleNamespace(
+            memory_allocated=lambda dev: 2 * 2**20 if str(dev) == "cuda:1" else pytest.fail(),
+            memory_reserved=lambda dev: 4 * 2**20 if str(dev) == "cuda:1" else pytest.fail(),
+            max_memory_allocated=lambda dev: 6 * 2**20 if str(dev) == "cuda:1" else pytest.fail(),
+        ),
+    )
+    class NamedDevice(SimpleNamespace):
+        def __str__(self):
+            return self.name
+
+    cuda_dev = NamedDevice(type="cuda", name="cuda:1")
+    mps_dev = NamedDevice(type="mps", name="mps")
+    cpu_dev = NamedDevice(type="cpu", name="cpu")
+
+    assert model_dtype(torch_stub, cuda_dev) == "bf16"
+    assert model_dtype(torch_stub, mps_dev) == "bf16"
+    assert model_dtype(torch_stub, cpu_dev) == "f32"
+    assert memory_stats(torch_stub, cuda_dev) == {
+        "device": "cuda:1",
+        "allocated_mib": 2.0,
+        "reserved_mib": 4.0,
+        "max_allocated_mib": 6.0,
+    }
+    cpu_torch = SimpleNamespace(
+        bfloat16="bf16",
+        float32="f32",
+        cuda=SimpleNamespace(memory_allocated=lambda *_: pytest.fail("unexpected cuda call")),
+    )
+    assert memory_stats(cpu_torch, cpu_dev) == {"device": "cpu"}
+
+
+def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
+    import sys
+
+    seen = {}
+
+    class Device(SimpleNamespace):
+        def __str__(self):
+            return self.raw
+
+    class TorchMod:
+        bfloat16 = "bf16"
+        float32 = "f32"
+
+        @staticmethod
+        def device(raw):
+            return Device(type=raw.split(":")[0], raw=raw)
+
+        @staticmethod
+        def inference_mode():
+            return lambda fn: fn
+
+        class cuda:
+            @staticmethod
+            def memory_allocated(dev):
+                return 8 * 2**20 if str(dev) == "cuda:1" else 0
+
+            @staticmethod
+            def memory_reserved(dev):
+                return 16 * 2**20 if str(dev) == "cuda:1" else 0
+
+            @staticmethod
+            def max_memory_allocated(dev):
+                return 12 * 2**20 if str(dev) == "cuda:1" else 0
+
+    class Inputs(dict):
+        def to(self, *, device, dtype):
+            seen["inputs_to"] = (str(device), dtype)
+            return self
+
+    class Processor:
+        @staticmethod
+        def from_pretrained(model_id, **options):
+            seen["processor_args"] = (model_id, options)
+            return Processor()
+
+        def apply_chat_template(self, messages, **kwargs):
+            return Inputs({"input_ids": SimpleNamespace(shape=(1, 3))})
+
+        def decode(self, tokens, **kwargs):
+            assert tokens == ["ok"]
+            return '{"x":10,"y":20}'
+
+    class FakeModel:
+        config = SimpleNamespace(eos_token_id=None)
+        generation_config = SimpleNamespace(eos_token_id=None)
+
+        def eval(self):
+            return self
+
+        def generate(self, **kwargs):
+            class Batch:
+                def __getitem__(self, item):
+                    row, cols = item
+                    assert row == 0
+                    return ["p0", "p1", "p2", "ok"][cols]
+
+            return Batch()
+
+    class ModelCls:
+        @staticmethod
+        def from_pretrained(model_id, **kwargs):
+            seen["model_kwargs"] = kwargs
+            return FakeModel()
+
+    class ConfigCls:
+        @staticmethod
+        def get_config_dict(model_id):
+            return {"_commit_hash": "rev1"}, {}
+
+    transformers_mod = SimpleNamespace(
+        AutoModelForImageTextToText=ModelCls,
+        AutoProcessor=Processor,
+        PreTrainedConfig=ConfigCls,
+    )
+    monkeypatch.setitem(sys.modules, "torch", TorchMod)
+    monkeypatch.setitem(sys.modules, "transformers", transformers_mod)
+
+    app = load("test/model", 64, device="cuda:1")
+    assert seen["model_kwargs"]["device_map"] == "cuda:1"
+    assert seen["model_kwargs"]["dtype"] == "bf16"
+    assert send(app, "GET", "/health").json() == {
+        "model": "test/model",
+        "device": "cuda:1",
+        "allocated_mib": 8.0,
+        "reserved_mib": 16.0,
+        "max_allocated_mib": 12.0,
+    }
+    body = request(url())
+    body["messages"][-1]["content"][0]["text"] = GROUNDING_PROMPT
+    resp = send(app, "POST", "/v1/chat/completions", json=body)
+    assert resp.status_code == 200
+    assert seen["inputs_to"] == ("cuda:1", "bf16")
+    assert resp.json()["choices"][0]["message"]["content"] == '{"x":10,"y":20,"space":"norm1000"}'

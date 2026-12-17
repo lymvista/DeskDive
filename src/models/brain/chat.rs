@@ -257,17 +257,17 @@ impl Chat {
                 Protocol::DeepSeek(deepseek::Mode::new(profile)),
                 "deepseek-flash",
             ),
-            "openai-compat" | "cerebras" => {
+            "openai-compat" | "cerebras" | "opendesign" | "opendesign-go" => {
                 let effort = profile
                     .reasoning_effort
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let model = if profile.adapter == "cerebras" {
-                    "gpt-oss-120b"
-                } else {
-                    "gpt-4o-mini"
+                let model = match profile.adapter.as_str() {
+                    "cerebras" => "gpt-oss-120b",
+                    "opendesign" | "opendesign-go" => "gpt-6-luna",
+                    _ => "gpt-4o-mini",
                 };
                 (Protocol::OpenAI { effort }, model)
             }

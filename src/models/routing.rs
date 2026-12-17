@@ -150,6 +150,7 @@ impl ProfileConfig {
             "gemini-live" => "GEMINI_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
             "cerebras" => "CEREBRAS_API_KEY",
+            "opendesign" | "opendesign-go" => "OPENDESIGN_API_KEY",
             "aggregate" => "DESKDIVE_ROUTER_KEY",
             // Compatible local servers commonly run without authentication.
             // Never send the default OpenAI key to a custom compatible host.
@@ -181,6 +182,7 @@ impl ProfileConfig {
                 | "openai-stt" => Some("https://api.openai.com/v1"),
                 "anthropic" => Some("https://api.anthropic.com/v1"),
                 "cerebras" => Some("https://api.cerebras.ai/v1"),
+                "opendesign" | "opendesign-go" => Some("https://amr-link.open-design.ai/v1"),
                 "ollama" => Some("http://127.0.0.1:11434"),
                 "vla-msgpack" => Some("ws://127.0.0.1:8765/ws"),
                 "systemone" | "os_then_vlx" => Some("http://127.0.0.1:8000/v1/systemone"),

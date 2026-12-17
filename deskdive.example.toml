@@ -64,3 +64,9 @@ endpoint = "http://127.0.0.1:8000/v1/systemone"
 adapter = "aggregate"
 endpoint = "https://router.example.com/v1"
 api_key_env = "DESKDIVE_ROUTER_KEY"
+
+# OpenDesign Go: one key for 100+ text, vision, and multimodal models (https://go.open-design.ai/).
+[profiles.opendesign]
+adapter = "opendesign"
+model = "gpt-6-luna"
+api_key_env = "OPENDESIGN_API_KEY"

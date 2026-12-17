@@ -548,6 +548,7 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
         "openai-compat",
         "openai-responses",
         "cerebras",
+        "opendesign",
         "anthropic",
         "ollama",
     ] {
@@ -571,6 +572,11 @@ async fn reloading_toml_switches_cloud_and_local_adapters_behind_identical_brain
         ),
         (
             "cerebras",
+            "chat/completions",
+            r#"{"choices":[{"message":{"content":"same"}}]}"#,
+        ),
+        (
+            "opendesign",
             "chat/completions",
             r#"{"choices":[{"message":{"content":"same"}}]}"#,
         ),

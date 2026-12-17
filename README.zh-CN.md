@@ -143,6 +143,7 @@ DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA*
 | --- | --- | --- | --- |
 | **完全免费离线** | 本地 `Ollama` + 本地 Whisper（`openai-transcribe`）+ `direct` / `os` | **$0**（全程跑在自己机器上，免 CUDA） | 在 [`deskdive.example.toml`](deskdive.example.toml) 指向 `127.0.0.1`（本地端点免密钥） |
 | **低成本日常主力** | `DeepSeek`（`deepseek-chat` 极速或低档思考）+ `direct` / `os` | 按量计费，**每小时通常仅几美分** | `DEEPSEEK_API_KEY` |
+| **一键多模型聚合网关** | [`OpenDesign Go`](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_051&ref=b5430419223f4347bc68f6185e189e3b)（`adapter = "opendesign"`，一把 Key 调用 100+ 文本/视觉/多模态模型） | **低至 `$8/月`**（统一订阅 + OpenAI 兼容接口） | `OPENDESIGN_API_KEY` |
 | **实时语音看屏** | `Gemini 4 Live`（`models/gemini-4-live`）+ `passthrough` | 按实时会话分钟计费 | `GEMINI_API_KEY` |
 | **本地 GPU 极速微调** | `Dexter-1-0.8B`（`24.83 ms`）+ `VLX-Decide-1.0-2B` | **$0** 接口费（峰值显存约 `3.1 GiB` / `5.7 GiB`） | 可选 [`engine/dexter`](engine/dexter) 与 [`engine/vlx`](engine/vlx)（云端规划按需配 `OPENAI_API_KEY` / `DESKDIVE_ROUTER_KEY`） |
 

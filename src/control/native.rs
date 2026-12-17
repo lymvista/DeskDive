@@ -36,7 +36,10 @@ pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlErro
 }
 
 fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
-    if target.trim().is_empty() || target.starts_with('-') || target.contains(char::is_control) {
+    if target.trim().is_empty()
+        || target.trim().starts_with('-')
+        || target.contains(char::is_control)
+    {
         return Err(ControlError::InvalidRequest("Invalid native target".into()));
     }
     if intent == "open_url"
@@ -80,16 +83,40 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     {
         if intent == "focus_window" {
             command = Command::new("powershell.exe");
-            command.env("DESKDIVE_FOCUS", target)
-                .args(["-NoProfile", "-NonInteractive", "-Command",
-                    "if (!(New-Object -ComObject WScript.Shell).AppActivate($env:DESKDIVE_FOCUS)) { exit 1 }"]);
+            command.env("DESKDIVE_FOCUS", target).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "if (!(New-Object -ComObject WScript.Shell).AppActivate($env:DESKDIVE_FOCUS)) { exit 1 }",
+            ]);
+        } else if intent == "launch_app" {
+            command = Command::new("powershell.exe");
+            command.env("DESKDIVE_APP", target).args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$t = $env:DESKDIVE_APP.Trim(); \
+                 $exts = @($env:PATHEXT -split ';' | Where-Object { $_ }); \
+                 $cmd = Get-Command -Name $t -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -and (Test-Path -LiteralPath $_.Source -PathType Leaf) -and ($exts -contains [System.IO.Path]::GetExtension($_.Source)) } | Select-Object -First 1; \
+                 if ($cmd) { try { Start-Process -FilePath $cmd.Source -ErrorAction Stop; exit 0 } catch { exit 1 } }; \
+                 $exe = if ($t -match '\\.exe$') { $t } else { $t + '.exe' }; \
+                 foreach ($root in @('HKCU:', 'HKLM:')) { \
+                     $p = (Get-ItemProperty -LiteralPath ($root + '\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + $exe) -ErrorAction SilentlyContinue).'(default)'; \
+                     if ($p) { \
+                         $p = [Environment]::ExpandEnvironmentVariables($p.Trim('\"')); \
+                         if (Test-Path -LiteralPath $p -PathType Leaf) { try { Start-Process -FilePath $p -ErrorAction Stop; exit 0 } catch { exit 1 } } \
+                     } \
+                 }; \
+                 $apps = @(Get-StartApps); \
+                 $app = $apps | Where-Object { $_.AppID -ieq $t } | Select-Object -First 1; \
+                 if (-not $app) { $app = $apps | Where-Object { $_.Name -ieq $t } | Select-Object -First 1 }; \
+                 if (-not $app) { $app = $apps | Where-Object { $_.Name.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1 }; \
+                 if ($app) { $arg = 'shell:AppsFolder\\' + $app.AppID; Start-Process -FilePath explorer.exe -ArgumentList ('\"' + $arg.Replace('\"', '\"\"') + '\"'); exit 0 }; \
+                 exit 1",
+            ]);
         } else {
             command = Command::new("explorer.exe");
-            if intent == "launch_app" {
-                command.arg(format!("shell:AppsFolder\\{target}"));
-            } else {
-                command.arg(target);
-            }
+            command.arg(target);
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -131,6 +158,34 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_launch_app_passes_target_via_env_to_powershell() {
+        let chrome = launcher("launch_app", "Google Chrome").unwrap();
+        let firefox = launcher("launch_app", "Mozilla Firefox").unwrap();
+        let chrome_cmd = chrome.as_std();
+        let firefox_cmd = firefox.as_std();
+        assert_eq!(chrome_cmd.get_program(), "powershell.exe");
+        assert_eq!(firefox_cmd.get_program(), "powershell.exe");
+        let chrome_envs: Vec<_> = chrome_cmd.get_envs().collect();
+        let firefox_envs: Vec<_> = firefox_cmd.get_envs().collect();
+        assert!(chrome_envs.contains(&(
+            std::ffi::OsStr::new("DESKDIVE_APP"),
+            Some(std::ffi::OsStr::new("Google Chrome"))
+        )));
+        assert!(firefox_envs.contains(&(
+            std::ffi::OsStr::new("DESKDIVE_APP"),
+            Some(std::ffi::OsStr::new("Mozilla Firefox"))
+        )));
+        assert_eq!(
+            chrome_cmd.get_args().collect::<Vec<_>>(),
+            firefox_cmd.get_args().collect::<Vec<_>>()
+        );
+
+        let url = launcher("open_url", "https://example.org").unwrap();
+        assert_eq!(url.as_std().get_program(), "explorer.exe");
+    }
+
     #[test]
     fn invalid_targets_are_rejected_before_creating_a_native_command() {
         for (intent, target) in [
@@ -138,6 +193,7 @@ mod tests {
             ("open_url", "text without a scheme"),
             ("launch_app", "/tmp/program"),
             ("launch_app", "-h"),
+            ("launch_app", " -h"),
             ("focus_window", "  "),
             ("focus_window", "foo\nbar"),
         ] {

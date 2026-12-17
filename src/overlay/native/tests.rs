@@ -744,13 +744,26 @@ fn audit_live_stop_is_fixed_in_display_pixels() {
             width,
             height: 1080,
         });
-        let mut reference = None;
         for scale in [1., 1.5, 2., 0.5, 3.] {
             hud.options.scale = Some(scale);
-            for state in [PillState::Running, review_state(), PillState::Paused] {
+            let mut reference = None;
+            for state in [
+                PillState::Ready,
+                PillState::Listening,
+                PillState::Running,
+                PillState::Editing,
+                PillState::Paused,
+                review_state(),
+            ] {
                 show(&mut hud, state);
                 let l = hud.layout.as_ref().unwrap();
+                let host = hud.windows.dock.unwrap();
+                let left = l.bounds.x - host.x;
+                let right = (host.x + host.width as i32) - (l.bounds.x + l.bounds.width as i32);
+                assert!((left - right).abs() <= 1);
                 let mut stop = l.stop.unwrap();
+                assert_eq!(stop.width, (76. * l.scale).round() as u32);
+                assert_eq!(stop.height, (36. * l.scale).round() as u32);
                 stop.x += l.bounds.x;
                 stop.y += l.bounds.y;
                 assert_eq!(*reference.get_or_insert(stop), stop);
@@ -1667,7 +1680,7 @@ fn stationary_stop_click_after_dpi_redock_but_before_marker_still_stops() {
         old_bounds.y + old_stop.y + old_stop.height as i32 / 2,
     );
 
-    hud.windows.dpi = Some(144);
+    hud.windows.dpi = Some(108);
     hud.windows.server_time = Some(200);
     hud.windows.inputs.push(UiInput::Redraw);
     hud.poll().unwrap();

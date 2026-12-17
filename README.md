@@ -261,5 +261,5 @@ No. DeskDive ships standalone Linux, Windows, and macOS builds and works with lo
 
 **Where do platform guides and contribution docs live?**
 - Platform guides: [macOS guide](docs/macos.md) · [Linux Wayland & X11 guide](docs/wayland.md) · [Website](https://lymvista.github.io/DeskDive/) · [AI crawler index `llms.txt`](llms.txt)
-- Community & governance: [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [SECURITY.md](SECURITY.md)
+- Community & governance: [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [SECURITY.md](SECURITY.md) · [Code signing policy](SECURITY.md#code-signing-policy)
 - Credits & license: [NOTICE](NOTICE) · [THIRD_PARTY_LICENSES/](THIRD_PARTY_LICENSES) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

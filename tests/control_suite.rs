@@ -3148,7 +3148,18 @@ impl DesktopBackend for SwitchingDesktop {
                 "0" => window.app = Some("Chrome".into()),
                 "1" => window.title = "Edge Case Handling — VS Code".into(),
                 "2" => window.app = Some("Firefox".into()),
-                _ => unreachable!(),
+                id => {
+                    let (app, title) = match id {
+                        "3" => ("Chrome_WidgetWin_1", "main.rs — Visual Studio Code"),
+                        "4" => ("Chrome_WidgetWin_1", "Inbox — Google Chrome"),
+                        "5" => ("Chrome_WidgetWin_1", "Inbox — Microsoft Edge"),
+                        "6" => ("MozillaWindowClass", "Docs — Mozilla Firefox"),
+                        "7" => ("MozillaWindowClass", "Notes"),
+                        _ => unreachable!(),
+                    };
+                    window.app = Some(app.into());
+                    window.title = title.into();
+                }
             }
             Ok(frame)
         })
@@ -4302,6 +4313,14 @@ async fn instant_tab_switch_rechecks_live_focus_before_sending_key() {
     );
     assert!(io.applied.lock().unwrap().is_empty());
     assert!(desktop.observes.load(Ordering::Relaxed) >= 2);
+
+    desktop.observes.store(0, Ordering::Relaxed);
+    let err = control.command("select all".into()).await.unwrap_err();
+    assert!(
+        matches!(err, ControlError::InvalidRequest(reason) if reason == "Focused window is no longer a browser")
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(io.brains.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4395,4 +4414,98 @@ async fn review_deferred_audio_stays_fifo_when_new_audio_arrives_during_confirme
     duplex.release_audio.add_permits(1);
     duplex.events.push(Ok(BrainEvent::Finished));
     until_state(&control, SessionState::Listening).await;
+}
+
+#[tokio::test]
+async fn browser_shortcuts_use_platform_chords_locally_only_when_driveable() {
+    let io = duplex_harness();
+    let control = start_control(
+        config(),
+        Arc::new(SwitchingDesktop(io.clone())),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            brain: io.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let mac = cfg!(target_os = "macos");
+    let modifier = if mac { "Cmd" } else { "Ctrl" };
+    let cases: &[(&[&str], [&str; 2])] = &[
+        (&["select all", "全选"], [modifier, "a"]),
+        (
+            &["reload", "refresh", "刷新", "刷新页面", "重新加载"],
+            [modifier, "r"],
+        ),
+        (
+            &["back", "go back", "后退", "返回上一页"],
+            if mac { ["Cmd", "["] } else { ["Alt", "Left"] },
+        ),
+        (
+            &["forward", "go forward", "前进"],
+            if mac { ["Cmd", "]"] } else { ["Alt", "Right"] },
+        ),
+        (&["find", "查找", "页内查找"], [modifier, "f"]),
+    ];
+    for &(phrases, expected) in cases {
+        for &phrase in phrases {
+            control.command(phrase.into()).await.unwrap();
+            let applied = std::mem::take(&mut *io.applied.lock().unwrap());
+            assert!(
+                matches!(applied.as_slice(),[(_, Primitive::Key {chord})] if chord==&expected),
+                "{phrase}: {applied:?}"
+            );
+        }
+    }
+    assert!(io.brains.lock().unwrap().is_empty());
+    assert!(io.goals.lock().unwrap().is_empty());
+    assert!(io.checks.lock().unwrap().is_empty());
+
+    // Without injection capability the owner keeps the ordinary prompt path.
+    io.capture_only.store(true, Ordering::Relaxed);
+    control.command("reload".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    assert!(matches!(&io.brain_inputs.lock().unwrap()[0],BrainInput::Text(text) if text=="reload"));
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
+    for (id, browser) in [(3, false), (4, true), (5, true), (6, true), (7, false)] {
+        let io = duplex_harness();
+        io.window.store(id, Ordering::Relaxed);
+        let control = start_control(
+            config(),
+            Arc::new(SwitchingDesktop(io.clone())),
+            io.clone(),
+            Some(io.clone()),
+            ModelBundle {
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        control.command("next tab".into()).await.unwrap();
+        if browser {
+            assert!(
+                matches!(io.applied.lock().unwrap().as_slice(), [(_, Primitive::Key { chord })] if chord == &["Ctrl","Tab"])
+            );
+            assert!(io.brains.lock().unwrap().is_empty());
+        } else {
+            until_inputs(&io, 2).await;
+            assert!(io.applied.lock().unwrap().is_empty());
+            assert!(
+                matches!(&io.brain_inputs.lock().unwrap()[0], BrainInput::Text(text) if text == "next tab")
+            );
+        }
+    }
 }

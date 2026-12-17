@@ -797,3 +797,33 @@ async fn aggregate_cancellation_is_not_a_live_interruption_even_with_the_same_re
         SessionEvent::State(SessionState::Paused)
     ));
 }
+
+#[tokio::test]
+async fn live_scroll_requires_whole_nonzero_wheel_ticks_in_range() {
+    let mut live = Live::open().await;
+    let tools = live.declarations.as_array().unwrap();
+    assert!(tools.iter().all(|t| {
+        t["parameters"]["properties"]
+            .get("finish_on_success")
+            .is_none()
+    }));
+    let scroll = tools.iter().find(|t| t["name"] == "scroll").unwrap();
+    assert_eq!(
+        scroll["parameters"]["properties"]["delta"],
+        json!({"type":"integer","minimum":-20,"maximum":20})
+    );
+    let args = |delta: Value| json!({"target":"Page","delta":delta});
+    // Successful calls reset the consecutive malformed-call limit.
+    for (seq, bad, good, expected) in [
+        (1, vec![json!(0), json!(-21)], json!(-20), -20),
+        (2, vec![json!(21), json!(2147483648_i64)], json!(20), 20),
+        (3, vec![json!(1.5)], json!(-2.0), -2),
+    ] {
+        for delta in bad {
+            live.rejected("scroll", args(delta), "delta").await;
+        }
+        assert!(
+            matches!(live.accepted("scroll",args(good),seq).await,Update::Ready(Action::Scroll{delta,..}) if delta==expected)
+        );
+    }
+}

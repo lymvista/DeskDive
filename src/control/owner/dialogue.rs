@@ -288,6 +288,7 @@ impl Owner {
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
+        self.hud_command = Some(Arc::from(text));
         self.submit_instant(update, reply).await;
     }
 
@@ -312,13 +313,20 @@ impl Owner {
     }
 
     pub(super) fn prepare_brain(&mut self, input: BrainInput, reply: Option<Reply<()>>) {
+        self.hud_command = match &input {
+            BrainInput::Text(text) => Some(Arc::from(text.as_str())),
+            _ => None,
+        };
         let mut work = self.work();
         let request = self.config.capture.clone();
         let scene = self.scene();
+        let context = self.hud_context();
+        let cues = self.feedback();
         self.active_command = None;
         self.job = Some(Box::pin(async move {
             let result = async {
-                work.wait(work.overlay.present(scene)).await?;
+                work.wait(work.overlay.present_hud(scene, context)).await?;
+                cues.send(HudCueKind::Phase(HudPhase::Thinking));
                 if work.desktop.capabilities().capture {
                     work.capture(request).await?;
                 }
@@ -606,6 +614,7 @@ impl Owner {
         } else if self.instant_turn {
             self.status.generation_id += 1;
             self.repeats.reset();
+            self.hud_command = None;
         }
         self.instant_turn = false;
         if self.speech.is_some() {
@@ -614,7 +623,10 @@ impl Owner {
             self.status.state = Ready;
             self.listen();
         }
-        let _ = self.present().await;
+        let _ = self
+            .overlay
+            .finish_hud(self.scene(), self.hud_context())
+            .await;
         false
     }
 }
@@ -654,9 +666,25 @@ impl Owner {
         }
     }
 
+    pub(super) fn partial(&mut self, text: String) {
+        if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
+            return;
+        }
+        self.has_partial = !text.is_empty();
+        self.feedback().send(HudCueKind::Partial(text));
+    }
+
     pub(super) async fn speech_event(&mut self, event: Option<Result<SpeechEvent, ModelError>>) {
         let prompt = match event {
-            Some(Ok(SpeechEvent::Final(text))) if !text.trim().is_empty() => {
+            Some(Ok(SpeechEvent::Partial(text))) => {
+                self.partial(text);
+                return;
+            }
+            Some(Ok(SpeechEvent::Final(text))) => {
+                self.partial(String::new());
+                if text.trim().is_empty() {
+                    return;
+                }
                 if self.status.state == Running
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
@@ -690,6 +718,7 @@ impl Owner {
                 let Some(onset) = gate.push(pcm) else {
                     return;
                 };
+                self.partial(String::new());
                 if self.dialogue.is_some() {
                     let microphone = self.speech.take();
                     if self.interrupt(Running).await.is_err() {
@@ -699,16 +728,21 @@ impl Owner {
                 }
                 BrainInput::Audio(onset)
             }
-            Some(Ok(SpeechEvent::SpeechStarted)) if self.status.state == Running => {
-                self.interrupt_speech().await;
+            Some(Ok(SpeechEvent::SpeechStarted)) => {
+                self.partial(String::new());
+                if self.status.state == Running {
+                    self.interrupt_speech().await;
+                }
                 return;
             }
             Some(Err(ModelError::DeadlineExceeded)) => {
+                self.partial(String::new());
                 self.speech = None;
                 self.listen();
                 return;
             }
             None | Some(Err(_)) => {
+                self.partial(String::new());
                 if let Some(Err(error)) = event {
                     tracing::warn!("Voice input stopped. {error}");
                 }
@@ -726,16 +760,35 @@ impl Owner {
     }
 }
 
-/// Measure consecutive 10 ms windows in samples, independent of capture packet size,
-/// against an adaptive ambient floor. Keep the preceding 300 ms as well so the attack
-/// of a quiet word isn't clipped.
+/// Measure 10 ms windows across capture packets. Keep 300 ms of pre-roll and
+/// the entire candidate, including brief dips between voiced syllables.
 struct SpeechOnset {
     recent: VecDeque<i16>,
     voiced: usize,
-    energy: u64,
-    bg_samples: usize,
-    bg_energy: u64,
+    active_span: usize,
+    gap: usize,
+    window: OnsetWindow,
+    quiet: usize,
+    quiet_energy: u64,
+    last_voiced_rms: f64,
     floor: f64,
+}
+
+#[derive(Default)]
+struct OnsetWindow {
+    samples: usize,
+    hits: usize,
+    energy: u64,
+}
+
+impl OnsetWindow {
+    fn rms(&self) -> f64 {
+        (self.energy as f64 / self.samples as f64).sqrt()
+    }
+
+    fn voiced(&self, threshold: f64) -> bool {
+        self.hits >= 2 && self.rms() >= threshold
+    }
 }
 
 impl Default for SpeechOnset {
@@ -743,9 +796,12 @@ impl Default for SpeechOnset {
         Self {
             recent: VecDeque::new(),
             voiced: 0,
-            energy: 0,
-            bg_samples: 0,
-            bg_energy: 0,
+            active_span: 0,
+            gap: 0,
+            window: OnsetWindow::default(),
+            quiet: 0,
+            quiet_energy: 0,
+            last_voiced_rms: 0.,
             floor: Self::MIN_FLOOR,
         }
     }
@@ -755,49 +811,390 @@ impl SpeechOnset {
     const WINDOW: usize = 160;
     const ONSET: usize = 4_800;
     const PREROLL: usize = 4_800;
-    const MIN_FLOOR: f64 = 160.0;
-    const MAX_FLOOR: f64 = 512.0;
+    const MAX_GAP: usize = 640;
+    const MIN_FLOOR: f64 = 100.0;
+    const MAX_FLOOR: f64 = 360.0;
+
+    fn threshold(&self) -> f64 {
+        2.8 * self.floor
+    }
+
+    fn reset_candidate(&mut self) {
+        self.voiced = 0;
+        self.active_span = 0;
+        self.gap = 0;
+        self.window = OnsetWindow::default();
+        self.quiet = 0;
+        self.quiet_energy = 0;
+        self.last_voiced_rms = 0.;
+    }
+
+    fn background(&mut self, rms: f64) {
+        if rms < self.threshold() {
+            let alpha = if rms > self.floor { 0.08 } else { 0.12 };
+            self.floor =
+                (self.floor + alpha * (rms - self.floor)).clamp(Self::MIN_FLOOR, Self::MAX_FLOOR);
+        }
+        self.reset_candidate();
+    }
+
+    fn credit(&mut self, window: OnsetWindow) {
+        self.voiced = (self.voiced + window.samples).min(Self::ONSET);
+        self.gap = 0;
+        if window.samples >= 2 {
+            self.last_voiced_rms = window.rms();
+        }
+    }
+
+    fn finish_window(&mut self, threshold: f64) {
+        let window = std::mem::take(&mut self.window);
+        if window.voiced(threshold) {
+            self.credit(window);
+        } else if self.voiced > 0 {
+            self.gap += Self::WINDOW;
+            if self.gap > Self::MAX_GAP {
+                self.reset_candidate();
+            }
+        } else {
+            self.background(window.rms());
+        }
+    }
+
+    fn measure(&mut self, sample: i16) {
+        let threshold = self.threshold();
+        let amplitude = sample.unsigned_abs();
+        let hit = f64::from(amplitude) >= threshold;
+        if self.active_span == 0 && hit {
+            self.window = OnsetWindow::default();
+            self.active_span = 1;
+        } else if self.active_span != 0 {
+            self.active_span += 1;
+        }
+        self.window.samples += 1;
+        self.window.hits += usize::from(hit);
+        self.window.energy += u64::from(amplitude).pow(2);
+        if self.window.samples == Self::WINDOW {
+            self.finish_window(threshold);
+        } else if self.voiced > 0
+            && self.voiced + self.window.samples >= Self::ONSET
+            && self.window.voiced(threshold)
+        {
+            self.voiced = Self::ONSET;
+        }
+    }
+
+    fn close_tail(&mut self) {
+        let window = std::mem::take(&mut self.window);
+        let sustained = self.voiced > 0
+            && self.gap == 0
+            && window.samples == 1
+            && window.hits == 1
+            && window.rms() <= 4.0 * self.last_voiced_rms;
+        // A single hit can continue a syllable, but cannot finish onset.
+        if window.voiced(self.threshold()) || (sustained && self.voiced + 1 < Self::ONSET) {
+            self.credit(window);
+        } else if self.voiced == 0 {
+            self.reset_candidate();
+        } else {
+            self.gap += window.samples;
+        }
+    }
+
+    fn observe(&mut self, sample: i16) {
+        // Hold a trailing valley apart until we know whether it spans 10 ms.
+        let threshold = self.threshold();
+        if self.active_span != 0 && f64::from(sample.unsigned_abs()) < threshold {
+            self.quiet += 1;
+            self.quiet_energy += u64::from(sample.unsigned_abs()).pow(2);
+            if self.voiced == 0 && self.window.samples + self.quiet == Self::WINDOW {
+                let combined_rms =
+                    ((self.window.energy + self.quiet_energy) as f64 / Self::WINDOW as f64).sqrt();
+                if self.window.hits < 2 || combined_rms < threshold {
+                    self.background(combined_rms);
+                    return;
+                }
+            }
+            if self.quiet == Self::WINDOW && self.window.samples > 0 {
+                self.close_tail();
+            }
+            if self.quiet >= Self::WINDOW && self.gap + self.quiet > Self::MAX_GAP {
+                self.reset_candidate();
+            }
+            return;
+        }
+        let quiet = std::mem::take(&mut self.quiet);
+        self.quiet_energy = 0;
+        if self.voiced > 0 && quiet >= Self::WINDOW {
+            self.gap += quiet;
+            self.active_span += quiet;
+        } else {
+            // Short valleys belong in the RMS measurement, including those
+            // split across packets. The original samples are in the pre-roll.
+            for offset in (1..=quiet).rev() {
+                self.measure(self.recent[self.recent.len() - 1 - offset]);
+                if self.voiced == Self::ONSET {
+                    return;
+                }
+            }
+        }
+        self.measure(sample);
+    }
 
     fn push(&mut self, pcm: Vec<i16>) -> Option<Vec<i16>> {
         let mut samples = pcm.into_iter();
         while let Some(sample) = samples.next() {
             self.recent.push_back(sample);
-            let sq = u64::from(sample.unsigned_abs()).pow(2);
-            self.bg_samples += 1;
-            self.bg_energy += sq;
-            if self.bg_samples == Self::WINDOW {
-                let bg_rms = (self.bg_energy as f64 / Self::WINDOW as f64).sqrt();
-                if bg_rms < 3.0 * self.floor || bg_rms <= Self::MAX_FLOOR {
-                    let alpha = if bg_rms > self.floor { 0.40 } else { 0.05 };
-                    self.floor = (self.floor + alpha * (bg_rms - self.floor))
-                        .clamp(Self::MIN_FLOOR, Self::MAX_FLOOR);
-                }
-                self.bg_samples = 0;
-                self.bg_energy = 0;
+            self.observe(sample);
+            // Replaying a short valley can complete onset before the current
+            // sample. Return its tail before trimming any more pre-roll.
+            if self.voiced == Self::ONSET {
+                self.reset_candidate();
+                return Some(self.recent.drain(..).chain(samples).collect());
             }
-            let thresh = 3.0 * self.floor;
-            let amplitude = f64::from(sample.unsigned_abs());
-            if self.voiced != 0 || amplitude >= thresh {
-                self.voiced += 1;
-                self.energy += sq;
-                if self.voiced.is_multiple_of(Self::WINDOW) {
-                    let rms = (self.energy as f64 / Self::WINDOW as f64).sqrt();
-                    if rms < thresh {
-                        self.voiced = 0;
-                    }
-                    self.energy = 0;
-                }
-            }
-            let keep = Self::PREROLL + self.voiced;
+            let keep = Self::PREROLL + self.active_span + self.quiet;
             if self.recent.len() > keep {
                 self.recent.drain(..self.recent.len() - keep);
             }
-            if self.voiced == Self::ONSET {
-                self.voiced = 0;
-                self.energy = 0;
-                return Some(self.recent.drain(..).chain(samples).collect());
-            }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod speech_onset {
+    use super::SpeechOnset;
+
+    #[test]
+    fn repeated_utterances_and_their_dips_do_not_raise_the_floor() {
+        let mut gate = SpeechOnset::default();
+        assert!(gate.push(vec![140; 16_000]).is_none());
+        let floor = gate.floor;
+        for _ in 0..4 {
+            let utterance = [vec![600; 2_400], vec![270; 640], vec![450; 2_400]].concat();
+            assert!(gate.push(utterance).is_some());
+            assert_eq!(gate.floor, floor);
+        }
+    }
+
+    #[test]
+    fn quiet_syllables_keep_short_dips_without_counting_them_as_voice() {
+        let mut gate = SpeechOnset::default();
+        assert!(gate.push(vec![47; 5_127]).is_none());
+        let utterance = [
+            vec![450; 1_600],
+            vec![80; 320],
+            vec![600; 1_600],
+            vec![55; 640],
+            vec![500; 1_599],
+        ]
+        .concat();
+        for chunk in utterance.chunks(237) {
+            assert!(gate.push(chunk.to_vec()).is_none());
+        }
+        let tail = vec![500, 17, 25];
+        let pcm = gate.push(tail.clone()).expect("300 ms of speech");
+        assert_eq!(pcm, [vec![47; 4_800], utterance, tail].concat());
+    }
+
+    #[test]
+    fn a_valley_at_onset_preserves_the_full_pre_roll_and_packet_tail() {
+        let mut gate = SpeechOnset::default();
+        let pcm = [vec![7; 4_800], vec![600; 4_799], vec![0, 600, 19]].concat();
+        let captured = gate.push(pcm.clone()).unwrap();
+        assert_eq!(captured.len(), pcm.len());
+        assert_eq!(captured, pcm);
+    }
+
+    #[test]
+    fn a_fifth_quiet_window_breaks_the_run_and_trims_the_pre_roll() {
+        let mut gate = SpeechOnset::default();
+        assert!(gate.push(vec![550; 4_640]).is_none());
+        assert!(gate.push(vec![20; 800]).is_none());
+        assert!(gate.push(vec![450; 4_799]).is_none());
+        let pcm = gate.push(vec![450]).expect("a fresh 300 ms run");
+        assert_eq!(
+            pcm,
+            [vec![550; 4_000], vec![20; 800], vec![450; 4_800]].concat()
+        );
+    }
+
+    #[test]
+    fn a_mixed_window_neither_shortens_a_long_gap_nor_erases_a_quiet_syllable() {
+        let mut gate = SpeechOnset::default();
+        let separated = [vec![600; 4_640], vec![0; 720], vec![600; 80]].concat();
+        assert!(gate.push(separated).is_none());
+
+        let mut gate = SpeechOnset::default();
+        let speech = [vec![300; 2_320], vec![0; 640], vec![300; 2_640]].concat();
+        assert_eq!(gate.push(speech.clone()), Some(speech));
+    }
+
+    #[test]
+    fn single_peaks_separated_by_a_pause_do_not_complete_onset() {
+        for gap in [500, 640] {
+            let mut gate = SpeechOnset::default();
+            let pcm = [
+                vec![600; 4640],
+                vec![0; 80],
+                vec![600],
+                vec![0; gap],
+                vec![i16::MIN],
+                vec![0; 159],
+                vec![600],
+            ]
+            .concat();
+            assert!(gate.push(pcm).is_none(), "{gap}");
+        }
+    }
+
+    #[test]
+    fn loud_partial_tail_is_retained_across_a_forty_ms_pause() {
+        for level in [4000, i16::MAX] {
+            let mut gate = SpeechOnset::default();
+            let pcm = [vec![level; 2241], vec![0; 640], vec![level; 2559]].concat();
+            assert!(gate.push(pcm.clone()).as_ref() == Some(&pcm));
+        }
+    }
+
+    #[test]
+    fn quiet_gaps_use_sample_boundaries_even_when_a_syllable_ends_mid_window() {
+        for level in [300, 4000] {
+            for first in [2_240, 2_241, 2_320, 2_399] {
+                for gap in [639, 640, 641, 720] {
+                    let mut gate = SpeechOnset::default();
+                    let needed = if gap <= 640 { 4_800 - first } else { 4_800 };
+                    // With a one-sample remainder the last window needs a second hit.
+                    let needed = needed + usize::from(needed % SpeechOnset::WINDOW == 1);
+                    let pcm = [vec![level; first], vec![0; gap], vec![level; needed]].concat();
+                    for chunk in pcm[..pcm.len() - 1].chunks(137) {
+                        assert!(
+                            gate.push(chunk.to_vec()).is_none(),
+                            "{first} then {gap} quiet"
+                        );
+                    }
+                    assert!(
+                        gate.push(vec![level]).as_ref() == Some(&pcm),
+                        "{level}: {first} then {gap} quiet"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_final_hit_cannot_trigger_on_the_following_silence() {
+        let mut gate = SpeechOnset::default();
+        let pcm = [vec![600; 2_399], vec![0; 640], vec![600; 2_401]].concat();
+        assert!(gate.push(pcm).is_none());
+        assert_eq!((gate.voiced, gate.window.hits), (4_799, 1));
+        assert!(gate.push(vec![0; 160]).is_none());
+    }
+
+    #[test]
+    fn opening_partial_window_preserves_the_exact_pause_length() {
+        let mut gate = SpeechOnset::default();
+        assert!(
+            gate.push([vec![4000; 80], vec![0; 720], vec![4000; 4640]].concat())
+                .is_none()
+        );
+        let mut gate = SpeechOnset::default();
+        let pcm = [vec![4000; 80], vec![0; 640], vec![4000; 4720]].concat();
+        assert!(gate.push(pcm.clone()).as_ref() == Some(&pcm));
+        let mut gate = SpeechOnset::default();
+        assert!(
+            gate.push([vec![4000; 80], vec![0; 80], vec![4000]].concat())
+                .is_none()
+        );
+        assert_eq!((gate.voiced, gate.window.samples), (160, 1));
+    }
+
+    #[test]
+    fn short_voiced_syllable_separates_two_forty_ms_pauses() {
+        let pcm = [
+            vec![600; 2240],
+            vec![0; 640],
+            vec![600; 80],
+            vec![0; 640],
+            vec![600; 2480],
+        ]
+        .concat();
+        assert!(SpeechOnset::default().push(pcm.clone()).as_ref() == Some(&pcm));
+    }
+
+    #[test]
+    fn isolated_spikes_do_not_extend_the_next_utterance() {
+        // Even a full-scale impulse can exceed the RMS threshold on its own.
+        for peak in [1_000, i16::MIN] {
+            let mut gate = SpeechOnset::default();
+            assert!(gate.push(vec![peak]).is_none());
+            assert!(gate.push(vec![0; 159]).is_none());
+            assert_eq!((gate.voiced, gate.active_span, gate.gap), (0, 0, 0));
+            assert!(gate.push(vec![600; 4_799]).is_none());
+            assert!(gate.push(vec![600]).is_some());
+        }
+    }
+
+    #[test]
+    fn a_full_scale_impulse_cannot_complete_a_sustained_utterance() {
+        let mut gate = SpeechOnset::default();
+        for peak in [i16::MAX, i16::MIN] {
+            for quiet in [159, 160, 320, 639, 640, 641] {
+                let mut candidate = SpeechOnset::default();
+                assert!(candidate.push(vec![600; 4_640]).is_none());
+                assert!(candidate.push(vec![peak]).is_none());
+                assert!(candidate.push(vec![0; quiet]).is_none());
+                assert!(
+                    candidate.push(vec![600; 159]).is_none(),
+                    "{peak} then {quiet}"
+                );
+            }
+        }
+        let impulse = [vec![i16::MIN], vec![0; 159]].concat();
+        assert!(gate.push(vec![600; 4_640]).is_none());
+        assert!(gate.push(impulse.clone()).is_none());
+        assert!(gate.push(vec![600; 159]).is_none());
+        assert!(gate.push(vec![600]).is_some());
+
+        assert!(gate.push(vec![600; 4_640]).is_none());
+        assert!(gate.push(impulse.repeat(32)).is_none());
+        assert!(gate.push(vec![600; 4_799]).is_none());
+        assert!(gate.push(vec![600]).is_some());
+    }
+
+    #[test]
+    fn a_zero_crossing_at_a_window_edge_is_still_part_of_the_waveform() {
+        let mut gate = SpeechOnset::default();
+        let speech: Vec<_> = (0..4_800)
+            .map(|i| (600.0 * (std::f64::consts::TAU * f64::from(i) / 128.0).cos()) as i16)
+            .collect();
+        assert_eq!(gate.push(speech.clone()), Some(speech));
+    }
+
+    #[test]
+    fn a_single_peak_during_a_dip_neither_counts_as_voice_nor_restarts_the_gap() {
+        for offset in [0, 79, 159] {
+            let mut gate = SpeechOnset::default();
+            assert!(gate.push(vec![600; 4_640]).is_none());
+            assert!(gate.push(vec![0; 320]).is_none());
+            let mut impulse = vec![0; 160];
+            impulse[offset] = i16::MIN;
+            assert!(gate.push(impulse).is_none());
+            assert!(gate.push(vec![0; 320]).is_none());
+            assert!(gate.push(vec![600; 4_799]).is_none());
+            assert!(gate.push(vec![600]).is_some());
+        }
+    }
+
+    #[test]
+    fn steady_ambient_noise_and_a_step_up_stay_quiet() {
+        let mut gate = SpeechOnset::default();
+        // The peaks cross the instantaneous threshold, but each full window
+        // measures about 188 RMS before the step and 501 RMS afterwards.
+        for peak in [420, 1_120] {
+            let noise = [peak, 0, 0, 0, 0, -peak, 0, 0, 0, 0].repeat(1_600);
+            assert!(gate.push(noise).is_none());
+        }
+        assert_eq!(gate.floor, 360.0);
+        assert!(gate.push(vec![1_100; 4_800]).is_some());
     }
 }

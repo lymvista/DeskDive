@@ -35,7 +35,7 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
             let target = event.get_integer_value_field(
                 Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
             );
-            let on_overlay = HUD.lock().unwrap().is_some_and(|h| {
+            let on_overlay = HUD.lock().unwrap().visible.is_some_and(|h| {
                 if target == 0 {
                     h.pill.contains(&event.location())
                 } else {

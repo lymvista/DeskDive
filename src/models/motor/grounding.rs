@@ -7,6 +7,13 @@ use super::{ModelError, NormPoint, Observation, Rect, center, valid_point, visio
 const MAX_EDGE: u32 = 1280;
 type Location = (NormPoint, Option<Rect>);
 
+#[derive(Clone, Copy)]
+enum Space {
+    Normalized,
+    Pixel,
+    Norm1000,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ScopedQuery {
@@ -61,11 +68,11 @@ pub(super) async fn locate(
     .await
     .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
     let prompt = format!(
-        "Locate {query:?} in this {}x{} screenshot. Return only JSON with \"space\":\"normalized\", \
-         \"point\":[x,y] and optional \"bounds\":[left,top,right,bottom]. \
-         Axes run from 0 to 1, first to last pixel. For pixel coordinates use \"space\":\"pixel\". \
-         If absent, return {{\"found\":false}}.",
-        size.0, size.1
+        "Localize the UI element {query:?}.\n\
+         Only when no matching element is visible, set found to false and omit coordinates.\n\
+         Return only JSON. For a visible match, choose a point inside the control and return \
+         {{\"x\":<int 0-1000>,\"y\":<int 0-1000>,\"space\":\"norm1000\"}}.\n\
+         Coordinates are relative to this image, from top left to bottom right."
     );
     let result = client.structured(prompt, vec![url]).await?;
     let Some((mut point, bounds)) = parse(&result, size, roi)? else {
@@ -121,39 +128,65 @@ fn parse(reply: &Value, size: (u32, u32), screen: Rect) -> Result<Option<Locatio
             }
         })
         .transpose()?;
-    let pixels = match reply.get("space").or_else(|| reply.get("coordinate_space")) {
-        Some(Value::String(s)) if s == "pixel" || s == "pixels" => true,
-        Some(Value::String(s)) if s == "normalized" => false,
+    let space = match reply.get("space").or_else(|| reply.get("coordinate_space")) {
+        Some(Value::String(s)) => match s.as_str() {
+            "pixel" | "pixels" => Space::Pixel,
+            "normalized" => Space::Normalized,
+            "norm1000" | "thousand" | "0-1000" => Space::Norm1000,
+            _ => return Err(invalid()),
+        },
         None => match reply.get("normalized") {
-            Some(Value::Bool(normalized)) => !normalized,
-            None => point
+            Some(Value::Bool(true)) => Space::Normalized,
+            Some(Value::Bool(false)) => Space::Pixel,
+            None if point
                 .iter()
                 .flatten()
                 .chain(bounds.iter().flatten())
-                .any(|&n| n > 1.),
+                .any(|&n| n > 1.) =>
+            {
+                Space::Pixel
+            }
+            None => Space::Normalized,
             _ => return Err(invalid()),
         },
         _ => return Err(invalid()),
     };
     let normalize = |x: f64, y: f64| {
-        let p = if pixels {
-            if x > f64::from(size.0 - 1) || y > f64::from(size.1 - 1) {
-                return Err(invalid());
+        let point = match space {
+            Space::Pixel => {
+                if x > f64::from(size.0 - 1) || y > f64::from(size.1 - 1) {
+                    return Err(invalid());
+                }
+                NormPoint {
+                    x: x / f64::from((size.0 - 1).max(1)),
+                    y: y / f64::from((size.1 - 1).max(1)),
+                }
             }
-            NormPoint {
-                x: x / f64::from((size.0 - 1).max(1)),
-                y: y / f64::from((size.1 - 1).max(1)),
+            Space::Norm1000 => {
+                if ![x, y]
+                    .into_iter()
+                    .all(|n| n.is_finite() && (0.0..=1000.0).contains(&n))
+                {
+                    return Err(invalid());
+                }
+                NormPoint {
+                    x: x / 1000.,
+                    y: y / 1000.,
+                }
             }
-        } else {
-            NormPoint { x, y }
+            Space::Normalized => NormPoint { x, y },
         };
-        valid_point(p).then_some(p).ok_or_else(invalid)
+        valid_point(point).then_some(point).ok_or_else(invalid)
     };
     let rect = bounds
         .map(|[x0, y0, mut x1, mut y1]| {
             if raw_bounds.is_some_and(Value::is_object) {
                 // A pixel Rect uses a count, while corner coordinates are inclusive.
-                let adjustment = if pixels { 1. } else { 0. };
+                let adjustment = if matches!(space, Space::Pixel) {
+                    1.
+                } else {
+                    0.
+                };
                 if x1 <= 0. || y1 <= 0. {
                     return Err(invalid());
                 }

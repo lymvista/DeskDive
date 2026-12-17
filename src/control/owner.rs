@@ -1,6 +1,7 @@
 //! The only writer of session state. Slow work is polled alongside input and
 //! HUD events. A second operation cannot start until the first one has drained.
 use std::collections::VecDeque;
+use std::sync::atomic::AtomicU64;
 
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
@@ -8,13 +9,15 @@ use uuid::Uuid;
 
 use crate::desktop::{InputEvent, InputKind, InputSource};
 use crate::models::{BrainEvent, BrainInput, Ctx, Output, SpeechEvent};
-use crate::overlay::{OverlayEvent, PillState, Scene};
+use crate::overlay::{HudContext, HudCue, HudCueKind, HudPhase, OverlayEvent, PillState, Scene};
 
 use super::{work::Work, *};
 use SessionState::*;
 
 mod dialogue;
 use dialogue::{BrainStep, Destination, Dialogue, Microphone};
+mod feedback;
+use feedback::ActionFeedback;
 mod review;
 use review::Pending;
 
@@ -115,6 +118,9 @@ pub(super) struct Owner {
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
     active_command: Option<String>,
+    hud_command: Option<Arc<str>>,
+    hud_seq: Arc<AtomicU64>,
+    has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
     audio_queue: VecDeque<Vec<i16>>,
@@ -157,6 +163,9 @@ impl Owner {
             repeats: gate::RepeatGuard::default(),
             pending: None,
             active_command: None,
+            hud_command: None,
+            hud_seq: Arc::default(),
+            has_partial: false,
             review_observation: None,
             instant_turn: false,
             audio_queue: VecDeque::new(),
@@ -400,8 +409,10 @@ impl Owner {
     }
 
     fn retire_generation(&mut self) {
+        self.partial(String::new());
         self.repeats.reset();
         self.active_command = None;
+        self.hud_command = None;
         self.review_observation = None;
         self.instant_turn = false;
         self.audio_queue.clear();
@@ -425,6 +436,7 @@ impl Owner {
 
     async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
         let leaving_running = self.status.state == Running && state == Listening;
+        self.overlay.invalidate_feedback(self.status.generation_id);
         self.retire_generation();
         self.status.scene_revision += 1;
         self.status.state = state;
@@ -499,7 +511,15 @@ impl Owner {
     }
 
     pub(super) fn present(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
-        self.overlay.present(self.scene())
+        self.overlay.present_hud(self.scene(), self.hud_context())
+    }
+
+    fn hud_context(&self) -> HudContext {
+        HudContext {
+            generation_id: self.status.generation_id,
+            command: self.hud_command.clone(),
+            review_target: None,
+        }
     }
 
     fn scene(&self) -> Scene {
@@ -748,17 +768,20 @@ impl Owner {
         }
         let mut work = self.work();
         let instant = self.instant_turn;
-        let scene = (entering || instant).then(|| self.scene());
+        let presentation = (entering || instant).then(|| (self.scene(), self.hud_context()));
+        let cues = self.feedback();
+        let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
         let ack = self.ack();
         self.active_command = reply.command_id.clone();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if let Some(scene) = scene {
-                    work.wait(work.overlay.present(scene)).await?;
+                if let Some((scene, context)) = presentation {
+                    work.wait(work.overlay.present_hud(scene, context)).await?;
                 }
-                if matches!(update, Update::Begin(_) | Update::Delta(_)) {
+                if fragment {
                     return Ok(ack);
                 }
+                ActionFeedback::attach(&mut work, cues.clone());
                 if instant {
                     let result = instant::execute(&mut work, update).await?;
                     // The foreground and scroll position may have changed.
@@ -779,6 +802,9 @@ impl Owner {
                 Ok(result)
             }
             .await;
+            if !fragment {
+                cues.send(HudCueKind::ActionFinished);
+            }
             (work, Completion::Submitted(reply, result))
         }));
     }
@@ -797,6 +823,7 @@ impl Owner {
             return;
         }
         let mut scene = self.scene();
+        let context = self.hud_context();
         scene.revision += 1;
         if changes.is_empty() {
             scene.shapes.clear();
@@ -809,7 +836,8 @@ impl Owner {
                 if !scene.shapes.is_empty() {
                     scene.bounds = work.before().await?.bounds;
                 }
-                work.wait(work.overlay.present(scene.clone())).await?;
+                work.wait(work.overlay.present_hud(scene.clone(), context))
+                    .await?;
                 Ok(scene.shapes)
             }
             .await;

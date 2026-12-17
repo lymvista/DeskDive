@@ -45,6 +45,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "PX", default_value_t = overlay::DEFAULT_TOP_OFFSET)]
     hud_top_offset: u32,
 
+    /// Override automatic HUD scaling (0.5 to 3.0).
+    #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
+    hud_scale: Option<f32>,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -119,7 +123,22 @@ enum Command {
     },
 }
 
+fn hud_scale(value: &str) -> Result<f32, &'static str> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|v| (0.5..=3.0).contains(v))
+        .ok_or("expected a finite HUD scale from 0.5 to 3.0")
+}
+
 impl Cli {
+    fn hud_options(&self) -> overlay::HudOptions {
+        overlay::HudOptions {
+            top_offset: self.hud_top_offset,
+            scale: self.hud_scale,
+        }
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn needs_appkit(&self) -> bool {
         match self.command {
@@ -162,13 +181,13 @@ async fn session(
     models: ModelBundle,
     headless: bool,
     sound: bool,
-    hud_top_offset: u32,
+    hud: overlay::HudOptions,
     model_timeout: Duration,
 ) -> Result<ControlHandle, Error> {
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
     } else {
-        overlay::platform_overlay_with_top_offset(hud_top_offset)?
+        overlay::platform_overlay_with_options(hud)?
     };
     let audio =
         if sound && (models.capabilities.speech_input || models.capabilities.brain_audio_output) {
@@ -376,7 +395,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         return Ok(());
     }
     if let Command::Doctor { json } = cli.command {
-        return doctor::run(cli.routes(), json, cli.hud_top_offset).await;
+        return doctor::run(cli.routes(), json, cli.hud_options()).await;
     }
     let config = cli.routes()?;
     let models = routing::build_models(&config)?;
@@ -384,7 +403,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     let desktop = linux_desktop(&cli.command)?;
     #[cfg(not(target_os = "linux"))]
     let desktop = desktop::platform_desktop()?;
-    let hud_top_offset = cli.hud_top_offset;
+    let hud = cli.hud_options();
     match cli.command {
         Command::Run {
             prompt,
@@ -401,7 +420,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 models,
                 headless,
                 !text_only,
-                hud_top_offset,
+                hud,
                 config.model_timeout(),
             )
             .await?;
@@ -417,7 +436,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                         models.clone(),
                         false,
                         false,
-                        hud_top_offset,
+                        hud,
                         config.model_timeout(),
                     )
                     .await?,
@@ -446,7 +465,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 models,
                 headless,
                 false,
-                hud_top_offset,
+                hud,
                 config.model_timeout(),
             )
             .await?;
@@ -503,6 +522,12 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
             command.extend([
                 PathBuf::from("--hud-top-offset"),
                 PathBuf::from(cli.hud_top_offset.to_string()),
+            ]);
+        }
+        if let Some(scale) = cli.hud_scale {
+            command.extend([
+                PathBuf::from("--hud-scale"),
+                PathBuf::from(scale.to_string()),
             ]);
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{

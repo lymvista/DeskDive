@@ -1,8 +1,9 @@
 name: PR Triage Gate
 
 "on":
-  pull_request_target:
-    types: [opened, edited, reopened, synchronize, ready_for_review]
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
 
 permissions:
   pull-requests: write
@@ -10,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-gate-${{ github.event.pull_request.number }}
+  group: pr-gate-sweep
   cancel-in-progress: true
 
 jobs:
@@ -18,264 +19,278 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Evaluate PR scope and template completeness
+      - name: Evaluate open PR scope and template completeness
         uses: actions/github-script@v7
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pr = context.payload.pull_request;
             const MARKER = '<!-- deskdive-pr-gate -->';
+            const sizeLabels = ['size/XS', 'size/S', 'size/M', 'size/L'];
 
-            const files = await github.paginate(github.rest.pulls.listFiles, {
+            const openPrs = await github.paginate(github.rest.pulls.list, {
               owner,
               repo,
-              pull_number: pr.number,
+              state: 'open',
               per_page: 100,
             });
 
-            const nonLockLines = files
-              .filter((f) => f.filename !== 'Cargo.lock')
-              .reduce((sum, f) => sum + (f.additions || 0) + (f.deletions || 0), 0);
-
-            const sizeLabel =
-              nonLockLines <= 30
-                ? 'size/XS'
-                : nonLockLines <= 120
-                ? 'size/S'
-                : nonLockLines <= 400
-                ? 'size/M'
-                : 'size/L';
-
-            const existingLabels = new Set((pr.labels || []).map((l) => l.name));
-            const sizeLabels = ['size/XS', 'size/S', 'size/M', 'size/L'];
-            const labelsToRemove = new Set();
-            const labelsToAdd = new Set();
-
-            for (const label of sizeLabels) {
-              if (label !== sizeLabel && existingLabels.has(label)) {
-                labelsToRemove.add(label);
-              }
-            }
-            if (!existingLabels.has(sizeLabel)) {
-              labelsToAdd.add(sizeLabel);
-            }
-
-            const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(
-              pr.author_association || ''
-            );
-            const skipGate = isMaintainer || pr.draft === true || existingLabels.has('deferred');
-
-            let needsIssueApproval = false;
-            let needsInfo = false;
-            const scopeReasons = [];
-            const infoReasons = [];
-
-            if (!skipGate) {
-              const cleanedBody = (pr.body || '')
-                .replace(/<!--[\s\S]*?-->/g, '')
-                .trim();
-
-              const touchesDeps = files.some(
-                (f) => f.filename === 'Cargo.toml' || f.filename === 'Cargo.lock'
-              );
-              const touchesCore = files.some((f) =>
-                /^(src\/(overlay\/|control\/|models\/mod\.rs$|desktop\/(driver|mod)\.rs$|audio\/mod\.rs$|mcp\/mod\.rs$)|\.github\/workflows\/)/.test(
-                  f.filename
-                )
-              );
-              const docsOrBadgeOnly =
-                files.length > 0 &&
-                files.every((f) =>
-                  /^(README(\.[^/]+)?\.md|CONTRIBUTING\.md|NOTICE|LICENSE.*)$/i.test(
-                    f.filename
-                  )
-                );
-
-              if (nonLockLines > 120) {
-                scopeReasons.push(`changes ${nonLockLines} non-lockfile lines (> 120)`);
-              }
-              if (files.length > 3) {
-                scopeReasons.push(`modifies ${files.length} files (> 3)`);
-              }
-              if (touchesDeps) {
-                scopeReasons.push('modifies Cargo.toml / Cargo.lock');
-              }
-              if (touchesCore) {
-                scopeReasons.push('touches core architecture or CI workflow files');
-              }
-              if (docsOrBadgeOnly) {
-                scopeReasons.push('is a docs/README-only change');
-              }
-
-              let hasAcceptedIssue = false;
-              if (scopeReasons.length > 0) {
-                const refNumbers = [];
-                const seen = new Set();
-                const refRegex = /(?:\B#|\/issues\/)(\d+)\b/g;
-                let match;
-                while ((match = refRegex.exec(cleanedBody)) !== null) {
-                  const num = Number(match[1]);
-                  if (num > 0 && num !== pr.number && !seen.has(num)) {
-                    seen.add(num);
-                    refNumbers.push(num);
-                    if (refNumbers.length >= 5) break;
-                  }
-                }
-
-                for (const issueNumber of refNumbers) {
-                  try {
-                    const { data: issue } = await github.rest.issues.get({
-                      owner,
-                      repo,
-                      issue_number: issueNumber,
-                    });
-                    if (
-                      !issue.pull_request &&
-                      (issue.labels || []).some((l) => l.name === 'accepted')
-                    ) {
-                      hasAcceptedIssue = true;
-                      break;
-                    }
-                  } catch (_) {
-                    // Ignore missing or inaccessible references.
-                  }
-                }
-              }
-
-              needsIssueApproval = scopeReasons.length > 0 && !hasAcceptedIssue;
-
-              const checkedCount = (cleanedBody.match(/^\s*-\s*\[[xX]\]/gm) || []).length;
-              const uncheckedCount = (cleanedBody.match(/^\s*-\s*\[ \]/gm) || []).length;
-
-              if (cleanedBody.length < 40) {
-                infoReasons.push(
-                  'PR description is nearly empty — please fill out the PR template (summary, verification, and checklist).'
-                );
-              } else if (uncheckedCount > 0 && checkedCount < 3) {
-                infoReasons.push(
-                  'Please complete the PR checklist items (scope, local testing/verification, and diff review confirmation).'
-                );
-              } else if (
-                checkedCount === 0 &&
-                !/(verification|cargo\s+(test|clippy|fmt)|repro|verified|tested|before|after)/i.test(
-                  cleanedBody
-                )
-              ) {
-                infoReasons.push(
-                  'Missing verification details — include local check results and real hardware or reproduction output.'
-                );
-              }
-
-              needsInfo = infoReasons.length > 0;
-
-              if (needsIssueApproval) {
-                if (!existingLabels.has('needs-issue-approval')) {
-                  labelsToAdd.add('needs-issue-approval');
-                }
-              } else if (existingLabels.has('needs-issue-approval')) {
-                labelsToRemove.add('needs-issue-approval');
-              }
-
-              if (needsInfo) {
-                if (!existingLabels.has('needs-info')) {
-                  labelsToAdd.add('needs-info');
-                }
-              } else if (existingLabels.has('needs-info')) {
-                labelsToRemove.add('needs-info');
-              }
-
-              if (!needsIssueApproval && !needsInfo && existingLabels.has('stale')) {
-                labelsToRemove.add('stale');
-              }
-            }
-
-            for (const name of labelsToRemove) {
+            for (const pr of openPrs) {
               try {
-                await github.rest.issues.removeLabel({
+                const files = await github.paginate(github.rest.pulls.listFiles, {
                   owner,
                   repo,
-                  issue_number: pr.number,
-                  name,
+                  pull_number: pr.number,
+                  per_page: 100,
                 });
-              } catch (_) {
-                // Ignore if already absent.
-              }
-            }
 
-            if (labelsToAdd.size > 0) {
-              await github.rest.issues.addLabels({
-                owner,
-                repo,
-                issue_number: pr.number,
-                labels: Array.from(labelsToAdd),
-              });
-            }
+                const nonLockLines = files
+                  .filter((f) => f.filename !== 'Cargo.lock')
+                  .reduce((sum, f) => sum + (f.additions || 0) + (f.deletions || 0), 0);
 
-            if (!skipGate) {
-              const comments = await github.paginate(github.rest.issues.listComments, {
-                owner,
-                repo,
-                issue_number: pr.number,
-                per_page: 100,
-              });
-              const existingComment = comments.find(
-                (c) =>
-                  c.user &&
-                  c.user.login === 'github-actions[bot]' &&
-                  c.body &&
-                  c.body.includes(MARKER)
-              );
+                const sizeLabel =
+                  nonLockLines <= 30
+                    ? 'size/XS'
+                    : nonLockLines <= 120
+                    ? 'size/S'
+                    : nonLockLines <= 400
+                    ? 'size/M'
+                    : 'size/L';
 
-              if (needsIssueApproval || needsInfo) {
-                const lines = [
-                  MARKER,
-                  'Thanks for contributing to DeskDive!',
-                  '',
-                  'Before a maintainer reviews this PR or approves CI, please address the following item(s) per `CONTRIBUTING.md`:',
-                  '',
-                ];
-                if (needsIssueApproval) {
-                  lines.push(
-                    `- **Accepted issue required (` +
-                      '`needs-issue-approval`' +
-                      `)**: This PR ${scopeReasons.join(', ')}. Please open an issue first, wait for a maintainer to add the \`accepted\` label, and link it in the PR body (e.g. \`Fixes #123\`).`
-                  );
+                const existingLabels = new Set((pr.labels || []).map((l) => l.name));
+                const labelsToRemove = new Set();
+                const labelsToAdd = new Set();
+
+                for (const label of sizeLabels) {
+                  if (label !== sizeLabel && existingLabels.has(label)) {
+                    labelsToRemove.add(label);
+                  }
                 }
-                for (const reason of infoReasons) {
-                  lines.push(`- **Verification / template (` + '`needs-info`' + `)**: ${reason}`);
+                if (!existingLabels.has(sizeLabel)) {
+                  labelsToAdd.add(sizeLabel);
                 }
-                lines.push(
-                  '',
-                  'DeskDive welcomes human- and AI-assisted PRs that are reviewed line by line and tested cleanly. Maintainers review in batches aligned with the active milestone; PRs waiting in `needs-issue-approval` or `needs-info` auto-close after 14 days of inactivity.'
+
+                const isMaintainer = ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(
+                  pr.author_association || ''
                 );
-                const body = lines.join('\n');
+                const skipGate = isMaintainer || pr.draft === true || existingLabels.has('deferred');
 
-                if (existingComment) {
-                  if (existingComment.body !== body) {
-                    await github.rest.issues.updateComment({
+                let needsIssueApproval = false;
+                let needsInfo = false;
+                const scopeReasons = [];
+                const infoReasons = [];
+
+                if (!skipGate) {
+                  const cleanedBody = (pr.body || '')
+                    .replace(/<!--[\s\S]*?-->/g, '')
+                    .trim();
+
+                  const touchesDeps = files.some(
+                    (f) => f.filename === 'Cargo.toml' || f.filename === 'Cargo.lock'
+                  );
+                  const touchesCore = files.some((f) =>
+                    /^(src\/(overlay\/|control\/|models\/mod\.rs$|desktop\/(driver|mod)\.rs$|audio\/mod\.rs$|mcp\/mod\.rs$)|\.github\/workflows\/)/.test(
+                      f.filename
+                    )
+                  );
+                  const docsOrBadgeOnly =
+                    files.length > 0 &&
+                    files.every((f) =>
+                      /^(README(\.[^/]+)?\.md|CONTRIBUTING\.md|NOTICE|LICENSE.*)$/i.test(
+                        f.filename
+                      )
+                    );
+
+                  if (nonLockLines > 120) {
+                    scopeReasons.push(`changes ${nonLockLines} non-lockfile lines (> 120)`);
+                  }
+                  if (files.length > 3) {
+                    scopeReasons.push(`modifies ${files.length} files (> 3)`);
+                  }
+                  if (touchesDeps) {
+                    scopeReasons.push('modifies Cargo.toml / Cargo.lock');
+                  }
+                  if (touchesCore) {
+                    scopeReasons.push('touches core architecture or CI workflow files');
+                  }
+                  if (docsOrBadgeOnly) {
+                    scopeReasons.push('is a docs/README-only change');
+                  }
+
+                  let hasAcceptedIssue = false;
+                  if (scopeReasons.length > 0) {
+                    const refNumbers = [];
+                    const seen = new Set();
+                    const refRegex = /(?:\B#|\/issues\/)(\d+)\b/g;
+                    let match;
+                    while ((match = refRegex.exec(cleanedBody)) !== null) {
+                      const num = Number(match[1]);
+                      if (num > 0 && num !== pr.number && !seen.has(num)) {
+                        seen.add(num);
+                        refNumbers.push(num);
+                        if (refNumbers.length >= 5) break;
+                      }
+                    }
+
+                    for (const issueNumber of refNumbers) {
+                      try {
+                        const { data: issue } = await github.rest.issues.get({
+                          owner,
+                          repo,
+                          issue_number: issueNumber,
+                        });
+                        if (
+                          !issue.pull_request &&
+                          (issue.labels || []).some((l) => l.name === 'accepted')
+                        ) {
+                          hasAcceptedIssue = true;
+                          break;
+                        }
+                      } catch (_) {
+                        // Ignore missing or inaccessible references.
+                      }
+                    }
+                  }
+
+                  needsIssueApproval = scopeReasons.length > 0 && !hasAcceptedIssue;
+
+                  const checkedCount = (cleanedBody.match(/^\s*-\s*\[[xX]\]/gm) || []).length;
+                  const uncheckedCount = (cleanedBody.match(/^\s*-\s*\[ \]/gm) || []).length;
+
+                  if (cleanedBody.length < 40) {
+                    infoReasons.push(
+                      'PR description is nearly empty — please fill out the PR template (summary, verification, and checklist).'
+                    );
+                  } else if (uncheckedCount > 0 && checkedCount < 3) {
+                    infoReasons.push(
+                      'Please complete the PR checklist items (scope, local testing/verification, and diff review confirmation).'
+                    );
+                  } else if (
+                    checkedCount === 0 &&
+                    !/(verification|cargo\s+(test|clippy|fmt)|repro|verified|tested|before|after)/i.test(
+                      cleanedBody
+                    )
+                  ) {
+                    infoReasons.push(
+                      'Missing verification details — include local check results and real hardware or reproduction output.'
+                    );
+                  }
+
+                  needsInfo = infoReasons.length > 0;
+
+                  if (needsIssueApproval) {
+                    if (!existingLabels.has('needs-issue-approval')) {
+                      labelsToAdd.add('needs-issue-approval');
+                    }
+                  } else if (existingLabels.has('needs-issue-approval')) {
+                    labelsToRemove.add('needs-issue-approval');
+                  }
+
+                  if (needsInfo) {
+                    if (!existingLabels.has('needs-info')) {
+                      labelsToAdd.add('needs-info');
+                    }
+                  } else if (existingLabels.has('needs-info')) {
+                    labelsToRemove.add('needs-info');
+                  }
+
+                  if (!needsIssueApproval && !needsInfo && existingLabels.has('stale')) {
+                    labelsToRemove.add('stale');
+                  }
+                }
+
+                for (const name of labelsToRemove) {
+                  try {
+                    await github.rest.issues.removeLabel({
                       owner,
                       repo,
-                      comment_id: existingComment.id,
-                      body,
+                      issue_number: pr.number,
+                      name,
                     });
+                  } catch (_) {
+                    // Ignore if already absent.
                   }
-                } else {
-                  await github.rest.issues.createComment({
+                }
+
+                if (labelsToAdd.size > 0) {
+                  await github.rest.issues.addLabels({
                     owner,
                     repo,
                     issue_number: pr.number,
-                    body,
+                    labels: Array.from(labelsToAdd),
                   });
                 }
-              } else if (existingComment) {
-                const passBody = `${MARKER}\nAutomated triage checks now pass. DeskDive is reviewed in batches aligned with the active milestone — thank you for updating the PR.`;
-                if (existingComment.body !== passBody) {
-                  await github.rest.issues.updateComment({
+
+                if (!skipGate) {
+                  const comments = await github.paginate(github.rest.issues.listComments, {
                     owner,
                     repo,
-                    comment_id: existingComment.id,
-                    body: passBody,
+                    issue_number: pr.number,
+                    per_page: 100,
                   });
+                  const existingComment = comments.find(
+                    (c) =>
+                      c.user &&
+                      c.user.login === 'github-actions[bot]' &&
+                      c.body &&
+                      c.body.includes(MARKER)
+                  );
+
+                  if (needsIssueApproval || needsInfo) {
+                    const lines = [
+                      MARKER,
+                      'Thanks for contributing to DeskDive!',
+                      '',
+                      'Before a maintainer reviews this PR or approves CI, please address the following item(s) per `CONTRIBUTING.md`:',
+                      '',
+                    ];
+                    if (needsIssueApproval) {
+                      lines.push(
+                        `- **Accepted issue required (` +
+                          '`needs-issue-approval`' +
+                          `)**: This PR ${scopeReasons.join(', ')}. Please open an issue first, wait for a maintainer to add the \`accepted\` label, and link it in the PR body (e.g. \`Fixes #123\`).`
+                      );
+                    }
+                    for (const reason of infoReasons) {
+                      lines.push(`- **Verification / template (` + '`needs-info`' + `)**: ${reason}`);
+                    }
+                    lines.push(
+                      '',
+                      'DeskDive welcomes human- and AI-assisted PRs that are reviewed line by line and tested cleanly. Maintainers review in batches aligned with the active milestone; PRs waiting in `needs-issue-approval` or `needs-info` auto-close after 14 days of inactivity.'
+                    );
+                    const body = lines.join('\n');
+
+                    if (existingComment) {
+                      if (existingComment.body !== body) {
+                        await github.rest.issues.updateComment({
+                          owner,
+                          repo,
+                          comment_id: existingComment.id,
+                          body,
+                        });
+                      }
+                    } else {
+                      await github.rest.issues.createComment({
+                        owner,
+                        repo,
+                        issue_number: pr.number,
+                        body,
+                      });
+                    }
+                  } else if (existingComment) {
+                    const passBody = `${MARKER}\nAutomated triage checks now pass. DeskDive is reviewed in batches aligned with the active milestone — thank you for updating the PR.`;
+                    if (existingComment.body !== passBody) {
+                      await github.rest.issues.updateComment({
+                        owner,
+                        repo,
+                        comment_id: existingComment.id,
+                        body: passBody,
+                      });
+                    }
+                  }
                 }
+              } catch (err) {
+                core.warning(
+                  `PR #${pr.number}: ${err && err.message ? err.message : String(err)}`
+                );
               }
             }

@@ -243,7 +243,7 @@ jobs:
                       MARKER,
                       'Thanks for contributing to DeskDive!',
                       '',
-                      'DeskDive is **solo-maintained**, so automated triage keeps review bandwidth focused on tested fixes and active milestone work. Before this PR enters batch review or CI approval, please check:',
+                      'DeskDive is currently **solo-maintained** — I genuinely welcome and look forward to collaborating with the community to build this together. Because review bandwidth is limited to one person, this quick triage check helps keep effort aligned on tested fixes and active milestone work. Before batch review or CI approval, please check:',
                       '',
                     ];
                     if (needsIssueApproval) {
@@ -281,8 +281,8 @@ jobs:
                     }
                   } else if (existingComment) {
                     const passBody = waivedByMaintainer
-                      ? `${MARKER}\nAutomated triage checks now pass (waived/accepted by maintainer). DeskDive is solo-maintained and reviewed in batches — thank you for contributing!`
-                      : `${MARKER}\nAutomated triage checks now pass. DeskDive is solo-maintained and reviewed in batches aligned with the active milestone — thank you for updating the PR.`;
+                      ? `${MARKER}\nAutomated triage checks now pass (waived/accepted by maintainer). DeskDive is solo-maintained and reviewed in batches — thank you for building DeskDive with us!`
+                      : `${MARKER}\nAutomated triage checks now pass. DeskDive is solo-maintained and reviewed in batches aligned with the active milestone — thank you for updating the PR and building DeskDive with us!`;
                     if (existingComment.body !== passBody) {
                       await github.rest.issues.updateComment({
                         owner,

@@ -1,6 +1,8 @@
 # Contributing to DeskDive
 
-DeskDive is a solo-maintained project built around a small core (~16 MB single native binary) and fast core iteration. These lightweight guardrails keep review time focused and sustainable.
+DeskDive is currently **solo-maintained**, built around a small core (~16 MB single native binary) and fast iteration. I genuinely welcome contributions and look forward to collaborating with others in the community — especially across Windows, macOS, Wayland compositors, and local model setups — to make DeskDive genuinely great together.
+
+Because review bandwidth is limited to one maintainer, the lightweight guardrails below exist purely to keep discussions aligned and reviews fast, not to shut people out.
 
 ## Before opening a pull request
 

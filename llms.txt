@@ -1,6 +1,6 @@
 # DeskDive
 
-> Native Rust open-source alternative to OpenAI Skydive for Linux (X11 live-tested; Wayland feature-gated), Windows, and macOS. Single 16 MB binary with click-through screen annotations, any-model routing (OpenAI-compatible APIs, DeepSeek, Gemini 4 Live, Ollama, local Whisper STT, or local CUDA workers), and an MCP stdio server.
+> Native Rust open-source alternative to OpenAI Skydive for Linux (X11 live-tested; Wayland feature-gated), Windows, and macOS. Single ~17 MB binary with click-through screen annotations, any-model routing (OpenAI-compatible APIs, DeepSeek, Gemini 4 Live, Ollama, local Whisper STT, or local CUDA workers), and an MCP stdio server.
 
 ## Core Resources
 

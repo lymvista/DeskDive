@@ -92,7 +92,7 @@
 
         <h2>当前架构边界与通信协议观察</h2>
         <p>
-          DeskDive 保持 16.3 MB 单文件、跨 Linux / Windows / macOS 并支持任意模型（DeepSeek、Gemini Live、Ollama、OpenAI 兼容接口或本地 CUDA）。目前大多数开源和自托管接口仍然是回合制 HTTP，大脑每走一步都要完成抓屏、编码、发请求、等返回。我们把规划层和本地 Grounder、Motor（Holo、Dexter、VLX）拆开，把定位和短连点放到本地显卡，这是当前开放生态下的妥协，能省下不少等待，但规划层和桌面之间依然隔着离散截图回合。
+          DeskDive 保持 ~17 MB 单文件、跨 Linux / Windows / macOS 并支持任意模型（DeepSeek、Gemini Live、Ollama、OpenAI 兼容接口或本地 CUDA）。目前大多数开源和自托管接口仍然是回合制 HTTP，大脑每走一步都要完成抓屏、编码、发请求、等返回。我们把规划层和本地 Grounder、Motor（Holo、Dexter、VLX）拆开，把定位和短连点放到本地显卡，这是当前开放生态下的妥协，能省下不少等待，但规划层和桌面之间依然隔着离散截图回合。
         </p>
         <p>
           看 OpenAI 公开的 Skydive 内容，底层模型仍然是 GPT-6.1 Terra，和旧版 Computer Use 是同一套模型，OSWorld 2.1 准确率也接近，但 Default 档单步响应快了 17 倍，Fastest 档快了 26 倍，单任务耗时从约 11 分钟降到约 2 分钟。快出来的部分主要来自通信协议，他们把单张截图往返改成了 WebRTC 连续桌面视频流加音频流，输入执行过程中模型也能持续看到画面并直接感知时间，比如区分加载卡了 2 秒还是 20 秒。不过这套协议只封闭在 OpenAI 的 macOS 客户端里，公开 API 仍是单张截图，也无法切换模型；早期实测里也暴露出抢跑、未经确认直接点 Publish、后台窗口一并上云扫描等问题。

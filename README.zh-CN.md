@@ -8,7 +8,7 @@
 
 # DeskDive
 
-**16.3 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案，毫秒级本地点击，支持接入任意模型。**
+**~17 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案，毫秒级本地点击，支持接入任意模型。**
 
 <p>
   <a href="README.md">English</a> |
@@ -41,7 +41,7 @@
 <p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-111214?style=flat-square">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-~17%20MB%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="skills/deskdive/SKILL.md"><img alt="MCP stdio server" src="https://img.shields.io/badge/MCP-stdio%20server-111214?style=flat-square"></a>
 </p>
@@ -52,7 +52,7 @@
 
 </div>
 
-DeskDive 编译后只有一个 **16.3 MB** 的原生 Rust 二进制文件，不带 Electron 或内置 Chromium 壳。本地底座全部做到毫秒级响应，1080p 截屏 **不到 6 ms**（p50 `5.74 ms`），真机点击加系统校验只要 **10 到 15 ms**，急停响应 **`10.74 ms`**，隔离桌面完整操控循环 **每步 49 ms**（约每秒 20 步），挂 RTX 4090 跑 `Dexter-1-0.8B` 做连续指针微调单步 **不到 25 ms**（约每秒 40 步）。
+DeskDive 编译后只有一个 **~17 MB** 的原生 Rust 二进制文件，不带 Electron 或内置 Chromium 壳。本地底座全部做到毫秒级响应，1080p 截屏 **不到 6 ms**（p50 `5.74 ms`），真机点击加系统校验只要 **10 到 15 ms**，急停响应 **`10.74 ms`**，隔离桌面完整操控循环 **每步 49 ms**（约每秒 20 步），挂 RTX 4090 跑 `Dexter-1-0.8B` 做连续指针微调单步 **不到 25 ms**（约每秒 40 步）。
 
 你可以自由接入**任意模型**（`DeepSeek`、`Gemini 4 Live`、`Ollama`、本地 GPU 动作模型或任意 OpenAI 兼容接口），也可以通过 `deskdive mcp` 直接挂进 Claude Code、Codex、Cursor 或 OpenCode。常见日常用法如下。
 
@@ -219,7 +219,7 @@ DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA*
 | **开源协议** | `MIT OR Apache-2.0` | 闭源专有软件 |
 | **可用模型** | **支持任意模型**（`DeepSeek`、`Gemini 4 Live`、`Ollama`、OpenAI 兼容接口，可选 CUDA `Dexter` / `VLX`） | 仅限 OpenAI 自家模型 |
 | **运行平台** | Linux（X11 实机验证，Wayland 带特性开关）、Windows 与 macOS | 仅限 macOS ChatGPT 桌面端 |
-| **获取与成本** | **16.3 MB** 单文件原生 Rust 程序；本地 $0 或自备 API 密钥 | ChatGPT Pro（每月 `$100` 至 `$500`）或 Business Premium（每月 `$125`），有每周额度限制且 EEA/英国/瑞士个人 Pro 不支持 |
+| **获取与成本** | **~17 MB** 单文件原生 Rust 程序；本地 $0 或自备 API 密钥 | ChatGPT Pro（每月 `$100` 至 `$500`）或 Business Premium（每月 `$125`），有每周额度限制且 EEA/英国/瑞士个人 Pro 不支持 |
 | **MCP 与自动化** | 原生 `deskdive mcp` stdio 服务、`doctor --json` 与 `bench --json` | 面向普通用户的桌面聊天客户端 |
 | **急停与安全确认** | 实体键鼠接管、双 `Escape` / `Stop` 急停（`10.74 ms`）、本地 `Confirm` 防 MCP 绕过 | 由 ChatGPT 客户端统一托管 |
 
@@ -231,7 +231,7 @@ DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA*
 
 | 测试项 | 测试条件与硬件 | 实测结果 |
 | --- | --- | --- |
-| Release 二进制体积（`cargo build --release --locked`） | 已裁剪 ELF（`target/release/deskdive`） | **16,306,952 字节（16.3 MB）** |
+| Release 二进制体积（`v0.3.0` Linux x86_64） | Release ELF（`deskdive-x86_64-unknown-linux-gnu`） | **17,913,624 字节（17.1 MiB）** |
 | `1920x1080` 实时抓屏（`MIT-SHM`） | 真实 X11 桌面（`n = 20`） | **5.74 ms p50** / 8.71 ms p95 |
 | 系统窗口焦点谓词（`FocusChanged`） | 真实 X11 会话（`n = 19`） | **2.3 us p50**（`0.0023 ms`） |
 | 隔离桌面 `os_gui_20` 控制循环耗时 | `1280x720` Xvfb（`n = 20`） | **49.32 ms p50**（约每秒 20 步）/ 78.09 ms p95 |

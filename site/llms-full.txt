@@ -1,6 +1,6 @@
 # DeskDive v0.3.0 — Full Context Reference
 
-> Native Rust open-source alternative to OpenAI Skydive. Single 16.3 MB binary licensed under MIT OR Apache-2.0. Plug in any model (OpenAI-compatible APIs, Gemini 4 Live, DeepSeek, Ollama, or local CUDA workers) while cursor takeover pauses execution immediately and destructive clicks pause locally for explicit human confirmation.
+> Native Rust open-source alternative to OpenAI Skydive. Single ~17 MB binary licensed under MIT OR Apache-2.0. Plug in any model (OpenAI-compatible APIs, Gemini 4 Live, DeepSeek, Ollama, or local CUDA workers) while cursor takeover pauses execution immediately and destructive clicks pause locally for explicit human confirmation.
 
 ## Canonical URLs
 
@@ -71,12 +71,12 @@ DeskDive decouples brain, grounding, local motor actuation, and verification so 
 - License: DeskDive `MIT OR Apache-2.0` vs OpenAI Skydive proprietary
 - Models: DeskDive supports any model (live-tested with DeepSeek, Gemini 4 Live, Dexter-1-0.8B, VLX-Decide-1.0-2B; compatible with Ollama & OpenAI-style endpoints) vs OpenAI Skydive OpenAI models only
 - Platforms: DeskDive Linux (X11 live-tested; Wayland feature-gated), Windows, and macOS vs OpenAI Skydive macOS ChatGPT desktop app only
-- Packaging & pricing: DeskDive 16.3 MB standalone binary (BYO API keys or local GPU) vs OpenAI Skydive ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo) with weekly limits and personal Pro excluded in EEA/UK/Switzerland
+- Packaging & pricing: DeskDive ~17 MB standalone binary (BYO API keys or local GPU) vs OpenAI Skydive ChatGPT Pro ($100 to $500/mo) or Business Premium ($125/mo) with weekly limits and personal Pro excluded in EEA/UK/Switzerland
 - Host integration: DeskDive native `deskdive mcp` stdio server vs OpenAI Skydive consumer desktop UI
 
 ## Measured Benchmarks (i9-14900KF + RTX 4090, Linux X11, Dec 2026)
 
-- Release binary (`cargo build --release --locked`): 16,306,952 bytes (16.3 MB)
+- Release binary (`v0.3.0` Linux x86_64 release ELF): 17,913,624 bytes (17.1 MiB)
 - Live 1080p capture (`MIT-SHM`, n=20): 5.74 ms p50 / 8.71 ms p95
 - OS predicate (`FocusChanged`, n=19): 2.3 us p50 (0.0023 ms)
 - Isolated `os_gui_20` loop (1280x720 Xvfb, n=20): 49.32 ms p50 / 78.09 ms p95 (HUD capture-excluded)

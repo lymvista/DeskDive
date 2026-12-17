@@ -8,7 +8,7 @@
 
 # DeskDive
 
-**16.3 MB のネイティブ Rust 製 OpenAI Skydive オープンソース代替。任意のモデルでミリ秒単位のローカル操作を実現します。**
+**~17 MB のネイティブ Rust 製 OpenAI Skydive オープンソース代替。任意のモデルでミリ秒単位のローカル操作を実現します。**
 
 <p>
   <a href="../../README.md">English</a> |
@@ -41,7 +41,7 @@
 <p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20binary-111214?style=flat-square">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-~17%20MB%20binary-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="../../skills/deskdive/SKILL.md"><img alt="MCP stdio server" src="https://img.shields.io/badge/MCP-stdio%20server-111214?style=flat-square"></a>
 </p>
@@ -52,7 +52,7 @@
 
 </div>
 
-DeskDive は Electron や組み込み Chromium を持たない、わずか **16.3 MB** の単一ネイティブ Rust バイナリにコンパイルされます。ローカル側のデスクトップ処理はすべてミリ秒単位で動作し、1080p キャプチャは **6 ms 未満**（`5.74 ms` p50）、実機クリックと緊急停止は **10〜15 ms**（`10.74 ms`）、完全なデスクトップ制御ループは **49 ms/step（約 20 actions/sec）**、RTX 4090 上で `Dexter-1-0.8B` を使ったローカル GPU ポインタ制御は **25 ms 未満/step（約 40 steps/sec）** に達します。
+DeskDive は Electron や組み込み Chromium を持たない、わずか **~17 MB** の単一ネイティブ Rust バイナリにコンパイルされます。ローカル側のデスクトップ処理はすべてミリ秒単位で動作し、1080p キャプチャは **6 ms 未満**（`5.74 ms` p50）、実機クリックと緊急停止は **10〜15 ms**（`10.74 ms`）、完全なデスクトップ制御ループは **49 ms/step（約 20 actions/sec）**、RTX 4090 上で `Dexter-1-0.8B` を使ったローカル GPU ポインタ制御は **25 ms 未満/step（約 40 steps/sec）** に達します。
 
 **任意のモデル**（`DeepSeek`、`Gemini 4 Live`、`Ollama`、ローカル GPU ワーカー、任意の OpenAI 互換 API）を自由に選べるほか、`deskdive mcp` を Claude Code、Codex、Cursor、OpenCode にそのまま接続できます。主な日常用途は以下の通りです。
 
@@ -226,7 +226,7 @@ DeskDive の既定ランタイム（`motor = "direct"`, `verify = "os"`）は **
 | **ライセンス** | `MIT OR Apache-2.0` | プロプライエタリ |
 | **モデル** | **任意のモデル**（`DeepSeek`、`Gemini 4 Live`、`Ollama`、OpenAI 互換 API、任意で CUDA `Dexter` / `VLX`） | OpenAI モデルのみ |
 | **対応 OS** | Linux（X11 実機検証済み、Wayland は機能フラグ付き）、Windows、macOS | macOS 版 ChatGPT デスクトップアプリのみ |
-| **価格と制限** | **16.3 MB** 単一バイナリ、ローカル無料または自前の API キーを使用 | ChatGPT Pro（月額 `$100〜$500`）または Business Premium（月額 `$125`）、週間上限あり、個人向け Pro は EEA/英国/スイス対象外 |
+| **価格と制限** | **~17 MB** 単一バイナリ、ローカル無料または自前の API キーを使用 | ChatGPT Pro（月額 `$100〜$500`）または Business Premium（月額 `$125`）、週間上限あり、個人向け Pro は EEA/英国/スイス対象外 |
 | **MCP と自動化** | ネイティブ `deskdive mcp` stdio JSON-RPC サーバー + `doctor --json` + `bench --json` | 一般向けデスクトップ UI |
 | **安全制御** | 物理マウス/キー奪還、`Escape` 2 回 / `Stop`（`10.74 ms`）、MCP からバイパス不可のローカル `Confirm` | ChatGPT デスクトップアプリ内で管理 |
 
@@ -239,7 +239,7 @@ Linux X11（`kernel 5.15.0-204-generic`、ドライバ `615.71.09`）を搭載�
 
 | 計測項目 | 条件 | 結果 |
 | --- | --- | --- |
-| リリースバイナリサイズ（`cargo build --release --locked`） | Strip 済み ELF（`target/release/deskdive`） | **16,306,952 bytes (16.3 MB)** |
+| リリースバイナリサイズ（`v0.3.0` Linux x86_64） | Release ELF（`deskdive-x86_64-unknown-linux-gnu`） | **17,913,624 bytes (17.1 MiB)** |
 | ライブ `1920x1080` キャプチャ（`MIT-SHM`） | 実機 X11 デスクトップ（`n = 20`） | **5.74 ms p50** / 8.71 ms p95 |
 | OS ウィンドウフォーカス判定（`FocusChanged`） | アクティブな X11 ディスプレイ（`n = 19`） | **2.3 us p50**（`0.0023 ms`） |
 | 隔離環境 `os_gui_20` 制御ループ | `1280x720` Xvfb（`n = 20`） | **49.32 ms p50**（約 20 actions/sec）/ 78.09 ms p95 |

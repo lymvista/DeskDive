@@ -8,7 +8,7 @@
 
 # DeskDive
 
-**16.3 MB native Rust open-source alternative to OpenAI Skydive. Millisecond local clicks with any model.**
+**~17 MB native Rust open-source alternative to OpenAI Skydive. Millisecond local clicks with any model.**
 
 <p>
   English |
@@ -41,7 +41,7 @@
 <p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20binary-111214?style=flat-square">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-~17%20MB%20binary-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="skills/deskdive/SKILL.md"><img alt="MCP stdio server" src="https://img.shields.io/badge/MCP-stdio%20server-111214?style=flat-square"></a>
 </p>
@@ -52,7 +52,7 @@
 
 </div>
 
-DeskDive compiles to a single **16.3 MB** native Rust binary with no Electron or Chromium shell. Local desktop operations run in milliseconds: **under 6 ms** 1080p capture (`5.74 ms` p50), **10–15 ms** real-desktop clicks and emergency stop (`10.74 ms`), **49 ms/step (~20 actions/sec)** full desktop control loops, and **under 25 ms/step (~40 steps/sec)** local GPU pointer control with `Dexter-1-0.8B` on an RTX 4090.
+DeskDive compiles to a single **~17 MB** native Rust binary with no Electron or Chromium shell. Local desktop operations run in milliseconds: **under 6 ms** 1080p capture (`5.74 ms` p50), **10–15 ms** real-desktop clicks and emergency stop (`10.74 ms`), **49 ms/step (~20 actions/sec)** full desktop control loops, and **under 25 ms/step (~40 steps/sec)** local GPU pointer control with `Dexter-1-0.8B` on an RTX 4090.
 
 Bring **any model** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, local GPU workers, or any OpenAI-compatible API), or attach `deskdive mcp` straight to Claude Code, Codex, Cursor, or OpenCode. Common everyday tasks:
 
@@ -219,7 +219,7 @@ Traditional screenshot loops stall between clicks on cloud round-trips. DeskDive
 | **License** | `MIT OR Apache-2.0` | Proprietary |
 | **Models** | **Any model** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, OpenAI-compatible APIs, optional CUDA `Dexter` / `VLX`) | OpenAI models only |
 | **Platforms** | Linux (X11 live-tested; Wayland feature-gated), Windows, and macOS | ChatGPT macOS desktop app only |
-| **Cost & limits** | Single **16.3 MB** binary; $0 local or bring your own API keys | ChatGPT Pro (`$100 to $500/mo`) or Business Premium (`$125/mo`); weekly cap; personal Pro unavailable in EEA/UK/Switzerland |
+| **Cost & limits** | Single **~17 MB** binary; $0 local or bring your own API keys | ChatGPT Pro (`$100 to $500/mo`) or Business Premium (`$125/mo`); weekly cap; personal Pro unavailable in EEA/UK/Switzerland |
 | **MCP & scripting** | Native `deskdive mcp` stdio JSON-RPC server + `doctor --json` + `bench --json` | Consumer desktop UI |
 | **Safety controls** | Physical mouse/key takeover, double-`Escape` / `Stop` (`10.74 ms`), local `Confirm` unreachable via MCP | Managed inside the ChatGPT desktop app |
 
@@ -231,7 +231,7 @@ Measured with `deskdive bench --output runs/...` and real-desktop captures on **
 
 | Measurement | Condition | Result |
 | --- | --- | --- |
-| Release binary size (`cargo build --release --locked`) | Stripped ELF (`target/release/deskdive`) | **16,306,952 bytes (16.3 MB)** |
+| Release binary size (`v0.3.0` Linux x86_64) | Release ELF (`deskdive-x86_64-unknown-linux-gnu`) | **17,913,624 bytes (17.1 MiB)** |
 | Live `1920x1080` screen capture (`MIT-SHM`) | Live X11 desktop (`n = 20`) | **5.74 ms p50** / 8.71 ms p95 |
 | OS window-focus predicate (`FocusChanged`) | Active X11 display (`n = 19`) | **2.3 us p50** (`0.0023 ms`) |
 | Isolated `os_gui_20` control loop | `1280x720` Xvfb (`n = 20`) | **49.32 ms p50** (~20 actions/sec) / 78.09 ms p95 |

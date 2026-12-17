@@ -8,7 +8,7 @@
 
 # DeskDive
 
-**OpenAI Skydive를 대체하는 16.3 MB 네이티브 Rust 오픈소스 데스크톱 제어 런타임. 어떤 모델과도 밀리초 단위로 동작합니다.**
+**OpenAI Skydive를 대체하는 ~17 MB 네이티브 Rust 오픈소스 데스크톱 제어 런타임. 어떤 모델과도 밀리초 단위로 동작합니다.**
 
 <p>
   <a href="../../README.md">English</a> |
@@ -41,7 +41,7 @@
 <p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20binary-111214?style=flat-square">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-~17%20MB%20binary-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="../../skills/deskdive/SKILL.md"><img alt="MCP stdio server" src="https://img.shields.io/badge/MCP-stdio%20server-111214?style=flat-square"></a>
 </p>
@@ -52,7 +52,7 @@
 
 </div>
 
-DeskDive는 Electron이나 내장 Chromium 없이 **16.3 MB** 단일 네이티브 Rust 바이너리로 빌드됩니다. 로컬 데스크톱 계층은 모두 밀리초 단위로 동작하며 1080p 화면 캡처 **6 ms 미만**(`5.74 ms` p50), 실제 클릭 및 긴급 중지 **10~15 ms**(`10.74 ms`), 전체 데스크톱 제어 루프 **49 ms/step(약 20 actions/sec)**, RTX 4090에서 `Dexter-1-0.8B` 기반 로컬 GPU 포인터 제어를 **25 ms 미만/step(약 40 steps/sec)** 으로 처리합니다.
+DeskDive는 Electron이나 내장 Chromium 없이 **~17 MB** 단일 네이티브 Rust 바이너리로 빌드됩니다. 로컬 데스크톱 계층은 모두 밀리초 단위로 동작하며 1080p 화면 캡처 **6 ms 미만**(`5.74 ms` p50), 실제 클릭 및 긴급 중지 **10~15 ms**(`10.74 ms`), 전체 데스크톱 제어 루프 **49 ms/step(약 20 actions/sec)**, RTX 4090에서 `Dexter-1-0.8B` 기반 로컬 GPU 포인터 제어를 **25 ms 미만/step(약 40 steps/sec)** 으로 처리합니다.
 
 **어떤 모델이든**(`DeepSeek`, `Gemini 4 Live`, `Ollama`, 로컬 GPU 워커, OpenAI 호환 API) 연결할 수 있고, `deskdive mcp`를 Claude Code, Codex, Cursor, OpenCode에 바로 물릴 수 있습니다. 주요 활용 예시는 다음과 같습니다.
 
@@ -226,7 +226,7 @@ DeskDive 기본 런타임(`motor = "direct"`, `verify = "os"`)은 **CUDA 의존�
 | **라이선스** | `MIT OR Apache-2.0` | 독점 상용 |
 | **모델** | **모든 모델 지원** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, OpenAI 호환 API, 선택적 CUDA `Dexter` / `VLX`) | OpenAI 모델 전용 |
 | **지원 플랫폼** | Linux(X11 실기 검증, Wayland 기능 플래그 지원), Windows, macOS | macOS ChatGPT 데스크톱 앱 전용 |
-| **비용과 제한** | **16.3 MB** 단일 바이너리, 로컬 무료 또는 사용자 API 키 지참 | ChatGPT Pro(월 `$100~$500`) 또는 Business Premium(월 `$125`), 주간 한도 적용, EEA/영국/스위스 개인 Pro 제외 |
+| **비용과 제한** | **~17 MB** 단일 바이너리, 로컬 무료 또는 사용자 API 키 지참 | ChatGPT Pro(월 `$100~$500`) 또는 Business Premium(월 `$125`), 주간 한도 적용, EEA/영국/스위스 개인 Pro 제외 |
 | **MCP와 스크립팅** | 네이티브 `deskdive mcp` stdio JSON-RPC 서버 + `doctor --json` + `bench --json` | 일반 소비자용 데스크톱 UI |
 | **안전 제어** | 물리 마우스/키보드 즉시 개입, `Escape` 두 번 / `Stop` (`10.74 ms`), MCP로 우회 불가한 로컬 `Confirm` | ChatGPT 데스크톱 앱 내부 관리 |
 
@@ -239,7 +239,7 @@ Linux X11(`kernel 5.15.0-204-generic`, 드라이버 `615.71.09`) 환경의 **Int
 
 | 측정 항목 | 조건 | 결과 |
 | --- | --- | --- |
-| 릴리스 바이너리 크기 (`cargo build --release --locked`) | Strip된 ELF (`target/release/deskdive`) | **16,306,952 bytes (16.3 MB)** |
+| 릴리스 바이너리 크기 (`v0.3.0` Linux x86_64) | Release ELF (`deskdive-x86_64-unknown-linux-gnu`) | **17,913,624 bytes (17.1 MiB)** |
 | 라이브 `1920x1080` 화면 캡처 (`MIT-SHM`) | 실제 X11 데스크톱 (`n = 20`) | **5.74 ms p50** / 8.71 ms p95 |
 | OS 창 포커스 조건 검사 (`FocusChanged`) | 활성 X11 디스플레이 (`n = 19`) | **2.3 us p50** (`0.0023 ms`) |
 | 격리된 `os_gui_20` 제어 루프 | `1280x720` Xvfb (`n = 20`) | **49.32 ms p50** (약 20 actions/sec) / 78.09 ms p95 |

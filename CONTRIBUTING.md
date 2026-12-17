@@ -1,6 +1,6 @@
 # Contributing to DeskDive
 
-DeskDive is built around a small core (~16 MB single native binary) and fast iteration. Because the primary maintainer workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
+DeskDive is built around a small core (~17 MB single native binary) and fast iteration. Because the primary maintainer workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
 
 DeskDive follows an **open intake, strict merge bar** workflow: opening a PR is lightweight, while safety, licensing, binary-size, and verification standards before merge remain strict.
 
@@ -17,7 +17,7 @@ You do not need prior issue approval before opening a PR for:
 
 ### Discuss first (recommended for major changes)
 
-For changes that modify core traits ([`DesktopBackend`](src/desktop/mod.rs), [`Overlay`](src/overlay/mod.rs), [`AudioBackend`](src/audio/mod.rs), [`Brain` / `Motor` / `Verify`](src/models/mod.rs)), add dependencies that meaningfully grow the ~16 MB release binary, touch safety gates (physical takeover or `Confirm`), or introduce a large new feature, open a short Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) first so we can align on scope and avoid rework.
+For changes that modify core traits ([`DesktopBackend`](src/desktop/mod.rs), [`Overlay`](src/overlay/mod.rs), [`AudioBackend`](src/audio/mod.rs), [`Brain` / `Motor` / `Verify`](src/models/mod.rs)), add dependencies that meaningfully grow the ~17 MB release binary, touch safety gates (physical takeover or `Confirm`), or introduce a large new feature, open a short Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) first so we can align on scope and avoid rework.
 
 ### Out-of-scope PRs
 
@@ -55,7 +55,7 @@ Unreviewed or untested PRs (whether written by a human or AI), or diffs padded w
 - Keep platform code in target-specific modules. Gate Wayland and compositor
   support behind `--features wayland`. Report unsupported capabilities in
   `Capabilities` and `deskdive doctor`.
-- Keep the default release build near 16 MB as a single binary. Record the
+- Keep the default release build near 17 MB as a single binary. Record the
   release-size impact of new dependencies in the PR.
 
 ## Safety and protocols

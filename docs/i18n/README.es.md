@@ -8,7 +8,7 @@
 
 # DeskDive
 
-**Alternativa libre en Rust nativo de 16.3 MB a OpenAI Skydive. Clics locales en milisegundos con cualquier modelo.**
+**Alternativa libre en Rust nativo de ~17 MB a OpenAI Skydive. Clics locales en milisegundos con cualquier modelo.**
 
 <p>
   <a href="../../README.md">English</a> |
@@ -41,7 +41,7 @@
 <p>
   <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="../../LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
-  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20binary-111214?style=flat-square">
+  <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-~17%20MB%20binary-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
   <a href="../../skills/deskdive/SKILL.md"><img alt="MCP stdio server" src="https://img.shields.io/badge/MCP-stdio%20server-111214?style=flat-square"></a>
 </p>
@@ -52,7 +52,7 @@
 
 </div>
 
-DeskDive compila en un único binario nativo de Rust de **16.3 MB** sin Electron ni Chromium incrustado. Las operaciones locales corren en milisegundos: captura 1080p en **menos de 6 ms** (`5.74 ms` p50), clics en escritorio real y parada de emergencia en **10–15 ms** (`10.74 ms`), ciclos completos de control de escritorio en **49 ms/paso (~20 acciones/s)** y control local de puntero por GPU con `Dexter-1-0.8B` en **menos de 25 ms/paso (~40 pasos/s)** sobre una RTX 4090.
+DeskDive compila en un único binario nativo de Rust de **~17 MB** sin Electron ni Chromium incrustado. Las operaciones locales corren en milisegundos: captura 1080p en **menos de 6 ms** (`5.74 ms` p50), clics en escritorio real y parada de emergencia en **10–15 ms** (`10.74 ms`), ciclos completos de control de escritorio en **49 ms/paso (~20 acciones/s)** y control local de puntero por GPU con `Dexter-1-0.8B` en **menos de 25 ms/paso (~40 pasos/s)** sobre una RTX 4090.
 
 Usa **cualquier modelo** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, workers locales en GPU o cualquier API compatible con OpenAI), o conecta `deskdive mcp` directo a Claude Code, Codex, Cursor o OpenCode. Casos cotidianos habituales:
 
@@ -226,7 +226,7 @@ Los bucles tradicionales de capturas se quedan esperando entre clics por viajes 
 | **Licencia** | `MIT OR Apache-2.0` | Propietario |
 | **Modelos** | **Cualquier modelo** (`DeepSeek`, `Gemini 4 Live`, `Ollama`, APIs compatibles con OpenAI, CUDA opcional `Dexter` / `VLX`) | Solo modelos de OpenAI |
 | **Plataformas** | Linux (X11 probado en hardware; Wayland tras feature flag), Windows y macOS | Solo app de ChatGPT para macOS |
-| **Costo y límites** | Binario único de **16.3 MB**; $0 en local o trae tus propias claves API | ChatGPT Pro (`$100 a $500/mes`) o Business Premium (`$125/mes`); límite semanal; Pro personal no disponible en EEE/Reino Unido/Suiza |
+| **Costo y límites** | Binario único de **~17 MB**; $0 en local o trae tus propias claves API | ChatGPT Pro (`$100 a $500/mes`) o Business Premium (`$125/mes`); límite semanal; Pro personal no disponible en EEE/Reino Unido/Suiza |
 | **MCP y automatización** | Servidor nativo `deskdive mcp` stdio JSON-RPC + `doctor --json` + `bench --json` | Interfaz de escritorio orientada al consumidor |
 | **Controles de seguridad** | Retoma física de ratón/teclado, doble `Escape` / `Stop` (`10.74 ms`), `Confirm` local inaccesible vía MCP | Gestionado dentro de la app de ChatGPT |
 
@@ -239,7 +239,7 @@ Medido con `deskdive bench --output runs/...` y capturas en escritorio real sobr
 
 | Medición | Condición | Resultado |
 | --- | --- | --- |
-| Tamaño del binario release (`cargo build --release --locked`) | ELF stripped (`target/release/deskdive`) | **16,306,952 bytes (16.3 MB)** |
+| Tamaño del binario release (`v0.3.0` Linux x86_64) | ELF release (`deskdive-x86_64-unknown-linux-gnu`) | **17,913,624 bytes (17.1 MiB)** |
 | Captura en vivo `1920x1080` (`MIT-SHM`) | Escritorio X11 real (`n = 20`) | **5.74 ms p50** / 8.71 ms p95 |
 | Predicado de foco de ventana (`FocusChanged`) | Pantalla X11 activa (`n = 19`) | **2.3 us p50** (`0.0023 ms`) |
 | Bucle de control aislado `os_gui_20` | Xvfb `1280x720` (`n = 20`) | **49.32 ms p50** (~20 acciones/s) / 78.09 ms p95 |

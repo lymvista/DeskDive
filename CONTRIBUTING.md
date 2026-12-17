@@ -1,6 +1,6 @@
 # Contributing to DeskDive
 
-DeskDive is built around a small core (~17 MB single native binary) and fast iteration. Because the primary maintainer workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
+DeskDive is built around a small core (~17 MB single native binary) and fast iteration. Because the primary maintainer's workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
 
 DeskDive follows an **open intake, strict merge bar** workflow: opening a PR is lightweight, while safety, licensing, binary-size, and verification standards before merge remain strict.
 

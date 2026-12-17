@@ -12,6 +12,9 @@ use crate::ui_copy::*;
 const INK: Color = Color::rgb(244, 241, 234);
 const MUTED: Color = Color::rgb(156, 160, 168);
 const ACCENT: Color = Color::rgb(217, 78, 40);
+const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
+const GLASS_LINE: Color = Color::rgb(240, 249, 255);
+const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
 const DARK: Color = Color::rgba(20, 21, 24, 248);
 const RIM: Color = Color::rgba(47, 50, 56, 220);
 const WHITE: Color = Color::rgb(255, 255, 255);
@@ -44,8 +47,9 @@ fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32) {
 }
 
 fn outline(canvas: &mut Pixmap, path: &Path) {
-    stroke(canvas, path, Color::rgba(17, 18, 20, 210), 5.0);
-    stroke(canvas, path, ACCENT, 2.5);
+    stroke(canvas, path, alpha(SOFT_SHADOW, 0.28), 3.4);
+    stroke(canvas, path, alpha(GLASS_GLOW, 0.45), 2.4);
+    stroke(canvas, path, alpha(GLASS_LINE, 0.92), 1.5);
 }
 
 fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
@@ -187,7 +191,23 @@ impl Renderer {
         command: &str,
         top_offset: u32,
     ) -> Result<RenderedScene, OverlayError> {
+        let layout = PillLayout::with_top_offset(scene, dock, top_offset);
+        let canvas = self.annotations(scene, workspace)?;
+        let pill = self.pill(&scene.pill, &layout, command, None)?;
+        Ok(RenderedScene {
+            canvas,
+            pill,
+            layout,
+        })
+    }
+
+    pub(super) fn annotations(
+        &mut self,
+        scene: &Scene,
+        workspace: Rect,
+    ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
+        // Annotation sizes and coordinates are physical desktop pixels.
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
             let (x, y) = p
                 .to_pixel(scene.bounds)
@@ -243,13 +263,7 @@ impl Renderer {
             .ok_or_else(|| OverlayError::Backend("annotation path".into()))?;
             outline(&mut canvas, &path);
         }
-        let layout = PillLayout::with_top_offset(scene, dock, top_offset);
-        let pill = self.pill(&scene.pill, &layout, command)?;
-        Ok(RenderedScene {
-            canvas,
-            pill,
-            layout,
-        })
+        Ok(canvas)
     }
 
     pub(super) fn pill(
@@ -257,16 +271,19 @@ impl Renderer {
         state: &PillState,
         layout: &PillLayout,
         command: &str,
+        phase: Option<HudPhase>,
     ) -> Result<Pixmap, OverlayError> {
+        let s = layout.scale;
+        let px = |n: f32| (s * n).round() as u32;
         let mut p = raster(layout.bounds)?;
         let b = Rect {
             x: 0,
             y: 0,
             ..layout.bounds
         };
-        if let Some(bg) = rounded(inset(b, 1, 1), 23.0) {
+        if let Some(bg) = rounded(inset(b, px(1.), px(1.)), 23.0 * s) {
             fill(&mut p, &bg, DARK);
-            stroke(&mut p, &bg, RIM, 1.25);
+            stroke(&mut p, &bg, RIM, 1.25 * s);
         }
         let orb = match state {
             PillState::Running => Color::rgb(34, 197, 94),
@@ -275,119 +292,405 @@ impl Renderer {
             PillState::Ready => Color::rgb(214, 211, 203),
             PillState::Terminated => Color::rgb(113, 117, 126),
         };
-        let (cx, cy) = (24.0, layout.orb.y as f32 + 18.0);
+        let (cx, cy) = (24.0 * s, layout.orb.y as f32 + 18.0 * s);
         for (radius, color) in [
             (11.0, Color::rgba(orb.r(), orb.g(), orb.b(), 45)),
             (6.0, orb),
         ] {
             fill(
                 &mut p,
-                &PathBuilder::from_circle(cx, cy, radius).unwrap(),
+                &PathBuilder::from_circle(cx, cy, radius * s).unwrap(),
                 color,
             );
         }
+        self.status(&mut p, layout, state, phase, orb);
+        self.editor(&mut p, layout, command, *state == PillState::Editing);
+        self.buttons(&mut p, layout);
+        Ok(p)
+    }
+
+    fn status(
+        &mut self,
+        p: &mut Pixmap,
+        layout: &PillLayout,
+        state: &PillState,
+        phase: Option<HudPhase>,
+        orb: Color,
+    ) {
+        let s = layout.scale;
+        let px = |n: f32| (s * n).round() as u32;
         let status = layout.status;
         if let PillState::Reviewing(prompt) = state {
             let row = Rect {
-                y: 14,
-                height: 22,
+                y: px(14.) as i32,
+                height: px(22.),
                 ..status
             };
-            let timer = state.countdown(Instant::now()).unwrap();
+            let compact = layout.bounds.width <= 280 || row.width < px(280.);
+            let timer = state.review_timer(Instant::now(), compact).unwrap();
+            let title_width = px(134.).min(row.width.saturating_sub(px(42.)));
             self.text(
-                &mut p,
+                p,
                 Rect {
-                    width: row.width.min(134),
+                    width: title_width,
                     ..row
                 },
                 state.status(),
                 INK,
-                (14.0, Weight::BOLD, Align::Left),
+                (14.0 * s, Weight::BOLD, Align::Left),
                 false,
             );
             self.text(
-                &mut p,
+                p,
                 Rect {
-                    x: row.x + 134,
-                    width: row.width.saturating_sub(134),
+                    x: row.x + title_width as i32,
+                    width: row.width.saturating_sub(title_width),
                     ..row
                 },
                 &timer,
                 orb,
-                (13.0, Weight::MEDIUM, Align::Left),
+                (13.0 * s, Weight::MEDIUM, Align::Left),
                 false,
             );
             self.text(
-                &mut p,
-                Rect { y: 39, ..row },
+                p,
+                Rect {
+                    y: px(39.) as i32,
+                    ..row
+                },
                 &prompt.summary,
                 MUTED,
-                (14.0, Weight::NORMAL, Align::Left),
+                (14.0 * s, Weight::NORMAL, Align::Left),
                 false,
             );
         } else {
             self.text(
-                &mut p,
+                p,
                 status,
-                state.status(),
+                phase.map_or_else(|| state.status(), HudPhase::label),
                 INK,
-                (14.0, Weight::SEMIBOLD, Align::Left),
+                (14.0 * s, Weight::SEMIBOLD, Align::Left),
                 false,
             );
         }
+    }
+
+    fn editor(&mut self, p: &mut Pixmap, layout: &PillLayout, command: &str, editing: bool) {
+        let s = layout.scale;
+        let px = |n: f32| (s * n).round() as u32;
         if let Some(input) = layout.editor
-            && let Some(bg) = rounded(input, 12.0)
+            && let Some(bg) = rounded(input, 12.0 * s)
         {
-            let editing = *state == PillState::Editing;
-            fill(&mut p, &bg, Color::rgb(30, 32, 37));
+            fill(p, &bg, Color::rgb(30, 32, 37));
             if editing {
-                stroke(&mut p, &bg, ACCENT, 1.5);
+                stroke(p, &bg, ACCENT, 1.5 * s);
             }
-            let (text, color) = if command.is_empty() && !editing && input.width < 228 {
+            let (text, color) = if command.is_empty() && !editing && input.width < px(228.) {
                 (STATUS_EDITING, MUTED)
             } else if command.is_empty() && !editing {
                 (PLACEHOLDER_INPUT, MUTED)
             } else {
                 (command, INK)
             };
-            let area = inset(input, 11, 0);
+            let area = inset(input, px(11.), 0);
             let width = self.text(
-                &mut p,
+                p,
                 area,
                 text,
                 color,
-                (13.0, Weight::NORMAL, Align::Left),
+                (13.0 * s, Weight::NORMAL, Align::Left),
                 editing,
             );
             if editing && area.width > 0 {
                 let x = area.x + width.min(area.width as i32);
                 if let Some(cursor) =
-                    tiny_skia::Rect::from_xywh(x as f32, area.y as f32 + 8.0, 1.5, 20.0)
+                    tiny_skia::Rect::from_xywh(x as f32, area.y as f32 + 8.0 * s, 1.5 * s, 20.0 * s)
                 {
                     p.fill_rect(cursor, &paint(ACCENT), Transform::identity(), None);
                 }
             }
         }
+    }
+
+    fn buttons(&mut self, p: &mut Pixmap, layout: &PillLayout) {
+        let s = layout.scale;
         for (rect, label, background, foreground) in [
             (layout.stop, BTN_STOP, Color::rgb(200, 30, 30), WHITE),
             (layout.resume, BTN_RESUME, ACCENT, WHITE),
             (layout.confirm, BTN_CONFIRM, INK, Color::rgb(20, 21, 24)),
             (layout.cancel, BTN_CANCEL, Color::rgb(39, 42, 48), INK),
         ] {
-            if let Some(rect) = rect
-                && let Some(bg) = rounded(rect, 12.0)
-            {
-                fill(&mut p, &bg, background);
+            let Some(rect) = rect else { continue };
+            let s = if label == BTN_STOP {
+                rect.height as f32 / 36.
+            } else {
+                s
+            };
+            if let Some(bg) = rounded(rect, 12.0 * s) {
+                fill(p, &bg, background);
                 self.text(
-                    &mut p,
+                    p,
                     rect,
                     label,
                     foreground,
-                    (14.0, Weight::BOLD, Align::Center),
+                    (14.0 * s, Weight::BOLD, Align::Center),
                     false,
                 );
             }
         }
-        Ok(p)
     }
+}
+
+impl HudPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Thinking => PHASE_THINKING,
+            Self::Locating => PHASE_LOCATING,
+            Self::Moving => PHASE_MOVING,
+            Self::Clicking => PHASE_CLICKING,
+            Self::Dragging => PHASE_DRAGGING,
+            Self::Scrolling => PHASE_SCROLLING,
+            Self::Typing => PHASE_TYPING,
+            Self::Checking => PHASE_CHECKING,
+        }
+    }
+}
+
+pub(super) fn breathe(base: &Pixmap, layout: &PillLayout, listening: bool, elapsed: f32) -> Pixmap {
+    let mut p = base.clone();
+    let s = layout.scale;
+    let amplitude = 0.5 - 0.5 * (elapsed * std::f32::consts::TAU / 2.).cos();
+    let color = if listening {
+        ACCENT
+    } else {
+        Color::rgb(34, 197, 94)
+    };
+    if let Some(circle) = PathBuilder::from_circle(
+        24. * s,
+        layout.orb.y as f32 + 18. * s,
+        (10. + 5. * amplitude) * s,
+    ) {
+        fill(&mut p, &circle, alpha(color, 0.08 + 0.17 * amplitude));
+    }
+    p
+}
+
+fn alpha(c: Color, opacity: f32) -> Color {
+    Color::rgba(c.r(), c.g(), c.b(), (c.a() as f32 * opacity) as u8)
+}
+
+struct Marks<'a> {
+    pixels: &'a mut Pixmap,
+    damage: Vec<Rect>,
+    scale: f32,
+}
+
+impl Marks<'_> {
+    fn mark(&mut self, path: &Path, padding: f32) {
+        let b = path.bounds();
+        let pad = padding * self.scale + 1.;
+        let x = (b.left() - pad).floor().max(0.) as i32;
+        let y = (b.top() - pad).floor().max(0.) as i32;
+        let right = ((b.right() + pad).ceil() as u32).min(self.pixels.width());
+        let bottom = ((b.bottom() + pad).ceil() as u32).min(self.pixels.height());
+        if right > x as u32 && bottom > y as u32 {
+            self.damage.push(Rect {
+                x,
+                y,
+                width: right - x as u32,
+                height: bottom - y as u32,
+            });
+        }
+    }
+
+    fn ring(&mut self, (x, y): (f32, f32), radius: f32, opacity: f32, glow: bool) {
+        let s = self.scale;
+        if let Some(path) = PathBuilder::from_circle(x, y, radius * s) {
+            self.mark(&path, 5.);
+            if glow {
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(GLASS_GLOW, opacity * 0.16),
+                    7. * s,
+                );
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(SOFT_SHADOW, opacity * 0.18),
+                    2.6 * s,
+                );
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(GLASS_LINE, opacity * 0.72),
+                    1.35 * s,
+                );
+            } else {
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(GLASS_GLOW, opacity * 0.26),
+                    4.5 * s,
+                );
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(SOFT_SHADOW, opacity * 0.20),
+                    2.4 * s,
+                );
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(GLASS_LINE, opacity * 0.90),
+                    1.5 * s,
+                );
+            }
+        }
+    }
+
+    fn target(&mut self, b: Option<Rect>, (x, y): (f32, f32), opacity: f32) {
+        let s = self.scale;
+        if let Some(rect) = b {
+            if let Some(path) = rounded(rect, 8. * s) {
+                self.mark(&path, 3.);
+                fill(self.pixels, &path, alpha(GLASS_GLOW, opacity * 0.08));
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(SOFT_SHADOW, opacity * 0.18),
+                    2.6 * s,
+                );
+                stroke(
+                    self.pixels,
+                    &path,
+                    alpha(GLASS_LINE, opacity * 0.85),
+                    1.4 * s,
+                );
+            }
+        } else if let Some(path) = PathBuilder::from_circle(x, y, 21.0 * s) {
+            self.mark(&path, 4.);
+            stroke(
+                self.pixels,
+                &path,
+                alpha(GLASS_GLOW, opacity * 0.22),
+                4. * s,
+            );
+            stroke(
+                self.pixels,
+                &path,
+                alpha(SOFT_SHADOW, opacity * 0.18),
+                2.4 * s,
+            );
+            stroke(
+                self.pixels,
+                &path,
+                alpha(GLASS_LINE, opacity * 0.78),
+                1.35 * s,
+            );
+        }
+    }
+}
+
+impl Renderer {
+    pub(super) fn cues(
+        &mut self,
+        pixels: &mut Pixmap,
+        cues: &native::Cues,
+        workspace: Rect,
+        layout: &PillLayout,
+    ) -> Vec<Rect> {
+        let s = layout.scale;
+        let point = |(x, y): (i32, i32)| {
+            (
+                x.saturating_sub(workspace.x) as f32 + 0.5,
+                y.saturating_sub(workspace.y) as f32 + 0.5,
+            )
+        };
+        let mut marks = Marks {
+            pixels,
+            damage: vec![],
+            scale: s,
+        };
+        if let Some((target, opacity)) = cues.target {
+            let b = target.bounds.map(|r| Rect {
+                x: r.x.saturating_sub(workspace.x),
+                y: r.y.saturating_sub(workspace.y),
+                ..r
+            });
+            marks.target(b, point(target.point), opacity);
+        }
+        if let Some((from, to)) = cues.drag {
+            let (x, y) = point(from);
+            let (u, v) = point(to);
+            let mut path = PathBuilder::new();
+            path.move_to(x, y);
+            path.line_to(u, v);
+            if let Some(path) = path.finish() {
+                marks.mark(&path, 2.);
+                stroke(marks.pixels, &path, alpha(SOFT_SHADOW, 0.22), 2.4 * s);
+                stroke(marks.pixels, &path, alpha(GLASS_GLOW, 0.85), 1.5 * s);
+            }
+            marks.ring((u, v), 8., 1., false);
+        }
+        if let Some((p, t)) = cues.ripple {
+            marks.ring(point(p), 32. - 24. * (1. - t).powi(3), 1. - t, false);
+        }
+        if let Some(text) = &cues.shortcut {
+            let mut badge = layout.badge(text);
+            badge.x -= workspace.x;
+            badge.y -= workspace.y;
+            if let Some(path) = rounded(badge, 10. * s) {
+                marks.mark(&path, 2.);
+                fill(marks.pixels, &path, DARK);
+                stroke(marks.pixels, &path, RIM, 1.5 * s);
+                self.text(
+                    marks.pixels,
+                    badge,
+                    text,
+                    INK,
+                    (14. * s, Weight::BOLD, Align::Center),
+                    false,
+                );
+            }
+        }
+        marks.damage
+    }
+}
+
+/// Keep the small patch under the cursor, including any stationary target,
+/// vector or badge. Moving the pointer alone does not repaint those layers.
+pub(super) fn halo(
+    pixels: &mut Pixmap,
+    (x, y): (i32, i32),
+    workspace: Rect,
+    scale: f32,
+) -> Option<(Rect, Pixmap)> {
+    use tiny_skia::IntRect;
+    let x = x.checked_sub(workspace.x)?;
+    let y = y.checked_sub(workspace.y)?;
+    let radius = (19. * scale).ceil() as i32 + 1;
+    let area = IntRect::from_ltrb(
+        x.checked_sub(radius)?,
+        y.checked_sub(radius)?,
+        x.checked_add(radius + 1)?,
+        y.checked_add(radius + 1)?,
+    )?
+    .intersect(&IntRect::from_xywh(0, 0, pixels.width(), pixels.height())?)?;
+    let patch = pixels.clone_rect(area)?;
+    let mut marks = Marks {
+        pixels,
+        damage: vec![],
+        scale,
+    };
+    marks.ring((x as f32 + 0.5, y as f32 + 0.5), 12., 1., true);
+    Some((
+        Rect {
+            x: area.x(),
+            y: area.y(),
+            width: area.width(),
+            height: area.height(),
+        },
+        patch,
+    ))
 }

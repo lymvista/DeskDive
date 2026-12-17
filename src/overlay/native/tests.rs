@@ -27,6 +27,18 @@ struct TestSurfaces {
     lost_target: bool,
     inputs: Vec<UiInput>,
     canvas_updates: usize,
+    uploads: usize,
+    transient: bool,
+    dpi: Option<u32>,
+    server_time: Option<u32>,
+    fail_draw: bool,
+    fail_focus: bool,
+    focus_calls: usize,
+    stale_on_map: bool,
+    fail_remap: bool,
+    full_frames_only: bool,
+    pointer: Option<(i32, i32)>,
+    damage: Vec<Rect>,
     dock: Option<Rect>,
     pill_top_inset: u32,
     canvas: Option<Pixmap>,
@@ -34,6 +46,34 @@ struct TestSurfaces {
 }
 
 impl Surfaces for TestSurfaces {
+    fn presentation_time(&mut self) -> ResultOf<Option<u32>> {
+        Ok(self.server_time)
+    }
+    fn pill_scale(&self) -> ResultOf<f32> {
+        Ok(self.dpi.unwrap_or(96) as f32 / 96.)
+    }
+    fn supports_partial_canvas_updates(&self) -> bool {
+        !self.full_frames_only
+    }
+    fn supports_transient_canvas(&self) -> bool {
+        self.transient
+    }
+    fn pointer_position(&self) -> ResultOf<Option<(i32, i32)>> {
+        Ok(self.pointer)
+    }
+    fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
+        if std::mem::take(&mut self.fail_draw) {
+            return Err(OverlayError::Backend("one-shot draw error".into()));
+        }
+        self.uploads += 1;
+        self.damage = update.damage.unwrap_or_default().to_vec();
+        self.draw(
+            update.canvas,
+            update.pill,
+            update.workspace,
+            update.pill_bounds,
+        )
+    }
     fn capture_excluded(&self) -> ResultOf<bool> {
         Ok(self.excluded)
     }
@@ -56,11 +96,26 @@ impl Surfaces for TestSurfaces {
         Ok(())
     }
     fn set_visible(&mut self, visible: bool) -> ResultOf<()> {
+        if visible && std::mem::take(&mut self.fail_remap) {
+            return Err(OverlayError::Backend("one-shot remap error".into()));
+        }
+        if visible {
+            self.stale_on_map = self
+                .canvas
+                .as_ref()
+                .is_some_and(|c| c.data().iter().any(|p| *p != 0));
+        }
         self.visible = visible;
         Ok(())
     }
     fn set_editing(&mut self, editing: bool) -> ResultOf<()> {
         assert!(!editing || self.visible);
+        if editing {
+            self.focus_calls += 1;
+            if std::mem::take(&mut self.fail_focus) {
+                return Err(OverlayError::Backend("focus".into()));
+            }
+        }
         if !editing && self.lost_target {
             return Err(OverlayError::Backend("BadWindow".into()));
         }
@@ -119,7 +174,7 @@ fn narrow_pill_preserves_status_and_review_controls() {
 fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
     let mut hud = Hud::new(TestSurfaces::default(), Events::default());
     let mut events = hud.events.stream();
-    hud.present(scene(PillState::Running)).unwrap();
+    hud.present(scene(PillState::Running), true).unwrap();
     let edit = click(hud.layout.as_ref().unwrap().editor);
     hud.windows.inputs = vec![edit, UiInput::Text("x".into())];
     hud.poll().unwrap();
@@ -128,7 +183,7 @@ fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
         OverlayEvent::BeginEdit
     );
     assert!(!hud.windows.editing && hud.command.is_empty());
-    hud.present(scene(PillState::Editing)).unwrap();
+    hud.present(scene(PillState::Editing), true).unwrap();
     assert!(hud.windows.editing);
     hud.windows.inputs = vec![
         UiInput::Text("界a".into()),
@@ -149,7 +204,7 @@ fn leaving_the_editor_notifies_control_without_submitting_a_draft() {
     for exit in [UiInput::FocusLost, UiInput::Escape] {
         let mut hud = Hud::new(TestSurfaces::default(), Events::default());
         let mut events = hud.events.stream();
-        hud.present(scene(PillState::Editing)).unwrap();
+        hud.present(scene(PillState::Editing), true).unwrap();
         hud.windows.inputs = vec![UiInput::Text("draft".into()), exit, UiInput::Enter];
         hud.poll().unwrap();
         assert!(!hud.windows.editing);
@@ -166,14 +221,14 @@ fn capture_barrier_defers_mapping_until_the_outermost_restore() {
     let mut hud = Hud::new(TestSurfaces::default(), Events::default());
     hud.request(Command::Hide).unwrap();
     hud.request(Command::Hide).unwrap();
-    hud.present(scene(PillState::Editing)).unwrap();
+    hud.present(scene(PillState::Editing), true).unwrap();
     hud.request(Command::Restore).unwrap();
     assert!(!hud.windows.visible && !hud.windows.editing);
     hud.request(Command::Restore).unwrap();
     assert!(hud.windows.visible && hud.windows.editing);
     hud.request(Command::Hide).unwrap();
     assert!(!hud.windows.visible && !hud.windows.editing);
-    hud.present(scene(PillState::Running)).unwrap();
+    hud.present(scene(PillState::Running), true).unwrap();
     hud.request(Command::Restore).unwrap();
     assert!(hud.windows.visible && !hud.windows.editing);
 }
@@ -188,7 +243,7 @@ fn native_capture_exclusion_keeps_stop_live() {
         Events::default(),
     );
     let mut events = hud.events.stream();
-    hud.present(scene(PillState::Running)).unwrap();
+    hud.present(scene(PillState::Running), true).unwrap();
     hud.request(Command::Hide).unwrap();
     assert!(hud.windows.visible);
     hud.windows
@@ -214,7 +269,7 @@ fn stop_survives_a_capture_race_or_a_destroyed_focus_target() {
             Events::default(),
         );
         let mut events = hud.events.stream();
-        hud.present(scene(PillState::Editing)).unwrap();
+        hud.present(scene(PillState::Editing), true).unwrap();
         hud.windows
             .inputs
             .push(click(hud.layout.as_ref().unwrap().stop));
@@ -304,7 +359,7 @@ fn safe_area_inset_shifts_only_the_pill_while_preserving_top_offset_and_canvas()
         },
         Events::default(),
     );
-    default_hud.present(s.clone()).unwrap();
+    default_hud.present(s.clone(), true).unwrap();
     let shifted = default_hud.windows.pill_bounds.unwrap();
     assert_eq!((shifted.x, shifted.width), (dock.x, dock.width));
     assert_eq!(shifted.y, dock.y + DEFAULT_TOP_OFFSET as i32 + 76);
@@ -318,7 +373,7 @@ fn safe_area_inset_shifts_only_the_pill_while_preserving_top_offset_and_canvas()
         Events::default(),
         0,
     );
-    zero_gap_hud.present(s.clone()).unwrap();
+    zero_gap_hud.present(s.clone(), true).unwrap();
     let pill = zero_gap_hud.windows.pill_bounds.unwrap();
     assert_eq!((pill.x, pill.width), (dock.x, dock.width));
     assert_eq!(pill.y, dock.y + 76);
@@ -333,7 +388,7 @@ fn safe_area_inset_shifts_only_the_pill_while_preserving_top_offset_and_canvas()
     assert!(canvas.data() == reference.canvas.data());
 
     s.pill = PillState::Editing;
-    zero_gap_hud.present(s).unwrap();
+    zero_gap_hud.present(s, true).unwrap();
     assert_eq!(zero_gap_hud.windows.pill_bounds, Some(pill));
     zero_gap_hud.windows.pill_top_inset = u32::MAX;
     zero_gap_hud.windows.inputs.push(UiInput::Redraw);
@@ -388,4 +443,1254 @@ fn appkit_clicks_stay_local_to_the_shifted_pill() {
             }
         }
     }
+}
+
+fn live_hud() -> Hud<TestSurfaces> {
+    Hud::new(
+        TestSurfaces {
+            transient: true,
+            ..Default::default()
+        },
+        Events::default(),
+    )
+}
+
+fn show(hud: &mut Hud<TestSurfaces>, state: PillState) {
+    hud.request(Command::Present(
+        scene(state),
+        Some(HudContext {
+            generation_id: 7,
+            command: Some("open calendar".into()),
+            review_target: None,
+        }),
+    ))
+    .unwrap();
+}
+
+fn feedback(hud: &Hud<TestSurfaces>, generation_id: u64, seq: u64, kind: HudCueKind) {
+    hud.shared.feedback.lock().unwrap().push(HudCue {
+        generation_id,
+        seq,
+        at: Instant::now(),
+        kind,
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn breathing_has_bounded_cadence_and_hidden_or_idle_never_upload() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Ready);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.uploads, 1);
+    for state in [PillState::Running, PillState::Listening] {
+        show(&mut hud, state);
+        let start = hud.windows.uploads;
+        for _ in 0..125 {
+            tokio::time::advance(Duration::from_millis(8)).await;
+            hud.poll().unwrap();
+        }
+        assert_eq!(hud.windows.uploads - start, 25);
+        hud.request(Command::Hide).unwrap();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        hud.poll().unwrap();
+        assert_eq!(hud.windows.uploads - start, 25);
+        hud.request(Command::Restore).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stationary_pointer_is_free_and_motion_repairs_only_old_and_new_marks() {
+    let mut hud = live_hud();
+    let mut s = scene(PillState::Running);
+    s.shapes.push(OverlayShape::Box {
+        bounds: Rect {
+            x: -251,
+            y: 150,
+            width: 70,
+            height: 100,
+        },
+    });
+    hud.request(Command::Present(s, Some(HudContext::default())))
+        .unwrap();
+    let base = hud.windows.canvas.clone().unwrap();
+    hud.windows.pointer = Some((-265, 200));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_ne!(hud.windows.canvas.as_ref().unwrap().data(), base.data());
+    let count = hud.windows.canvas_updates;
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.canvas_updates, count);
+    hud.windows.pointer = Some((-40, 350));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.damage.len(), 2);
+    assert!(
+        hud.windows
+            .damage
+            .iter()
+            .all(|r| r.width <= 42 && r.height <= 42)
+    );
+    hud.windows.pointer = None;
+    feedback(&hud, 0, 1, HudCueKind::Click { at: (-265, 200) });
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    tokio::time::advance(Duration::from_millis(320)).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), base.data());
+}
+
+#[tokio::test(start_paused = true)]
+async fn feedback_rejects_old_generations_and_sequences_and_cannot_edit_a_draft() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Listening);
+    for (generation, seq, text) in [
+        (7, 2, "valid"),
+        (7, 1, "old"),
+        (7, 2, "duplicate"),
+        (6, 99, "stale"),
+    ] {
+        feedback(&hud, generation, seq, HudCueKind::Partial(text.into()));
+    }
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.animation.partial, "valid");
+    show(&mut hud, PillState::Editing);
+    hud.windows.inputs.push(UiInput::Text("draft".into()));
+    feedback(&hud, 7, 3, HudCueKind::Partial("ignored".into()));
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "draft");
+    show(&mut hud, PillState::Running);
+    assert!(hud.command.is_empty() && hud.animation.partial.is_empty());
+    let expected = hud
+        .renderer
+        .pill(
+            &PillState::Running,
+            hud.layout.as_ref().unwrap(),
+            "open calendar",
+            None,
+        )
+        .unwrap();
+    assert_eq!(hud.pill.as_ref().unwrap().data(), expected.data());
+    assert_eq!(hud.scene.as_ref().unwrap().revision, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_and_terminated_clear_all_action_marks() {
+    let mut hud = live_hud();
+    for (n, state) in [PillState::Paused, PillState::Terminated]
+        .into_iter()
+        .enumerate()
+    {
+        show(&mut hud, PillState::Running);
+        feedback(&hud, 7, n as u64, HudCueKind::Shortcut("Ctrl+A".into()));
+        tokio::time::advance(FRAME).await;
+        hud.poll().unwrap();
+        assert!(
+            hud.windows
+                .canvas
+                .as_ref()
+                .unwrap()
+                .data()
+                .iter()
+                .any(|c| *c != 0)
+        );
+        show(&mut hud, state);
+        assert!(
+            hud.windows
+                .canvas
+                .as_ref()
+                .unwrap()
+                .data()
+                .iter()
+                .all(|c| *c == 0)
+        );
+        assert!(!hud.animation.active());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cursor_does_not_reupload_a_stationary_target_and_completed_marks_expire() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    let target = HudTarget {
+        point: (-140, 220),
+        bounds: Some(Rect {
+            x: -300,
+            y: 150,
+            width: 260,
+            height: 230,
+        }),
+    };
+    feedback(&hud, 7, 1, HudCueKind::Target(target));
+    feedback(&hud, 7, 2, HudCueKind::Shortcut("F5".into()));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    let locked = hud.windows.canvas.clone().unwrap();
+    for pointer in [Some(target.point), Some((-1, 0)), None] {
+        hud.windows.pointer = pointer;
+        tokio::time::advance(FRAME).await;
+        hud.poll().unwrap();
+        assert!(
+            hud.windows
+                .damage
+                .iter()
+                .all(|r| r.width <= 42 && r.height <= 42)
+        );
+    }
+    assert_eq!(hud.windows.canvas.as_ref().unwrap().data(), locked.data());
+    feedback(&hud, 7, 3, HudCueKind::ActionFinished);
+    tokio::time::advance(Duration::from_millis(220)).await;
+    hud.poll().unwrap();
+    let faded = hud.windows.canvas.as_ref().unwrap();
+    assert_eq!(faded.pixel(180, 220).unwrap().alpha(), 0);
+    assert!(faded.data().iter().any(|v| *v != 0));
+    tokio::time::advance(Duration::from_millis(880)).await;
+    hud.poll().unwrap();
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|v| *v == 0)
+    );
+}
+
+#[test]
+fn explicit_review_reticle_is_static_even_without_compositing() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let review = scene(PillState::Reviewing(ReviewPrompt {
+        review_id: 3,
+        summary: "Confirm".into(),
+        deadline: Instant::now() + Duration::from_secs(10),
+    }));
+    let context = HudContext {
+        review_target: Some(HudTarget {
+            point: (-130, 231),
+            bounds: None,
+        }),
+        ..Default::default()
+    };
+    hud.request(Command::Present(review, Some(context)))
+        .unwrap();
+    let canvas = hud.windows.canvas.as_ref().unwrap();
+    assert_eq!(canvas.pixel(190, 231).unwrap().alpha(), 0);
+    assert!(canvas.pixel(207, 244).unwrap().alpha() > 0);
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.canvas_updates, 1);
+    show(&mut hud, PillState::Paused);
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|v| *v == 0)
+    );
+}
+
+fn review_state() -> PillState {
+    PillState::Reviewing(ReviewPrompt {
+        review_id: 32,
+        summary: "Send".into(),
+        deadline: Instant::now() + Duration::from_secs(30),
+    })
+}
+
+#[test]
+fn audit_queued_stop_precedes_dpi_redraw() {
+    let mut hud = live_hud();
+    let mut events = hud.events.stream();
+    hud.windows.dock = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    hud.windows.dpi = Some(96);
+    show(&mut hud, review_state());
+    let stop = click(hud.layout.as_ref().unwrap().stop);
+    hud.windows.dpi = Some(144);
+    // At 144 DPI this old local coordinate would authorize the review.
+    let UiInput::Click(x, y) = stop else {
+        unreachable!()
+    };
+    let next = hud.layout(&scene(review_state())).unwrap();
+    assert_eq!(
+        next.hit_test(&review_state(), x, y, Instant::now()),
+        Some(OverlayEvent::ConfirmClicked(32))
+    );
+    hud.windows.inputs = vec![UiInput::Redraw, stop];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+    assert_eq!(hud.layout.as_ref().unwrap().scale, 1.5);
+}
+
+#[test]
+fn audit_live_stop_is_fixed_in_display_pixels() {
+    let mut hud = live_hud();
+    for width in [1920, 320] {
+        hud.windows.dock = Some(Rect {
+            x: -2048,
+            y: 117,
+            width,
+            height: 1080,
+        });
+        let mut reference = None;
+        for scale in [1., 1.5, 2., 0.5, 3.] {
+            hud.options.scale = Some(scale);
+            for state in [PillState::Running, review_state(), PillState::Paused] {
+                show(&mut hud, state);
+                let l = hud.layout.as_ref().unwrap();
+                let mut stop = l.stop.unwrap();
+                stop.x += l.bounds.x;
+                stop.y += l.bounds.y;
+                assert_eq!(*reference.get_or_insert(stop), stop);
+            }
+        }
+    }
+}
+
+#[test]
+fn audit_restore_retries_a_deferred_draw_failure() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    hud.request(Command::Hide).unwrap();
+    show(&mut hud, PillState::Editing);
+    hud.windows.fail_draw = true;
+    assert!(hud.request(Command::Restore).is_err());
+    assert!(!hud.windows.visible && hud.pending_remap && hud.deferred);
+    let uploads = hud.windows.uploads;
+    hud.request(Command::Restore).unwrap();
+    assert!(hud.windows.visible && hud.windows.editing && !hud.deferred);
+    assert_eq!(hud.hidden, 0);
+    assert_eq!(hud.windows.uploads, uploads + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_plain_present_is_static_and_discards_live_impacts() {
+    let mut hud = live_hud();
+    hud.windows.pointer = Some((-124, 220));
+    hud.request(Command::Present(scene(PillState::Running), None))
+        .unwrap();
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.uploads, 1);
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|v| *v == 0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_interrupt_discards_pending_and_rendered_impacts() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Click { at: (-100, 230) });
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(hud.animation.active());
+    feedback(&hud, 7, 2, HudCueKind::Shortcut("Ctrl+A".into()));
+    hud.request(Command::Present(
+        scene(PillState::Listening),
+        Some(HudContext {
+            generation_id: 8,
+            ..Default::default()
+        }),
+    ))
+    .unwrap();
+    assert!(!hud.animation.active());
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|v| *v == 0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_target_expires_without_finish() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(
+        &hud,
+        7,
+        1,
+        HudCueKind::Target(HudTarget {
+            point: (-140, 200),
+            bounds: None,
+        }),
+    );
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(hud.animation.active());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    hud.poll().unwrap();
+    assert!(!hud.animation.active());
+}
+
+#[tokio::test(start_paused = true)]
+async fn audit_full_frame_surfaces_keep_discrete_cues_only() {
+    let mut hud = live_hud();
+    hud.windows.full_frames_only = true;
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Click { at: (-140, 200) });
+    for i in 0..7 {
+        hud.windows.pointer = Some((-20 - i, 210));
+        tokio::time::advance(FRAME).await;
+        hud.poll().unwrap();
+    }
+    assert_eq!(hud.windows.uploads, 8);
+    assert_eq!(hud.windows.canvas_updates, 2);
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.windows.canvas_updates, 3);
+}
+
+#[test]
+fn feedback_returns_while_the_real_inbox_is_locked() {
+    let overlay =
+        NativeOverlay::start(|| Ok(TestSurfaces::default()), HudOptions::default()).unwrap();
+    let cue = HudCue {
+        generation_id: 0,
+        seq: 1,
+        at: Instant::now(),
+        kind: HudCueKind::Partial("busy".into()),
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut guard = overlay.shared.feedback.lock().unwrap();
+        scope.spawn(|| {
+            overlay.feedback(cue.clone());
+            tx.send(()).unwrap();
+        });
+        let returned = rx.recv_timeout(Duration::from_secs(2));
+        assert!(guard.drain(0).is_empty());
+        drop(guard);
+        returned.expect("feedback blocked waiting for the inbox");
+    });
+    overlay.feedback(cue);
+    assert_eq!(overlay.shared.feedback.lock().unwrap().drain(0).len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn finished_instant_shortcut_survives_only_until_its_original_deadline() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Shortcut("Ctrl+A".into()));
+    hud.request(Command::Finish(
+        scene(PillState::Ready),
+        HudContext {
+            generation_id: 8,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    assert!(hud.animation.active());
+    feedback(&hud, 7, 2, HudCueKind::Click { at: (-100, 100) });
+    tokio::time::advance(Duration::from_millis(1100)).await;
+    hud.poll().unwrap();
+    assert!(!hud.animation.active());
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|v| *v == 0)
+    );
+}
+
+#[test]
+fn annotations_are_identical_at_every_pill_scale() {
+    let mut hud = live_hud();
+    let mut s = scene(PillState::Ready);
+    let start = NormPoint { x: 0.25, y: 0.25 };
+    let end = NormPoint { x: 0.75, y: 0.75 };
+    s.shapes = vec![
+        OverlayShape::Circle {
+            center: start,
+            radius_px: 32.,
+        },
+        OverlayShape::Box {
+            bounds: Rect {
+                x: -300,
+                y: 230,
+                width: 34,
+                height: 80,
+            },
+        },
+        OverlayShape::Arrow {
+            from: start,
+            to: end,
+        },
+        OverlayShape::Label {
+            at: end,
+            text: "Result".into(),
+        },
+    ];
+    let mut reference = None;
+    for scale in [1., 0.5, 1.5, 2., 3.] {
+        hud.options.scale = Some(scale);
+        hud.windows.dock = Some(Rect {
+            width: 3840,
+            height: 2160,
+            ..SCREEN
+        });
+        hud.request(Command::Present(
+            scene(PillState::Ready),
+            Some(HudContext::default()),
+        ))
+        .unwrap();
+        hud.request(Command::Present(s.clone(), Some(HudContext::default())))
+            .unwrap();
+        let pixels = hud.windows.canvas.as_ref().unwrap().data();
+        assert!(pixels.iter().any(|v| *v != 0));
+        assert!(reference.get_or_insert_with(|| pixels.to_vec()) == pixels);
+    }
+}
+
+#[test]
+fn stop_delivered_in_poll_after_dpi_redraw() {
+    let mut hud = live_hud();
+    let mut events = hud.events.stream();
+    hud.windows.dock = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    show(&mut hud, review_state());
+    let stop = click(hud.layout.as_ref().unwrap().stop);
+    hud.windows.dpi = Some(144);
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+    assert_eq!(hud.layout.as_ref().unwrap().scale, 1.5);
+    hud.windows.inputs.push(stop);
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[test]
+fn failed_remap_retries_without_another_capture() {
+    for polling in [false, true] {
+        let mut hud = live_hud();
+        show(&mut hud, PillState::Editing);
+        hud.request(Command::Hide).unwrap();
+        hud.windows.fail_remap = true;
+        assert!(hud.request(Command::Restore).is_err());
+        assert!(!hud.windows.visible && hud.pending_remap);
+        assert_eq!(hud.hidden, 0);
+        if polling {
+            hud.poll().unwrap();
+        } else {
+            hud.present(scene(PillState::Editing), true).unwrap();
+        }
+        assert!(hud.windows.visible && hud.windows.editing && hud.mapped && !hud.pending_remap);
+        assert_eq!(hud.hidden, 0);
+    }
+}
+
+#[test]
+fn retry_uploads_cleared_canvas_after_draw_error() {
+    let mut hud = live_hud();
+    let mut marked = scene(PillState::Ready);
+    marked.shapes.push(OverlayShape::Box {
+        bounds: Rect {
+            x: -260,
+            y: 130,
+            width: 55,
+            height: 32,
+        },
+    });
+    hud.present(marked, true).unwrap();
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .any(|p| *p != 0)
+    );
+    hud.windows.fail_draw = true;
+    assert!(hud.present(scene(PillState::Ready), true).is_err());
+    hud.present(scene(PillState::Ready), true).unwrap();
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|p| *p == 0)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drag_is_discrete_on_full_frames_and_expires_with_phase() {
+    let mut hud = live_hud();
+    hud.windows.full_frames_only = true;
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Phase(HudPhase::Dragging));
+    for n in 0..6 {
+        feedback(
+            &hud,
+            7,
+            n + 2,
+            HudCueKind::Drag {
+                from: (-250, 180),
+                to: (-100 + n as i32, 250),
+            },
+        );
+        tokio::time::advance(FRAME).await;
+        hud.poll().unwrap();
+    }
+    assert_eq!(hud.windows.canvas_updates, 2);
+    assert_eq!(hud.animation.phase(), Some(HudPhase::Dragging));
+    tokio::time::advance(Duration::from_secs(4)).await;
+    hud.poll().unwrap();
+    assert_eq!(hud.animation.phase(), None);
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|p| *p == 0)
+    );
+    let expected = hud
+        .renderer
+        .pill(
+            &PillState::Running,
+            hud.layout.as_ref().unwrap(),
+            "open calendar",
+            None,
+        )
+        .unwrap();
+    assert_eq!(hud.pill.as_ref().unwrap().data(), expected.data());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn root_click_distinguishes_old_stop_from_new_confirm() {
+    let mut hud = live_hud();
+    let mut events = hud.events.stream();
+    hud.windows.dock = Some(Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    });
+    show(&mut hud, review_state());
+    let old = hud.layout.as_ref().unwrap().bounds;
+    let local = (624, 38);
+    hud.windows.dpi = Some(144);
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+    let new = hud.layout.as_ref().unwrap().bounds;
+    let press = |b: Rect| UiInput::RootClick {
+        local,
+        root: (b.x + local.0, b.y + local.1),
+        time: 7,
+        predates: false,
+    };
+    hud.windows.inputs.push(press(old));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    hud.windows.inputs.push(press(new));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(32)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retirement_clears_active_and_pending_cues_before_next_scene() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Click { at: (-100, 230) });
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(hud.animation.active());
+    feedback(&hud, 7, 2, HudCueKind::Shortcut("Ctrl+A".into()));
+    hud.shared.minimum_generation.store(8, Ordering::Release);
+    hud.poll().unwrap();
+    assert!(!hud.animation.active());
+    assert!(hud.shared.feedback.lock().unwrap().drain(8).is_empty());
+    assert!(
+        hud.windows
+            .canvas
+            .as_ref()
+            .unwrap()
+            .data()
+            .iter()
+            .all(|p| *p == 0)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn old_stop_is_guarded_when_redock_keeps_the_same_window_origin() {
+    let mut hud = live_hud();
+    let mut events = hud.events.stream();
+    let host = Rect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    hud.windows.dock = Some(host);
+    show(&mut hud, review_state());
+    let old = hud.layout.as_ref().unwrap().bounds;
+    hud.windows.dpi = Some(144);
+    let shift = old.x - hud.layout(&scene(review_state())).unwrap().bounds.x;
+    hud.windows.dock = Some(Rect { x: shift, ..host });
+    hud.windows.server_time = Some(8);
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    let new = hud.layout.as_ref().unwrap();
+    assert_eq!(new.bounds.x, old.x);
+    assert!(new.confirm.unwrap().contains(624, 38));
+    hud.windows.inputs.push(UiInput::RootClick {
+        local: (624, 38),
+        root: (old.x + 624, old.y + 38),
+        time: 7,
+        predates: false,
+    });
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+}
+
+fn live_on(width: u32, dpi: u32) -> Hud<TestSurfaces> {
+    let mut hud = live_hud();
+    hud.windows.dock = Some(Rect {
+        x: 0,
+        y: 0,
+        width,
+        height: 600,
+    });
+    hud.windows.dpi = Some(dpi);
+    hud
+}
+
+fn redraw(hud: &mut Hud<TestSurfaces>, dpi: u32) {
+    hud.windows.dpi = Some(dpi);
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_cancel_cannot_confirm_after_same_origin_resize() {
+    let mut hud = live_on(800, 192);
+    let mut events = hud.events.stream();
+    show(&mut hud, review_state());
+    let old = hud.layout.clone().unwrap();
+    assert!(old.cancel.unwrap().contains(500, 155));
+    tokio::time::advance(Duration::from_millis(300)).await;
+    redraw(&mut hud, 144);
+    let new = hud.layout.as_ref().unwrap();
+    assert_eq!(old.bounds.x, new.bounds.x);
+    assert!(new.confirm.unwrap().contains(500, 155));
+    hud.windows.inputs.push(UiInput::Click(500, 155));
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_editor_click_cannot_authorize_a_new_review() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    assert!(
+        hud.layout
+            .as_ref()
+            .unwrap()
+            .editor
+            .unwrap()
+            .contains(450, 38)
+    );
+    show(&mut hud, review_state());
+    assert!(
+        hud.layout
+            .as_ref()
+            .unwrap()
+            .confirm
+            .unwrap()
+            .contains(450, 38)
+    );
+    hud.windows.inputs.push(UiInput::Click(450, 38));
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn queued_stop_survives_resize_in_running_and_paused() {
+    for pill in [PillState::Running, PillState::Paused] {
+        let mut hud = live_on(1920, 96);
+        let mut events = hud.events.stream();
+        show(&mut hud, pill);
+        let stop = click(hud.layout.as_ref().unwrap().stop);
+        redraw(&mut hud, 120);
+        hud.windows.inputs.push(stop);
+        hud.poll().unwrap();
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            OverlayEvent::StopClicked
+        );
+        assert!(events.next().now_or_never().is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deliberate_local_confirmation_after_settle_is_not_old_stop() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, review_state());
+    let stop = click(hud.layout.as_ref().unwrap().stop);
+    redraw(&mut hud, 144);
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    hud.windows.inputs.push(stop);
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(32)
+    );
+}
+
+#[test]
+fn editing_focus_retries_after_draw_or_remap_error() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Ready);
+    hud.windows.fail_draw = true;
+    assert!(hud.present(scene(PillState::Editing), true).is_err());
+    assert_eq!(hud.windows.focus_calls, 0);
+    hud.poll().unwrap();
+    assert!(hud.windows.editing);
+    hud.request(Command::Hide).unwrap();
+    hud.windows.fail_focus = true;
+    assert!(hud.request(Command::Restore).is_err());
+    assert!(!hud.windows.editing);
+    hud.poll().unwrap();
+    assert!(hud.windows.editing);
+    assert_eq!(hud.windows.focus_calls, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_impacts_are_removed_before_the_first_remapped_frame() {
+    let mut hud = live_hud();
+    show(&mut hud, PillState::Running);
+    feedback(&hud, 7, 1, HudCueKind::Click { at: (-100, 230) });
+    feedback(&hud, 7, 2, HudCueKind::Shortcut("Ctrl+A".into()));
+    tokio::time::advance(FRAME).await;
+    hud.poll().unwrap();
+    assert!(hud.animation.active());
+    hud.request(Command::Hide).unwrap();
+    hud.request(Command::Hide).unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    hud.request(Command::Restore).unwrap();
+    assert!(!hud.windows.visible);
+    hud.request(Command::Restore).unwrap();
+    assert!(hud.windows.visible && !hud.windows.stale_on_map);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn x11_rejects_pre_presentation_clicks_even_after_settle_and_across_wrap() {
+    for presented in [500u32, 3, u32::MAX - 1] {
+        let mut hud = live_on(800, 192);
+        let mut events = hud.events.stream();
+        show(&mut hud, review_state());
+        hud.windows.server_time = Some(presented);
+        redraw(&mut hud, 144);
+        let layout = hud.layout.as_ref().unwrap();
+        let b = layout.bounds;
+        assert!(layout.confirm.unwrap().contains(500, 155));
+        let click = |time, predates| UiInput::RootClick {
+            local: (500, 155),
+            root: (b.x + 500, b.y + 155),
+            time,
+            predates,
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for stale in [
+            click(presented.wrapping_sub(1), false),
+            click(presented, true),
+            click(presented.wrapping_add(249), false),
+        ] {
+            hud.windows.inputs.push(stale);
+            hud.poll().unwrap();
+            assert!(events.next().now_or_never().is_none());
+        }
+        hud.windows
+            .inputs
+            .push(click(presented.wrapping_add(250), false));
+        hud.poll().unwrap();
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            OverlayEvent::ConfirmClicked(32)
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_review_id_rearms_confirm_but_repainting_same_review_does_not() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, review_state());
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    let mut state = review_state();
+    let PillState::Reviewing(prompt) = &mut state else {
+        unreachable!()
+    };
+    prompt.review_id = 33;
+    show(&mut hud, state.clone());
+    hud.windows
+        .inputs
+        .push(click(hud.layout.as_ref().unwrap().confirm));
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    show(&mut hud, state);
+    hud.windows
+        .inputs
+        .push(click(hud.layout.as_ref().unwrap().confirm));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(33)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn queued_editor_click_cannot_cancel_a_new_review() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    let local = (530, 38);
+    let old = hud.layout.as_ref().unwrap();
+    assert!(old.editor.unwrap().contains(local.0, local.1));
+    let root = (old.bounds.x + local.0, old.bounds.y + local.1);
+    hud.windows.server_time = Some(700);
+    show(&mut hud, review_state());
+    assert!(
+        hud.layout
+            .as_ref()
+            .unwrap()
+            .cancel
+            .unwrap()
+            .contains(local.0, local.1)
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for (time, predates) in [(699, false), (700, true)] {
+        hud.windows.inputs.push(UiInput::RootClick {
+            local,
+            root,
+            time,
+            predates,
+        });
+        hud.poll().unwrap();
+        assert!(events.next().now_or_never().is_none());
+    }
+    hud.windows.inputs.push(UiInput::RootClick {
+        local,
+        root,
+        time: 701,
+        predates: false,
+    });
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelClicked(32)
+    );
+}
+
+#[test]
+fn failed_redock_keeps_the_visible_stop_active() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    show(&mut hud, PillState::Running);
+    let stop = click(hud.layout.as_ref().unwrap().stop);
+    hud.windows.dpi = Some(144);
+    hud.windows.fail_draw = true;
+    hud.windows.inputs.push(UiInput::Redraw);
+    assert!(hud.poll().is_err());
+    hud.windows.inputs.push(stop);
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+}
+
+#[test]
+fn redraw_does_not_reopen_a_dismissed_editor() {
+    for exit in [UiInput::FocusLost, UiInput::Escape] {
+        let mut hud = live_hud();
+        let mut events = hud.events.stream();
+        show(&mut hud, PillState::Editing);
+        hud.windows.inputs = vec![exit, UiInput::Redraw];
+        hud.poll().unwrap();
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            OverlayEvent::CancelEdit
+        );
+        assert!(!hud.desired_editing && !hud.focused_editing && !hud.windows.editing);
+        assert_eq!(hud.windows.focus_calls, 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stale_editor_click_does_not_resume_newly_paused_session() {
+    for state in [PillState::Running, PillState::Ready] {
+        let mut hud = live_on(1920, 96);
+        hud.windows.dock.as_mut().unwrap().height = 1080;
+        let mut events = hud.events.stream();
+        hud.windows.server_time = Some(100);
+        show(&mut hud, state);
+        let local = (530, 38);
+        let old = hud.layout.as_ref().unwrap();
+        assert!(old.editor.unwrap().contains(local.0, local.1));
+        let root = (old.bounds.x + local.0, old.bounds.y + local.1);
+        hud.windows.server_time = Some(200);
+        show(&mut hud, PillState::Paused);
+        let press = |time| UiInput::RootClick {
+            local,
+            root,
+            time,
+            predates: false,
+        };
+        hud.windows.inputs.push(press(150));
+        hud.poll().unwrap();
+        assert!(events.next().now_or_never().is_none());
+        hud.windows.inputs.push(press(201));
+        hud.poll().unwrap();
+        assert_eq!(
+            events.next().now_or_never().unwrap().unwrap().unwrap(),
+            OverlayEvent::ResumeClicked
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn consecutive_presentations_preserve_displaced_stop_until_drained() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    hud.windows.server_time = Some(100);
+    show(&mut hud, PillState::Running);
+    let old = hud.layout.as_ref().unwrap().bounds;
+    hud.windows.dock.as_mut().unwrap().width = 1280;
+    hud.windows.server_time = Some(200);
+    show(&mut hud, PillState::Running);
+    hud.windows.server_time = Some(300);
+    show(&mut hud, review_state());
+    let new = hud.layout.as_ref().unwrap().bounds;
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    hud.windows.inputs = vec![
+        UiInput::RootClick {
+            local: (530, 38),
+            root: (new.x + 530, new.y + 38),
+            time: 250,
+            predates: true,
+        },
+        UiInput::RootClick {
+            local: (624, 38),
+            root: (old.x + 624, old.y + 38),
+            time: 199,
+            predates: true,
+        },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+    assert!(hud.prior_stops.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn two_displaced_docks_do_not_turn_intervening_editor_click_into_stop() {
+    let mut hud = live_on(1280, 96);
+    let mut events = hud.events.stream();
+    hud.windows.server_time = Some(100);
+    show(&mut hud, PillState::Running);
+    let first = hud.layout.as_ref().unwrap();
+    let stop = (624, 38);
+    assert!(first.stop.unwrap().contains(stop.0, stop.1));
+    let root = (first.bounds.x + stop.0, first.bounds.y + stop.1);
+
+    hud.windows.dock.as_mut().unwrap().width = 1920;
+    hud.windows.server_time = Some(200);
+    show(&mut hud, PillState::Running);
+    let middle = hud.layout.as_ref().unwrap();
+    let middle_bounds = middle.bounds;
+    let middle_editor = middle.editor.unwrap();
+    let editor = (root.0 - middle_bounds.x, root.1 - middle_bounds.y);
+    assert!(middle_editor.contains(editor.0, editor.1));
+
+    hud.windows.dock.as_mut().unwrap().width = 1600;
+    hud.windows.server_time = Some(300);
+    show(&mut hud, PillState::Running);
+    let last = hud.layout.as_ref().unwrap();
+    let current_stop_root = (last.bounds.x + stop.0, last.bounds.y + stop.1);
+    let overlap_editor = (
+        current_stop_root.0 - middle_bounds.x,
+        current_stop_root.1 - middle_bounds.y,
+    );
+    assert!(middle_editor.contains(overlap_editor.0, overlap_editor.1));
+
+    let press = |local, root, time| UiInput::RootClick {
+        local,
+        root,
+        time,
+        predates: true,
+    };
+    hud.windows.inputs.push(press(editor, root, 250));
+    hud.windows
+        .inputs
+        .push(press(overlap_editor, current_stop_root, 250));
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
+
+    hud.windows.inputs.push(press(stop, root, 199));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn stationary_stop_survives_review_id_change_before_new_marker() {
+    let mut hud = live_on(1920, 96);
+    let mut events = hud.events.stream();
+    hud.windows.server_time = Some(100);
+    show(&mut hud, review_state());
+
+    let mut next = review_state();
+    let PillState::Reviewing(prompt) = &mut next else {
+        unreachable!()
+    };
+    prompt.review_id = 33;
+    hud.windows.server_time = Some(200);
+    show(&mut hud, next);
+
+    let layout = hud.layout.as_ref().unwrap();
+    let b = layout.bounds;
+    let confirm = layout.confirm.unwrap();
+    let confirm_local = (
+        confirm.x + confirm.width as i32 / 2,
+        confirm.y + confirm.height as i32 / 2,
+    );
+    let stop = layout.stop.unwrap();
+    let stop_local = (
+        stop.x + stop.width as i32 / 2,
+        stop.y + stop.height as i32 / 2,
+    );
+    let root = |p: (i32, i32)| (b.x + p.0, b.y + p.1);
+
+    tokio::time::advance(LAYOUT_SETTLE).await;
+    hud.windows.inputs = vec![
+        UiInput::RootClick {
+            local: confirm_local,
+            root: root(confirm_local),
+            time: 199,
+            predates: true,
+        },
+        UiInput::RootClick {
+            local: stop_local,
+            root: root(stop_local),
+            time: 199,
+            predates: true,
+        },
+    ];
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
+    assert!(events.next().now_or_never().is_none());
+    assert!(hud.prior_stops.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stationary_stop_click_after_dpi_redock_but_before_marker_still_stops() {
+    let mut hud = live_on(1920, 96);
+    hud.windows.dock.as_mut().unwrap().height = 1080;
+    let mut events = hud.events.stream();
+    hud.windows.server_time = Some(100);
+    show(&mut hud, PillState::Running);
+    let old_stop = hud.layout.as_ref().unwrap().stop.unwrap();
+    let old_bounds = hud.layout.as_ref().unwrap().bounds;
+    let stop_screen = (
+        old_bounds.x + old_stop.x + old_stop.width as i32 / 2,
+        old_bounds.y + old_stop.y + old_stop.height as i32 / 2,
+    );
+
+    hud.windows.dpi = Some(144);
+    hud.windows.server_time = Some(200);
+    hud.windows.inputs.push(UiInput::Redraw);
+    hud.poll().unwrap();
+
+    let new_bounds = hud.layout.as_ref().unwrap().bounds;
+    let new_local = (stop_screen.0 - new_bounds.x, stop_screen.1 - new_bounds.y);
+    assert!(
+        hud.layout
+            .as_ref()
+            .unwrap()
+            .stop
+            .unwrap()
+            .contains(new_local.0, new_local.1)
+    );
+    hud.windows.inputs.push(UiInput::RootClick {
+        local: new_local,
+        root: stop_screen,
+        time: 199,
+        predates: true,
+    });
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
+    );
 }

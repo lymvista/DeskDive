@@ -40,12 +40,20 @@ impl PillState {
     }
 
     pub fn countdown(&self, now: Instant) -> Option<String> {
+        self.review_timer(now, false)
+    }
+
+    pub(super) fn review_timer(&self, now: Instant, compact: bool) -> Option<String> {
         let Self::Reviewing(prompt) = self else {
             return None;
         };
         let remaining = prompt.deadline.saturating_duration_since(now);
         let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
-        Some(FMT_AUTO_CANCEL.replace("{}", &seconds.to_string()))
+        Some(if compact {
+            format!("{seconds}s")
+        } else {
+            FMT_AUTO_CANCEL.replace("{}", &seconds.to_string())
+        })
     }
 }
 
@@ -54,6 +62,7 @@ impl PillState {
 #[derive(Debug, Clone)]
 pub struct PillLayout {
     pub bounds: Rect,
+    pub scale: f32,
     pub orb: Rect,
     pub editor: Option<Rect>,
     pub stop: Option<Rect>,
@@ -61,6 +70,28 @@ pub struct PillLayout {
     pub confirm: Option<Rect>,
     pub cancel: Option<Rect>,
     pub(super) status: Rect,
+    pub(super) host: Rect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrbAction {
+    None,
+    Edit,
+    Resume,
+}
+
+/// Geometry and actions that determine the meaning of a queued click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct InteractiveLayout {
+    bounds: Rect,
+    editor: Option<Rect>,
+    resume: Option<Rect>,
+    orb: Rect,
+    orb_action: OrbAction,
+    pub stop: Option<(Rect, Rect)>,
+    pub confirm: Option<(Rect, Rect)>,
+    cancel: Option<Rect>,
+    pub review_id: Option<u64>,
 }
 
 /// Default distance from the top of the workspace to the Pill, in pixels.
@@ -78,7 +109,26 @@ impl PillLayout {
     /// Pill stays fully inside `host`, which lets notched displays move it
     /// below the camera housing.
     pub fn with_top_offset(scene: &Scene, host: Rect, top_offset: u32) -> Self {
-        let workspace = host;
+        Self::with_options(
+            scene,
+            host,
+            HudOptions {
+                top_offset,
+                scale: None,
+            },
+        )
+    }
+
+    pub fn with_options(scene: &Scene, host: Rect, options: HudOptions) -> Self {
+        let requested = options
+            .scale
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.)
+            .clamp(0.5, 3.);
+        // Preserve the two-row layout on narrow monitors. Below its minimum
+        // width shrink the entire drawing, including hit regions, together.
+        let scale = requested.min(host.width as f32 / 280.);
+        let available = ((host.width as f32 / scale).floor() as u32).max(280);
         let paused = scene.pill == PillState::Paused;
         let review = matches!(scene.pill, PillState::Reviewing(_));
         let stopped = scene.pill == PillState::Terminated;
@@ -88,7 +138,7 @@ impl PillLayout {
             PillState::Terminated => 148,
             _ => 512,
         }
-        .min(workspace.width);
+        .min(available);
         // Keep the countdown and review summary on their own rows if the
         // controls would crowd them out. Paused has the longest status label.
         let stacked = !stopped && (width < 460 || ((review || paused) && width < 600));
@@ -98,18 +148,109 @@ impl PillLayout {
             (false, true) => 98,
             (false, false) => 56,
         };
-        // Scene bounds describe the last capture and can be 1x1 before a
-        // command or after interruption. Dock the Pill to the workspace.
+        let scale = scale.min(host.height as f32 / height as f32);
+        let px = |v: u32| (v as f32 * scale).round() as u32;
+        let w = px(width).min(host.width);
+        let h = px(height).min(host.height);
         let bounds = Rect {
-            x: workspace
-                .x
-                .saturating_add_unsigned((workspace.width - width) / 2),
-            y: workspace
+            x: host.x.saturating_add_unsigned((host.width - w) / 2),
+            y: host
                 .y
-                .saturating_add_unsigned(top_offset.min(workspace.height.saturating_sub(height))),
-            width,
-            height,
+                .saturating_add_unsigned(options.top_offset.min(host.height - h)),
+            width: w,
+            height: h,
         };
+        Self::logical(&scene.pill, width, height, stacked).physical(host, bounds, scale)
+    }
+
+    /// The emergency button owns a fixed physical slot at the right edge
+    /// of the nominal 672px live frame. Only the content to its left scales.
+    /// This keeps even a DPI change from moving Stop under a resting pointer.
+    pub(super) fn live(scene: &Scene, host: Rect, options: HudOptions) -> Self {
+        if scene.pill == PillState::Terminated {
+            return Self::with_options(scene, host, options);
+        }
+        let right = host.width - (host.width.saturating_sub(672) / 2);
+        let base = (host.width as f32 / 280.)
+            .min(host.height as f32 / 120.)
+            .min(1.);
+        let fixed = |n: f32| (n * base).round() as u32;
+        let slot = fixed(86.);
+        let room = right - slot;
+        let requested = options
+            .scale
+            .filter(|s| s.is_finite())
+            .unwrap_or(1.)
+            .clamp(0.5, 3.);
+        let scale = requested
+            .min(room as f32 / 194.)
+            .min(host.height as f32 / 120.);
+        let content = ((room as f32 / scale).floor() as u32).clamp(194, 586);
+        let stacked = content < 514;
+        let rows = if stacked { 120 } else { 76 };
+        let px = |n: u32| (n as f32 * scale).round() as u32;
+        let w = px(content).min(room) + slot;
+        let h = px(rows).max(fixed(76.)).min(host.height);
+        let top = options.top_offset.min(host.height - h);
+        let bounds = Rect {
+            x: host.x.saturating_add_unsigned(right - w),
+            y: host.y.saturating_add_unsigned(top),
+            width: w,
+            height: h,
+        };
+        let mut logical = Self::logical(&scene.pill, content + 86, rows, stacked);
+        // Reserve the entire Stop column, including above stacked controls.
+        if stacked {
+            logical.status.width = content.saturating_sub(54);
+        }
+        if let Some(editor) = &mut logical.editor
+            && !stacked
+        {
+            editor.y = 20;
+        }
+        let mut result = logical.physical(host, bounds, scale);
+        let stop_top = options.top_offset.min(host.height - fixed(76.)) + fixed(20.);
+        result.stop = Some(Rect {
+            x: (w - slot) as i32,
+            y: (stop_top - top) as i32,
+            width: fixed(76.),
+            height: fixed(36.),
+        });
+        result
+    }
+
+    fn physical(self, host: Rect, bounds: Rect, scale: f32) -> Self {
+        let px = |n: u32| (n as f32 * scale).round() as u32;
+        // Round edges, so adjacent rectangles never overlap at fractional DPI.
+        let physical = |r: Rect| {
+            let x = px(r.x as u32);
+            let y = px(r.y as u32);
+            Rect {
+                x: x as i32,
+                y: y as i32,
+                width: px(r.x as u32 + r.width) - x,
+                height: px(r.y as u32 + r.height) - y,
+            }
+        };
+        let regions = self;
+        Self {
+            bounds,
+            host,
+            scale,
+            orb: physical(regions.orb),
+            status: physical(regions.status),
+            editor: regions.editor.map(physical),
+            stop: regions.stop.map(physical),
+            resume: regions.resume.map(physical),
+            confirm: regions.confirm.map(physical),
+            cancel: regions.cancel.map(physical),
+        }
+    }
+
+    fn logical(state: &PillState, width: u32, height: u32, stacked: bool) -> Self {
+        let paused = *state == PillState::Paused;
+        let stopped = *state == PillState::Terminated;
+        let review = matches!(state, PillState::Reviewing(_));
         let mut edge = width as i32 - 10;
         let mut control = |w: i32| {
             edge -= w;
@@ -162,10 +303,10 @@ impl PillLayout {
         } else {
             let label = if paused {
                 194
-            } else if scene.pill == PillState::Editing {
+            } else if *state == PillState::Editing {
                 148
             } else {
-                84
+                92
             };
             status.width = label.min(status.width.saturating_sub(104));
             let x = status.x + status.width as i32 + 8;
@@ -177,14 +318,93 @@ impl PillLayout {
             })
         };
         Self {
-            bounds,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            host: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            scale: 1.,
             orb,
+            status,
             editor,
             stop,
             resume,
             confirm,
             cancel,
-            status,
+        }
+    }
+
+    pub(super) fn badge(&self, text: &str) -> Rect {
+        let scale = self.scale;
+        let gap = (10. * scale).round() as i32;
+        let width = (((text.chars().count().min(32) as f32 * 10. + 28.) * scale).round() as u32)
+            .min(self.host.width);
+        let height = ((32. * scale).round() as u32).min(self.host.height);
+        let b = self.bounds;
+        let max_x = self.host.x.saturating_add_unsigned(self.host.width - width);
+        let max_y = self
+            .host
+            .y
+            .saturating_add_unsigned(self.host.height - height);
+        let x =
+            b.x.saturating_add((b.width as i32 - width as i32) / 2)
+                .clamp(self.host.x, max_x);
+        let below_edge = b.y.saturating_add_unsigned(b.height);
+        let above = b.y.saturating_sub_unsigned(height).saturating_sub(gap);
+        let y = if below_edge.saturating_add(gap) <= max_y {
+            below_edge.saturating_add(gap)
+        } else if below_edge <= max_y {
+            max_y
+        } else if above >= self.host.y {
+            above
+        } else if b.y.saturating_sub_unsigned(height) >= self.host.y {
+            self.host.y
+        } else {
+            above.max(self.host.y)
+        };
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub(super) fn interactive(&self, state: &PillState) -> InteractiveLayout {
+        let local_and_screen = |r: Rect| {
+            (
+                r,
+                Rect {
+                    x: self.bounds.x.saturating_add(r.x),
+                    y: self.bounds.y.saturating_add(r.y),
+                    ..r
+                },
+            )
+        };
+        InteractiveLayout {
+            bounds: self.bounds,
+            editor: self.editor,
+            resume: self.resume,
+            orb: self.orb,
+            orb_action: match state {
+                PillState::Reviewing(_) | PillState::Terminated => OrbAction::None,
+                PillState::Paused => OrbAction::Resume,
+                _ => OrbAction::Edit,
+            },
+            stop: self.stop.map(local_and_screen),
+            confirm: self.confirm.map(local_and_screen),
+            cancel: self.cancel,
+            review_id: match state {
+                PillState::Reviewing(p) => Some(p.review_id),
+                _ => None,
+            },
         }
     }
 
@@ -285,5 +505,152 @@ mod tests {
         };
         let layout = PillLayout::with_top_offset(&scene(), workspace, 10_000);
         assert_eq!(layout.bounds.y + layout.bounds.height as i32, 120);
+    }
+
+    #[test]
+    fn fractional_edges_and_safe_area_stay_in_backing_pixels() {
+        let now = Instant::now();
+        for scale in [0.5, 0.75, 1., 1.25, 1.5, 2., 2.5, 3.] {
+            for width in [160, 280, 320, 511, 2560] {
+                let host = Rect {
+                    x: -2800,
+                    y: 430,
+                    width,
+                    height: 1440,
+                };
+                let options = HudOptions {
+                    top_offset: 76 + 18,
+                    scale: Some(scale),
+                };
+                for pill in [
+                    PillState::Running,
+                    PillState::Editing,
+                    PillState::Paused,
+                    PillState::Reviewing(ReviewPrompt {
+                        review_id: 1,
+                        summary: String::new(),
+                        deadline: now,
+                    }),
+                ] {
+                    let s = Scene { pill, ..scene() };
+                    let l = PillLayout::with_options(&s, host, options);
+                    assert_eq!(l.bounds.y, 524);
+                    assert!(
+                        l.bounds.x >= host.x
+                            && l.bounds.x + l.bounds.width as i32 <= host.x + width as i32
+                    );
+                    let mut edge = 0;
+                    for r in [l.editor, l.resume, l.confirm, l.cancel, l.stop]
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert!(r.x >= edge && r.width > 0);
+                        edge = r.x + r.width as i32;
+                        assert!(edge <= l.bounds.width as i32);
+                    }
+                    let r = l.stop.unwrap();
+                    assert_eq!(
+                        l.hit_test(&s.pill, edge - 1, r.y, now),
+                        Some(OverlayEvent::StopClicked)
+                    );
+                    assert_eq!(l.hit_test(&s.pill, edge, r.y, now), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unit_scale_keeps_original_modes_and_browser_click() {
+        for (pill, w, h) in [
+            (PillState::Ready, 512, 56),
+            (PillState::Editing, 512, 56),
+            (PillState::Paused, 672, 56),
+            (PillState::Terminated, 148, 56),
+            (
+                PillState::Reviewing(ReviewPrompt {
+                    review_id: 1,
+                    summary: String::new(),
+                    deadline: Instant::now(),
+                }),
+                656,
+                76,
+            ),
+        ] {
+            let s = Scene { pill, ..scene() };
+            let l = PillLayout::new(&s, s.bounds);
+            let unit = PillLayout::with_options(
+                &s,
+                s.bounds,
+                HudOptions {
+                    scale: Some(1.),
+                    ..Default::default()
+                },
+            );
+            assert_eq!((l.bounds.width, l.bounds.height), (w, h));
+            assert_eq!(
+                (l.bounds, l.stop, l.editor),
+                (unit.bounds, unit.stop, unit.editor)
+            );
+            if w == 512 {
+                assert!(l.editor.unwrap().contains(240, 28));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_review_uses_seconds_and_badge_moves_above_bottom_dock() {
+        let now = Instant::now();
+        let pill = PillState::Reviewing(ReviewPrompt {
+            review_id: 1,
+            summary: String::new(),
+            deadline: now + std::time::Duration::from_millis(4200),
+        });
+        let host = Rect {
+            x: -470,
+            y: 200,
+            width: 280,
+            height: 460,
+        };
+        let s = Scene { pill, ..scene() };
+        let layout = PillLayout::live(
+            &s,
+            host,
+            HudOptions {
+                top_offset: u32::MAX,
+                scale: Some(1.),
+            },
+        );
+        assert_eq!(layout.bounds.width, 280);
+        assert_eq!(s.pill.review_timer(now, true).as_deref(), Some("5s"));
+        let b = layout.badge("Ctrl+Alt+Shift+VeryLongShortcut");
+        assert!(b.x >= host.x && b.x + b.width as i32 <= host.x + host.width as i32);
+        assert!(b.y >= host.y && b.y + (b.height as i32) < layout.bounds.y);
+    }
+
+    #[test]
+    fn high_scale_badge_shrinks_gap_instead_of_overlapping_pill_when_space_remains_below() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 480,
+        };
+        let s = Scene {
+            pill: PillState::Running,
+            bounds: host,
+            ..scene()
+        };
+        let layout = PillLayout::live(
+            &s,
+            host,
+            HudOptions {
+                top_offset: 0,
+                scale: Some(3.),
+            },
+        );
+        let b = layout.badge("Ctrl+A");
+        assert!(b.x >= host.x && b.x + b.width as i32 <= host.x + host.width as i32);
+        assert!(b.y >= layout.bounds.y + layout.bounds.height as i32);
+        assert!(b.y + b.height as i32 <= host.y + host.height as i32);
     }
 }

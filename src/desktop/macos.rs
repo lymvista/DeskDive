@@ -96,6 +96,14 @@ fn post(event: &CGEvent) {
     event.post(Tap::HID);
 }
 
+pub(crate) fn hud_pointer() -> Result<Option<(i32, i32)>, DesktopError> {
+    let p = cursor()?;
+    Ok(screens()?
+        .into_iter()
+        .find(|s| s.points.contains(&p))
+        .map(|s| s.to_pixels(p)))
+}
+
 fn cursor() -> Result<CGPoint, DesktopError> {
     let source = CGEventSource::new(Source::CombinedSessionState).map_err(event_error)?;
     Ok(CGEvent::new(source).map_err(event_error)?.location())

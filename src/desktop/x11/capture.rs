@@ -1,10 +1,12 @@
+mod composite;
+
 use std::{fs::File, os::unix::fs::FileExt};
 
 use x11rb::{
     image::{Image, PixelLayout},
     protocol::{
         shm::{self, ConnectionExt as _},
-        xproto::{ImageFormat, ImageOrder, Visualtype},
+        xproto::{Drawable, ImageFormat, ImageOrder, Visualtype},
     },
 };
 
@@ -29,10 +31,10 @@ impl Segment {
         })
     }
 
-    fn read(&self, conn: &RustConnection, root: Window, b: Rect) -> XResult<Vec<u8>> {
+    fn read(&self, conn: &RustConnection, drawable: Drawable, b: Rect) -> XResult<Vec<u8>> {
         let reply = conn
             .shm_get_image(
-                root,
+                drawable,
                 b.x.try_into()?,
                 b.y.try_into()?,
                 b.width.try_into()?,
@@ -53,6 +55,12 @@ impl Segment {
 }
 
 pub(super) struct Capture {
+    key: ScreenKey,
+    composite: Option<composite::CompositeCapture>,
+    readback: Readback,
+}
+
+struct Readback {
     segment: Option<Segment>,
     visual: Visualtype,
     format: xproto::Format,
@@ -88,26 +96,105 @@ impl Capture {
         })()
         .ok();
         Ok(Self {
-            segment,
-            visual,
-            format,
+            key: ScreenKey::new(screen, s.root),
+            composite: composite::CompositeCapture::new(conn, screen).ok(),
+            readback: Readback {
+                segment,
+                visual,
+                format,
+            },
         })
     }
 
     pub(super) fn uses_shm(&self) -> bool {
-        self.segment.is_some()
+        self.readback.segment.is_some()
     }
 
-    pub(super) fn grab(
+    pub(super) fn grab(&mut self, conn: &Arc<RustConnection>, b: Rect) -> XResult<RgbaImage> {
+        // A worker can start, map or close during a readback. Retry with the
+        // new set of surfaces, never publish a frame spanning the handover.
+        for _ in 0..3 {
+            let huds = self.key.huds();
+            // During handover one owner's hide cannot cover the other
+            // owner's windows, even on a display without a compositor.
+            let guarded = huds
+                .windows
+                .iter()
+                .any(|h| h.visible && (h.composited || huds.windows.len() > 1));
+            let image = if guarded {
+                match &mut self.composite {
+                    Some(c) => c.capture(conn, &mut self.readback, &huds.windows, b),
+                    None => Err("XComposite unavailable".into()),
+                }
+            } else {
+                // Plain X11 Work pairs its own hide. Standalone observations
+                // on uncomposited displays retain the raw screenshot contract.
+                self.readback.read_drawable(conn, self.key.root, b)
+            };
+            if !huds.matches(&self.key.huds()) {
+                continue;
+            }
+            if !guarded || image.is_ok() {
+                return image;
+            }
+            tracing::debug!(error = ?image.err(), "X11 capture requires physical hide");
+            if let Some(image) = self.grab_hidden(conn, b, &huds)? {
+                return Ok(image);
+            }
+        }
+        Err("HUD kept changing during capture".into())
+    }
+
+    fn grab_hidden(
         &mut self,
         conn: &RustConnection,
-        root: Window,
+        b: Rect,
+        huds: &HudSnapshot,
+    ) -> XResult<Option<RgbaImage>> {
+        // Each hook waits for unmap, sync and compositor settling. Restore
+        // every worker even when a later hook or the root readback fails.
+        // The outermost physical hide owns stacking, including any HUD that
+        // was already hidden by Work before this readback began.
+        let mut restore = Vec::new();
+        let mut result = (|| -> XResult<_> {
+            for hud in huds.windows.iter().filter(|h| h.visible) {
+                restore.push(&hud.hook);
+                (hud.hook)(true)?;
+            }
+            let hidden = self.key.huds();
+            if hidden.windows.iter().any(|h| h.visible) {
+                return Ok(None);
+            }
+            let image = self.readback.read_drawable(conn, self.key.root, b)?;
+            Ok(hidden.matches(&self.key.huds()).then_some(image))
+        })();
+        for hook in restore {
+            if let Err(error) = hook(false) {
+                result = Err(error.into());
+            }
+        }
+        // A retired worker's weak hook can fail before it acknowledges hide.
+        // Our own hide/restore changes epochs, but never membership.
+        if !huds.same_registrations(&self.key.huds()) {
+            return Ok(None);
+        }
+        result
+    }
+}
+
+impl Readback {
+    /// SHM failure retries the very same drawable, including named and
+    /// reconstructed pixmaps. Only the capture strategy may select the root.
+    fn read_drawable(
+        &mut self,
+        conn: &RustConnection,
+        drawable: Drawable,
         b: Rect,
     ) -> XResult<RgbaImage> {
         let width = b.width.try_into()?;
         let height = b.height.try_into()?;
         let mut data = if let Some(seg) = &self.segment
-            && let Ok(data) = seg.read(conn, root, b)
+            && let Ok(data) = seg.read(conn, drawable, b)
         {
             data
         } else {
@@ -116,7 +203,7 @@ impl Capture {
             }
             conn.get_image(
                 ImageFormat::Z_PIXMAP,
-                root,
+                drawable,
                 b.x.try_into()?,
                 b.y.try_into()?,
                 width,

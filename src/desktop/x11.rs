@@ -5,7 +5,7 @@ mod capture;
 mod events;
 pub(crate) mod keyboard;
 
-use std::sync::Mutex;
+use std::{ffi::OsString, sync::Mutex};
 
 use x11rb::{
     connection::Connection,
@@ -28,6 +28,231 @@ fn backend(error: impl std::fmt::Display) -> DesktopError {
     DesktopError::Backend(error.to_string())
 }
 
+/// Acknowledged by the HUD thread after hiding (true) or restoring (false).
+pub(crate) type HideHook = Arc<dyn Fn(bool) -> Result<(), String> + Send + Sync>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ScreenKey {
+    display: OsString,
+    screen: usize,
+    root: Window,
+}
+
+impl ScreenKey {
+    fn new(screen: usize, root: Window) -> Self {
+        Self {
+            display: std::env::var_os("DISPLAY").unwrap_or_default(),
+            screen,
+            root,
+        }
+    }
+
+    // Never hold the registry lock across X requests or a callback to the HUD.
+    fn huds(&self) -> HudSnapshot {
+        let registry = HUD.lock().unwrap();
+        HudSnapshot {
+            latest_id: registry.latest_id,
+            windows: registry
+                .windows
+                .iter()
+                .filter(|w| w.screen.key == *self)
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
+struct HudScreen {
+    key: ScreenKey,
+    stack: Mutex<HudStack>,
+}
+
+#[derive(Default)]
+struct HudStack {
+    hidden: Vec<u64>,
+    order: Vec<(u64, Window)>,
+}
+
+impl HudStack {
+    fn release(&mut self, id: u64) {
+        self.hidden.retain(|&owner| owner != id);
+        if self.hidden.is_empty() {
+            self.order.clear();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct HudWindows {
+    screen: Arc<HudScreen>,
+    id: u64,
+    epoch: u64,
+    canvas: Window,
+    pill: Window,
+    visible: bool,
+    composited: bool,
+    hook: HideHook,
+}
+
+struct HudSnapshot {
+    latest_id: u64,
+    windows: Vec<HudWindows>,
+}
+
+impl HudSnapshot {
+    fn owner(&self, window: Window) -> Option<u64> {
+        self.windows
+            .iter()
+            .find(|h| h.visible && (h.canvas == window || h.pill == window))
+            .map(|h| h.id)
+    }
+
+    fn same_registrations(&self, other: &Self) -> bool {
+        // Also catch a registration created and dropped within a single frame.
+        self.latest_id == other.latest_id
+            && self
+                .windows
+                .iter()
+                .map(|w| w.id)
+                .eq(other.windows.iter().map(|w| w.id))
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.same_registrations(other)
+            && self
+                .windows
+                .iter()
+                .zip(&other.windows)
+                .all(|(a, b)| a.epoch == b.epoch)
+    }
+}
+
+static HUD: Mutex<HudSnapshot> = Mutex::new(HudSnapshot {
+    latest_id: 0,
+    windows: Vec::new(),
+});
+
+/// Dropping an old surface must never unregister its replacement.
+pub(crate) struct HudRegistration {
+    id: u64,
+    screen: Arc<HudScreen>,
+}
+
+impl HudRegistration {
+    pub(crate) fn new(
+        screen: usize,
+        root: Window,
+        canvas: Window,
+        pill: Window,
+        compositor: bool,
+        hook: HideHook,
+    ) -> Self {
+        let key = ScreenKey::new(screen, root);
+        let mut registry = HUD.lock().unwrap();
+        registry.latest_id += 1;
+        let id = registry.latest_id;
+        let screen = registry
+            .windows
+            .iter()
+            .find(|w| w.screen.key == key)
+            .map(|w| w.screen.clone())
+            .unwrap_or_else(|| {
+                Arc::new(HudScreen {
+                    key,
+                    stack: Mutex::default(),
+                })
+            });
+        registry.windows.push(HudWindows {
+            screen: screen.clone(),
+            id,
+            epoch: 0,
+            canvas,
+            pill,
+            visible: false,
+            composited: compositor,
+            hook,
+        });
+        Self { id, screen }
+    }
+
+    // Work can hide one HUD before capture asks the other workers to hide.
+    // Only the first physical unmap still has the complete server stack.
+    pub(crate) fn before_unmap(&self, conn: &RustConnection) -> XResult<()> {
+        let mut stack = self.screen.stack.lock().unwrap();
+        if stack.hidden.is_empty() {
+            let huds = self.screen.key.huds();
+            stack.order = conn
+                .query_tree(self.screen.key.root)?
+                .reply()?
+                .children
+                .into_iter()
+                .filter_map(|w| huds.owner(w).map(|id| (id, w)))
+                .collect();
+        }
+        if !stack.hidden.contains(&self.id) {
+            stack.hidden.push(self.id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn after_remap(&self, conn: &RustConnection, windows: [u32; 2]) -> XResult<()> {
+        let mut stack = self.screen.stack.lock().unwrap();
+        if !stack.hidden.is_empty() && !stack.hidden.contains(&self.id) {
+            // A newly mapped HUD belongs above the original snapshot.
+            stack.order.retain(|(owner, _)| *owner != self.id);
+            stack.order.extend(windows.map(|window| (self.id, window)));
+        }
+        if stack.hidden.as_slice() == [self.id] {
+            let huds = self.screen.key.huds();
+            for &(id, window) in &stack.order {
+                // A retired worker's XIDs may already belong to a replacement.
+                if huds.owner(window) == Some(id) {
+                    conn.configure_window(
+                        window,
+                        &xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+                    )?
+                    .check()?;
+                }
+            }
+        }
+        stack.release(self.id);
+        Ok(())
+    }
+
+    fn update(&self, apply: impl FnOnce(&mut HudWindows)) {
+        if let Some(hud) = HUD
+            .lock()
+            .unwrap()
+            .windows
+            .iter_mut()
+            .find(|h| h.id == self.id)
+        {
+            apply(hud);
+            hud.epoch += 1;
+        }
+    }
+
+    pub(crate) fn visible(&self, visible: bool) {
+        self.update(|h| h.visible = visible);
+    }
+
+    pub(crate) fn changed(&self) {
+        self.update(|_| {});
+    }
+
+    pub(crate) fn compositor(&self, present: bool) {
+        // Losing the compositor after a guarded Hide must force a real hide.
+        self.update(|h| h.composited |= present);
+    }
+}
+
+impl Drop for HudRegistration {
+    fn drop(&mut self) {
+        self.screen.stack.lock().unwrap().release(self.id);
+        HUD.lock().unwrap().windows.retain(|w| w.id != self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct X11Desktop {
     core: Arc<DesktopCore>,
@@ -42,11 +267,12 @@ impl X11Desktop {
     pub fn new() -> Result<Self, DesktopError> {
         let (conn, screen) =
             x11rb::connect(None).map_err(|e| DesktopError::Unavailable(e.to_string()))?;
+        let conn = Arc::new(conn);
         let root = conn.setup().roots[screen].root;
         let capture = capture::Capture::new(&conn, screen).map_err(backend)?;
         let capabilities = Capabilities {
             capture: true,
-            capture_exclusion: true, // paired hide + synchronization in the X11 overlay
+            capture_exclusion: true, // redirected sources or a synchronized hide
             input_injection: conn
                 .xtest_get_version(2, 2)
                 .is_ok_and(|v| v.reply().is_ok()),
@@ -54,7 +280,7 @@ impl X11Desktop {
         };
         Ok(Self {
             core: Arc::default(),
-            conn: Arc::new(conn),
+            conn,
             root,
             screen,
             capture: Arc::new(Mutex::new(capture)),
@@ -210,7 +436,7 @@ impl Driver for X11Desktop {
         self.capture
             .lock()
             .unwrap()
-            .grab(&self.conn, self.root, bounds)
+            .grab(&self.conn, bounds)
             .map_err(backend)
     }
     fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
@@ -280,5 +506,476 @@ impl Driver for X11Desktop {
     }
     fn caps(&self) -> Capabilities {
         self.capabilities
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::{Overlay, OverlayShape, PillState, Scene, X11Overlay};
+    use futures::executor::block_on;
+    use x11rb::{
+        protocol::{
+            Event,
+            composite::{ConnectionExt as _, Redirect},
+            shape::{ConnectionExt as _, SK, SO},
+            xproto::{
+                ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+                CreateGCAux, CreateWindowAux, EventMask, MapState, PropMode, Rectangle,
+                WindowClass,
+            },
+        },
+        wrapper::ConnectionExt as _,
+    };
+
+    #[test]
+    fn registration_follows_its_screen_and_epoch() {
+        let key = ScreenKey::new(17, 42);
+        let register =
+            |canvas| HudRegistration::new(17, 42, canvas, 4, false, Arc::new(|_| Ok(())));
+        let old = register(1);
+        old.visible(true);
+        let active = register(2);
+        let both = key.huds();
+        assert_eq!(both.windows.len(), 2);
+        assert!(both.windows[0].visible && !both.windows[1].visible);
+        drop(old);
+        let before = key.huds();
+        assert!(!both.same_registrations(&before));
+        assert_eq!(before.windows[0].canvas, 2);
+        assert!(ScreenKey::new(18, 42).huds().windows.is_empty());
+        active.visible(true);
+        active.compositor(true);
+        active.compositor(false);
+        let current = key.huds();
+        assert!(current.windows[0].visible && current.windows[0].composited);
+        assert!(before.same_registrations(&current));
+        assert!(!before.matches(&current));
+        // A short-lived replacement may map and close within one readback.
+        drop(register(3));
+        assert!(!current.same_registrations(&key.huds()));
+        drop(active);
+        assert!(key.huds().windows.is_empty());
+    }
+
+    const CHILD: &str = "DESKDIVE_XVFB_COMPOSITE_CHILD";
+
+    // Never claim a compositor selection or redirect windows on the user's display.
+    fn run_xvfb(test: &str, mode: &str, options: &str) -> XResult<()> {
+        let status = std::process::Command::new("xvfb-run")
+            .args([
+                "-a",
+                "-n",
+                "152",
+                "-s",
+                &format!("-screen 0 640x240x24 {options}"),
+            ])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                &format!("desktop::x11::tests::{test}"),
+                "--nocapture",
+            ])
+            .env(CHILD, mode)
+            .status();
+        if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping X11 capture test because xvfb-run is unavailable.");
+            return Ok(());
+        }
+        assert!(status?.success(), "X11 capture with {mode}");
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_xvfb_composite_capture() -> XResult<()> {
+        if let Ok(mode) = std::env::var(CHILD) {
+            return composited_session(mode == "shm");
+        }
+        let test = "isolated_xvfb_composite_capture";
+        run_xvfb(test, "shm", "+extension MIT-SHM")?;
+        run_xvfb(test, "get-image", "-extension MIT-SHM")
+    }
+
+    const BOUNDS: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 640,
+        height: 240,
+    };
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const GREEN: [u8; 4] = [0, 255, 0, 255];
+
+    #[tokio::test]
+    async fn isolated_xvfb_plain_capture() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_plain_capture", "plain", "");
+        }
+        let (c, _) = x11rb::connect(None)?;
+        let desktop = X11Desktop::new()?;
+        let clean = desktop.capture(BOUNDS)?;
+        let lower = X11Overlay::new()?;
+        let first = watch_hud(&c, &desktop, &lower)?;
+        let upper = X11Overlay::new()?;
+        let huds = [first, watch_hud(&c, &desktop, &upper)?];
+        let before = hud_stack(&c, desktop.root, &huds)?;
+        assert_eq!(before.last(), Some(&huds[1].pill));
+
+        lower.hide_for_capture().await?;
+        for (hud, state) in huds.iter().zip([MapState::UNMAPPED, MapState::VIEWABLE]) {
+            assert_eq!(c.get_window_attributes(hud.pill)?.reply()?.map_state, state);
+        }
+        let observation = desktop.observe(CaptureRequest::default()).await?;
+        lower.restore_after_capture().await?;
+        assert_eq!(*observation.frame, clean);
+        check_windows(&c, &huds, true)?;
+        let after = hud_stack(&c, desktop.root, &huds)?;
+        assert_eq!(after.last(), Some(&huds[1].pill));
+        assert_eq!(after, before);
+
+        // A new HUD first shown during the hide belongs above both existing HUDs.
+        lower.hide_for_capture().await?;
+        let newest = X11Overlay::new()?;
+        let third = watch_hud(&c, &desktop, &newest)?;
+        lower.restore_after_capture().await?;
+        let mut expected = before;
+        expected.extend([third.canvas, third.pill]);
+        let [first, second] = huds;
+        assert_eq!(
+            hud_stack(&c, desktop.root, &[first, second, third])?,
+            expected
+        );
+        Ok(())
+    }
+
+    fn composited_session(shm: bool) -> XResult<()> {
+        let (c, screen) = x11rb::connect(None)?;
+        let root = c.setup().roots[screen].root;
+        let (app, cm) = redirected_app(&c, root)?;
+        let desktop = X11Desktop::new()?;
+        assert_eq!(desktop.uses_shm(), shm);
+        let overlay = X11Overlay::new()?;
+        let first = watch_hud(&c, &desktop, &overlay)?;
+        block_on(overlay.hide_for_capture())?;
+        // A new worker registers its hidden surfaces before its first scene.
+        // The previous HUD remains mapped throughout this handover.
+        let next = X11Overlay::new()?;
+        verify_direct(&c, &desktop, app)?;
+        check_windows(&c, std::slice::from_ref(&first), false)?;
+        let huds = [first, watch_hud(&c, &desktop, &next)?];
+        assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == RED));
+        verify_mixed(&c, &desktop)?;
+        check_windows(&c, &huds, false)?;
+        verify_fallback(&c, &desktop, &huds, app, cm)?;
+        block_on(overlay.restore_after_capture())?;
+        Ok(())
+    }
+
+    fn redirected_app(c: &RustConnection, root: Window) -> XResult<(Window, xproto::Atom)> {
+        let cm = c.intern_atom(false, b"_NET_WM_CM_S0")?.reply()?.atom;
+        c.composite_query_version(0, 4)?.reply()?;
+        c.composite_redirect_subwindows(root, Redirect::AUTOMATIC)?
+            .check()?;
+        let app = c.generate_id()?;
+        c.create_window(
+            0,
+            app,
+            root,
+            0,
+            0,
+            640,
+            240,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().background_pixel(0x0000ff),
+        )?
+        .check()?;
+        c.map_window(app)?.check()?;
+        c.set_selection_owner(app, cm, x11rb::CURRENT_TIME)?
+            .check()?;
+        Ok((app, cm))
+    }
+
+    fn watch_hud(
+        c: &RustConnection,
+        desktop: &X11Desktop,
+        overlay: &X11Overlay,
+    ) -> XResult<HudWindows> {
+        let key = ScreenKey::new(desktop.screen, desktop.root);
+        let hud = key.huds().windows.pop().unwrap();
+        assert!(!hud.visible);
+        block_on(overlay.present(Scene {
+            revision: 1,
+            bounds: BOUNDS,
+            shapes: vec![OverlayShape::Box {
+                bounds: Rect {
+                    x: 40,
+                    y: 50,
+                    width: 120,
+                    height: 85,
+                },
+            }],
+            pill: PillState::Running,
+        }))?;
+        for window in [hud.canvas, hud.pill] {
+            c.change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )?
+            .check()?;
+        }
+        Ok(hud)
+    }
+
+    fn hud_stack(c: &RustConnection, root: Window, huds: &[HudWindows]) -> XResult<Vec<Window>> {
+        Ok(c.query_tree(root)?
+            .reply()?
+            .children
+            .into_iter()
+            .filter(|w| huds.iter().any(|h| *w == h.canvas || *w == h.pill))
+            .collect())
+    }
+
+    fn check_windows(c: &RustConnection, huds: &[HudWindows], hidden: bool) -> XResult<()> {
+        let mut expected = Vec::new();
+        for window in huds.iter().flat_map(|h| [h.canvas, h.pill]) {
+            assert_eq!(
+                c.get_window_attributes(window)?.reply()?.map_state,
+                MapState::VIEWABLE
+            );
+            if hidden {
+                expected.push(window);
+            }
+        }
+        let mut seen = Vec::new();
+        while let Some(event) = c.poll_for_event()? {
+            if let Event::UnmapNotify(e) = event {
+                seen.push(e.window);
+            }
+        }
+        expected.sort_unstable();
+        seen.sort_unstable();
+        assert_eq!(seen, expected, "HUD unmaps");
+        Ok(())
+    }
+
+    fn verify_direct(c: &RustConnection, desktop: &X11Desktop, app: Window) -> XResult<()> {
+        // The HUD is mapped and visibly changes the unfiltered root.
+        let raw = x11rb::image::Image::get(c, desktop.root, 0, 0, 640, 240)?.0;
+        assert!((18..74).any(|y| (80..560).any(|x| raw.get_pixel(x, y) & 0xffffff != 0xff)));
+        let image = desktop.capture(BOUNDS)?;
+        assert!(image.pixels().all(|p| p.0 == BLUE));
+        c.change_window_attributes(
+            app,
+            &ChangeWindowAttributesAux::new().background_pixel(0xff0000),
+        )?
+        .check()?;
+        c.clear_area(false, app, 0, 0, 0, 0)?.check()?;
+        assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == RED));
+        Ok(())
+    }
+
+    fn shaped_popup(c: &RustConnection, root: Window) -> XResult<Window> {
+        let popup = c.generate_id()?;
+        c.create_window(
+            0,
+            popup,
+            root,
+            40,
+            20,
+            100,
+            80,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new()
+                .background_pixel(0x00ff00)
+                .override_redirect(1),
+        )?
+        .check()?;
+        c.shape_rectangles(
+            SO::SET,
+            SK::BOUNDING,
+            ClipOrdering::UNSORTED,
+            popup,
+            0,
+            0,
+            &[Rectangle {
+                x: 7,
+                y: 8,
+                width: 31,
+                height: 12,
+            }],
+        )?
+        .check()?;
+        c.map_window(popup)?.check()?;
+        Ok(popup)
+    }
+
+    fn translucent_window(c: &RustConnection, s: &xproto::Screen) -> XResult<Window> {
+        let root = s.root;
+        let alpha = c.generate_id()?;
+        let visual = s
+            .allowed_depths
+            .iter()
+            .find(|d| d.depth == 32)
+            .unwrap()
+            .visuals[0]
+            .visual_id;
+        let map = c.generate_id()?;
+        c.create_colormap(ColormapAlloc::NONE, map, root, visual)?
+            .check()?;
+        c.create_window(
+            32,
+            alpha,
+            root,
+            120,
+            20,
+            60,
+            30,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            visual,
+            &CreateWindowAux::new()
+                .background_pixel(0x80000080)
+                .border_pixel(0)
+                .colormap(map),
+        )?
+        .check()?;
+        c.map_window(alpha)?.check()?;
+        Ok(alpha)
+    }
+
+    fn verify_mixed(c: &RustConnection, desktop: &X11Desktop) -> XResult<()> {
+        // A shaped popup and an alpha source force clipped server-side composition.
+        let popup = shaped_popup(c, desktop.root)?;
+        let alpha = translucent_window(c, &c.setup().roots[desktop.screen])?;
+        let crop = Rect {
+            x: 50,
+            y: 25,
+            width: 128,
+            height: 50,
+        };
+        for _ in 0..2 {
+            for (x, y, p) in desktop.capture(crop)?.enumerate_pixels() {
+                let expected = if x < 28 && (3..15).contains(&y) {
+                    GREEN
+                } else if x >= 70 && y < 25 {
+                    [127, 0, 128, 255]
+                } else {
+                    RED
+                };
+                assert_eq!(p.0, expected, "at {x},{y}");
+            }
+        }
+        c.destroy_window(alpha)?.check()?;
+        c.destroy_window(popup)?.check()?;
+        Ok(())
+    }
+
+    fn green_tile(c: &RustConnection, s: &xproto::Screen) -> XResult<xproto::Pixmap> {
+        let root = s.root;
+        let tile = c.generate_id()?;
+        c.create_pixmap(s.root_depth, tile, root, 640, 240)?
+            .check()?;
+        let gc = c.generate_id()?;
+        c.create_gc(gc, tile, &CreateGCAux::new().foreground(0x00ff00))?
+            .check()?;
+        c.poly_fill_rectangle(
+            tile,
+            gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: 640,
+                height: 240,
+            }],
+        )?
+        .check()?;
+        Ok(tile)
+    }
+
+    fn verify_fallback(
+        c: &RustConnection,
+        desktop: &X11Desktop,
+        huds: &[HudWindows],
+        app: Window,
+        cm: xproto::Atom,
+    ) -> XResult<()> {
+        let root = desktop.root;
+        // Resizing leaves an unproven gap. The real worker must hide, capture
+        // a clean root, and remap every HUD window for this single frame.
+        c.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().background_pixel(0x0000ff),
+        )?
+        .check()?;
+        c.configure_window(app, &ConfigureWindowAux::new().width(300))?
+            .check()?;
+        for hud in huds {
+            (hud.hook)(true)?;
+        }
+        let clean_root = desktop.capture(BOUNDS)?;
+        for hud in huds {
+            (hud.hook)(false)?;
+        }
+        for (x, y, p) in clean_root.enumerate_pixels() {
+            assert_eq!(p.0, if x < 300 { RED } else { BLUE }, "at {x},{y}");
+        }
+        check_windows(c, huds, true)?;
+        let split = || -> XResult<()> {
+            let before = hud_stack(c, root, huds)?;
+            assert_eq!(before.len(), 2 * huds.len());
+            assert_eq!(desktop.capture(BOUNDS)?, clean_root);
+            let after = hud_stack(c, root, huds)?;
+            assert_eq!(before.last(), after.last(), "fallback changed topmost Pill");
+            assert_eq!(before, after);
+            check_windows(c, huds, true)
+        };
+        split()?;
+        // The earlier worker can have the topmost Pill, with interleaved
+        // Canvases. Restoration must follow server order, not creation order.
+        c.configure_window(
+            huds[0].pill,
+            &ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+        )?
+        .check()?;
+        split()?;
+
+        // An advertised pixmap can be unrelated to what is actually visible.
+        let wallpaper = c.intern_atom(false, b"_XROOTPMAP_ID")?.reply()?.atom;
+        let advertise = |id| -> XResult<()> {
+            c.change_property32(PropMode::REPLACE, root, wallpaper, AtomEnum::PIXMAP, &[id])?
+                .check()?;
+            Ok(())
+        };
+        advertise(root)?;
+        split()?;
+
+        let tile = green_tile(c, &c.setup().roots[desktop.screen])?;
+        advertise(tile)?;
+        split()?;
+
+        c.set_selection_owner(x11rb::NONE, cm, x11rb::CURRENT_TIME)?
+            .check()?;
+        split()?;
+        assert!(desktop.capture(Rect { x: -1, ..BOUNDS }).is_err());
+        check_windows(c, huds, true)?;
+
+        // Full coverage alone is insufficient when the manager has stopped
+        // redirecting fullscreen clients. A bare desktop needs the same path.
+        c.set_selection_owner(app, cm, x11rb::CURRENT_TIME)?
+            .check()?;
+        c.configure_window(app, &ConfigureWindowAux::new().width(640))?
+            .check()?;
+        c.composite_unredirect_subwindows(root, Redirect::AUTOMATIC)?
+            .check()?;
+        assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == RED));
+        check_windows(c, huds, true)?;
+        c.unmap_window(app)?.check()?;
+        assert!(desktop.capture(BOUNDS)?.pixels().all(|p| p.0 == BLUE));
+        check_windows(c, huds, true)?;
+        Ok(())
     }
 }

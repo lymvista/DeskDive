@@ -1,4 +1,4 @@
-use crate::overlay::ReviewPrompt;
+use crate::overlay::{HudTarget, ReviewPrompt};
 
 use super::*;
 
@@ -30,6 +30,21 @@ impl Owner {
     ) {
         self.status.state = Reviewing;
         self.status.review_id = Some(review_id);
+        // Only the supplied destination is review evidence. A query needs
+        // grounding, which must wait until the user approves the action.
+        let destination = match &update {
+            Update::Ready(
+                Action::Click {
+                    target: Target::Point(point),
+                    ..
+                }
+                | Action::Drag {
+                    to: Target::Point(point),
+                    ..
+                },
+            ) => Some(*point),
+            _ => None,
+        };
         self.pending = Some(Pending {
             prompt: ReviewPrompt {
                 review_id,
@@ -41,12 +56,19 @@ impl Owner {
             withdrawn: false,
         });
         let mut scene = self.scene();
+        let mut context = self.hud_context();
         let mut work = self.work();
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.desktop.release_all_inputs()).await?;
                 scene.bounds = work.before().await?.bounds;
-                work.wait(work.overlay.present(scene)).await
+                context.review_target = destination.and_then(|point| {
+                    Some(HudTarget {
+                        point: point.to_pixel(scene.bounds).ok()?,
+                        bounds: None,
+                    })
+                });
+                work.wait(work.overlay.present_hud(scene, context)).await
             }
             .await;
             (work, Completion::Proposed(reply, result))
@@ -89,13 +111,14 @@ impl Owner {
         let mut work = self.work();
         let mut scene = self.scene();
         scene.pill = PillState::Running;
+        let context = self.hud_context();
         self.job = Some(Box::pin(async move {
             let result = async {
                 let before = work.last.clone().expect("review has a baseline");
                 let after = work.capture(work.capture_request.clone()).await?;
                 let gate = gate::recheck(&before, &after);
                 if gate == Gate::Allow {
-                    work.wait(work.overlay.present(scene)).await?;
+                    work.wait(work.overlay.present_hud(scene, context)).await?;
                 }
                 Ok(gate)
             }

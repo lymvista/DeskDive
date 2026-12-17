@@ -233,6 +233,20 @@ impl Surfaces for Windows {
         gdi::workspace().map_err(backend)
     }
 
+    fn pill_scale(&self) -> Result<f32, OverlayError> {
+        Ok(
+            (unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.pill.0) } as f32 / 96.0)
+                .clamp(1.0, 3.0),
+        )
+    }
+    fn supports_transient_canvas(&self) -> bool {
+        true
+    }
+    fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
+        let mut p = POINT::default();
+        Ok((unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y)))
+    }
+
     fn pill_dock(&self) -> Result<Rect, OverlayError> {
         gdi::primary().map_err(backend)
     }

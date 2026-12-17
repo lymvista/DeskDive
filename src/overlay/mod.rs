@@ -35,6 +35,15 @@ pub fn platform_overlay() -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
 pub fn platform_overlay_with_top_offset(
     top_offset: u32,
 ) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
+    platform_overlay_with_options(HudOptions {
+        top_offset,
+        scale: None,
+    })
+}
+
+pub fn platform_overlay_with_options(
+    options: HudOptions,
+) -> Result<std::sync::Arc<dyn Overlay>, OverlayError> {
     #[cfg(target_os = "linux")]
     if lacks_native_overlay(&crate::session::resolve()) {
         // A capture-only session still works, for example over MCP, so run
@@ -42,9 +51,7 @@ pub fn platform_overlay_with_top_offset(
         tracing::warn!("No on-screen overlay on native Wayland yet. Continuing without one.");
         return Ok(std::sync::Arc::new(NoopOverlay));
     }
-    Ok(std::sync::Arc::new(NativeOverlay::with_top_offset(
-        top_offset,
-    )?))
+    Ok(std::sync::Arc::new(NativeOverlay::with_options(options)?))
 }
 
 /// True when DeskDive will drive native Wayland, which has no HUD yet. A Wayland
@@ -93,7 +100,97 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HudOptions {
+    /// Physical pixels, including on Retina displays.
+    pub top_offset: u32,
+    pub scale: Option<f32>,
+}
+
+impl Default for HudOptions {
+    fn default() -> Self {
+        Self {
+            top_offset: DEFAULT_TOP_OFFSET,
+            scale: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureStrategy {
+    Native,
+    Hide,
+    Reconstruct,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HudContext {
+    pub generation_id: u64,
+    pub command: Option<std::sync::Arc<str>>,
+    pub review_target: Option<HudTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HudTarget {
+    pub point: (i32, i32),
+    pub bounds: Option<Rect>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudPhase {
+    Thinking,
+    Locating,
+    Moving,
+    Clicking,
+    Dragging,
+    Scrolling,
+    Typing,
+    Checking,
+}
+
+#[derive(Clone, Debug)]
+pub struct HudCue {
+    pub generation_id: u64,
+    pub seq: u64,
+    pub at: Instant,
+    pub kind: HudCueKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum HudCueKind {
+    Partial(String),
+    Phase(HudPhase),
+    Target(HudTarget),
+    Drag { from: (i32, i32), to: (i32, i32) },
+    Click { at: (i32, i32) },
+    Shortcut(String),
+    ActionFinished,
+}
+
 pub trait Overlay: Send + Sync {
+    fn present_hud(
+        &self,
+        scene: Scene,
+        _context: HudContext,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.present(scene)
+    }
+    /// Normal completion can leave a just-acknowledged click or shortcut
+    /// visible until its deadline. Interruptions always use present_hud.
+    fn finish_hud(
+        &self,
+        scene: Scene,
+        context: HudContext,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.present_hud(scene, context)
+    }
+    /// Stop accepting cues from a cancelled turn before input cleanup awaits.
+    fn invalidate_feedback(&self, _generation_id: u64) {}
+    fn feedback(&self, _cue: HudCue) {}
+    fn hud_diagnostics(&self) -> Option<(f32, CaptureStrategy)> {
+        None
+    }
+
     fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>>;
     fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>>;
     /// Paired with restore_after_capture even if the capture itself fails.

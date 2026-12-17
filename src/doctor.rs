@@ -223,7 +223,7 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     Ok(())
 }
 
-async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::Error> {
+async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
     let desktop = {
         use deskdive::session::{self, Outcome, Session};
@@ -322,17 +322,6 @@ async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::
         DISPLAY_FIX,
     );
     let obs = desktop.observe(CaptureRequest::default()).await?;
-    #[cfg(target_os = "linux")]
-    report.check(
-        "X11 capture",
-        true,
-        if desktop.uses_shm() {
-            "via MIT-SHM"
-        } else {
-            "via GetImage"
-        },
-        "",
-    );
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -351,23 +340,51 @@ async fn display(report: &mut Report, hud_top_offset: u32) -> Result<(), super::
             "",
         );
     }
-    let overlay = overlay::platform_overlay_with_top_offset(hud_top_offset)?;
+    let overlay = overlay::platform_overlay_with_options(hud)?;
     overlay
-        .present(Scene {
-            revision: 0,
-            bounds: obs.bounds,
-            shapes: vec![],
-            pill: PillState::Ready,
-        })
+        .present_hud(
+            Scene {
+                revision: 0,
+                bounds: obs.bounds,
+                shapes: vec![],
+                pill: PillState::Ready,
+            },
+            Default::default(),
+        )
         .await?;
     overlay.hide_for_capture().await?;
+    let requested = overlay.hud_diagnostics().map(|(_, strategy)| strategy);
     let capture = desktop.observe(CaptureRequest::default()).await;
     overlay.restore_after_capture().await?;
+    // The guarded read may have retired a failed MIT-SHM segment.
+    #[cfg(target_os = "linux")]
+    report.check(
+        "X11 capture",
+        true,
+        if desktop.uses_shm() {
+            "via MIT-SHM"
+        } else {
+            "via GetImage"
+        },
+        "",
+    );
     let clean = capture?;
+    let mode = if let Some((scale, strategy)) = overlay.hud_diagnostics() {
+        report.check("HUD scale", true, format!("{scale:.2}x"), "");
+        if requested == Some(overlay::CaptureStrategy::Reconstruct)
+            && strategy == overlay::CaptureStrategy::Hide
+        {
+            "Reconstruct used the Hide fallback for this cycle check".to_owned()
+        } else {
+            format!("{strategy:?} capture cycle check")
+        }
+    } else {
+        "No native HUD".to_owned()
+    };
     report.check(
         "Capture exclusion",
         caps.capture_exclusion && clean.bounds == obs.bounds,
-        "Canvas and Pill capture cycle",
+        mode,
         DISPLAY_FIX,
     );
     Ok(())
@@ -448,7 +465,7 @@ async fn models(report: &mut Report, config: &RoutingConfig) {
 pub async fn run(
     config: Result<RoutingConfig, super::Error>,
     json: bool,
-    hud_top_offset: u32,
+    hud: overlay::HudOptions,
 ) -> Result<(), super::Error> {
     let mut report = Report::default();
     let config = match config {
@@ -463,7 +480,7 @@ pub async fn run(
             return Err(format!("{error}\n  Fix: {fix}").into());
         }
     };
-    if let Err(e) = display(&mut report, hud_top_offset).await {
+    if let Err(e) = display(&mut report, hud).await {
         report.check("Desktop", false, e.to_string(), DISPLAY_FIX);
     }
     #[cfg(target_os = "linux")]

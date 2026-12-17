@@ -5,13 +5,16 @@ use serde_json::{Value, json};
 use super::{
     ModelError,
     chat::Reply,
-    tools,
     transport::{Transport, invalid_response},
 };
 
-pub(super) fn request(transport: &Transport, mut body: Value) -> RequestBuilder {
+pub(super) fn request(
+    transport: &Transport,
+    mut body: Value,
+    declarations: Vec<Value>,
+) -> RequestBuilder {
     body["max_tokens"] = json!(4096);
-    body["tools"] = Value::Array(tools::declarations().into_iter().map(|tool| json!({
+    body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
         "name":tool["name"], "description":tool["description"], "input_schema":tool["parameters"],
     })).collect());
     transport
@@ -20,12 +23,20 @@ pub(super) fn request(transport: &Transport, mut body: Value) -> RequestBuilder 
         .json(&body)
 }
 
-fn start(reply: &mut Reply, index: u64, block: &Value) -> Result<(), ModelError> {
+fn start(
+    reply: &mut Reply,
+    index: u64,
+    explicit_index: bool,
+    block: &Value,
+) -> Result<(), ModelError> {
     match block["type"].as_str() {
         Some("text") => reply
             .text
             .push_str(block["text"].as_str().unwrap_or_default()),
         Some("tool_use") => {
+            if reply.calls.contains_key(&index) || (!explicit_index && !reply.calls.is_empty()) {
+                return Err(invalid_response());
+            }
             let call = reply.calls.entry(index).or_default();
             call.id = block["id"].as_str().ok_or_else(invalid_response)?.into();
             call.name = block["name"].as_str().ok_or_else(invalid_response)?.into();
@@ -42,10 +53,15 @@ fn start(reply: &mut Reply, index: u64, block: &Value) -> Result<(), ModelError>
 }
 
 pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelError> {
-    let index = record["index"].as_u64().unwrap_or(0);
+    let (index, explicit_index) = match record.get("index") {
+        Some(v) if !v.is_null() => (v.as_u64().ok_or_else(invalid_response)?, true),
+        _ => (0, false),
+    };
     let delta = &record["delta"];
     match record["type"].as_str() {
-        Some("content_block_start") => start(reply, index, &record["content_block"])?,
+        Some("content_block_start") => {
+            start(reply, index, explicit_index, &record["content_block"])?
+        }
         Some("content_block_delta") => match delta["type"].as_str() {
             Some("text_delta") => reply
                 .text

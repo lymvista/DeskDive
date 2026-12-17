@@ -71,6 +71,19 @@ struct ExplicitBounds {
     bounds: Rect,
 }
 
+fn explicit_bounds(query: &str) -> Option<Rect> {
+    serde_json::from_str::<ExplicitBounds>(query)
+        .ok()
+        .map(|value| value.bounds)
+}
+
+pub(crate) fn is_explicit(target: &Target) -> bool {
+    match target {
+        Target::Point(_) => true,
+        Target::Query(query) => explicit_bounds(query).is_some(),
+    }
+}
+
 fn center(bounds: Rect, screen: Rect) -> Result<NormPoint, ModelError> {
     let axis = |origin: i32, length: u32, start: i32, size: u32| {
         let offset = i64::from(origin) - i64::from(start);
@@ -85,6 +98,22 @@ fn center(bounds: Rect, screen: Rect) -> Result<NormPoint, ModelError> {
         x: axis(bounds.x, bounds.width, screen.x, screen.width)?,
         y: axis(bounds.y, bounds.height, screen.y, screen.height)?,
     })
+}
+
+pub(crate) fn resolve_explicit(
+    target: &Target,
+    screen: Rect,
+) -> Result<Option<(NormPoint, Option<Rect>)>, ModelError> {
+    match target {
+        Target::Point(p) if valid_point(*p) => Ok(Some((*p, None))),
+        Target::Point(_) => Err(ModelError::Config("Invalid normalized point".into())),
+        Target::Query(query) => {
+            let Some(bounds) = explicit_bounds(query) else {
+                return Ok(None);
+            };
+            Ok(Some((center(bounds, screen)?, Some(bounds))))
+        }
+    }
 }
 
 impl Grounder {
@@ -111,23 +140,15 @@ impl Grounder {
         // Publish a drag only after both endpoints have been resolved on the same frame.
         let mut events = Vec::with_capacity(targets.len() + 1);
         for target in targets {
-            let (point, bounds) = match target {
-                Target::Point(p) if valid_point(p) => (p, None),
-                Target::Point(_) => {
-                    return Err(ModelError::Config("Invalid normalized point".into()));
-                }
-                Target::Query(query) => {
-                    if let Ok(ExplicitBounds { bounds }) = serde_json::from_str(&query) {
-                        (center(bounds, obs.bounds)?, Some(bounds))
-                    } else if let Some(client) = &self.0 {
-                        let Some(location) = grounding::locate(client, &obs, &query).await? else {
-                            return Ok(missing());
-                        };
-                        location
-                    } else {
-                        return Ok(missing());
-                    }
-                }
+            let (point, bounds) = if let Some(location) = resolve_explicit(&target, obs.bounds)? {
+                location
+            } else if let (Some(client), Target::Query(query)) = (&self.0, target) {
+                let Some(location) = grounding::locate(client, &obs, &query).await? else {
+                    return Ok(missing());
+                };
+                location
+            } else {
+                return Ok(missing());
             };
             events.push(MotorEvent::Target {
                 observation_id: obs.observation_id,

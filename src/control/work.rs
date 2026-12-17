@@ -1,10 +1,11 @@
 //! One in-flight operation. Only the owner polls this future, so cancellation
 //! never leaves a detached task able to inject input into a later generation.
 use std::future::Future;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     desktop::Primitive,
-    models::{Check, Ctx, Motor, OsPredicate, Verify},
+    models::{Check, Ctx, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
 };
 
 use super::*;
@@ -37,19 +38,59 @@ impl Work {
         }
     }
 
-    pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
-        if self.ctx.cancellation_token.is_cancelled() {
+    pub(super) async fn capture_raw(
+        &self,
+        request: CaptureRequest,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Observation, ControlError> {
+        if stop.is_some_and(CancellationToken::is_cancelled)
+            || self.ctx.cancellation_token.is_cancelled()
+        {
             return Err(ModelError::Cancelled.into());
         }
-        let result = async {
-            self.wait(self.overlay.hide_for_capture()).await?;
-            self.wait(self.desktop.observe(request.clone())).await
+        if Instant::now() >= self.ctx.deadline {
+            self.ctx.cancellation_token.cancel();
+            return Err(ModelError::DeadlineExceeded.into());
         }
-        .await;
-        // Restoration must run even if the generation was cancelled during capture.
+        let observe = async {
+            self.wait(self.overlay.hide_for_capture()).await?;
+            self.wait(self.desktop.observe(request)).await
+        };
+        let result = match stop {
+            Some(local) => tokio::select! {
+                biased;
+                _ = local.cancelled() => Err(ModelError::Cancelled.into()),
+                frame = observe => frame,
+            },
+            None => observe.await,
+        };
+        // Local playback completion must drain restoration without cancelling the command.
         let restored = self.overlay.restore_after_capture().await;
-        let observation = result?;
-        restored?;
+        match result {
+            Ok(observation) => {
+                restored?;
+                Ok(observation)
+            }
+            Err(ControlError::Model(ModelError::Cancelled))
+                if stop.is_some_and(CancellationToken::is_cancelled)
+                    && !self.ctx.cancellation_token.is_cancelled() =>
+            {
+                restored?;
+                Err(ModelError::Cancelled.into())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn release_all(&self) -> Result<(), ControlError> {
+        let started = Instant::now();
+        let result = self.desktop.release_all_inputs().await;
+        telemetry::record_release(started.elapsed());
+        Ok(result?)
+    }
+
+    pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
+        let observation = self.capture_raw(request.clone(), None).await?;
         self.capture_request = request;
         self.last = Some(observation.clone());
         Ok(observation)
@@ -70,10 +111,11 @@ impl Work {
             .map_err(|err| ResultMsg::Failed(format!("Action executed. Capture failed: {err}")))
     }
 
-    pub async fn apply(&self, id: u64, primitive: Primitive) -> Result<Receipt, ControlError> {
-        // Even a backend returning immediately must give pending takeover events
-        // a chance to preempt the next primitive in a burst.
-        tokio::task::yield_now().await;
+    pub(super) async fn apply_now(
+        &self,
+        id: u64,
+        primitive: Primitive,
+    ) -> Result<Receipt, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(DesktopError::Cancelled.into());
         }
@@ -84,7 +126,37 @@ impl Work {
         .await
     }
 
+    pub async fn apply(&self, id: u64, primitive: Primitive) -> Result<Receipt, ControlError> {
+        // Even a backend returning immediately must give pending takeover events
+        // a chance to preempt the next primitive in a burst.
+        tokio::task::yield_now().await;
+        self.apply_now(id, primitive).await
+    }
+
+    async fn drive_fresh(
+        &mut self,
+        before: &mut Observation,
+        goal: MotorGoal,
+        reviewed: bool,
+    ) -> Result<Result<Receipt, String>, ControlError> {
+        if self.continuous
+            && motion::needs_continuous_samples(&goal)
+            && before.captured_at.elapsed() >= motion::FRAME_PERIOD
+        {
+            let fresh = self.capture(self.capture_request.clone()).await?;
+            if reviewed && let Gate::Block(reason) = gate::recheck(before, &fresh) {
+                return Ok(Err(reason));
+            }
+            *before = fresh;
+        }
+        self.drive(before, goal).await.map(Ok)
+    }
+
     pub async fn execute(&mut self, update: Update) -> Result<ResultMsg, ControlError> {
+        telemetry::scope_motion(self.execute_inner(update)).await
+    }
+
+    async fn execute_inner(&mut self, update: Update) -> Result<ResultMsg, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled.into());
         }
@@ -126,9 +198,13 @@ impl Work {
                 None,
             ));
         }
-        let before = self.before().await?;
+        let mut before = self.before().await?;
         let id = before.observation_id;
         let started_at = Instant::now();
+        let reviewed = matches!(
+            gate::classify(&update, 0, Duration::ZERO),
+            Gate::Review { .. }
+        );
         let mut predicate = None;
         let mut grounded = false;
         let mut effect = String::new();
@@ -187,7 +263,10 @@ impl Work {
                             count: 1,
                         })?;
                         grounded = true;
-                        self.drive(&before, goal).await?
+                        match self.drive_fresh(&mut before, goal, reviewed).await? {
+                            Ok(receipt) => receipt,
+                            Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                        }
                     }
                     _ => return Ok(ResultMsg::Failed("Unsupported semantic action".into())),
                 }
@@ -205,7 +284,13 @@ impl Work {
                 }
                 .into();
                 grounded = true;
-                self.drive(&before, motion::goal(action)?).await?
+                match self
+                    .drive_fresh(&mut before, motion::goal(action)?, reviewed)
+                    .await?
+                {
+                    Ok(receipt) => receipt,
+                    Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                }
             }
             _ => return Ok(ResultMsg::Failed("Unsupported action".into())),
         };

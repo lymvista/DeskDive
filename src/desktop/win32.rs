@@ -25,6 +25,8 @@ use gdi::{Dib, PhysicalPixels};
 pub(crate) use input::is_own_input;
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
+// Back-to-back VK_PACKET bursts drop or repeat characters in Win11 Notepad; 5 ms still fails, 10 ms holds, 15 ms adds margin.
+const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(15);
 
 #[derive(Clone)]
 pub struct Win32Desktop {
@@ -223,7 +225,13 @@ impl Driver for Win32Desktop {
     }
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        driver::type_chars(text, input::type_char).await
+        for (index, ch) in text.chars().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(TEXT_CHAR_GAP).await;
+            }
+            input::type_char(ch)?;
+        }
+        Ok(())
     }
 
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {

@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        **Please wait for a maintainer to add the `accepted` label before opening a PR.** Unsolicited feature, backend, or large PRs may be labeled `needs-issue-approval` and closed without review.
+        Opening an issue first is recommended for large features, new dependencies, or core trait changes so we can align on scope and binary size early. Direct PRs for bug fixes, platform support, model adapters, and tests are welcome without prior issue approval (see `CONTRIBUTING.md` and `GOVERNANCE.md`).
   - type: textarea
     id: problem
     attributes:

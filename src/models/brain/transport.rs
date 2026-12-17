@@ -415,9 +415,10 @@ impl Records {
                 data.push_str(&line);
                 data.push('\n');
             } else if line.is_empty() {
-                if !data.is_empty() {
+                if !data.trim().is_empty() {
                     break;
                 }
+                data.clear();
             } else if let Some(field) = line.strip_prefix("data:") {
                 data.push_str(field.trim_start());
                 data.push('\n');

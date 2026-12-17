@@ -299,6 +299,11 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         ));
     }
 
+    let motor_mode = match motor_route.profile.adapter.as_str() {
+        "direct" => brain::MotorMode::Direct,
+        "openai-grounding" | "vla-msgpack" => brain::MotorMode::Grounded,
+        _ => brain::MotorMode::Unspecified,
+    };
     let live = matches!(
         brain_route.profile.adapter.as_str(),
         "gemini-live" | "aggregate"
@@ -317,7 +322,7 @@ pub fn build_models(config: &RoutingConfig) -> Result<ModelBundle, ModelError> {
         },
         brain: match &brain_route.gateway {
             Some(g) => g.brain.clone(),
-            None => brain::build(&brain_route.profile, brain_route.key())?,
+            None => brain::build_with_motor(&brain_route.profile, brain_route.key(), motor_mode)?,
         },
         motor: match &motor_route.gateway {
             Some(g) => g.motor.clone(),

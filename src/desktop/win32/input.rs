@@ -154,11 +154,34 @@ fn virtual_key(key: &str) -> Option<u16> {
     })
 }
 
+/// Whether `SendInput` needs `KEYEVENTF_EXTENDEDKEY` for this key.
+///
+/// `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` drops the `0xE0` prefix for the
+/// arrow/navigation keys, which share scan codes with the numeric keypad.
+/// Without the flag Windows reports the keypad scan code, so browsers see
+/// e.g. `code="Numpad2"` for ArrowDown. Match those virtual keys explicitly
+/// and keep the prefix check for keys that do carry it (e.g. `VK_LWIN`).
+fn is_extended_key(vk: u16, scan_code: u32) -> bool {
+    matches!(
+        vk,
+        VK_LEFT
+            | VK_RIGHT
+            | VK_UP
+            | VK_DOWN
+            | VK_HOME
+            | VK_END
+            | VK_PRIOR
+            | VK_NEXT
+            | VK_INSERT
+            | VK_DELETE
+    ) || scan_code >> 8 == 0xe0
+}
+
 pub(super) fn key(key: &str, pressed: bool) -> Result<(), DesktopError> {
     let vk = virtual_key(key).ok_or_else(|| DesktopError::InvalidInput(key.to_owned()))?;
     let code = unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC_EX) };
     let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
-    if code >> 8 == 0xe0 {
+    if is_extended_key(vk, code) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
     send(&[keyboard(vk, code as u16 & 0xff, flags)])
@@ -434,6 +457,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn arrow_and_navigation_keys_are_extended_without_e0_prefix() {
+        // Scan codes as returned by MapVirtualKeyW(MAPVK_VK_TO_VSC_EX) on
+        // Windows 11: no 0xE0 prefix, shared with the numeric keypad.
+        for (vk, scan_code) in [
+            (VK_LEFT, 0x004b),
+            (VK_UP, 0x0048),
+            (VK_RIGHT, 0x004d),
+            (VK_DOWN, 0x0050),
+            (VK_HOME, 0x0047),
+            (VK_END, 0x004f),
+            (VK_PRIOR, 0x0049),
+            (VK_NEXT, 0x0051),
+            (VK_INSERT, 0x0052),
+            (VK_DELETE, 0x0053),
+        ] {
+            assert!(is_extended_key(vk, scan_code), "vk {vk:#x}");
+        }
+        // Keys that do carry the prefix stay extended via the scan code.
+        assert!(is_extended_key(VK_LWIN, 0xe05b));
+        // Ordinary keys are not extended.
+        assert!(!is_extended_key(u16::from(b'A'), 0x001e));
+        assert!(!is_extended_key(VK_RETURN, 0x001c));
+        assert!(!is_extended_key(VK_ESCAPE, 0x0001));
+        assert!(!is_extended_key(VK_F1, 0x003b));
+        assert!(!is_extended_key(VK_SPACE, 0x0039));
     }
 
     #[test]

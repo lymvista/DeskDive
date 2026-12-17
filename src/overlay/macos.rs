@@ -110,6 +110,16 @@ impl Surfaces for Panels {
             .map_err(|e| OverlayError::Backend(e.to_string()))
     }
 
+    fn pill_scale(&self) -> Result<f32, OverlayError> {
+        Ok(dock_screen()?.scale_factor.clamp(1.0, 3.0) as f32)
+    }
+    fn supports_transient_canvas(&self) -> bool {
+        true
+    }
+    fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
+        crate::desktop::macos::hud_pointer().map_err(|e| OverlayError::Backend(e.to_string()))
+    }
+
     fn pill_dock(&self) -> Result<Rect, OverlayError> {
         Ok(dock_screen()?.bounds)
     }

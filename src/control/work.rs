@@ -1,10 +1,11 @@
 //! One in-flight operation. Only the owner polls this future, so cancellation
 //! never leaves a detached task able to inject input into a later generation.
 use std::future::Future;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     desktop::Primitive,
-    models::{Check, Ctx, Motor, OsPredicate, Verify},
+    models::{Check, Ctx, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
 };
 
 use super::*;
@@ -37,36 +38,72 @@ impl Work {
         }
     }
 
-    pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
-        let mut request = request;
-        loop {
-            if self.ctx.cancellation_token.is_cancelled() {
-                return Err(ModelError::Cancelled.into());
-            }
-            let result = async {
-                self.wait(self.overlay.hide_for_capture()).await?;
-                self.wait(self.desktop.observe(request.clone())).await
-            }
-            .await;
-            // Restoration must run even if the generation was cancelled during capture.
-            let restored = self.overlay.restore_after_capture().await;
-            let observation = result?;
-            restored?;
-            if request.monitor_id.is_none() {
-                // A virtual-desktop frame squeezes each window's controls down to
-                // a few pixels, which the planner and the motor cannot ground.
-                // Once the frame names the display holding the active window,
-                // capture that display instead. Scoping is one level deep, so
-                // the second pass cannot recurse.
-                if let Some(scoped) = scope(&observation) {
-                    request = scoped;
-                    continue;
-                }
-            }
-            self.capture_request = request;
-            self.last = Some(observation.clone());
-            return Ok(observation);
+    pub(super) async fn capture_raw(
+        &self,
+        request: CaptureRequest,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Observation, ControlError> {
+        if stop.is_some_and(CancellationToken::is_cancelled)
+            || self.ctx.cancellation_token.is_cancelled()
+        {
+            return Err(ModelError::Cancelled.into());
         }
+        if Instant::now() >= self.ctx.deadline {
+            self.ctx.cancellation_token.cancel();
+            return Err(ModelError::DeadlineExceeded.into());
+        }
+        let observe = async {
+            self.wait(self.overlay.hide_for_capture()).await?;
+            self.wait(self.desktop.observe(request)).await
+        };
+        let result = match stop {
+            Some(local) => tokio::select! {
+                biased;
+                _ = local.cancelled() => Err(ModelError::Cancelled.into()),
+                frame = observe => frame,
+            },
+            None => observe.await,
+        };
+        // Local playback completion must drain restoration without cancelling the command.
+        let restored = self.overlay.restore_after_capture().await;
+        match result {
+            Ok(observation) => {
+                restored?;
+                Ok(observation)
+            }
+            Err(ControlError::Model(ModelError::Cancelled))
+                if stop.is_some_and(CancellationToken::is_cancelled)
+                    && !self.ctx.cancellation_token.is_cancelled() =>
+            {
+                restored?;
+                Err(ModelError::Cancelled.into())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn release_all(&self) -> Result<(), ControlError> {
+        let started = Instant::now();
+        let result = self.desktop.release_all_inputs().await;
+        telemetry::record_release(started.elapsed());
+        Ok(result?)
+    }
+
+    pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
+        let observation = self.capture_scoped(request.clone()).await?;
+        // Keep the caller's request: an automatic scope must not pin later turns
+        // to the monitor that happened to be active for this one.
+        self.capture_request = request;
+        self.last = Some(observation.clone());
+        Ok(observation)
+    }
+
+    async fn capture_scoped(&self, request: CaptureRequest) -> Result<Observation, ControlError> {
+        let observation = self.capture_raw(request.clone(), None).await?;
+        let Some(scoped) = scoped_request(&observation, &request) else {
+            return Ok(observation);
+        };
+        self.capture_raw(scoped, None).await
     }
 
     pub async fn before(&mut self) -> Result<Observation, ControlError> {
@@ -84,10 +121,11 @@ impl Work {
             .map_err(|err| ResultMsg::Failed(format!("Action executed. Capture failed: {err}")))
     }
 
-    pub async fn apply(&self, id: u64, primitive: Primitive) -> Result<Receipt, ControlError> {
-        // Even a backend returning immediately must give pending takeover events
-        // a chance to preempt the next primitive in a burst.
-        tokio::task::yield_now().await;
+    pub(super) async fn apply_now(
+        &self,
+        id: u64,
+        primitive: Primitive,
+    ) -> Result<Receipt, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(DesktopError::Cancelled.into());
         }
@@ -98,7 +136,37 @@ impl Work {
         .await
     }
 
+    pub async fn apply(&self, id: u64, primitive: Primitive) -> Result<Receipt, ControlError> {
+        // Even a backend returning immediately must give pending takeover events
+        // a chance to preempt the next primitive in a burst.
+        tokio::task::yield_now().await;
+        self.apply_now(id, primitive).await
+    }
+
+    async fn drive_fresh(
+        &mut self,
+        before: &mut Observation,
+        goal: MotorGoal,
+        reviewed: bool,
+    ) -> Result<Result<Receipt, String>, ControlError> {
+        if self.continuous
+            && motion::needs_continuous_samples(&goal)
+            && before.captured_at.elapsed() >= motion::FRAME_PERIOD
+        {
+            let fresh = self.capture(self.capture_request.clone()).await?;
+            if reviewed && let Gate::Block(reason) = gate::recheck(before, &fresh) {
+                return Ok(Err(reason));
+            }
+            *before = fresh;
+        }
+        self.drive(before, goal).await.map(Ok)
+    }
+
     pub async fn execute(&mut self, update: Update) -> Result<ResultMsg, ControlError> {
+        telemetry::scope_motion(self.execute_inner(update)).await
+    }
+
+    async fn execute_inner(&mut self, update: Update) -> Result<ResultMsg, ControlError> {
         if self.ctx.cancellation_token.is_cancelled() {
             return Err(ModelError::Cancelled.into());
         }
@@ -140,9 +208,13 @@ impl Work {
                 None,
             ));
         }
-        let before = self.before().await?;
+        let mut before = self.before().await?;
         let id = before.observation_id;
         let started_at = Instant::now();
+        let reviewed = matches!(
+            gate::classify(&update, 0, Duration::ZERO),
+            Gate::Review { .. }
+        );
         let mut predicate = None;
         let mut grounded = false;
         let mut effect = String::new();
@@ -201,7 +273,10 @@ impl Work {
                             count: 1,
                         })?;
                         grounded = true;
-                        self.drive(&before, goal).await?
+                        match self.drive_fresh(&mut before, goal, reviewed).await? {
+                            Ok(receipt) => receipt,
+                            Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                        }
                     }
                     _ => return Ok(ResultMsg::Failed("Unsupported semantic action".into())),
                 }
@@ -219,7 +294,13 @@ impl Work {
                 }
                 .into();
                 grounded = true;
-                self.drive(&before, motion::goal(action)?).await?
+                match self
+                    .drive_fresh(&mut before, motion::goal(action)?, reviewed)
+                    .await?
+                {
+                    Ok(receipt) => receipt,
+                    Err(reason) => return Ok(ResultMsg::Failed(reason)),
+                }
             }
             _ => return Ok(ResultMsg::Failed("Unsupported action".into())),
         };
@@ -267,7 +348,16 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
 const CAPTURE_LIMIT: (u32, u32) = (1280, 720);
 
 /// Scope an unscoped capture to the display the user is working on.
-fn scope(observation: &Observation) -> Option<CaptureRequest> {
+///
+/// A virtual-desktop frame squeezes each window's controls down to a few
+/// pixels, which the planner and the motor cannot ground. Scope only when there
+/// is more than one monitor, keep an explicit monitor request, and preserve an
+/// explicit size. The caller's request stays untouched so later turns can pick
+/// a different active monitor.
+fn scoped_request(observation: &Observation, request: &CaptureRequest) -> Option<CaptureRequest> {
+    if request.monitor_id.is_some() || observation.monitors.len() <= 1 {
+        return None;
+    }
     let focus = observation
         .active_window
         .as_ref()
@@ -278,19 +368,158 @@ fn scope(observation: &Observation) -> Option<CaptureRequest> {
             observation
                 .monitors
                 .iter()
-                .find(|monitor| covers(monitor.bounds, x, y))
+                .find(|monitor| monitor.bounds.contains(x, y))
         })
         .or_else(|| observation.monitors.iter().find(|monitor| monitor.primary))
         .or_else(|| observation.monitors.first())?;
     Some(CaptureRequest {
         monitor_id: Some(focus.id.clone()),
-        max_size: Some(CAPTURE_LIMIT),
+        max_size: request.max_size.or(Some(CAPTURE_LIMIT)),
     })
 }
 
-fn covers(bounds: Rect, x: i32, y: i32) -> bool {
-    x >= bounds.x
-        && y >= bounds.y
-        && x < bounds.x + bounds.width as i32
-        && y < bounds.y + bounds.height as i32
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{MonitorInfo, WindowInfo};
+    use image::RgbaImage;
+
+    fn monitor(id: &str, x: i32, width: u32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: id.into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                width,
+                height: 1080,
+            },
+            scale_factor: 1.0,
+            primary,
+        }
+    }
+
+    fn window(x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
+        WindowInfo {
+            id: "window".into(),
+            title: "window".into(),
+            app: None,
+            bounds: Some(Rect {
+                x,
+                y,
+                width,
+                height,
+            }),
+        }
+    }
+
+    fn observation(monitors: Vec<MonitorInfo>, active_window: Option<WindowInfo>) -> Observation {
+        Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: -1920,
+                y: 0,
+                width: 3840,
+                height: 1080,
+            },
+            frame: Arc::new(RgbaImage::new(1, 1)),
+            monitors,
+            active_window,
+            pointer: None,
+        }
+    }
+
+    #[test]
+    fn single_monitor_is_left_unscoped() {
+        let observation = observation(vec![monitor("only", 0, 1920, true)], None);
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn active_window_scopes_to_its_monitor() {
+        let observation = observation(
+            vec![
+                monitor("left", 0, 1920, true),
+                monitor("right", 1920, 1920, false),
+            ],
+            Some(window(2100, 100, 400, 300)),
+        );
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default()),
+            Some(CaptureRequest {
+                monitor_id: Some("right".into()),
+                max_size: Some(CAPTURE_LIMIT),
+            })
+        );
+    }
+
+    #[test]
+    fn negative_origin_active_window_scopes_to_its_monitor() {
+        let observation = observation(
+            vec![
+                monitor("left", -1920, 1920, false),
+                monitor("primary", 0, 1920, true),
+            ],
+            Some(window(-1800, 100, 400, 300)),
+        );
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default())
+                .and_then(|request| request.monitor_id),
+            Some("left".into())
+        );
+    }
+
+    #[test]
+    fn no_active_window_falls_back_to_primary() {
+        let observation = observation(
+            vec![
+                monitor("right", 1920, 1920, false),
+                monitor("primary", 0, 1920, true),
+            ],
+            None,
+        );
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default())
+                .and_then(|request| request.monitor_id),
+            Some("primary".into())
+        );
+    }
+
+    #[test]
+    fn explicit_monitor_is_not_rescoped() {
+        let observation = observation(
+            vec![
+                monitor("left", 0, 1920, true),
+                monitor("right", 1920, 1920, false),
+            ],
+            Some(window(2100, 100, 400, 300)),
+        );
+        let request = CaptureRequest {
+            monitor_id: Some("left".into()),
+            max_size: None,
+        };
+        assert_eq!(scoped_request(&observation, &request), None);
+    }
+
+    #[test]
+    fn explicit_size_is_preserved() {
+        let observation = observation(
+            vec![
+                monitor("left", 0, 1920, true),
+                monitor("right", 1920, 1920, false),
+            ],
+            Some(window(2100, 100, 400, 300)),
+        );
+        let request = CaptureRequest {
+            monitor_id: None,
+            max_size: Some((800, 600)),
+        };
+        assert_eq!(
+            scoped_request(&observation, &request).and_then(|request| request.max_size),
+            Some((800, 600))
+        );
+    }
 }

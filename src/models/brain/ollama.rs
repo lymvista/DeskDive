@@ -36,6 +36,7 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
                     id,
                     name,
                     arguments,
+                    extra_content: None,
                 },
             );
         }

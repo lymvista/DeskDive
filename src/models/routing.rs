@@ -11,6 +11,9 @@ use super::{
 pub use super::{ProfileConfig, Routes, RoutingConfig};
 use crate::control;
 
+/// A larger deadline can overflow `Instant` when the owner adds it to now.
+pub const MAX_MODEL_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// Local observations, direct coordinates and OS checks work without credentials.
 impl Default for RoutingConfig {
     fn default() -> Self {
@@ -33,7 +36,9 @@ impl RoutingConfig {
     /// needs milliseconds, so the budget is per configuration, not fixed.
     pub fn model_timeout(&self) -> Duration {
         self.model_timeout_secs
-            .map_or(control::MODEL_TIMEOUT, Duration::from_secs)
+            .map_or(control::MODEL_TIMEOUT, |secs| {
+                Duration::from_secs(secs.min(MAX_MODEL_TIMEOUT_SECS))
+            })
     }
     /// Prefer duplex speech for voice sessions and fast chat for typed commands.
     pub fn interactive(text_only: bool) -> Self {
@@ -74,10 +79,13 @@ impl RoutingConfig {
                 "Verification region must have positive dimensions".into(),
             ));
         }
-        if config.model_timeout_secs == Some(0) {
-            return Err(ModelError::Config(
-                "Model timeout must be at least one second".into(),
-            ));
+        if config
+            .model_timeout_secs
+            .is_some_and(|secs| !(1..=MAX_MODEL_TIMEOUT_SECS).contains(&secs))
+        {
+            return Err(ModelError::Config(format!(
+                "Model timeout must be between 1 and {MAX_MODEL_TIMEOUT_SECS} seconds"
+            )));
         }
         Ok(config)
     }

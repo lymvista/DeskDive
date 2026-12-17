@@ -653,7 +653,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "x11rb",
  "xxhash-rust",
  "zbus",

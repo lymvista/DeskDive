@@ -393,6 +393,156 @@ pub(super) fn active_window(screens: &[Screen]) -> Option<WindowInfo> {
 mod tests {
     use super::*;
 
+    const FIXTURE_BOUNDS: Rect = Rect {
+        x: -2,
+        y: -1,
+        width: 6,
+        height: 4,
+    };
+
+    fn fixture_screens() -> [Screen; 2] {
+        let left = Rect {
+            width: 2,
+            height: 2,
+            ..FIXTURE_BOUNDS
+        };
+        let right = Rect {
+            x: 1,
+            y: 0,
+            width: 3,
+            height: 3,
+        };
+        [(1, left), (2, right)].map(|(id, pixels)| Screen {
+            id,
+            pixels,
+            points: CGRect::default(),
+            scale: 1.,
+            primary: id == 1,
+        })
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CaptureStats {
+        lookups: u32,
+        starts: u32,
+        excluded: [u32; 2],
+        completed: u32,
+        late: u32,
+        failure: u32,
+    }
+
+    #[repr(u32)]
+    #[derive(Debug)]
+    enum Scenario {
+        Success,
+        LateImage,
+        LateSignal,
+        DisplayError,
+    }
+
+    #[link(name = "deskdive_capture_fixture", kind = "static")]
+    unsafe extern "C" {
+        fn dd_test_capture(
+            screens: *mut Screenshot,
+            images: *const *mut core_graphics::sys::CGImage,
+            canvas: u32,
+            pill: u32,
+            scenario: Scenario,
+            stats: *mut CaptureStats,
+        ) -> i64;
+    }
+
+    fn fixture_capture(
+        [canvas, pill]: [u32; 2],
+        scenario: Scenario,
+    ) -> (i64, CaptureStats, [Screenshot; 2]) {
+        let tile = |screen: &Screen, red, blue| {
+            let width = screen.pixels.width as usize;
+            let height = screen.pixels.height as usize;
+            let context = CGContext::create_bitmap_context(
+                None,
+                width,
+                height,
+                8,
+                width * 4,
+                &CGColorSpace::create_device_rgb(),
+                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
+            );
+            context.set_rgb_fill_color(red, 0., blue, 1.);
+            context.fill_rect(CGRect::new(
+                &CGPoint::default(),
+                &CGSize::new(width as f64, height as f64),
+            ));
+            context.create_image().unwrap()
+        };
+        let displays = fixture_screens();
+        let images = [tile(&displays[0], 1., 0.), tile(&displays[1], 0., 1.)];
+        let mut requests = displays.each_ref().map(Screenshot::new);
+        let mut stats = CaptureStats::default();
+        let status = unsafe {
+            dd_test_capture(
+                requests.as_mut_ptr(),
+                images.each_ref().map(CGImage::as_ptr).as_ptr(),
+                canvas,
+                pill,
+                scenario,
+                &mut stats,
+            )
+        };
+        (status, stats, requests)
+    }
+
+    #[test]
+    fn capture_fixture_preserves_pixels_and_excludes_both_hud_windows() {
+        let expected = RgbaImage::from_fn(6, 4, |x, y| {
+            image::Rgba(if x < 2 && y < 2 {
+                [255, 0, 0, 255]
+            } else if x >= 3 && y >= 1 {
+                [0, 0, 255, 255]
+            } else {
+                [0, 0, 0, 0]
+            })
+        });
+        for scenario in [Scenario::Success, Scenario::LateSignal] {
+            let (status, stats, mut requests) = fixture_capture([1, 2], scenario);
+            assert_eq!(status, 0);
+            assert_eq!((stats.lookups, stats.starts, stats.completed), (1, 2, 2));
+            assert_eq!(stats.excluded, [0b011; 2]);
+            let frame =
+                compose_screenshots(FIXTURE_BOUNDS, fixture_screens().iter(), &mut requests)
+                    .unwrap();
+            assert_eq!(frame, expected);
+        }
+    }
+
+    #[test]
+    fn capture_fixture_rejects_incomplete_hud_exclusion_before_capturing() {
+        for ids in [[1, u32::MAX], [u32::MAX, 2], [u32::MAX, u32::MAX - 1]] {
+            let (status, stats, requests) = fixture_capture(ids, Scenario::Success);
+            assert_eq!(status, i64::MIN);
+            assert_eq!((stats.lookups, stats.starts), (1, 0));
+            assert!(requests.iter().all(|request| request.image.is_none()));
+        }
+    }
+
+    #[test]
+    fn capture_fixture_discards_partial_batches() {
+        for (scenario, expected) in [
+            (Scenario::LateImage, (60, 0, 1, 1)),
+            (Scenario::DisplayError, (42, 2, 2, 0)),
+        ] {
+            let (status, stats, requests) = fixture_capture([1, 2], scenario);
+            // Darwin ETIMEDOUT is 60. The scripted display error is 42.
+            assert_eq!(
+                (status, stats.failure, stats.completed, stats.late),
+                expected
+            );
+            assert_eq!((stats.lookups, stats.starts), (1, 2));
+            assert!(requests.iter().all(|request| request.image.is_none()));
+        }
+    }
+
     #[test]
     #[ignore = "requires macOS 14+, screen recording permission and a visible window"]
     fn screen_capture_kit_requires_complete_hud_exclusion() {

@@ -170,10 +170,7 @@ impl Dexter {
         }
         let finish = Finish {
             locate: matches!(goal, MotorGoal::Locate { .. }),
-            click: match &goal {
-                MotorGoal::Click { button, count, .. } => Some((*button, u32::from(*count))),
-                _ => None,
-            },
+            click: click_goal(&goal)?,
         };
         let text = instruction(goal)?;
         let start = async {
@@ -388,6 +385,45 @@ struct Finish {
     click: Option<(MouseButton, u32)>,
 }
 
+fn click_goal(goal: &MotorGoal) -> Result<Option<(MouseButton, u32)>, ModelError> {
+    match goal {
+        // The worker has no middle-button channel. Counting left or right
+        // activity for a middle click would report success without the press.
+        MotorGoal::Click {
+            button: MouseButton::Middle,
+            ..
+        } => Err(ModelError::Config(
+            "Middle click is not supported by the v106 motor".into(),
+        )),
+        MotorGoal::Click { button, count, .. } => Ok(Some((*button, u32::from(*count)))),
+        _ => Ok(None),
+    }
+}
+
+fn take_presses(
+    button: MouseButton,
+    states: &[TimedPointerState],
+    held: &mut bool,
+    presses: &mut u32,
+) -> Result<(), ModelError> {
+    for sample in states {
+        let down = match button {
+            MouseButton::Left => sample.state.left,
+            MouseButton::Right => sample.state.right,
+            MouseButton::Middle => {
+                return Err(ModelError::Config(
+                    "Middle click is not supported by the v106 motor".into(),
+                ));
+            }
+        };
+        if down && !*held {
+            *presses = presses.saturating_add(1);
+        }
+        *held = down;
+    }
+    Ok(())
+}
+
 async fn play(
     socket: &mut Socket,
     config: &Config,
@@ -451,19 +487,7 @@ async fn play(
                         }
                         let states = pointer.burst(&action, config)?;
                         if let Some((button, _)) = click {
-                            for sample in &states {
-                                let down = match button {
-                                    MouseButton::Left => sample.state.left,
-                                    MouseButton::Right => sample.state.right,
-                                    MouseButton::Middle => {
-                                        sample.state.left || sample.state.right
-                                    }
-                                };
-                                if down && !held {
-                                    presses = presses.saturating_add(1);
-                                }
-                                held = down;
-                            }
+                            take_presses(button, &states, &mut held, &mut presses)?;
                         }
                         telemetry::record(|trace| trace.steps.push(telemetry::Step {
                             observation_id: oid, frame_id: id, elapsed: Instant::now() - started,
@@ -588,5 +612,125 @@ impl Pointer {
             });
         }
         Ok(states)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn goal(button: MouseButton, count: u8) -> MotorGoal {
+        MotorGoal::Click {
+            query: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button,
+            count,
+        }
+    }
+
+    fn state(left: bool, right: bool) -> TimedPointerState {
+        TimedPointerState {
+            offset: Duration::ZERO,
+            state: PointerState {
+                point: NormPoint { x: 0.5, y: 0.5 },
+                left,
+                right,
+                scroll: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn middle_click_is_rejected_before_inference() {
+        assert!(matches!(
+            click_goal(&goal(MouseButton::Middle, 1)),
+            Err(ModelError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn click_goal_preserves_the_requested_count() {
+        assert_eq!(
+            click_goal(&goal(MouseButton::Left, 2)).unwrap(),
+            Some((MouseButton::Left, 2))
+        );
+    }
+
+    #[test]
+    fn left_click_ignores_right_button_edges() {
+        let mut held = false;
+        let mut presses = 0;
+        take_presses(
+            MouseButton::Left,
+            &[
+                state(false, true),
+                state(true, true),
+                state(true, false),
+                state(false, false),
+            ],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        assert_eq!(presses, 1);
+    }
+
+    #[test]
+    fn right_click_ignores_left_button_edges() {
+        let mut held = false;
+        let mut presses = 0;
+        take_presses(
+            MouseButton::Right,
+            &[
+                state(true, false),
+                state(true, true),
+                state(false, true),
+                state(false, false),
+            ],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        assert_eq!(presses, 1);
+    }
+
+    #[test]
+    fn multi_click_counts_each_press_edge_across_bursts() {
+        let mut held = false;
+        let mut presses = 0;
+        take_presses(
+            MouseButton::Left,
+            &[state(true, false), state(true, false)],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        take_presses(
+            MouseButton::Left,
+            &[
+                state(true, false),
+                state(false, false),
+                state(true, false),
+                state(false, false),
+            ],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        assert_eq!(presses, 2);
+    }
+
+    #[test]
+    fn middle_click_presses_are_rejected() {
+        let mut held = false;
+        let mut presses = 0;
+        assert!(matches!(
+            take_presses(
+                MouseButton::Middle,
+                &[state(true, true)],
+                &mut held,
+                &mut presses
+            ),
+            Err(ModelError::Config(_))
+        ));
     }
 }

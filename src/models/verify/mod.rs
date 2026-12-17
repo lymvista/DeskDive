@@ -156,15 +156,21 @@ pub fn click_roi(bounds: Rect, point: NormPoint) -> Option<Rect> {
     if bounds.width == 0 || bounds.height == 0 || !point.x.is_finite() || !point.y.is_finite() {
         return None;
     }
-    let axis = |origin: i32, size: u32, at: f64| {
-        let center = origin as f64 + at.clamp(0.0, 1.0) * f64::from(size - 1);
+    // Clamp into range first so to_pixel accepts the point, then reuse its
+    // rounding so the region centers on exactly the pixel geometry.rs
+    // would click, including on negative multi-monitor origins.
+    let clamped = NormPoint {
+        x: point.x.clamp(0.0, 1.0),
+        y: point.y.clamp(0.0, 1.0),
+    };
+    let (center_x, center_y) = clamped.to_pixel(bounds).ok()?;
+    let axis = |origin: i32, size: u32, center: i32| {
         let width = (CLICK_ROI_HALF * 2).min(size as i32) as u32;
-        let start = (center.round() as i32 - CLICK_ROI_HALF)
-            .clamp(origin, origin + size as i32 - width as i32);
+        let start = (center - CLICK_ROI_HALF).clamp(origin, origin + size as i32 - width as i32);
         (start, width)
     };
-    let (x, width) = axis(bounds.x, bounds.width, point.x);
-    let (y, height) = axis(bounds.y, bounds.height, point.y);
+    let (x, width) = axis(bounds.x, bounds.width, center_x);
+    let (y, height) = axis(bounds.y, bounds.height, center_y);
     Some(Rect {
         x,
         y,

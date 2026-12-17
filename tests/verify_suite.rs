@@ -230,9 +230,19 @@ async fn derived_click_roi_confirms_only_a_meaningful_local_change() {
         }
     }
     assert!(matches!(
-        verifier.assess(ctx(), transition).await.unwrap(),
+        verifier.assess(ctx(), transition.clone()).await.unwrap(),
         Verdict::Confirmed { .. }
     ));
+
+    // Under systemone every check goes to the worker: a derived click
+    // region must not short-circuit locally even on a real transition.
+    let (url, requests) = fixture::http(vec![systemone(0.05, 0.91)]).await;
+    let verifier = verify::build(&profile("systemone", Some(url)), None).unwrap();
+    assert!(matches!(
+        verifier.assess(ctx(), transition).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+    assert_eq!(requests.await.unwrap().len(), 1);
 }
 
 #[test]
@@ -264,6 +274,15 @@ fn click_roi_is_clamped_inside_the_captured_bounds() {
         )
         .is_none()
     );
+
+    // The region centers on the exact pixel to_pixel would click, even
+    // at a half-pixel position on a negative multi-monitor origin.
+    let point = deskdive::desktop::NormPoint {
+        x: 960.5 / 1919.0,
+        y: 0.5,
+    };
+    let roi = verify::click_roi(bounds, point).unwrap();
+    assert_eq!(roi.x + 64, point.to_pixel(bounds).unwrap().0);
 }
 
 fn systemone(effect: f64, stop: f64) -> Value {

@@ -137,9 +137,11 @@ impl Work {
             if trajectory.buttons.iter().any(|down| *down) {
                 self.wait(self.desktop.release_all_inputs()).await?;
             }
-            let target = matches!(goal, MotorGoal::Click { .. } | MotorGoal::Drag { .. })
-                .then_some(trajectory.last_point)
-                .flatten();
+            let target = match goal {
+                MotorGoal::Click { .. } => trajectory.target(false),
+                MotorGoal::Drag { .. } => trajectory.target(true),
+                _ => None,
+            };
             return Ok((receipt, target));
         }
         let Some(&(point, bounds)) = targets.first() else {
@@ -201,7 +203,8 @@ impl Work {
 struct Trajectory {
     buttons: [bool; 2],
     receipt: Option<Receipt>,
-    last_point: Option<NormPoint>,
+    press_point: Option<NormPoint>,
+    release_point: Option<NormPoint>,
 }
 
 impl Trajectory {
@@ -227,25 +230,21 @@ impl Trajectory {
             })
             .await?;
             let state = row.state;
-            self.last_point = Some(state.point);
             let mut receipt = work
                 .apply(id, Primitive::Move { point: state.point })
                 .await?;
             let started_at = self.receipt.unwrap_or(receipt).started_at;
-            for ((held, pressed), button) in self
-                .buttons
-                .iter_mut()
-                .zip([state.left, state.right])
-                .zip([MouseButton::Left, MouseButton::Right])
-            {
-                if *held != pressed {
+            for (index, pressed) in [state.left, state.right].into_iter().enumerate() {
+                if self.buttons[index] != pressed {
+                    self.note_button_edge(pressed, state.point);
+                    let button = [MouseButton::Left, MouseButton::Right][index];
                     let edge = if pressed {
                         Primitive::Press { button }
                     } else {
                         Primitive::Release { button }
                     };
                     receipt = work.apply(id, edge).await?;
-                    *held = pressed;
+                    self.buttons[index] = pressed;
                 }
             }
             if state.scroll != 0 {
@@ -265,5 +264,46 @@ impl Trajectory {
             });
         }
         Ok(())
+    }
+}
+
+impl Trajectory {
+    /// Anchor verification on the button edge, not on later hover or
+    /// settle samples: the press point for a click, the release point
+    /// for a drag. Samples without an edge never move the anchor, and a
+    /// trajectory that never presses has no target.
+    fn note_button_edge(&mut self, pressed: bool, point: NormPoint) {
+        if pressed {
+            self.press_point = Some(point);
+        } else {
+            self.release_point = Some(point);
+        }
+    }
+
+    fn target(&self, drag: bool) -> Option<NormPoint> {
+        if drag {
+            self.release_point.or(self.press_point)
+        } else {
+            self.press_point
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trajectory_target_anchors_on_the_button_edge() {
+        let press = NormPoint { x: 0.2, y: 0.5 };
+        let release = NormPoint { x: 0.8, y: 0.5 };
+        let mut trajectory = Trajectory::default();
+        assert_eq!(trajectory.target(false), None);
+        assert_eq!(trajectory.target(true), None);
+        trajectory.note_button_edge(true, press);
+        assert_eq!(trajectory.target(false), Some(press));
+        trajectory.note_button_edge(false, release);
+        assert_eq!(trajectory.target(false), Some(press));
+        assert_eq!(trajectory.target(true), Some(release));
     }
 }

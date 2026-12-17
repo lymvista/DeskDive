@@ -27,7 +27,7 @@ impl Verify for Visual {
 
 impl Visual {
     async fn assess_visual(&self, check: Check) -> Result<Verdict, ModelError> {
-        if matches!(self.policy, Policy::OsThenVlx) || self.roi.is_some() || check.roi.is_some() {
+        if matches!(self.policy, Policy::OsThenVlx) || self.roi.is_some() {
             let local = evaluate(&check, self.roi);
             if !matches!(local, Verdict::Uncertain { .. }) {
                 return Ok(local);

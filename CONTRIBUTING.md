@@ -1,6 +1,6 @@
 # Contributing to DeskDive
 
-DeskDive is built around a small core (~16 MB single native binary) and rapid core iteration. Please read these guidelines before opening a pull request so maintainer review stays focused and fast.
+DeskDive is a solo-maintained project built around a small core (~16 MB single native binary) and fast core iteration. These lightweight guardrails keep review time focused and sustainable.
 
 ## Before opening a pull request
 
@@ -17,7 +17,7 @@ Link the accepted issue in your PR description (e.g., `Fixes #123`). Unsolicited
 
 ### Small bug-fix fast track (no prior issue required)
 
-Focused single-bug fixes (`<= 120` non-lockfile lines, `<= 3` files, zero new dependencies, outside core trait/workflow files listed above) with clear reproduction steps and verification may open a PR directly.
+Focused single-bug fixes (`<= 120` non-lockfile lines, `<= 3` files, zero new dependencies, outside core trait/workflow files listed above) with clear reproduction steps and verification may open a PR directly. Clear, well-tested real-world bug fixes that exceed these size thresholds may still be waived past issue-first at maintainer discretion (by adding the `accepted` label directly to the PR).
 
 ### Out-of-scope PRs
 

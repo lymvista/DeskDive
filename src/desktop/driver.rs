@@ -206,14 +206,99 @@ impl<D: Driver> Action<'_, D> {
         Ok(())
     }
 
+    fn resolve_current(&self, id: u64) -> Result<Rect, DesktopError> {
+        self.driver.core().resolve(id, &self.driver.monitors()?)
+    }
+
     fn motion(&self, point: (i32, i32)) -> Result<(), DesktopError> {
         self.check()?;
-        self.driver.move_to(point.0, point.1)
+        self.driver.move_to(point.0, point.1)?;
+        crate::models::motor::telemetry::record_first_motion();
+        Ok(())
+    }
+
+    async fn wait_until(&self, deadline: Instant) -> Result<(), DesktopError> {
+        tokio::select! {
+            biased;
+            _ = self.token.cancelled() => Err(DesktopError::Cancelled),
+            _ = self.interrupted.cancelled() => Err(DesktopError::Cancelled),
+            _ = tokio::time::sleep_until(deadline) => Ok(()),
+        }
+    }
+
+    async fn glide_to(
+        &self,
+        id: u64,
+        target: (i32, i32),
+        monitors: &[MonitorInfo],
+    ) -> Result<(), DesktopError> {
+        let Some((x, y, ..)) = self.driver.pointer()? else {
+            return self.motion(target);
+        };
+        if (x, y) == target {
+            return Ok(());
+        }
+        let dx = f64::from(target.0) - f64::from(x);
+        let dy = f64::from(target.1) - f64::from(y);
+        if dx.hypot(dy) <= 3.0 {
+            return self.motion(target);
+        }
+        self.travel(id, (x, y), target, monitors).await
+    }
+
+    async fn travel(
+        &self,
+        id: u64,
+        from: (i32, i32),
+        to: (i32, i32),
+        monitors: &[MonitorInfo],
+    ) -> Result<(), DesktopError> {
+        if from == to {
+            return Ok(());
+        }
+        let dx = f64::from(to.0) - f64::from(from.0);
+        let dy = f64::from(to.1) - f64::from(from.1);
+        let duration_ms = (90.0 + 0.20 * dx.hypot(dy)).clamp(90.0, 220.0).round() as u64;
+        let steps = (duration_ms * 60).div_ceil(1000).max(1);
+        let started = Instant::now();
+        let mut last = from;
+        for i in 1..=steps {
+            // Anchor every sample to the start so a slow backend never accumulates delay.
+            let nanos = u128::from(duration_ms) * 1_000_000 * u128::from(i) / u128::from(steps);
+            let deadline = started + Duration::from_nanos(nanos as u64);
+            if i < steps && Instant::now() > deadline {
+                continue;
+            }
+            self.wait_until(deadline).await?;
+            if i == steps {
+                break;
+            }
+
+            let t = i as f64 / steps as f64;
+            let eased = 1.0 - (1.0 - t).powi(2);
+            let point = (
+                (f64::from(from.0) + dx * eased).round() as i32,
+                (f64::from(from.1) + dy * eased).round() as i32,
+            );
+            if point == last || point == to {
+                continue;
+            }
+            if !monitors.is_empty() && !monitors.iter().any(|m| m.bounds.contains(point.0, point.1))
+            {
+                continue;
+            }
+            self.motion(point)?;
+            last = point;
+        }
+        // The display layout may have changed while this action was asleep.
+        self.resolve_current(id)?;
+        self.motion(to)
     }
 
     async fn run(&self, id: u64, p: &Primitive) -> Result<(), DesktopError> {
         self.check()?;
-        let bounds = self.driver.core().resolve(id, &self.driver.monitors()?)?;
+        let monitors = self.driver.monitors()?;
+        let bounds = self.driver.core().resolve(id, &monitors)?;
         match p {
             Primitive::Move { point } => self.motion(point.to_pixel(bounds)?)?,
             Primitive::Press { button } => self.set(Held::Button(*button), true)?,
@@ -226,41 +311,46 @@ impl<D: Driver> Action<'_, D> {
                 if *count == 0 {
                     return Err(DesktopError::InvalidInput("count=0".into()));
                 }
-                self.motion(point.to_pixel(bounds)?)?;
+                self.glide_to(id, point.to_pixel(bounds)?, &monitors)
+                    .await?;
+                tokio::task::yield_now().await;
+                self.check()?;
+                self.resolve_current(id)?;
                 for i in 1..=*count {
+                    if i > 1 {
+                        self.wait_until(Instant::now() + Duration::from_millis(50))
+                            .await?;
+                        self.resolve_current(id)?;
+                    }
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
                     self.set(Held::Button(*button), false)?;
-                    tokio::task::yield_now().await;
                 }
                 self.driver.click_count(0);
             }
             Primitive::Drag { from, to, button } => {
-                let (x, y) = from.to_pixel(bounds)?;
-                let (end_x, end_y) = to.to_pixel(bounds)?;
-                self.motion((x, y))?;
+                let from = from.to_pixel(bounds)?;
+                let to = to.to_pixel(bounds)?;
+                self.motion(from)?;
                 self.set(Held::Button(*button), true)?;
-                // Interpolate from fixed endpoints to avoid rounding drift.
-                for i in 1..=12 {
-                    tokio::select! {
-                        _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
-                        _ = self.interrupted.cancelled() => return Err(DesktopError::Cancelled),
-                        _ = tokio::time::sleep(Duration::from_millis(8)) => {}
-                    }
-                    let at = |a: i32, b: i32| {
-                        (i64::from(a) + (i64::from(b) - i64::from(a)) * i / 12) as i32
-                    };
-                    self.motion((at(x, end_x), at(y, end_y)))?;
-                }
+                self.travel(id, from, to, &monitors).await?;
                 self.set(Held::Button(*button), false)?;
             }
             Primitive::Scroll { target, delta } => {
-                self.motion(target.to_pixel(bounds)?)?;
-                for _ in 0..delta.unsigned_abs() {
+                self.glide_to(id, target.to_pixel(bounds)?, &monitors)
+                    .await?;
+                tokio::task::yield_now().await;
+                self.check()?;
+                self.resolve_current(id)?;
+                for i in 0..delta.unsigned_abs() {
+                    if i > 0 {
+                        self.wait_until(Instant::now() + Duration::from_millis(12))
+                            .await?;
+                        self.resolve_current(id)?;
+                    }
                     self.check()?;
                     self.driver.wheel(delta.signum())?;
                     self.driver.core().wheel(delta.signum());
-                    tokio::task::yield_now().await;
                 }
             }
             Primitive::Key { chord } => {

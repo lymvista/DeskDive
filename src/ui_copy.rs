@@ -13,5 +13,14 @@ pub const PLACEHOLDER_INPUT: &str = "Ask DeskDive to do something...";
 pub const HINT_DOUBLE_ESC: &str = "Double-Esc to stop";
 pub const FMT_AUTO_CANCEL: &str = "Auto-cancels in {}s";
 pub const ERR_MISSING_ENV: &str = "Missing environment variable {} for profile '{}'. Set it in your shell or ~/.config/deskdive/env.";
-pub const ERR_DRIFT_CANCELLED: &str = "Screen changed before confirmation. Action cancelled for safety.";
+pub const ERR_DRIFT_CANCELLED: &str =
+    "Screen changed before confirmation. Action cancelled for safety.";
 pub const ERR_MCP_BLOCKED: &str = "Action rejected: session is currently {}.";
+pub const PHASE_THINKING: &str = "Thinking...";
+pub const PHASE_LOCATING: &str = "Locating...";
+pub const PHASE_MOVING: &str = "Moving...";
+pub const PHASE_CLICKING: &str = "Clicking...";
+pub const PHASE_DRAGGING: &str = "Dragging...";
+pub const PHASE_SCROLLING: &str = "Scrolling...";
+pub const PHASE_TYPING: &str = "Typing...";
+pub const PHASE_CHECKING: &str = "Checking...";

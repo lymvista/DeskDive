@@ -8,6 +8,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Write},
     path::Path,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -476,11 +477,41 @@ async fn measure_vla(samples: &mut Vec<Sample>, motor: &dyn Motor, frames: Input
     let goal = MotorGoal::Move {
         query: Target::Query("Move to the middle of the screen".into()),
     };
+    // A motor may consume several more frames before returning a burst.
+    // Keep only the timestamps, keyed by the burst's source observation.
+    let captures = Arc::new(Mutex::new(BTreeMap::new()));
+    let incoming = Arc::clone(&captures);
+    let frames = frames
+        .inspect(move |frame| {
+            incoming
+                .lock()
+                .unwrap()
+                .insert(frame.observation_id, frame.captured_at);
+        })
+        .boxed();
     let (result, elapsed, trace) = model_call(async |ctx| {
         let mut output = motor.run(ctx, goal, frames);
         while let Some(event) = output.next().await {
             match event? {
-                MotorEvent::Samples { .. } => {}
+                MotorEvent::Samples {
+                    observation_id,
+                    timed_pointer_states,
+                } => {
+                    let ready = tokio::time::Instant::now();
+                    let captured = captures.lock().unwrap().get(&observation_id).copied();
+                    if let Some(captured) = captured {
+                        let age_ms = ms(ready.duration_since(captured));
+                        telemetry::record(|trace| {
+                            trace.vla_frame_age_ms.push(age_ms);
+                            if let Some(first) = timed_pointer_states.first() {
+                                // Negative lag means the actuator still has time to wait.
+                                trace
+                                    .vla_first_row_ready_lag_ms
+                                    .push(age_ms - ms(first.offset));
+                            }
+                        });
+                    }
+                }
                 MotorEvent::Finished {
                     status: MotorStatus::Cancelled,
                 } => return Err(ModelError::Cancelled),
@@ -531,6 +562,13 @@ async fn measure_vla(samples: &mut Vec<Sample>, motor: &dyn Motor, frames: Input
         Err(err) => Sample::error("vla_session", err, elapsed),
     };
     session.profile = profile;
+    let mean = |values: &[f64]| {
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
+    session.details["mean_frame_age_ms"] = json!(mean(&trace.vla_frame_age_ms));
+    session.details["max_frame_age_ms"] =
+        json!(trace.vla_frame_age_ms.iter().copied().reduce(f64::max));
+    session.details["mean_first_row_ready_lag_ms"] = json!(mean(&trace.vla_first_row_ready_lag_ms));
     samples.push(session);
 }
 
@@ -576,7 +614,7 @@ async fn gui_task(
     control: &ControlHandle,
     generation: u64,
     action: Action,
-) -> Result<(u64, bool), ControlError> {
+) -> Result<(u64, bool, Duration), ControlError> {
     let before = control.observe(CaptureRequest::default()).await?;
     let status = control.status().await?;
     if status.generation_id != generation
@@ -598,7 +636,9 @@ async fn gui_task(
         } => Some(*p),
         _ => None,
     };
+    let submitted = Instant::now();
     let result = control.submit(envelope, Update::Ready(action)).await?;
+    let command_elapsed = submitted.elapsed();
     let executed = matches!(
         result,
         ResultMsg::Executed { .. }
@@ -619,7 +659,7 @@ async fn gui_task(
         let after = control.status().await?;
         after.generation_id == generation && after.scene_revision > status.scene_revision
     };
-    Ok((before.observation_id, passed))
+    Ok((before.observation_id, passed, command_elapsed))
 }
 
 async fn measure_gui(samples: &mut Vec<Sample>, control: &ControlHandle) {
@@ -630,8 +670,9 @@ async fn measure_gui(samples: &mut Vec<Sample>, control: &ControlHandle) {
             let result = gui_task(control, id, action).await;
             let mut result_sample = Sample::timed("os_gui_20", start.elapsed());
             match result {
-                Ok((obs, passed)) => {
+                Ok((obs, passed, command_elapsed)) => {
                     result_sample.observation_id = Some(obs);
+                    result_sample.details["command_to_completion_ms"] = json!(ms(command_elapsed));
                     if !passed {
                         result_sample.status = Status::Failed;
                     }
@@ -774,6 +815,57 @@ mod live;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{Output, TimedPointerState};
+
+    #[tokio::test(start_paused = true)]
+    async fn vla_preserves_signed_ready_lag_for_each_source_frame() {
+        struct MotorWithLookahead;
+
+        impl Motor for MotorWithLookahead {
+            fn run(
+                &self,
+                _: Ctx,
+                _: MotorGoal,
+                mut frames: Input<Observation>,
+            ) -> Output<MotorEvent> {
+                stream::once(async move {
+                    let first = frames.next().await.unwrap();
+                    let second = frames.next().await.unwrap();
+                    stream::iter([
+                        Ok(MotorEvent::Samples {
+                            observation_id: first.observation_id,
+                            timed_pointer_states: vec![TimedPointerState {
+                                offset: Duration::from_millis(50),
+                                state: first.pointer.unwrap(),
+                            }],
+                        }),
+                        Ok(MotorEvent::Samples {
+                            observation_id: second.observation_id,
+                            timed_pointer_states: vec![],
+                        }),
+                        Ok(MotorEvent::Finished {
+                            status: MotorStatus::Completed,
+                        }),
+                    ])
+                })
+                .flatten()
+                .boxed()
+            }
+        }
+
+        let desktop = crate::desktop::FakeDesktop::new();
+        let first = desktop.observe(CaptureRequest::default()).await.unwrap();
+        tokio::time::advance(Duration::from_millis(20)).await;
+        let second = desktop.observe(CaptureRequest::default()).await.unwrap();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let frames = stream::iter([first, second]).boxed();
+        let mut samples = Vec::new();
+        measure_vla(&mut samples, &MotorWithLookahead, frames).await;
+        let session = samples.iter().find(|s| s.metric == "vla_session").unwrap();
+        assert_eq!(session.details["mean_frame_age_ms"], 20.);
+        assert_eq!(session.details["max_frame_age_ms"], 30.);
+        assert_eq!(session.details["mean_first_row_ready_lag_ms"], -20.);
+    }
 
     #[test]
     fn os_gui_20_contains_five_observe_move_annotate_and_clear_sequences() {

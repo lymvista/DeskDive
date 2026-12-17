@@ -1553,3 +1553,65 @@ async fn quit_exits_while_the_input_pipe_is_still_open() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn hud_scale_is_finite_bounded_and_explicit_even_at_one() {
+    for value in ["0.5", "1", "3.0", "0", "-1", "NaN", "inf", "3.5"] {
+        let output = Command::new(BIN)
+            .env_remove("DISPLAY")
+            .args(["mcp", "--print-config", "--hud-scale", value])
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            matches!(value, "0.5" | "1" | "3.0"),
+            "{value}"
+        );
+        if output.status.success() {
+            let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            let cmd = &config["mcp"]["servers"]["deskdive"]["command"];
+            assert_eq!(cmd[2], "--hud-scale");
+            assert_eq!(cmd[3], value.parse::<f32>().unwrap().to_string());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn printed_hud_options_preserve_session_and_config_without_a_display() {
+    let output = Command::new(BIN)
+        .env_remove("DISPLAY")
+        .args([
+            "mcp",
+            "--print-config",
+            "--headless",
+            "--config",
+            "missing.toml",
+            "--session",
+            "x11",
+            "--hud-top-offset",
+            "76",
+            "--hud-scale",
+            "1.25",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        config["mcp"]["servers"]["deskdive"]["command"],
+        serde_json::json!([
+            std::fs::canonicalize(BIN).unwrap(),
+            "mcp",
+            "--headless",
+            "--session",
+            "x11",
+            "--config",
+            std::path::absolute("missing.toml").unwrap(),
+            "--hud-top-offset",
+            "76",
+            "--hud-scale",
+            "1.25"
+        ])
+    );
+}

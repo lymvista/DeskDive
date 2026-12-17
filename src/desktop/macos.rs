@@ -24,7 +24,44 @@ pub(crate) struct Hud {
     pub(crate) ids: [u32; 2],
     pub(crate) pill: CGRect,
 }
-pub(crate) static HUD: Mutex<Option<Hud>> = Mutex::new(None);
+
+#[derive(Default)]
+pub(crate) struct HudState {
+    pub(crate) visible: Option<Hud>,
+    generation: u64,
+    changing: bool,
+}
+
+impl HudState {
+    pub(crate) fn begin_visibility_change(&mut self) {
+        self.changing = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn publish(&mut self, visible: Option<Hud>) {
+        if self.visible.map(|hud| hud.ids) != visible.map(|hud| hud.ids) {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.visible = visible;
+        self.changing = false;
+    }
+
+    fn snapshot(&self) -> Option<([u32; 2], u64)> {
+        if self.changing || self.visible.is_some_and(|hud| hud.ids.contains(&0)) {
+            return None;
+        }
+        Some((
+            self.visible.map(|hud| hud.ids).unwrap_or_default(),
+            self.generation,
+        ))
+    }
+}
+
+pub(crate) static HUD: Mutex<HudState> = Mutex::new(HudState {
+    visible: None,
+    generation: 0,
+    changing: false,
+});
 
 unsafe extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
@@ -94,6 +131,14 @@ fn source() -> Result<CGEventSource, DesktopError> {
 fn post(event: &CGEvent) {
     event.set_integer_value_field(Field::EVENT_SOURCE_USER_DATA, marker());
     event.post(Tap::HID);
+}
+
+pub(crate) fn hud_pointer() -> Result<Option<(i32, i32)>, DesktopError> {
+    let p = cursor()?;
+    Ok(screens()?
+        .into_iter()
+        .find(|s| s.points.contains(&p))
+        .map(|s| s.to_pixels(p)))
 }
 
 fn cursor() -> Result<CGPoint, DesktopError> {
@@ -197,9 +242,14 @@ impl Driver for MacDesktop {
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
         let current = screens()?;
-        let monitors = current.iter().map(Screen::info).collect();
-        *self.screens.write().unwrap() = current;
-        self.input.lock().unwrap().moved = None;
+        let monitors: Vec<MonitorInfo> = current.iter().map(Screen::info).collect();
+        let mut guard = self.screens.write().unwrap();
+        let changed = guard.iter().map(Screen::info).ne(monitors.iter().cloned());
+        *guard = current;
+        drop(guard);
+        if changed {
+            self.input.lock().unwrap().moved = None;
+        }
         Ok(monitors)
     }
 
@@ -342,6 +392,31 @@ impl Driver for MacDesktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_snapshot_detects_transient_visibility_and_requires_both_ids() {
+        let mut state = HudState::default();
+        let hidden = state.snapshot();
+        state.begin_visibility_change();
+        assert_eq!(state.snapshot(), None);
+        state.publish(Some(Hud {
+            ids: [1, 0],
+            pill: CGRect::default(),
+        }));
+        assert_eq!(state.snapshot(), None);
+        let hud = Hud {
+            ids: [1, 2],
+            pill: CGRect::default(),
+        };
+        state.publish(Some(hud));
+        let shown = state.snapshot().unwrap();
+        state.publish(Some(hud));
+        assert_eq!(state.snapshot(), Some(shown));
+        state.begin_visibility_change();
+        state.publish(None);
+        assert_eq!(state.snapshot().unwrap().0, [0, 0]);
+        assert_ne!(state.snapshot(), hidden);
+    }
 
     #[test]
     fn command_chords_distinguish_backspace_from_forward_delete() {

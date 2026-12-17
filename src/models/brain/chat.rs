@@ -14,12 +14,18 @@ use super::{
     deepseek, media, ollama, openai_compat, tools,
     transport::{Events, Records, Transport, invalid_response, output},
 };
-use crate::control::Update;
+use crate::{
+    control::{Evidence, ResultMsg, Update},
+    models::Verdict,
+};
+use tools::FinishOnSuccess;
+
+const MAX_COALESCED_OBSERVATIONS: usize = 64;
 
 #[derive(Clone)]
 enum Protocol {
     DeepSeek(deepseek::Mode),
-    OpenAI,
+    OpenAI { effort: Option<String> },
     Anthropic,
     Ollama,
 }
@@ -28,7 +34,7 @@ impl Protocol {
     fn image_limit(&self) -> u32 {
         match self {
             Self::DeepSeek(_) => 512,
-            Self::OpenAI | Self::Anthropic | Self::Ollama => 1024,
+            Self::OpenAI { .. } | Self::Anthropic | Self::Ollama => 1024,
         }
     }
 
@@ -49,13 +55,13 @@ impl Protocol {
             Self::Anthropic => json!({"type":"image","source":{
                 "type":"base64","media_type":"image/jpeg","data":data
             }}),
-            Self::DeepSeek(_) | Self::OpenAI => json!({"type":"image_url","image_url":{
+            Self::DeepSeek(_) | Self::OpenAI { .. } => json!({"type":"image_url","image_url":{
                 "url":format!("data:image/jpeg;base64,{data}"),"detail":self.image_detail()
             }}),
         };
         // Chat Completions only permits text on tools, while DeepSeek
         // supports an image part directly alongside the tool result.
-        if matches!(self, Self::OpenAI) && last["role"] == "tool" {
+        if matches!(self, Self::OpenAI { .. }) && last["role"] == "tool" {
             turn.push(json!({"role":"user","content":[part]}));
         } else if let Some(blocks) = last["content"].as_array_mut() {
             blocks.push(part);
@@ -70,7 +76,7 @@ impl Protocol {
         const OMITTED: &str = "[prior screenshot omitted]";
         for message in messages {
             match self {
-                Self::DeepSeek(_) | Self::OpenAI => {
+                Self::DeepSeek(_) | Self::OpenAI { .. } => {
                     if let Some(Value::Array(blocks)) = message.get_mut("content") {
                         let before = blocks.len();
                         blocks.retain(|part| part["type"] != "image_url");
@@ -105,6 +111,7 @@ impl Protocol {
 
 #[derive(Clone)]
 pub(super) struct Chat {
+    motor: super::MotorMode,
     protocol: Protocol,
     transport: Transport,
     model: String,
@@ -120,6 +127,7 @@ struct TranscriptStore {
 struct Transcript {
     messages: Vec<Value>,
     pending: Vec<Call>,
+    finish_rule: FinishOnSuccess,
     results: Vec<Value>,
     scene: tools::Scene,
     seq: u64,
@@ -139,12 +147,19 @@ pub(super) struct Call {
     pub id: String,
     pub name: String,
     pub arguments: String,
+    pub extra_content: Option<Value>,
 }
 
 impl Call {
     pub fn args(&self) -> Result<Value, ModelError> {
         serde_json::from_str(&self.arguments).map_err(|_| invalid_response())
     }
+}
+
+enum AfterTools {
+    Pending,
+    Respond(Vec<Value>),
+    Finished,
 }
 
 impl Transcript {
@@ -158,7 +173,17 @@ impl Transcript {
         if self.generation != Some(generation) {
             // A takeover invalidates unanswered tools. Never replay half a tool exchange.
             self.messages.truncate(self.completed);
+            // A merged Anthropic prompt can share the last completed tool-result
+            // message. Drop only the abandoned turn's text and image blocks.
+            if !self.pending.is_empty()
+                && let Some(last) = self.messages.last_mut()
+                && last["role"] == "user"
+                && let Some(blocks) = last["content"].as_array_mut()
+            {
+                blocks.retain(|block| block["type"] == "tool_result");
+            }
             self.pending.clear();
+            self.finish_rule = FinishOnSuccess::Never;
             self.results.clear();
             self.generation = Some(generation);
             self.scene.observation_id = None;
@@ -171,13 +196,26 @@ impl Transcript {
         &mut self,
         protocol: &Protocol,
         id: String,
-        result: Value,
-    ) -> Result<Option<Vec<Value>>, ModelError> {
+        result: ResultMsg,
+    ) -> Result<AfterTools, ModelError> {
         let next = self
             .pending
             .get(self.results.len())
             .filter(|call| call.id == id)
             .ok_or_else(|| ModelError::Protocol("Unexpected tool result".into()))?;
+        let finish = self.pending.len() == 1
+            && matches!(
+                (self.finish_rule, &result),
+                (FinishOnSuccess::OnExecuted, ResultMsg::Executed { .. })
+                    | (
+                        FinishOnSuccess::OnConfirmed,
+                        ResultMsg::Verified(Evidence {
+                            verdict: Verdict::Confirmed { .. },
+                            ..
+                        })
+                    )
+            );
+        let result = media::tool_result(result);
         let answer = match protocol {
             Protocol::Anthropic => {
                 json!({"type":"tool_result","tool_use_id":next.id,"content":result.to_string()})
@@ -189,26 +227,50 @@ impl Transcript {
         };
         if self.results.len() + 1 < self.pending.len() {
             self.results.push(answer);
-            return Ok(None);
+            return Ok(AfterTools::Pending);
         }
         let mut answers = self.results.clone();
         answers.push(answer);
         if matches!(protocol, Protocol::Anthropic) {
             answers = vec![json!({"role":"user","content":answers})];
         }
-        Ok(Some(answers))
+        if finish {
+            self.messages.extend(answers);
+            self.pending.clear();
+            self.results.clear();
+            self.finish_rule = FinishOnSuccess::Never;
+            self.completed = self.messages.len();
+            return Ok(AfterTools::Finished);
+        }
+        Ok(AfterTools::Respond(answers))
     }
 }
 
 impl Chat {
-    pub(super) fn new(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Self, ModelError> {
+    pub(super) fn new_with_motor(
+        profile: &ProfileConfig,
+        api_key: Option<&str>,
+        motor: super::MotorMode,
+    ) -> Result<Self, ModelError> {
         let (protocol, model) = match profile.adapter.as_str() {
             "deepseek-chat" => (
                 Protocol::DeepSeek(deepseek::Mode::new(profile)),
                 "deepseek-flash",
             ),
-            "openai-compat" => (Protocol::OpenAI, "gpt-4o-mini"),
-            "cerebras" => (Protocol::OpenAI, "gpt-oss-120b"),
+            "openai-compat" | "cerebras" => {
+                let effort = profile
+                    .reasoning_effort
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let model = if profile.adapter == "cerebras" {
+                    "gpt-oss-120b"
+                } else {
+                    "gpt-4o-mini"
+                };
+                (Protocol::OpenAI { effort }, model)
+            }
             "anthropic" => (Protocol::Anthropic, "claude-sonnet-4-5"),
             "ollama" => (Protocol::Ollama, "llama3.2"),
             _ => return Err(ModelError::Config("Unknown brain adapter".into())),
@@ -225,6 +287,7 @@ impl Chat {
             ));
         }
         Ok(Self {
+            motor,
             protocol,
             transport,
             model: profile.model.as_deref().unwrap_or(model).to_owned(),
@@ -245,11 +308,18 @@ impl Chat {
         if let Protocol::DeepSeek(mode) = &self.protocol {
             mode.configure(&mut payload);
         }
+        if let Protocol::OpenAI {
+            effort: Some(effort),
+        } = &self.protocol
+        {
+            payload["reasoning_effort"] = json!(effort);
+        }
+        let declarations = tools::chat_declarations(self.motor);
         let request = match self.protocol {
-            Protocol::Anthropic => anthropic::request(&self.transport, payload),
+            Protocol::Anthropic => anthropic::request(&self.transport, payload, declarations),
             _ => {
                 payload["tools"] = Value::Array(
-                    tools::declarations()
+                    declarations
                         .into_iter()
                         .map(|f| json!({"type":"function","function":f}))
                         .collect(),
@@ -292,7 +362,7 @@ impl Chat {
         &self,
         ctx: &Ctx,
         history: &mut Transcript,
-        turn: Vec<Value>,
+        mut turn: Vec<Value>,
         scene: tools::Scene,
         has_new_image: bool,
         events: &Events<BrainEvent>,
@@ -302,13 +372,29 @@ impl Chat {
             self.protocol.prune_images(&mut messages);
             messages
         });
-        let reply = self
-            .complete(
-                pruned.as_deref().unwrap_or(&history.messages),
-                &turn,
-                events,
-            )
-            .await?;
+        let mut prior = pruned.as_deref().unwrap_or(&history.messages);
+        // A completed Anthropic tool result already occupies the next user slot.
+        // Stage the replacement until the provider reply passes validation.
+        if matches!(self.protocol, Protocol::Anthropic)
+            && let Some((last, rest)) = prior.split_last()
+            && last["role"] == "user"
+            && let Some(first) = turn.first_mut()
+            && first["role"] == "user"
+        {
+            let mut blocks = last["content"]
+                .as_array()
+                .ok_or_else(invalid_response)?
+                .clone();
+            match first["content"].take() {
+                Value::Array(parts) => blocks.extend(parts),
+                Value::String(text) => blocks.push(json!({"type":"text","text":text})),
+                _ => return Err(invalid_response()),
+            }
+            first["content"] = Value::Array(blocks);
+            prior = rest;
+        }
+        let prior_len = prior.len();
+        let reply = self.complete(prior, &turn, events).await?;
         let mut assistant = match self.protocol {
             Protocol::Anthropic => anthropic::assistant(&reply)?,
             Protocol::Ollama => ollama::assistant(&reply)?,
@@ -321,19 +407,26 @@ impl Chat {
         // network fragment order, define the serialized command order.
         let calls: Vec<Call> = reply.calls.into_values().collect();
         let mut updates = Vec::<Update>::new();
+        let mut finish_rule = FinishOnSuccess::Never;
         for (index, call) in calls.iter().enumerate() {
             if call.id.is_empty() || calls[..index].iter().any(|prior| prior.id == call.id) {
                 return Err(invalid_response());
             }
-            updates.push(tools::update(&call.name, call.args()?)?);
+            let (update, finish) = tools::chat_update(&call.name, call.args()?)?;
+            updates.push(update);
+            if calls.len() == 1 {
+                finish_rule = finish;
+            }
         }
         history.scene = scene;
         if let Some(pruned) = pruned {
             history.messages = pruned;
         }
+        history.messages.truncate(prior_len);
         history.messages.extend(turn);
         history.messages.push(assistant);
         history.pending = calls;
+        history.finish_rule = finish_rule;
         history.results.clear();
         if history.pending.is_empty() {
             history.completed = history.messages.len();
@@ -367,7 +460,9 @@ impl Brain for Chat {
                 .clone();
             let mut input = Box::pin(input.peekable());
             let mut screen = None;
+            let mut after_finish = false;
             while let Some(item) = input.next().await {
+                tokio::task::consume_budget().await;
                 let mut history = session.lock().await;
                 history.enter(ctx.generation_id)?;
                 let mut turn = match item {
@@ -385,15 +480,16 @@ impl Brain for Chat {
                         vec![json!({"role":"user","content":text})]
                     }
                     BrainInput::ToolResult { command_id, result } => {
-                        let Some(answers) = history.tool_results(
-                            &client.protocol,
-                            command_id,
-                            media::tool_result(result),
-                        )?
-                        else {
-                            continue;
-                        };
-                        answers
+                        match history.tool_results(&client.protocol, command_id, result)? {
+                            AfterTools::Pending => continue,
+                            AfterTools::Respond(answers) => answers,
+                            AfterTools::Finished => {
+                                screen = None;
+                                after_finish = true;
+                                events.emit(BrainEvent::Finished).await?;
+                                continue;
+                            }
+                        }
                     }
                     BrainInput::Audio(_) => {
                         return Err(ModelError::Config(
@@ -401,17 +497,23 @@ impl Brain for Chat {
                         ));
                     }
                 };
-                // A ready observation may follow its prompt. Prefer the last
-                // preceding one and never wait on the next capture.
-                if screen.is_none()
-                    && let Some(Some(BrainInput::Observation { .. })) =
-                        input.as_mut().peek().now_or_never()
-                    && let Some(BrainInput::Observation {
-                        observation,
-                        scene_revision,
-                    }) = input.next().await
-                {
-                    screen = Some((observation, scene_revision));
+                // A cached frame can belong to an earlier result or a finished turn.
+                let finished = std::mem::take(&mut after_finish);
+                if screen.is_none() || history.pending.len() > 1 || finished {
+                    for _ in 0..MAX_COALESCED_OBSERVATIONS {
+                        let Some(Some(BrainInput::Observation { .. })) =
+                            input.as_mut().peek().now_or_never()
+                        else {
+                            break;
+                        };
+                        if let Some(BrainInput::Observation {
+                            observation,
+                            scene_revision,
+                        }) = input.next().await
+                        {
+                            screen = Some((observation, scene_revision));
+                        }
+                    }
                 }
                 let mut scene = history.scene;
                 let has_new_image = screen.is_some();

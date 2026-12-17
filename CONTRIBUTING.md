@@ -1,51 +1,50 @@
 # Contributing to DeskDive
 
-DeskDive is built around a small core (~16 MB single native binary) and rapid core iteration. Please read these guidelines before opening a pull request so maintainer review stays focused and fast.
+DeskDive is built around a small core (~17 MB single native binary) and fast iteration. Because the primary maintainer workstation runs Linux X11, community contributions across macOS, Windows, Wayland compositors, and local model setups are essential. See [`GOVERNANCE.md`](GOVERNANCE.md) for priority platform areas and the path to becoming a Triage Collaborator or Platform Maintainer.
+
+DeskDive follows an **open intake, strict merge bar** workflow: opening a PR is lightweight, while safety, licensing, binary-size, and verification standards before merge remain strict.
 
 ## Before opening a pull request
 
-### Issue-first (`accepted` label required)
+### Direct PRs welcome
 
-Open an issue first and wait for a maintainer to add the **`accepted`** label before opening a PR for any of the following:
+You do not need prior issue approval before opening a PR for:
 
-- New features, CLI flags, config formats, model adapters, desktop/compositor/audio backends, or protocol changes
-- New or updated dependencies (`Cargo.toml` / `Cargo.lock`)
-- Changes to core control, overlay, driver, trait, or workflow infrastructure (`src/control/`, `src/overlay/`, `src/desktop/driver.rs`, `src/desktop/mod.rs`, `src/models/mod.rs`, `src/audio/mod.rs`, `src/mcp/mod.rs`, `.github/workflows/`)
-- Any PR modifying more than **120 non-lockfile lines** or more than **3 files**
+- Bug fixes with clear reproduction steps and verification
+- macOS, Windows, or Linux Wayland (Hyprland, KDE Plasma, GNOME) platform fixes and backend support
+- Model adapters, routing improvements, and tests
+- Accurate documentation updates and typo fixes
 
-Link the accepted issue in your PR description (e.g., `Fixes #123`). Unsolicited PRs in these categories are labeled `needs-issue-approval` and will not be reviewed or run through maintainer-approved CI until an accepted issue is linked.
+### Discuss first (recommended for major changes)
 
-### Small bug-fix fast track (no prior issue required)
-
-Focused single-bug fixes (`<= 120` non-lockfile lines, `<= 3` files, zero new dependencies, outside core trait/workflow files listed above) with clear reproduction steps and verification may open a PR directly.
+For changes that modify core traits ([`DesktopBackend`](src/desktop/mod.rs), [`Overlay`](src/overlay/mod.rs), [`AudioBackend`](src/audio/mod.rs), [`Brain` / `Motor` / `Verify`](src/models/mod.rs)), add dependencies that meaningfully grow the ~17 MB release binary, touch safety gates (physical takeover or `Confirm`), or introduce a large new feature, open a short Issue or [Discussion](https://github.com/lymvista/DeskDive/discussions) first so we can align on scope and avoid rework.
 
 ### Out-of-scope PRs
 
-Unsolicited `README`/badge-only edits, repo-wide formatting sweeps, speculative refactors, or untested PRs are closed without review.
+Unsolicited badge-only edits, drive-by repo-wide formatting sweeps, speculative refactors, or untested PRs may be closed without review.
 
-### Questions & setup help
+### Questions and setup help
 
 Use [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) for installation questions, routing configs, and local model setups instead of opening an issue.
 
 ## AI-assisted contributions
 
-**AI-assisted and AI-written code is welcome.** DeskDive evaluates contributions by correctness, scope, and verification — not by which editor or model helped write the patch.
+**AI-assisted and AI-written code is welcome.** DeskDive evaluates contributions by correctness, scope, and verification, not by which editor or model helped write the patch.
 
 Every PR using AI tools must meet the same standards:
 
-1. Follow the issue-first (`accepted` label) or small bug-fix scope rules above.
-2. Have a human review the full diff line by line, understand every line changed, and be able to explain it.
-3. Actually test the modified behavior (automated checks plus real hardware or concrete reproduction where applicable).
-4. Briefly note the tool/model used and what was verified in the PR template.
+1. Keep the change focused on a single concern (and discuss core trait, safety-gate, or major dependency changes early).
+2. Actually test the modified behavior (automated checks plus real hardware or concrete reproduction where applicable).
+3. Briefly note the tool/model used and what was tested in the PR template (checking whether a human also read the diff line by line is optional, and simply helps reviewers know where to focus).
 
-Unreviewed or untested PRs (whether written by a human or AI), or diffs padded with unrelated defensive refactors, may be closed without review.
+Untested PRs (whether written by a human or AI), or diffs padded with unrelated defensive refactors, may be closed without review.
 
-## Review cadence
+## Review cadence and community testing
 
-- DeskDive is reviewed on a **periodic batch cadence** aligned with the active release milestone.
-- PRs with incomplete templates, missing verification, failing CI, or merge conflicts are paused (`needs-info`) rather than reviewed round by round.
-- Valid proposals outside the active milestone may be labeled `deferred` and parked without active review until that milestone opens.
-- Items left in `needs-info` or `needs-issue-approval` without updates are automatically closed after **14 days**.
+- DeskDive reviews and merges PRs on a regular cadence aligned with the active release milestone, prioritizing focused bug fixes and real-hardware platform fixes.
+- Real-machine testing on open PRs (especially macOS, Wayland compositors, and multi-monitor Windows) is welcome in PR comments and directly helps unblock merges.
+- PRs with missing verification, failing CI, or merge conflicts may be labeled `needs-info` until updated (auto-closed after **30 days** of inactivity, and always reopenable).
+- Valid work targeting an upcoming milestone may be labeled `deferred` while the current milestone settles.
 
 ## Architecture
 
@@ -55,7 +54,7 @@ Unreviewed or untested PRs (whether written by a human or AI), or diffs padded w
 - Keep platform code in target-specific modules. Gate Wayland and compositor
   support behind `--features wayland`. Report unsupported capabilities in
   `Capabilities` and `deskdive doctor`.
-- Keep the default release build near 16 MB as a single binary. Record the
+- Keep the default release build near 17 MB as a single binary. Record the
   release-size impact of new dependencies in the PR.
 
 ## Safety and protocols

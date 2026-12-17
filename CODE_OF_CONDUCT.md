@@ -36,16 +36,12 @@ This Code of Conduct applies within all community spaces, and also applies when 
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the community leaders responsible for enforcement at **[MAINTAINER DECISION REQUIRED: enforcement contact]**. All complaints will be reviewed and investigated promptly and fairly.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported privately to the community leaders responsible for enforcement through either of these channels:
 
-<!--
-Maintainer: replace the bold bracketed placeholder above (the only one in this file) with a PRIVATE contact method, then delete this comment.
-Choices to consider:
-  - A dedicated conduct email address (maintainer to create or supply).
-  - GitHub private Security Advisories (the route SECURITY.md already uses), if conduct reports are accepted there.
-  - A direct message to the maintainer on the X account listed in GOVERNANCE.md, if the maintainer accepts that.
-Do not use public GitHub Discussions or public issues: reports must stay private.
--->
+* A direct message to [@ylfogo on X](https://x.com/ylfogo)
+* A private report through [GitHub Security Advisories](https://github.com/lymvista/DeskDive/security/advisories/new)
+
+All complaints will be reviewed and investigated promptly and fairly.
 
 All community leaders are obligated to respect the privacy and security of the reporter of any incident.
 

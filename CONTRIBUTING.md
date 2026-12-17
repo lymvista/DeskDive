@@ -27,7 +27,7 @@ Unsolicited badge-only edits, drive-by repo-wide formatting sweeps, speculative 
 
 Use [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) for installation questions, routing configs, and local model setups instead of opening an issue.
 
-Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md). To report an accessibility problem, see [ACCESSIBILITY.md](ACCESSIBILITY.md).
+Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## AI-assisted contributions
 

@@ -128,16 +128,26 @@ fn grounder_hint() -> String {
 
 fn dexter_hint() -> String {
     format!(
-        "cd engine/dexter; {} -m deskdive_dexter --model-dir <model dir> --device cuda:0",
-        venv_python("engine/dexter/.venv").display()
+        "cd engine/dexter; {} -m deskdive_dexter --model-dir {} --device cuda:0",
+        venv_python(".venv").display(),
+        model_dir_variable("DEXTER_MODEL_DIR")
     )
 }
 
 fn vlx_hint() -> String {
     format!(
-        "cd engine/vlx; {} -m deskdive_vlx --model-dir <model dir> --device cuda:0",
-        venv_python("engine/vlx/.venv").display()
+        "cd engine/vlx; {} -m deskdive_vlx --model-dir {} --device cuda:0",
+        venv_python(".venv").display(),
+        model_dir_variable("VLX_MODEL_DIR")
     )
+}
+
+fn model_dir_variable(name: &str) -> String {
+    if cfg!(windows) {
+        format!("\"$env:{name}\"")
+    } else {
+        format!("\"${name}\"")
+    }
 }
 
 async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
@@ -640,19 +650,39 @@ mod tests {
     }
 
     #[test]
-    fn worker_hints_name_the_platform_interpreter_without_posix_shell_syntax() {
-        let dexter = venv_python("engine/dexter/.venv").display().to_string();
-        let vlx = venv_python("engine/vlx/.venv").display().to_string();
+    fn worker_hints_run_from_the_module_directory_and_quote_the_model_dir() {
+        let dexter = venv_python(".venv").display().to_string();
+        let vlx = venv_python(".venv").display().to_string();
 
         assert!(dexter_hint().contains(&dexter));
         assert!(vlx_hint().contains(&vlx));
         // Grounder runs from the VLX environment and has no venv of its own.
-        assert!(grounder_hint().contains(&vlx));
+        assert!(grounder_hint().contains(&venv_python("engine/vlx/.venv").display().to_string()));
 
-        for hint in [dexter_hint(), vlx_hint(), grounder_hint()] {
+        for (hint, module) in [(dexter_hint(), "dexter"), (vlx_hint(), "vlx")] {
             assert!(!hint.contains("&&"));
-            assert!(!hint.contains("$DEXTER_MODEL_DIR"));
-            assert!(!hint.contains("$VLX_MODEL_DIR"));
+            assert!(!hint.contains(&format!("engine/{module}/engine/{module}")));
+            assert!(!hint.contains("<model dir>"));
+            let variable = if cfg!(windows) {
+                format!(
+                    "$env:{}",
+                    if module == "dexter" {
+                        "DEXTER_MODEL_DIR"
+                    } else {
+                        "VLX_MODEL_DIR"
+                    }
+                )
+            } else {
+                format!(
+                    "${}",
+                    if module == "dexter" {
+                        "DEXTER_MODEL_DIR"
+                    } else {
+                        "VLX_MODEL_DIR"
+                    }
+                )
+            };
+            assert!(hint.contains(&format!("\"{variable}\"")));
         }
     }
 

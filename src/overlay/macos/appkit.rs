@@ -391,10 +391,10 @@ impl Windows {
     fn publish(&self) {
         let ids =
             [&self.canvas, &self.pill].map(|p| unsafe { msg!(p.0, c"windowNumber", isize) as u32 });
-        *HUD.lock().unwrap() = Some(Hud {
+        HUD.lock().unwrap().publish(Some(Hud {
             ids,
             pill: self.bounds,
-        });
+        }));
     }
 
     pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -403,6 +403,7 @@ impl Windows {
         if self.visible == visible {
             return Ok(());
         }
+        HUD.lock().unwrap().begin_visibility_change();
         self.visible = visible;
         unsafe {
             if visible {
@@ -415,7 +416,7 @@ impl Windows {
             } else {
                 msg!(self.pill.0, c"orderOut:", (), Id => null_mut());
                 msg!(self.canvas.0, c"orderOut:", (), Id => null_mut());
-                HUD.lock().unwrap().take();
+                HUD.lock().unwrap().publish(None);
             }
         }
         Ok(())

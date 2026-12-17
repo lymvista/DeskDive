@@ -6,6 +6,7 @@
 
 - [Repository](https://github.com/lymvista/DeskDive): Source code, issue tracker, and MIT OR Apache-2.0 licensed Rust crate
 - [Product Homepage](https://lymvista.github.io/DeskDive/): Overview, quickstart install commands, and platform summary
+- [Engineering Notes (v0.3.0 & Protocol Direction)](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/): v0.3.0 changes, current turn-based HTTP limits vs streaming protocols, and planned experiments on local transport, lower-friction Confirm safety, and tunable pacing (en, zh-CN, ja, ko, es, pt-BR)
 - [OpenAI Skydive Alternative Comparison](https://lymvista.github.io/DeskDive/openai-skydive-alternative/): Side-by-side comparison of DeskDive and OpenAI Skydive with verified benchmark methodology
 - [Skydive Cost Math](https://lymvista.github.io/DeskDive/skydive-cost-math/): Continuous streaming quota breakdown vs 4-layer local execution
 - [Local-First & Privacy Boundary](https://lymvista.github.io/DeskDive/local-first/): Offline Ollama + keyless local Whisper + CUDA workers and what data leaves your machine

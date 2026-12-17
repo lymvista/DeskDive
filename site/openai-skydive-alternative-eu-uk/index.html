@@ -30,7 +30,7 @@
         "@type": "Article",
         "headline": "OpenAI Skydive Alternative for EEA, UK, Switzerland, Linux, and Windows",
         "datePublished": "2026-12-16",
-        "dateModified": "2026-12-16",
+        "dateModified": "2026-12-17",
         "mainEntityOfPage": "https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/",
         "author": {
           "@type": "Person",
@@ -54,7 +54,7 @@
             "name": "Which operating systems and AI models does DeskDive support?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "DeskDive ships v0.2.0 release archives for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows x64, and routes to DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible HTTP endpoints, or local CUDA workers."
+              "text": "DeskDive ships v0.3.0 release archives for Linux (x86_64 and ARM64), macOS (Apple Silicon and Intel), and Windows x64, and routes to DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible HTTP endpoints, or local CUDA workers."
             }
           }
         ]
@@ -71,6 +71,7 @@
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="../">Overview</a>
+        <a href="../notes/">Notes</a>
         <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
         <a href="../local-first/">Local-First</a>
         <a href="./" aria-current="page">EU / UK</a>
@@ -88,7 +89,7 @@
         Personal ChatGPT Pro access to OpenAI Skydive is excluded across the European Economic Area, United Kingdom, and Switzerland, and the client itself runs only on macOS. DeskDive ships standalone Linux, Windows, and macOS binaries under MIT OR Apache-2.0 so you pick your own local or regional endpoints.
       </p>
       <div class="cta-row">
-        <a class="btn btn-primary" href="../#quickstart">Install DeskDive v0.2.0</a>
+        <a class="btn btn-primary" href="#install-eu">Install DeskDive v0.3.0</a>
         <a class="btn btn-secondary" href="../local-first/">Run 100% locally</a>
       </div>
     </section>
@@ -100,29 +101,29 @@
           <thead>
             <tr>
               <th>Constraint</th>
-              <th class="highlight-col">DeskDive (v0.2.0)</th>
+              <th class="highlight-col">DeskDive (v0.3.0)</th>
               <th>OpenAI Skydive</th>
             </tr>
           </thead>
           <tbody>
             <tr>
               <td data-label="Constraint"><strong>EEA, UK &amp; Switzerland availability</strong></td>
-              <td data-label="DeskDive (v0.2.0)" class="highlight-col">Available everywhere; run offline on your machine or point to EU-hosted / custom OpenAI-compatible APIs.</td>
+              <td data-label="DeskDive (v0.3.0)" class="highlight-col">Available everywhere; run offline on your machine or point to EU-hosted / custom OpenAI-compatible APIs.</td>
               <td data-label="OpenAI Skydive">Personal ChatGPT Pro excluded in EEA, UK, and Switzerland (requires Business Premium at $125/mo).</td>
             </tr>
             <tr>
               <td data-label="Constraint"><strong>Operating systems</strong></td>
-              <td data-label="DeskDive (v0.2.0)" class="highlight-col">Linux (X11 primary tested, Wayland feature-gated), Windows x64, macOS Apple Silicon &amp; Intel.</td>
+              <td data-label="DeskDive (v0.3.0)" class="highlight-col">Linux (X11 primary tested, Wayland feature-gated), Windows x64, macOS Apple Silicon &amp; Intel.</td>
               <td data-label="OpenAI Skydive">macOS ChatGPT desktop app only.</td>
             </tr>
             <tr>
               <td data-label="Constraint"><strong>Weekly operating caps</strong></td>
-              <td data-label="DeskDive (v0.2.0)" class="highlight-col">No platform-imposed weekly timer; pay only for API calls you send or run zero-cost local models.</td>
+              <td data-label="DeskDive (v0.3.0)" class="highlight-col">No platform-imposed weekly timer; pay only for API calls you send or run zero-cost local models.</td>
               <td data-label="OpenAI Skydive">Weekly quota caps on ChatGPT Pro ($100 to $500/mo) and shared pool with Codex / ChatGPT Work.</td>
             </tr>
             <tr>
               <td data-label="Constraint"><strong>Data residency control</strong></td>
-              <td data-label="DeskDive (v0.2.0)" class="highlight-col">Explicit TOML <code>[routing]</code> per stage; keep screenshots, speech, and verification on local hardware.</td>
+              <td data-label="DeskDive (v0.3.0)" class="highlight-col">Explicit TOML <code>[routing]</code> per stage; keep screenshots, speech, and verification on local hardware.</td>
               <td data-label="OpenAI Skydive">Continuous desktop stream sent to OpenAI servers.</td>
             </tr>
           </tbody>
@@ -153,9 +154,10 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span>DeskDive v0.2.0 · Dual-licensed MIT OR Apache-2.0</span>
+      <span>DeskDive v0.3.0 · Dual-licensed MIT OR Apache-2.0</span>
       <div class="footer-links">
         <a href="../">Overview</a>
+        <a href="../notes/">Notes</a>
         <a href="../openai-skydive-alternative/">vs OpenAI Skydive</a>
         <a href="../local-first/">Local-First</a>
         <a href="../skydive-cost-math/">Cost Math</a>

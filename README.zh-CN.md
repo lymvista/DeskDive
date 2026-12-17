@@ -11,7 +11,12 @@
 **16.3 MB 原生 Rust 打造的 OpenAI Skydive 开源替代方案，毫秒级本地点击，支持接入任意模型。**
 
 <p>
-  <a href="README.md">English</a> | 简体中文
+  <a href="README.md">English</a> |
+  简体中文 |
+  <a href="docs/i18n/README.ja.md">日本語</a> |
+  <a href="docs/i18n/README.ko.md">한국어</a> |
+  <a href="docs/i18n/README.es.md">Español</a> |
+  <a href="docs/i18n/README.pt-BR.md">Português</a>
 </p>
 
 <p>
@@ -29,11 +34,12 @@
   <a href="CONTRIBUTING.md">参与贡献</a> ·
   <a href="GOVERNANCE.md">社区治理</a> ·
   <a href="SECURITY.md">安全声明</a> ·
-  <a href="https://lymvista.github.io/DeskDive/">在线主页</a>
+  <a href="https://lymvista.github.io/DeskDive/">在线主页</a> ·
+  <a href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/">技术笔记</a>
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20%E5%8D%95%E4%BA%8C%E8%BF%9B%E5%88%B6-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
@@ -82,19 +88,19 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
 ```
 
-以下是 [`v0.2.0` Release](https://github.com/lymvista/DeskDive/releases/tag/v0.2.0) 五端预编译包直链与校验文件 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/SHA256SUMS)。
+以下是 [`v0.3.0` Release](https://github.com/lymvista/DeskDive/releases/tag/v0.3.0) 五端预编译包直链与校验文件 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/SHA256SUMS)。
 
 | 运行平台 | 直链下载 | 目标架构 |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
 - **Windows 首次运行**，二进制暂未做商业代码签名，若 SmartScreen 弹窗拦住，核对 `SHA256SUMS` 后点「更多信息 -> 仍要运行」即可。
 - **macOS 放行与权限**，下载后若遇 Gatekeeper 提示或需要屏幕录制/辅助功能权限、刘海屏避让与 macOS 14+ `ScreenCaptureKit` 说明，见 [docs/macos.md](docs/macos.md)。
-- **Linux X11 / Wayland**，主力在 Linux X11 验证；Wayland 桌面默认经 XWayland 驱动，原生 `--features wayland` 特性说明见 [docs/wayland.md](docs/wayland.md)。
+- **Linux X11 / Wayland**，主力在 Linux X11 验证；Wayland 桌面默认经 XWayland 驱动，原生 `--features wayland` 特性说明见 [docs/wayland.md](docs/wayland.md)（`v0.3.0` 的 Linux x86_64 预编译包基于 Ubuntu 24.04 构建以兼容 `GLIBC 2.39`）。
 
 ---
 
@@ -150,7 +156,7 @@ DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA*
 
 ## 在 Coding Agent 中接入 MCP
 
-`deskdive mcp` 通过标准输入输出提供换行分隔 JSON-RPC 服务（`main` 上另提供 `deskdive mcp --headless` 参数，可在不弹悬浮条的情况下保留桌面工具）。先执行 `deskdive mcp --print-config` 拿到实际可执行文件路径，再按宿主粘贴最小片段。
+`deskdive mcp` 通过标准输入输出提供换行分隔 JSON-RPC 服务（也可传 `deskdive mcp --headless` 参数，可在不弹悬浮条的情况下保留桌面工具）。先执行 `deskdive mcp --print-config` 拿到实际可执行文件路径，再按宿主粘贴最小片段。
 
 - **OpenCode**，直接把 `deskdive mcp --print-config` 输出的 `mcp.servers.deskdive` 段贴入配置。
 - **Claude Code（`.mcp.json`）/ Cursor（`.cursor/mcp.json`）**
@@ -234,6 +240,14 @@ DeskDive 默认模式（`motor = "direct"`、`verify = "os"`）**不依赖 CUDA*
 | `omlab/VLX-Decide-1.0-2B`（`engine/vlx`） | RTX 4090（峰值显存 `5,700 MiB`） | **403.71 ms p50**，关窗与无变化用例 **12/12** 全部判准 |
 | `deepseek-chat`（极速 / 低档思考） | 云端对话（`n = 5`） | 首 Token 延迟 **1,358.83 ms p50**（极速）/ **1,489.22 ms p50**（`thinking=true`, `low`） |
 | `models/gemini-4-live`（16 kHz 入 / 24 kHz 出） | 双向语音 WebSocket | 文字输入建连 `1,622.71 ms` / 首包音频 `2,426.12 ms`，语音输入建连 `1,281.46 ms` / 首包音频 `2,983.55 ms` |
+
+---
+
+## 路线图与架构说明
+
+`v0.3.0` 把近期积累的端侧体感和真机兼容修复一起收进发版，包括缓动指针移动、Holo 原生 `norm1000` 坐标解码、`engine/grounder/serve.py --device`、X11 合成器级 HUD 截屏排除（不再闪烁）、5 阶段动效与 `--hud-scale`、面向 Windows 笔记本麦克风重写的 `SpeechOnset`、工具定义裁剪与 Gemini Live 队列合并、macOS 14+ `ScreenCaptureKit`、Win32 Unicode 输入节拍、`mcp --headless`、`openai-responses` 适配器，以及固定在 Ubuntu 24.04（`GLIBC 2.39`）构建的 Linux x86_64 预编译包。
+
+下一阶段打算继续压缩回合制 HTTP 截屏的等待开销（点击区域局部变化、仅采集活动屏、面向本地引擎的 KV-cache 复用与长连接以及传给模型的轻量 OS 状态），在保持实体键鼠接管和本地 `Confirm` 安全边界不变的前提下降低确认阻碍感并做成可调介入节奏，同时与社区一道完善 Wayland、macOS 和 Windows 原生支持。详细内容见 [v0.3.0 改动与后续协议笔记](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/zh-cn/)，也欢迎在 [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) 讨论或提交实测结果。
 
 ---
 

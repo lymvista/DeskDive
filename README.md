@@ -11,7 +11,12 @@
 **16.3 MB native Rust open-source alternative to OpenAI Skydive. Millisecond local clicks with any model.**
 
 <p>
-  English | <a href="README.zh-CN.md">简体中文</a>
+  English |
+  <a href="README.zh-CN.md">简体中文</a> |
+  <a href="docs/i18n/README.ja.md">日本語</a> |
+  <a href="docs/i18n/README.ko.md">한국어</a> |
+  <a href="docs/i18n/README.es.md">Español</a> |
+  <a href="docs/i18n/README.pt-BR.md">Português</a>
 </p>
 
 <p>
@@ -29,11 +34,12 @@
   <a href="CONTRIBUTING.md">Contributing</a> ·
   <a href="GOVERNANCE.md">Governance</a> ·
   <a href="SECURITY.md">Security</a> ·
-  <a href="https://lymvista.github.io/DeskDive/">Website</a>
+  <a href="https://lymvista.github.io/DeskDive/">Website</a> ·
+  <a href="https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/">Engineering Notes</a>
 </p>
 
 <p>
-  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.2.0"><img alt="Release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-D94E28?style=flat-square"></a>
+  <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.3.0"><img alt="Release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-D94E28?style=flat-square"></a>
   <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111214?style=flat-square"></a>
   <img alt="Rust 1.89+" src="https://img.shields.io/badge/rust-16.3%20MB%20binary-111214?style=flat-square">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20|%20macOS%20|%20Windows-555555?style=flat-square">
@@ -82,19 +88,19 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
 ```
 
-Direct [`v0.2.0` release](https://github.com/lymvista/DeskDive/releases/tag/v0.2.0) downloads ([`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/SHA256SUMS)):
+Direct [`v0.3.0` release](https://github.com/lymvista/DeskDive/releases/tag/v0.3.0) downloads ([`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/SHA256SUMS)):
 
 | Platform | Direct download | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.2.0/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
 - **Windows first run**: Binaries are not Authenticode-signed yet. Verify the archive against `SHA256SUMS` if desired, and click **More info -> Run anyway** if SmartScreen prompts.
-- **macOS setup**: See [docs/macos.md](docs/macos.md) for Gatekeeper clearance (`xattr -d com.apple.quarantine`), Screen Recording + Accessibility permissions, notch placement, and macOS 14+ `ScreenCaptureKit` details on `main`.
-- **Linux X11 / Wayland**: Primary tested on Linux X11; Wayland desktops with XWayland work automatically, and `--features wayland` capture is documented in [docs/wayland.md](docs/wayland.md).
+- **macOS setup**: See [docs/macos.md](docs/macos.md) for Gatekeeper clearance (`xattr -d com.apple.quarantine`), Screen Recording + Accessibility permissions, notch placement, and macOS 14+ `ScreenCaptureKit` details.
+- **Linux X11 / Wayland**: Primary tested on Linux X11; Wayland desktops with XWayland work automatically, and `--features wayland` capture is documented in [docs/wayland.md](docs/wayland.md) (`v0.3.0` Linux x86_64 binaries are built on Ubuntu 24.04 for `GLIBC 2.39` compatibility).
 
 ---
 
@@ -150,7 +156,7 @@ DeskDive's default runtime (`motor = "direct"`, `verify = "os"`) has **zero CUDA
 
 ## Use DeskDive from coding agents (MCP)
 
-`deskdive mcp` exposes desktop observation, gated actions, and overlays over newline-delimited JSON-RPC on `stdin`/`stdout` (pass `deskdive mcp --headless` on `main` to keep desktop tools active without rendering the HUD pill). Run `deskdive mcp --print-config` to get your canonical binary path:
+`deskdive mcp` exposes desktop observation, gated actions, and overlays over newline-delimited JSON-RPC on `stdin`/`stdout` (pass `deskdive mcp --headless` to keep desktop tools active without rendering the HUD pill). Run `deskdive mcp --print-config` to get your canonical binary path:
 
 - **OpenCode**: Paste the `mcp.servers.deskdive` block printed by `deskdive mcp --print-config`.
 - **Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`)**:
@@ -234,6 +240,14 @@ Measured with `deskdive bench --output runs/...` and real-desktop captures on **
 | `omlab/VLX-Decide-1.0-2B` (`engine/vlx`) | RTX 4090 (`5,700 MiB` peak VRAM) | **403.71 ms p50** (`12/12` verdicts accurate across closed-dialog & unchanged UI checks) |
 | `deepseek-chat` (`fast` / `reason` low thinking) | API session (`n = 5`) | **1,358.83 ms p50** TTFT (fast) / **1,489.22 ms p50** TTFT (`thinking=true`, `low`) |
 | `models/gemini-4-live` (16 kHz in / 24 kHz out) | Live bidirectional WebSocket | Text prompt: setup `1,622.71 ms`, first audio `2,426.12 ms`; audio prompt: setup `1,281.46 ms`, first audio `2,983.55 ms` |
+
+---
+
+## Roadmap and architecture notes
+
+`v0.3.0` ships local interaction and platform fixes across every layer: eased pointer travel, native Holo `norm1000` decoding, `engine/grounder/serve.py --device`, X11 composited capture exclusion (no HUD blinking), a 5-stage animated HUD with frosted-glass cues and `--hud-scale`, reworked `SpeechOnset` handling for Windows laptop microphones, motor-aware Brain schemas with early turn finish and Gemini Live coalescing, macOS 14+ `ScreenCaptureKit`, Win32 Unicode typing pacing, `mcp --headless`, the `openai-responses` adapter, and Ubuntu 24.04 (`GLIBC 2.39`) Linux x86_64 release builds.
+
+Next, I am prototyping ways to cut turn-based HTTP screenshot latency (click-region ROI deltas, active-monitor scoping, persistent KV-cache-friendly visual layouts for local engines like Ollama, llama.cpp, and vLLM, plus lightweight OS state alongside pixels), keep physical takeover and local `Confirm` unchanged while lowering confirmation friction and adding tunable pacing, and advance native Wayland, macOS, and Windows support with contributors. Read the [v0.3.0 and protocol notes](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/) (6 languages) or share benchmarks in [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions).
 
 ---
 

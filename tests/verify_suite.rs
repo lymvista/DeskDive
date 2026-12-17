@@ -37,6 +37,7 @@ fn check(predicate: Option<OsPredicate>) -> Check {
         expected_effect: "Did the folder change to Downloads?".into(),
         stop_condition: Some("Is the download complete?".into()),
         predicate,
+        roi: None,
     }
 }
 
@@ -137,6 +138,132 @@ async fn pixel_change_hashes_only_the_requested_desktop_roi_and_requires_stable_
         verifier.assess(ctx(), pixels).await.unwrap(),
         Verdict::Uncertain { .. }
     ));
+}
+
+#[tokio::test]
+async fn derived_click_roi_confirms_only_a_meaningful_local_change() {
+    // Observation bounds are (-200, 50, 201x101) over a 101x51 frame, so a
+    // center click derives a region covering roughly the middle of the frame.
+    let roi = verify::click_roi(
+        observation(1).bounds,
+        deskdive::desktop::NormPoint { x: 0.5, y: 0.5 },
+    )
+    .unwrap();
+    for adapter in ["os"] {
+        let verifier =
+            verify::build(&profile(adapter, Some("http://127.0.0.1:1".into())), None).unwrap();
+        let mut local = check(None);
+        local.roi = Some(roi);
+
+        // Unchanged frames give no local evidence and stay uncertain, so a
+        // visual verifier can still decide instead of being contradicted.
+        assert!(matches!(
+            verifier.assess(ctx(), local.clone()).await.unwrap(),
+            Verdict::Uncertain { .. }
+        ));
+
+        // A blinking cursor inside the region changes only a few pixels.
+        let mut flicker = local.clone();
+        for y in 20..36 {
+            Arc::make_mut(&mut flicker.after.frame).put_pixel(50, y, image::Rgba([255; 4]));
+        }
+        assert!(matches!(
+            verifier.assess(ctx(), flicker).await.unwrap(),
+            Verdict::Uncertain { .. }
+        ));
+
+        // A subtle animation changes many pixels, but only slightly.
+        let mut subtle = local.clone();
+        for y in 10..40 {
+            for x in 30..70 {
+                Arc::make_mut(&mut subtle.after.frame).put_pixel(
+                    x,
+                    y,
+                    image::Rgba([40, 72, 104, 255]),
+                );
+            }
+        }
+        assert!(matches!(
+            verifier.assess(ctx(), subtle).await.unwrap(),
+            Verdict::Uncertain { .. }
+        ));
+
+        // A real UI transition inside the region confirms locally, without
+        // reaching the (unreachable) visual endpoint.
+        let mut transition = local.clone();
+        for y in 15..35 {
+            for x in 35..65 {
+                Arc::make_mut(&mut transition.after.frame).put_pixel(x, y, image::Rgba([255; 4]));
+            }
+        }
+        assert!(matches!(
+            verifier.assess(ctx(), transition).await.unwrap(),
+            Verdict::Confirmed { .. }
+        ));
+
+        // The same transition outside the region is not local evidence.
+        let mut outside = local;
+        for y in 0..10 {
+            for x in 0..15 {
+                Arc::make_mut(&mut outside.after.frame).put_pixel(x, y, image::Rgba([255; 4]));
+            }
+        }
+        assert!(matches!(
+            verifier.assess(ctx(), outside).await.unwrap(),
+            Verdict::Uncertain { .. }
+        ));
+    }
+
+    // Under os_then_vlx the same transition confirms locally and never
+    // reaches the unreachable visual endpoint, while uncertain local
+    // evidence (above) is what triggers the fallback.
+    let verifier = verify::build(
+        &profile("os_then_vlx", Some("http://127.0.0.1:1".into())),
+        None,
+    )
+    .unwrap();
+    let mut transition = check(None);
+    transition.roi = Some(roi);
+    for y in 15..35 {
+        for x in 35..65 {
+            Arc::make_mut(&mut transition.after.frame).put_pixel(x, y, image::Rgba([255; 4]));
+        }
+    }
+    assert!(matches!(
+        verifier.assess(ctx(), transition).await.unwrap(),
+        Verdict::Confirmed { .. }
+    ));
+}
+
+#[test]
+fn click_roi_is_clamped_inside_the_captured_bounds() {
+    let bounds = deskdive::desktop::Rect {
+        x: -1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    };
+    for point in [
+        deskdive::desktop::NormPoint { x: 0.0, y: 0.0 },
+        deskdive::desktop::NormPoint { x: 1.0, y: 1.0 },
+        deskdive::desktop::NormPoint { x: 0.5, y: 0.5 },
+    ] {
+        let roi = verify::click_roi(bounds, point).unwrap();
+        assert!(roi.x >= bounds.x && roi.y >= bounds.y);
+        assert!(roi.x + roi.width as i32 <= bounds.x + bounds.width as i32);
+        assert!(roi.y + roi.height as i32 <= bounds.y + bounds.height as i32);
+        assert_eq!((roi.width, roi.height), (128, 128));
+    }
+    assert!(
+        verify::click_roi(
+            bounds,
+            deskdive::desktop::NormPoint {
+                x: f64::NAN,
+                y: 0.5
+            }
+        )
+        .is_none()
+    );
 }
 
 fn systemone(effect: f64, stop: f64) -> Value {

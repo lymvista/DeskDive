@@ -130,6 +130,7 @@ impl Work {
         let id = before.observation_id;
         let started_at = Instant::now();
         let mut predicate = None;
+        let mut pointer_target = None;
         let mut grounded = false;
         let mut effect = String::new();
         let receipt = match update {
@@ -187,7 +188,9 @@ impl Work {
                             count: 1,
                         })?;
                         grounded = true;
-                        self.drive(&before, goal).await?
+                        let (receipt, target) = self.drive(&before, goal).await?;
+                        pointer_target = target;
+                        receipt
                     }
                     _ => return Ok(ResultMsg::Failed("Unsupported semantic action".into())),
                 }
@@ -205,7 +208,9 @@ impl Work {
                 }
                 .into();
                 grounded = true;
-                self.drive(&before, motion::goal(action)?).await?
+                let (receipt, target) = self.drive(&before, motion::goal(action)?).await?;
+                pointer_target = target;
+                receipt
             }
             _ => return Ok(ResultMsg::Failed("Unsupported action".into())),
         };
@@ -219,12 +224,19 @@ impl Work {
             Err(failure) => return Ok(failure),
         };
         let observation_id = after.observation_id;
+        // Without a predicate, a click/drag still gives local evidence:
+        // derive a small region around its target. A configured
+        // verification region, when present, takes precedence inside
+        // the verifier.
+        let roi =
+            pointer_target.and_then(|point| crate::models::verify::click_roi(before.bounds, point));
         let check = Check {
             before,
             after,
             expected_effect: effect,
             predicate,
             stop_condition: None,
+            roi,
         };
         let verdict = self
             .wait(self.verify.assess(self.ctx.clone(), check))

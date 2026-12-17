@@ -132,6 +132,7 @@ async fn systemone_dialog_round_trip() {
                 expected_effect: "Did the Replace dialog disappear between the two screenshots?".into(),
                 stop_condition: Some("In the second screenshot, is the editor unobstructed with no Replace dialog visible?".into()),
                 predicate: None,
+                roi: None,
             };
             let (result, elapsed, trace) =
                 model_call(async |ctx| models.verify.assess(ctx, check).await).await;

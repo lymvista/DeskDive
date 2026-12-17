@@ -48,11 +48,13 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
 }
 
 impl Work {
+    /// Returns the receipt and, for click/drag goals, the grounded pointer
+    /// target so verification can derive a local region around it.
     pub async fn drive(
         &mut self,
         before: &Observation,
         goal: MotorGoal,
-    ) -> Result<Receipt, ControlError> {
+    ) -> Result<(Receipt, Option<NormPoint>), ControlError> {
         let started_at = Instant::now();
         let id = before.observation_id;
         let (tx, mut rx) = mpsc::channel(1);
@@ -135,7 +137,10 @@ impl Work {
             if trajectory.buttons.iter().any(|down| *down) {
                 self.wait(self.desktop.release_all_inputs()).await?;
             }
-            return Ok(receipt);
+            let target = matches!(goal, MotorGoal::Click { .. } | MotorGoal::Drag { .. })
+                .then_some(trajectory.last_point)
+                .flatten();
+            return Ok((receipt, target));
         }
         let Some(&(point, bounds)) = targets.first() else {
             return Err(ModelError::Protocol("Missing motor target".into()).into());
@@ -149,11 +154,14 @@ impl Work {
                         radius_px: 12.,
                     },
                 });
-                return Ok(Receipt {
-                    observation_id: id,
-                    started_at,
-                    completed_at: Instant::now(),
-                });
+                return Ok((
+                    Receipt {
+                        observation_id: id,
+                        started_at,
+                        completed_at: Instant::now(),
+                    },
+                    None,
+                ));
             }
             MotorGoal::Move { .. } => Primitive::Move { point },
             MotorGoal::Click { button, count, .. } => Primitive::Click {
@@ -180,7 +188,12 @@ impl Work {
                 }
             }
         };
-        self.apply(id, primitive).await
+        let target = match &primitive {
+            Primitive::Click { point, .. } => Some(*point),
+            Primitive::Drag { to, .. } => Some(*to),
+            _ => None,
+        };
+        Ok((self.apply(id, primitive).await?, target))
     }
 }
 
@@ -188,6 +201,7 @@ impl Work {
 struct Trajectory {
     buttons: [bool; 2],
     receipt: Option<Receipt>,
+    last_point: Option<NormPoint>,
 }
 
 impl Trajectory {
@@ -213,6 +227,7 @@ impl Trajectory {
             })
             .await?;
             let state = row.state;
+            self.last_point = Some(state.point);
             let mut receipt = work
                 .apply(id, Primitive::Move { point: state.point })
                 .await?;

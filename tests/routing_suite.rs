@@ -320,6 +320,7 @@ async fn aggregate_routes_the_four_traits_and_keeps_clipboard_comparisons_local(
             expected_digest: 987654321,
             actual_digest: 9,
         }),
+        roi: None,
     };
     assert_eq!(
         gateway.verify.assess(ctx(), check).await.unwrap(),
@@ -430,6 +431,7 @@ async fn swapping_builtin_speech_and_disabled_verify_keeps_gateway_brain_and_mot
         expected_effect: "".into(),
         stop_condition: None,
         predicate: None,
+        roi: None,
     };
     assert!(matches!(
         bundle.verify.assess(ctx(), check).await,
@@ -755,6 +757,7 @@ async fn gateway_ws_handles_speech_pointer_samples_and_visual_checks() {
                 expected_effect: "focus".into(),
                 stop_condition: None,
                 predicate: Some(OsPredicate::FocusChanged),
+                roi: None,
             },
         )
         .await
@@ -801,6 +804,7 @@ height = 3
                     expected_effect: "Did the indicator change?".into(),
                     stop_condition: None,
                     predicate: None,
+                    roi: None,
                 },
             )
             .await

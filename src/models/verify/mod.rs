@@ -9,7 +9,7 @@ use super::{
     Check, Ctx, ModelError, OsPredicate, ProfileConfig, Verdict, Verify,
     motor::{cancellable, vision},
 };
-use crate::desktop::{Observation, Rect};
+use crate::desktop::{NormPoint, Observation, Rect};
 
 mod visual;
 use visual::{Policy, Visual};
@@ -131,7 +131,90 @@ fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
             "Clipboard matches",
             "Clipboard does not match",
         ),
-        None => roi.map_or_else(unknown, |roi| pixel_change(check, roi)),
+        // An explicitly configured region keeps its exact comparison. A
+        // derived click region is only a local gate: a meaningful change
+        // confirms, anything else stays uncertain for visual verification.
+        None => match roi {
+            Some(roi) => pixel_change(check, roi),
+            None => check
+                .roi
+                .map_or_else(unknown, |roi| local_pixel_change(check, roi)),
+        },
+    }
+}
+
+/// Half-width, in virtual desktop pixels, of the region derived around a
+/// pointer target when no predicate or configured region applies.
+const CLICK_ROI_HALF: i32 = 64;
+/// Per-channel differences at or below this are treated as flicker or
+/// subtle animation rather than a UI transition.
+const CHANNEL_TOLERANCE: u8 = 16;
+
+/// Derive a small region around a normalized pointer target, clamped to the
+/// captured bounds so it always lies inside the observation.
+pub fn click_roi(bounds: Rect, point: NormPoint) -> Option<Rect> {
+    if bounds.width == 0 || bounds.height == 0 || !point.x.is_finite() || !point.y.is_finite() {
+        return None;
+    }
+    let axis = |origin: i32, size: u32, at: f64| {
+        let center = origin as f64 + at.clamp(0.0, 1.0) * f64::from(size - 1);
+        let width = (CLICK_ROI_HALF * 2).min(size as i32) as u32;
+        let start = (center.round() as i32 - CLICK_ROI_HALF)
+            .clamp(origin, origin + size as i32 - width as i32);
+        (start, width)
+    };
+    let (x, width) = axis(bounds.x, bounds.width, point.x);
+    let (y, height) = axis(bounds.y, bounds.height, point.y);
+    Some(Rect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+/// Flicker-tolerant change gate for a derived click region. A blinking
+/// cursor or a subtle animation changes few pixels (or changes them only
+/// slightly) and must not confirm the effect on its own, so confirmation
+/// needs more than 1% of the region's pixels to change meaningfully.
+/// Anything less is uncertain, never contradicted: the effect may have
+/// happened outside the region, and visual verification should decide.
+fn local_pixel_change(check: &Check, roi: Rect) -> Verdict {
+    let (before, after) = (&check.before, &check.after);
+    if before.bounds != after.bounds || before.frame.dimensions() != after.frame.dimensions() {
+        return unknown();
+    }
+    let Some((x, y, w, h)) = vision::frame_roi(before, roi) else {
+        return unknown();
+    };
+    let stride = before.frame.width() as usize * 4;
+    let mut changed = 0u64;
+    for row in y..y + h {
+        let offset = row as usize * stride + x as usize * 4;
+        let before_row = &before.frame.as_raw()[offset..offset + w as usize * 4];
+        let after_row = &after.frame.as_raw()[offset..offset + w as usize * 4];
+        for (b, a) in before_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after_row.as_chunks::<4>().0)
+        {
+            if b[..3]
+                .iter()
+                .zip(&a[..3])
+                .any(|(b, a)| b.abs_diff(*a) > CHANNEL_TOLERANCE)
+            {
+                changed += 1;
+            }
+        }
+    }
+    let total = u64::from(w) * u64::from(h);
+    if changed * 100 > total {
+        Verdict::Confirmed {
+            reason: "Click region changed".into(),
+        }
+    } else {
+        unknown()
     }
 }
 

@@ -154,6 +154,11 @@ pub struct Check {
     pub expected_effect: String,
     pub stop_condition: Option<String>,
     pub predicate: Option<OsPredicate>,
+    /// Local region around a pointer target, derived by the caller when no
+    /// predicate or configured verification region applies. A meaningful
+    /// change here confirms the effect locally; no meaningful change stays
+    /// uncertain so visual verification can still decide.
+    pub roi: Option<Rect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

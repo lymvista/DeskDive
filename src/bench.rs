@@ -237,6 +237,7 @@ fn focus_check(before: &Observation, after: &Observation) -> Check {
         expected_effect: "Did the focused window change?".into(),
         stop_condition: None,
         predicate: Some(OsPredicate::FocusChanged),
+        roi: None,
     }
 }
 

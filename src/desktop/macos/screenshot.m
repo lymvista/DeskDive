@@ -177,7 +177,6 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                 NSNumber *number = @(key.display);
                 DDFilterEntry *cached = filters[number];
                 if (cached && dd_filter_covers(cached.key, key)) {
-                    cached.key = key;
                     entries[number] = cached;
                 } else {
                     [filters removeObjectForKey:number];

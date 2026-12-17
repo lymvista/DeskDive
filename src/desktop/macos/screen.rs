@@ -225,15 +225,11 @@ pub(crate) fn capture_capabilities() -> (bool, bool) {
 pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
     let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
     check_access()?;
-    let (excluded, generation) =
+    let before =
         HUD.lock().unwrap().snapshot().ok_or_else(|| {
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
-    let before = filter::FilterCacheState {
-        generation,
-        display: screens.first().map_or(0, |s| s.id),
-        ids: excluded,
-    };
+    let (excluded, generation) = before;
     let frame = capture_displays(screens, bounds, excluded, generation).or_else(|error| {
         // Access can be revoked while the native batch is in flight.
         check_access()?;

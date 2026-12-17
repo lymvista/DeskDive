@@ -172,7 +172,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
                     for (size_t i = 0; i < 2; ++i) {
                         CGImageRelease(screens[i].image);
                         screens[i].image = NULL;
-                        ++screens[i].generation;
+                        if (scenario == CaptureMissingPanel) ++screens[i].generation;
                     }
                     state.now = start;
                     size_t active = scenario == CaptureMissingPanel ? 3 : (step ? 0 : 2);

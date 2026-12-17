@@ -588,6 +588,9 @@ impl Records {
 }
 
 #[cfg(test)]
+mod ca_trust;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

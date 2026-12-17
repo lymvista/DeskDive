@@ -692,12 +692,12 @@ impl Owner {
                     super::wake::Heard::Command(text) => text,
                     super::wake::Heard::Woke => {
                         tracing::info!("Wake phrase heard, listening for commands.");
-                        self.partial("Hey Skydive: ich höre zu".into());
+                        self.partial("Listening for commands".into());
                         return;
                     }
                     super::wake::Heard::Slept => {
                         tracing::info!("Goodbye phrase heard, sleeping.");
-                        self.partial("Schläft. Sag: Hey Skydive".into());
+                        self.partial("Asleep until the wake phrase".into());
                         return;
                     }
                     super::wake::Heard::Ignored => return,

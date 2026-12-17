@@ -87,13 +87,31 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let chord = match phrase.trim_end_matches(['.', '!', '。', '！']) {
-        "next tab" | "下一个标签页" => vec!["Ctrl".into(), "Tab".into()],
-        "previous tab" | "prev tab" | "上一个标签页" => {
-            vec!["Ctrl".into(), "Shift".into(), "Tab".into()]
+    let mac = cfg!(target_os = "macos");
+    let modifier = if mac { "Cmd" } else { "Ctrl" };
+    let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
+        "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
+        "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
+        "select all" | "全选" => &[modifier, "a"],
+        "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
+        "back" | "go back" | "后退" | "返回上一页" => {
+            if mac {
+                &["Cmd", "["]
+            } else {
+                &["Alt", "Left"]
+            }
         }
+        "forward" | "go forward" | "前进" => {
+            if mac {
+                &["Cmd", "]"]
+            } else {
+                &["Alt", "Right"]
+            }
+        }
+        "find" | "查找" | "页内查找" => &[modifier, "f"],
         _ => return None,
     };
+    let chord = keys.iter().map(|key| (*key).to_owned()).collect();
     Some(Update::Ready(Action::Key { chord }))
 }
 
@@ -165,15 +183,21 @@ fn is_browser(window: Option<&WindowInfo>) -> bool {
     ];
     let Some(window) = window else { return false };
     let boundary = |c: char| !c.is_alphanumeric();
-    if let Some(app) = window
+    let app = window
         .app
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    // Windows reports window classes here. Electron shares Chromium's classes.
+    let generic = app.starts_with("chrome_widgetwin_")
+        || matches!(
+            app.as_str(),
+            "chrome_renderwidgethosthwnd" | "mozillawindowclass"
+        );
+    if !app.is_empty() && !generic {
         // Hyphenated app IDs such as google-chrome and microsoft-edge split into tokens.
         return app
-            .to_ascii_lowercase()
             .split(boundary)
             .any(|token| NAMES.contains(&token) || matches!(token, "msedge" | "edge" | "arc"));
     }
@@ -270,6 +294,34 @@ mod tests {
         let previous = Some(Update::Ready(Action::Key {
             chord: vec!["Ctrl".into(), "Shift".into(), "Tab".into()],
         }));
+        for app in [
+            "Chrome_WidgetWin_1",
+            "chrome_widgetwin_0",
+            "Chrome_WidgetWin_2",
+            "Chrome_RenderWidgetHostHWND",
+        ] {
+            assert_eq!(
+                parse_browser(
+                    "next tab",
+                    Some(&window(app, "main.rs — Visual Studio Code"))
+                ),
+                None
+            );
+            for title in ["Inbox — Google Chrome", "Inbox — Microsoft Edge"] {
+                assert_eq!(parse_browser("next tab", Some(&window(app, title))), next);
+            }
+        }
+        assert_eq!(
+            parse_browser(
+                "next tab",
+                Some(&window("MozillaWindowClass", "Docs — Mozilla Firefox"))
+            ),
+            next
+        );
+        assert_eq!(
+            parse_browser("next tab", Some(&window("MozillaWindowClass", "Notes"))),
+            None
+        );
         assert_eq!(parse_browser("next tab", Some(&firefox)), next);
         assert_eq!(parse_browser("下一个标签页", Some(&chrome)), next);
         for text in ["previous tab", "prev tab", "上一个标签页"] {
@@ -317,6 +369,33 @@ mod tests {
             "open https://example.com/\0abc",
         ] {
             assert_eq!(parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_are_exact_and_require_browser_focus() {
+        let mut window = WindowInfo {
+            id: String::new(),
+            title: "Inbox".into(),
+            app: Some("Firefox".into()),
+            bounds: None,
+        };
+        for text in [
+            "select all and press delete",
+            "find foo",
+            "全选然后删除",
+            "刷新并提交",
+        ] {
+            assert_eq!(parse_browser(text, Some(&window)), None, "{text}");
+        }
+        assert_eq!(
+            parse_browser("  SELECT   ALL！ ", Some(&window)),
+            parse_browser("全选", Some(&window))
+        );
+        window.app = Some("Editor".into());
+        for text in ["select all", "刷新", "back", "forward", "查找"] {
+            assert_eq!(parse_browser(text, Some(&window)), None);
+            assert_eq!(parse_browser(text, None), None);
         }
     }
 }

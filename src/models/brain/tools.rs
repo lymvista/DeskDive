@@ -13,7 +13,26 @@ use crate::{
     overlay::OverlayShape,
 };
 
-pub(super) fn declarations() -> Vec<Value> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FinishOnSuccess {
+    #[default]
+    Never,
+    OnExecuted,
+    OnConfirmed,
+}
+
+impl FinishOnSuccess {
+    fn for_tool(name: &str) -> Self {
+        match name {
+            "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
+            | "move" => Self::OnExecuted,
+            "click" | "drag" | "scroll" => Self::OnConfirmed,
+            _ => Self::Never,
+        }
+    }
+}
+
+pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
     let point = json!({
         "type":"object",
@@ -21,11 +40,31 @@ pub(super) fn declarations() -> Vec<Value> {
         "properties":{"x":coordinate,"y":coordinate},"required":["x","y"]
     });
     let string = json!({"type":"string"});
-    let target = json!({
-        "type":"object",
-        "description":r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#,
-        "properties":{"query":string,"point":point}
-    });
+    let guidance = match motor {
+        super::MotorMode::Grounded => {
+            r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Reserve point coordinates for explicit or unlabeled locations."#
+        }
+        super::MotorMode::Direct => {
+            r#"Use {"point":{"x":0.75,"y":0.2}} with normalized screen coordinates for a clearly visible target. Text grounding is unavailable."#
+        }
+        super::MotorMode::Unspecified => {
+            r#"Choose exactly one. Prefer {"point":{"x":0.75,"y":0.2}} for visible controls. Use {"query":"button label"} only with a grounding model."#
+        }
+    };
+    let target = if motor == super::MotorMode::Direct {
+        json!({
+            "type":"object",
+            "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
+            "properties":{"point":point},
+            "required":["point"]
+        })
+    } else {
+        json!({
+            "type":"object",
+            "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
+            "properties":{"query":string,"point":point}
+        })
+    };
     let signed = json!({"type":"integer","minimum":i32::MIN,"maximum":i32::MAX});
     let size = json!({"type":"integer","minimum":1,"maximum":u32::MAX});
     let rect = json!({
@@ -48,27 +87,27 @@ pub(super) fn declarations() -> Vec<Value> {
     vec![
         function(
             "move",
-            "Move the pointer to a target.",
+            "Hover the pointer without clicking. Do not call move before click, drag, or scroll.",
             json!({"target":target}),
             &["target"],
         ),
         function(
             "click",
-            "Click a target. Defaults to one left click.",
+            "Move the pointer to a target and click it (defaults to one left click; no separate move call needed). After clicking, inspect the updated screenshot: if the requested change is now visible (even if verification reports uncertain), finish by replying briefly with no tool calls instead of clicking again.",
             json!({"target":target,
             "button":{"type":"string","enum":["left","middle","right"]},"count":{"type":"integer","minimum":1,"maximum":u8::MAX}}),
             &["target"],
         ),
         function(
             "drag",
-            "Drag from one target to another.",
+            "Drag from one target to another. After acting, inspect the updated screenshot before repeating.",
             json!({"from":target,"to":target}),
             &["from", "to"],
         ),
         function(
             "scroll",
-            "Scroll at a target. Positive delta scrolls up, negative delta scrolls down.",
-            json!({"target":target,"delta":signed}),
+            "Scroll in whole mouse-wheel ticks. Positive scrolls up, negative scrolls down. Use 3 ticks for a small scroll or 8 for approximately one page. Use 1 to 20 ticks in either direction. Never use pixel distances. Inspect the updated screenshot before repeating.",
+            json!({"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}}),
             &["target", "delta"],
         ),
         function(
@@ -90,7 +129,12 @@ pub(super) fn declarations() -> Vec<Value> {
             json!({"ms":{"type":"integer","minimum":0}}),
             &["ms"],
         ),
-        function("stop", "Stop the task", json!({}), &[]),
+        function(
+            "stop",
+            "Shut down and exit the DeskDive assistant session immediately. Never call stop to complete a normal user request; finish by responding to the user with no tool calls instead.",
+            json!({}),
+            &[],
+        ),
         function(
             "circle",
             &drawing("Draw a circle at a point in [0,1] with radius_px > 0."),
@@ -146,6 +190,37 @@ pub(super) fn declarations() -> Vec<Value> {
     ]
 }
 
+pub(super) fn chat_declarations(motor: super::MotorMode) -> Vec<Value> {
+    let mut tools = declarations(motor);
+    for tool in &mut tools {
+        if FinishOnSuccess::for_tool(tool["name"].as_str().unwrap_or_default())
+            != FinishOnSuccess::Never
+        {
+            tool["parameters"]["properties"]["finish_on_success"] = json!({
+                "type":"boolean",
+                "description":"Set true when this single action completes the user's request and no further step or written answer is needed."
+            });
+        }
+    }
+    tools
+}
+
+pub(super) fn chat_update(
+    name: &str,
+    args: Value,
+) -> Result<(Update, FinishOnSuccess), ModelError> {
+    let finish = match args.get("finish_on_success") {
+        None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
+        Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
+        Some(_) => {
+            let err = invalid("finish_on_success must be a boolean");
+            warn_rejected(name, &args, &err);
+            return Err(err);
+        }
+    };
+    Ok((update(name, args)?, finish))
+}
+
 // Only declared field names and numbers in numeric fields are safe to show.
 // The schema also bounds recursion and output size regardless of the payload.
 fn sanitized(args: &Value, schema: &Value) -> Value {
@@ -175,7 +250,7 @@ fn sanitized(args: &Value, schema: &Value) -> Value {
 }
 
 pub(super) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
-    let tool = declarations()
+    let tool = declarations(super::MotorMode::Unspecified)
         .into_iter()
         .find(|tool| tool["name"] == name)
         .unwrap_or_default();
@@ -295,7 +370,13 @@ fn overlay_shape(value: &Value, index: usize) -> Result<OverlayShape, ModelError
 
 fn target(value: &Value, field: &str) -> Result<Target, ModelError> {
     if let Some(query) = value.as_str() {
-        return Ok(Target::Query(query.into()));
+        let trimmed = query.trim();
+        let stripped = trimmed
+            .get(..6)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("query:"))
+            .map(|_| trimmed[6..].trim())
+            .filter(|rest| !rest.is_empty());
+        return Ok(Target::Query(stripped.unwrap_or(query).into()));
     }
     if let Some(fields) = value.as_object().filter(|fields| fields.len() == 1) {
         if let Some(query) = fields.get("query").and_then(Value::as_str) {
@@ -511,10 +592,17 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
         }
         Action::Click { target, .. }
         | Action::Move { target }
-        | Action::Scroll { target, .. }
         | Action::Inspect {
             target: Some(target),
         } => check_target("target", target)?,
+        Action::Scroll { target, delta } => {
+            check_target("target", target)?;
+            if *delta == 0 || !(-20..=20).contains(delta) {
+                return Err(invalid(
+                    "scroll.delta must be a nonzero integer in [-20,20]",
+                ));
+            }
+        }
         Action::Drag { from, to } => {
             check_target("from", from)?;
             check_target("to", to)?;

@@ -1934,3 +1934,1241 @@ async fn tool_actions_require_a_completion_marker_not_just_a_broken_stream() {
         server.await.unwrap();
     }
 }
+
+fn executed() -> ResultMsg {
+    let now = Instant::now();
+    ResultMsg::Executed {
+        receipt: deskdive::desktop::Receipt {
+            observation_id: 42,
+            started_at: now,
+            completed_at: now,
+        },
+        timings: deskdive::control::Timings {
+            queued: Duration::ZERO,
+            grounding: None,
+            execution: Duration::ZERO,
+        },
+    }
+}
+
+fn feedback(id: &str, result: ResultMsg) -> BrainInput {
+    BrainInput::ToolResult {
+        command_id: id.into(),
+        result,
+    }
+}
+
+#[tokio::test]
+async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
+    for adapter in ["openai-compat", "deepseek-chat", "ollama", "anthropic"] {
+        let listener = bind().await;
+        let mut p = profile(&listener, adapter);
+        p.thinking = Some(adapter == "deepseek-chat");
+        let model = brain::build(&p, None).unwrap();
+        let server = tokio::spawn(async move {
+            let first = Request::read(&listener).await;
+            let body = first.json();
+            for tool in body["tools"].as_array().unwrap() {
+                let (name, schema) = if adapter == "anthropic" {
+                    (&tool["name"], &tool["input_schema"])
+                } else {
+                    (&tool["function"]["name"], &tool["function"]["parameters"])
+                };
+                let eligible = matches!(
+                    name.as_str().unwrap(),
+                    "annotate"
+                        | "circle"
+                        | "box"
+                        | "arrow"
+                        | "label"
+                        | "clear"
+                        | "key"
+                        | "text"
+                        | "move"
+                        | "click"
+                        | "drag"
+                        | "scroll"
+                );
+                assert_eq!(
+                    schema["properties"]["finish_on_success"]["type"] == "boolean",
+                    eligible,
+                    "{name}"
+                );
+                assert!(
+                    !schema["required"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s == "finish_on_success")
+                );
+            }
+            let args = json!({"finish_on_success":true});
+            match adapter {
+                "anthropic" => first.respond("text/event-stream",concat!(
+                    "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\",\"name\":\"clear\",\"id\":\"t\",\"input\":{\"finish_on_success\":true}}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                )).await,
+                "ollama" => first.respond("application/json",&json!({"message":{"tool_calls":[{"id":"t","function":{"name":"clear","arguments":args}}]},"done":true}).to_string()).await,
+                _ => {
+                    let mut delta=chat_tool("t","clear",&args.to_string());
+                    delta["content"]=json!("Clearing");
+                    delta["reasoning_content"]=json!("original");
+                    first.chat(&[delta],"tool_calls").await;
+                }
+            }
+            if adapter == "anthropic" {
+                let failed = Request::read(&listener).await;
+                let messages = &failed.json()["messages"];
+                assert_eq!(messages.as_array().unwrap().len(), 3);
+                assert_eq!(messages[0]["content"].as_array().unwrap().len(), 1);
+                let blocks = &messages[2]["content"];
+                assert_eq!(blocks[0]["tool_use_id"], "t");
+                assert_eq!(blocks[1]["text"], "discard");
+                assert_eq!(blocks[2]["type"], "image");
+                failed
+                    .respond_with_status("500 Error", "application/json", "{}")
+                    .await;
+            }
+            let next = Request::read(&listener).await;
+            let messages = &next.json()["messages"];
+            assert_eq!(messages[1]["role"], "assistant");
+            let result = if adapter == "anthropic" {
+                assert_eq!(messages.as_array().unwrap().len(), 3);
+                assert_eq!(messages[0]["content"][1]["type"], "image");
+                assert_eq!(messages[2]["role"], "user");
+                let blocks = &messages[2]["content"];
+                assert_eq!(blocks.as_array().unwrap().len(), 2);
+                assert_eq!(blocks[0]["type"], "tool_result");
+                assert_eq!(blocks[0]["tool_use_id"], "t");
+                assert_eq!(blocks[1], json!({"type":"text","text":"again"}));
+                &blocks[0]["content"]
+            } else {
+                assert_eq!(messages.as_array().unwrap().len(), 4);
+                assert_eq!(messages[2]["role"], "tool");
+                assert_eq!(messages[3]["content"], "again");
+                if adapter == "ollama" {
+                    assert_eq!(messages[2]["tool_name"], "clear");
+                } else {
+                    assert_eq!(messages[2]["tool_call_id"], "t");
+                }
+                if adapter == "deepseek-chat" {
+                    assert_eq!(messages[1]["reasoning_content"], "original");
+                }
+                &messages[2]["content"]
+            };
+            let result: Value = serde_json::from_str(result.as_str().unwrap()).unwrap();
+            assert_eq!(result["status"], "executed");
+            assert_eq!(result["observation_id"], 42);
+            match adapter {
+                "anthropic" => {
+                    next.respond("application/json", r#"{"type":"message_stop"}"#)
+                        .await
+                }
+                "ollama" => {
+                    next.respond(
+                        "application/json",
+                        r#"{"message":{"content":"ok"},"done":true}"#,
+                    )
+                    .await
+                }
+                _ => {
+                    next.chat(
+                        &[json!({"content":"ok","reasoning_content":"next"})],
+                        "stop",
+                    )
+                    .await
+                }
+            }
+        });
+        let events = run(
+            &*model,
+            vec![
+                frame(1, 8, 8),
+                BrainInput::Text("clear".into()),
+                frame(2, 0, 0),
+                feedback("t", executed()),
+            ],
+        )
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [.., BrainEvent::Update { .. }, BrainEvent::Finished]
+        ));
+        if matches!(adapter, "openai-compat" | "deepseek-chat") {
+            assert_eq!(events[0], BrainEvent::TextDelta("Clearing".into()));
+        }
+        if adapter == "anthropic" {
+            let input = stream::iter([frame(3, 12, 8), BrainInput::Text("discard".into())]).boxed();
+            assert!(matches!(
+                model.open(context(), input).try_next().await,
+                Err(ModelError::Transport(_))
+            ));
+        }
+        let events = run(&*model, vec![BrainInput::Text("again".into())]).await;
+        assert_eq!(events.last(), Some(&BrainEvent::Finished));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_requested_success_kind_can_finish_a_single_action() {
+    use deskdive::{control::Evidence, models::Verdict};
+    let verified = |verdict| {
+        ResultMsg::Verified(Evidence {
+            observation_id: 43,
+            verdict,
+            elapsed: Duration::ZERO,
+        })
+    };
+    let click = json!({"target":"OK","finish_on_success":true});
+    let hint = json!({"finish_on_success":true});
+    for (name, args, result, finish) in [
+        ("clear", json!({}), executed(), false),
+        (
+            "clear",
+            json!({"finish_on_success":false}),
+            executed(),
+            false,
+        ),
+        (
+            "clear",
+            json!({"finish_on_success":null}),
+            executed(),
+            false,
+        ),
+        (
+            "clear",
+            hint.clone(),
+            ResultMsg::Failed("failed".into()),
+            false,
+        ),
+        (
+            "clear",
+            hint.clone(),
+            ResultMsg::Nack {
+                reason: "stale".into(),
+                current_generation: 8,
+                current_revision: 1,
+            },
+            false,
+        ),
+        ("inspect", hint, executed(), false),
+        (
+            "wait",
+            json!({"ms":1,"finish_on_success":true}),
+            executed(),
+            false,
+        ),
+        (
+            "semantic_action",
+            json!({"intent":"focus_window","target":"Draft","expected_effect":"focused","finish_on_success":true}),
+            executed(),
+            false,
+        ),
+        ("click", click.clone(), executed(), false),
+        (
+            "click",
+            click.clone(),
+            verified(Verdict::Uncertain {
+                reason: "unknown".into(),
+            }),
+            false,
+        ),
+        (
+            "click",
+            click.clone(),
+            verified(Verdict::Contradicted {
+                reason: "miss".into(),
+            }),
+            false,
+        ),
+        (
+            "click",
+            click,
+            verified(Verdict::Confirmed {
+                reason: "ok".into(),
+            }),
+            true,
+        ),
+    ] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .chat(&[chat_tool("t", name, &args.to_string())], "tool_calls")
+                .await;
+            if !finish {
+                let next = Request::read(&listener).await;
+                assert_eq!(next.json()["messages"][2]["tool_call_id"], "t");
+                next.chat(&[json!({"content":"checked"})], "stop").await;
+            }
+        });
+        let events = run(
+            &*model,
+            vec![BrainInput::Text("go".into()), feedback("t", result)],
+        )
+        .await;
+        assert_eq!(events.len(), if finish { 2 } else { 3 }, "{name}");
+        assert_eq!(events.last(), Some(&BrainEvent::Finished));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn compatible_effort_and_heartbeat_before_usage_and_null_delta_message() {
+    for adapter in ["openai-compat", "cerebras"] {
+        for effort in [Some("none"), Some(" low "), None, Some("  ")] {
+            let listener = bind().await;
+            let mut p = profile(&listener, adapter);
+            p.reasoning_effort = effort.map(str::to_owned);
+            p.thinking = Some(true);
+            let model = brain::build(&p, None).unwrap();
+            let server = tokio::spawn(async move {
+                let req = Request::read(&listener).await;
+                let body = req.json();
+                assert_eq!(
+                    body.get("reasoning_effort").cloned(),
+                    effort
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Value::from)
+                );
+                assert!(body.get("thinking").is_none() && body.get("extra_body").is_none());
+                req.respond("text/event-stream",concat!(
+                    "data:\n\ndata: {\"choices\":[],\"usage\":{}}\n\n",
+                    "data: {\"choices\":[{\"delta\":null,\"message\":{\"content\":\"ok\"}}]}\n\n"
+                )).await;
+            });
+            assert_eq!(
+                run(&*model, vec![BrainInput::Text("hi".into())]).await,
+                [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+            );
+            server.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn fragmented_calls_replay_only_their_own_signature_and_use_the_latest_batch_frame() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let extra = json!({"google":{"thought_signature":"opaque"}});
+        let deltas = [
+            json!({"tool_calls":[{"index":4,"id":"a","extra_content":extra,"function":{"name":"clear","arguments":"{"}}]}),
+            json!({"tool_calls":[{"index":null,"id":"a","function":{"name":"clear","arguments":"\"finish_on_success\":"}}]}),
+            json!({"tool_calls":[{"extra_content":null,"function":{"arguments":"true}"}}]}),
+            json!({"tool_calls":[{"index":5,"id":"b","function":{"name":"clear","arguments":{"finish_on_success":true}}}]}),
+        ];
+        Request::read(&listener)
+            .await
+            .chat(&deltas, "tool_calls")
+            .await;
+        let req = Request::read(&listener).await;
+        let messages = &req.json()["messages"];
+        let calls = &messages[1]["tool_calls"];
+        assert_eq!(calls[0]["extra_content"], extra);
+        assert!(calls[1].get("extra_content").is_none());
+        assert_eq!(messages[2]["tool_call_id"], "a");
+        assert_eq!(messages[3]["tool_call_id"], "b");
+        let url = messages[4]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let jpeg = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
+        assert_eq!(image::load_from_memory(&jpeg).unwrap().width(), 24);
+        req.chat(&[chat_tool("c", "inspect", "{}")], "tool_calls")
+            .await;
+    });
+    let events = run(
+        &*model,
+        vec![
+            BrainInput::Text("go".into()),
+            feedback("a", executed()),
+            frame(2, 8, 8),
+            feedback("b", executed()),
+            frame(3, 16, 8),
+            frame(4, 24, 8),
+        ],
+    )
+    .await;
+    assert_eq!(events.len(), 3);
+    assert!(
+        matches!(&events[2], BrainEvent::Update{envelope,..} if envelope.observation_id==Some(4) && envelope.seq==3)
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_ambiguous_or_conflicting_chat_calls_fail_before_any_action() {
+    let mut first = chat_tool("a", "clear", "{}");
+    first["tool_calls"][0]["extra_content"] = json!({"google":{"thought_signature":"first"}});
+    for deltas in [
+        vec![],
+        vec![chat_tool("a", "clear", r#"{"finish_on_success":"yes"}"#)],
+        vec![
+            first.clone(),
+            json!({"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"other"}}}]}),
+        ],
+        vec![first.clone(), json!({"tool_calls":[{"index":0,"id":"b"}]})],
+        vec![first.clone(), json!({"tool_calls":[{"index":"0"}]})],
+        vec![
+            first.clone(),
+            json!({"tool_calls":[{"function":{"arguments":false}}]}),
+        ],
+        vec![
+            json!({"tool_calls":[{"id":"a","function":{"name":"clear","arguments":{}}},{"id":"b","function":{"name":"clear","arguments":{}}}]}),
+            json!({"tool_calls":[{"function":{"arguments":""}}]}),
+        ],
+    ] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .chat(&deltas, "tool_calls")
+                .await;
+        });
+        let input = stream::iter([BrainInput::Text("go".into())]).boxed();
+        assert!(matches!(
+            model.open(context(), input).try_next().await,
+            Err(ModelError::Protocol(_))
+        ));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_sends_the_latest_waiting_frame_on_deadline_and_forgets_interrupted_frames() {
+    use tokio::time::advance;
+    // Inhibit auto-advance during loopback I/O, as in the 30 fps test.
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let guard = tokio::task::spawn_blocking(move || hold.recv_timeout(Duration::from_secs(10)));
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    let mut events = live.open(context(), rx.boxed());
+    let (event_tx, mut event_rx) = unbounded();
+    let client = tokio::spawn(async move {
+        while let Some(event) = events.next().await {
+            event_tx.unbounded_send(event.unwrap()).unwrap();
+        }
+    });
+    let mut ws = live_server(&listener, true).await;
+    let start = Instant::now();
+    let video_width = |message: Value| {
+        let data = message["realtimeInput"]["video"]["data"].as_str().unwrap();
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .width()
+    };
+    let audio = || tx.unbounded_send(BrainInput::Audio(vec![3, 4])).unwrap();
+    tx.unbounded_send(frame(1, 8, 8)).unwrap();
+    assert_eq!(video_width(receive(&mut ws).await), 8);
+    advance(Duration::from_millis(200)).await;
+    tx.unbounded_send(frame(2, 16, 8)).unwrap();
+    advance(Duration::from_millis(44)).await;
+    tx.unbounded_send(frame(3, 24, 8)).unwrap();
+    audio();
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    assert_eq!(start.elapsed(), Duration::from_millis(244));
+    advance(Duration::from_millis(756)).await;
+    assert_eq!(video_width(receive(&mut ws).await), 24);
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+
+    // A cancelled capture is invalid, even after the deadline. Encoding it would fail.
+    tx.unbounded_send(frame(4, 0, 0)).unwrap();
+    audio();
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    send(&mut ws, json!({"serverContent":{"interrupted":true}})).await;
+    assert_eq!(event_rx.next().await, Some(BrainEvent::Interrupted));
+    advance(Duration::from_secs(1)).await;
+    tx.unbounded_send(frame(5, 32, 8)).unwrap();
+    assert_eq!(video_width(receive(&mut ws).await), 32);
+
+    send(&mut ws, json!({"serverContent":{"interrupted":true}})).await;
+    assert_eq!(event_rx.next().await, Some(BrainEvent::Interrupted));
+    tx.unbounded_send(frame(6, 40, 8)).unwrap();
+    advance(Duration::from_millis(500)).await;
+    audio();
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    advance(Duration::from_millis(500)).await;
+    assert_eq!(video_width(receive(&mut ws).await), 40);
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+    tx.unbounded_send(frame(7, 0, 0)).unwrap();
+    drop(tx);
+    assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+        true
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    client.await.unwrap();
+    drop(release);
+    let _ = guard.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_takeover_preserves_early_result_without_abandoned_merged_prompt() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "anthropic"), None).unwrap();
+    let server = tokio::spawn(async move {
+        for id in ["completed", "abandoned"] {
+            let req = Request::read(&listener).await;
+            let call = json!({"type":"content_block_start","content_block":{"type":"tool_use","id":id,"name":"clear","input":{"finish_on_success":true}}});
+            let stop = json!({"type":"message_stop"});
+            req.respond(
+                "text/event-stream",
+                &format!("data: {call}\n\ndata: {stop}\n\n"),
+            )
+            .await;
+        }
+        let req = Request::read(&listener).await;
+        let messages = &req.json()["messages"];
+        assert_eq!(messages.as_array().unwrap().len(), 3);
+        let blocks = &messages[2]["content"];
+        assert_eq!(blocks.as_array().unwrap().len(), 2);
+        assert_eq!(blocks[0]["tool_use_id"], "completed");
+        assert_eq!(blocks[1]["text"], "replacement");
+        req.respond("application/json", r#"{"type":"message_stop"}"#)
+            .await;
+    });
+    run(
+        &*model,
+        vec![
+            BrainInput::Text("start".into()),
+            feedback("completed", executed()),
+            frame(2, 8, 8),
+            BrainInput::Text("abandon".into()),
+        ],
+    )
+    .await;
+    let mut next = context();
+    next.generation_id += 1;
+    let input = stream::iter([BrainInput::Text("replacement".into())]).boxed();
+    assert_eq!(
+        model.open(next, input).try_next().await.unwrap(),
+        Some(BrainEvent::Finished)
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn sparse_openai_call_cannot_be_preceded_by_an_unindexed_new_call() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let deltas = [
+            json!({"tool_calls":[{"index":4,"id":"a","function":{"name":"text","arguments":{"text":"hello"}}}]}),
+            json!({"tool_calls":[{"id":"b","function":{"name":"key","arguments":{"chord":["Enter"]}}}]}),
+        ];
+        Request::read(&listener)
+            .await
+            .chat(&deltas, "tool_calls")
+            .await;
+    });
+    let input = stream::iter([BrainInput::Text("go".into())]).boxed();
+    let events = model.open(context(), input).collect::<Vec<_>>().await;
+    assert!(matches!(events.as_slice(), [Err(ModelError::Protocol(_))]));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_rejects_colliding_or_invalid_tool_indices_before_publishing() {
+    for (first, second) in [
+        (None, None),
+        (Some(json!(0)), Some(json!(0))),
+        (Some(json!(4)), None),
+        (Some(json!("0")), Some(json!(1))),
+    ] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "anthropic"), Some("test")).unwrap();
+        let server = tokio::spawn(async move {
+            let mut data = String::new();
+            for (id, index, input) in [
+                ("a", first, json!({"finish_on_success":true})),
+                ("b", second, json!({})),
+            ] {
+                let mut start = json!({"type":"content_block_start","content_block":{"type":"tool_use","id":id,"name":"clear","input":input}});
+                let mut stop = json!({"type":"content_block_stop"});
+                if let Some(index) = index {
+                    start["index"] = index.clone();
+                    stop["index"] = index;
+                }
+                data.push_str(&format!("data: {start}\n\ndata: {stop}\n\n"));
+            }
+            data.push_str("data: {\"type\":\"message_stop\"}\n\n");
+            Request::read(&listener)
+                .await
+                .respond("text/event-stream", &data)
+                .await;
+        });
+        let input = stream::iter([BrainInput::Text("go".into())]).boxed();
+        let events = model.open(context(), input).collect::<Vec<_>>().await;
+        assert!(matches!(events.as_slice(), [Err(ModelError::Protocol(_))]));
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn next_prompt_after_early_finish_uses_the_latest_available_observation() {
+    for trailing in [true, false] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .chat(
+                    &[chat_tool("t", "clear", r#"{"finish_on_success":true}"#)],
+                    "tool_calls",
+                )
+                .await;
+            let next = Request::read(&listener).await;
+            let body = next.json();
+            let content = &body["messages"].as_array().unwrap().last().unwrap()["content"];
+            assert_eq!(content[0]["text"], "next");
+            let url = content[1]["image_url"]["url"].as_str().unwrap();
+            let jpeg = STANDARD.decode(url.split_once(',').unwrap().1).unwrap();
+            assert_eq!(
+                image::load_from_memory(&jpeg).unwrap().width(),
+                if trailing { 24 } else { 16 }
+            );
+            next.chat(&[chat_tool("u", "inspect", "{}")], "tool_calls")
+                .await;
+        });
+        let mut inputs = vec![
+            BrainInput::Text("clear".into()),
+            frame(1, 8, 8),
+            feedback("t", executed()),
+            frame(2, 16, 8),
+            BrainInput::Text("next".into()),
+        ];
+        if trailing {
+            inputs.push(frame(3, 24, 8));
+        }
+        let events = run(&*model, inputs).await;
+        assert!(
+            matches!(&events[..], [BrainEvent::Update {envelope:first,..},BrainEvent::Finished,BrainEvent::Update{envelope:last,..}] if first.observation_id==Some(1) && last.observation_id==Some(if trailing {3} else {2}))
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn continuous_observations_allow_a_prompt_and_cancellation() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        Request::read(&listener)
+            .await
+            .chat(&[chat_tool("t", "inspect", "{}")], "tool_calls")
+            .await;
+    });
+    let mut id = 0;
+    let observations = stream::repeat_with(move || {
+        id += 1;
+        assert!(id < 10000, "observation stream monopolized the executor");
+        frame(id, 8, 8)
+    });
+    let ctx = context();
+    let cancel = ctx.cancellation_token.clone();
+    let input = stream::iter([BrainInput::Text("go".into())]).chain(observations);
+    let mut events = model.open(ctx, input.boxed());
+    assert!(
+        matches!(events.try_next().await.unwrap(),Some(BrainEvent::Update{envelope,..}) if envelope.observation_id==Some(64))
+    );
+    tokio::spawn(async move {
+        cancel.cancel();
+    });
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::Cancelled)
+    ));
+    server.await.unwrap();
+}
+
+// Drive the client only until the first video arrives. Leaving the output
+// stream unpolled then lets the server and encoder become ready together.
+async fn live_with_first_frame() -> (
+    TestSocket,
+    futures::channel::mpsc::UnboundedSender<BrainInput>,
+    deskdive::models::Output<BrainEvent>,
+) {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    let mut events = live.open(context(), rx.boxed());
+    tx.unbounded_send(frame(11, 8, 8)).unwrap();
+    let ws = tokio::select! {
+        event = events.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = live_server(&listener,true).await;
+            assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+            ws
+        } => ws,
+    };
+    (ws, tx, events)
+}
+
+#[test]
+fn ready_live_calls_use_the_sent_scene_and_interruptions_discard_completed_video() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for interrupted in [false,true] {
+            let (mut ws,tx,mut events) = live_with_first_frame().await;
+            ws.get_ref().set_nodelay(true).unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::resume();
+
+            // Queue B's JPEG behind a gate on the only blocking worker.
+            let (release,gate) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(3)));
+            tx.unbounded_send(frame(22,16,8)).unwrap();
+            assert!(futures::poll!(events.next()).is_pending());
+            let encoded = tokio::task::spawn_blocking(|| ());
+            send(&mut ws,json!({"toolCall":{"functionCalls":[{"id":"a","name":"inspect","args":{}}]}})).await;
+            if interrupted {
+                send(&mut ws,json!({"serverContent":{"interrupted":true}})).await;
+            }
+            release.send(()).unwrap();
+            worker.await.unwrap().unwrap();
+            encoded.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            assert!(matches!(events.try_next().await.unwrap(),Some(BrainEvent::Update{envelope,..}) if envelope.observation_id==Some(11)));
+            if interrupted {
+                assert_eq!(events.try_next().await.unwrap(),Some(BrainEvent::Interrupted));
+            }
+            tx.unbounded_send(BrainInput::Audio(vec![3])).unwrap();
+            drop(tx);
+            let client = tokio::spawn(async move { events.try_collect::<Vec<_>>().await.unwrap() });
+            let mut videos = 0;
+            loop {
+                let message = receive(&mut ws).await;
+                let input = &message["realtimeInput"];
+                if input["video"].is_object() { videos += 1; }
+                if input["audioStreamEnd"] == true { break; }
+            }
+            assert_eq!(videos,usize::from(!interrupted));
+            send(&mut ws,json!({"serverContent":{"turnComplete":true}})).await;
+            client.await.unwrap();
+        }
+    });
+}
+
+#[tokio::test]
+async fn live_socket_flood_allows_audio_and_eof_before_the_backlog_drains() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    for _ in 0..512 {
+        ws.feed(Message::text(
+            r#"{"serverContent":{"outputTranscription":{"text":"busy"}}}"#,
+        ))
+        .await
+        .unwrap();
+    }
+    ws.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    tx.unbounded_send(BrainInput::Audio(vec![5])).unwrap();
+    drop(tx);
+    let mut seen = 0;
+    tokio::select! {
+        _ = async {
+            while let Some(event) = events.try_next().await.unwrap() {
+                assert!(matches!(event,BrainEvent::TextDelta(_)));
+                seen += 1;
+                assert!(seen < 256, "socket backlog starved local input");
+                tokio::task::yield_now().await;
+            }
+        } => panic!("unexpected end"),
+        _ = async {
+            assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+            assert_eq!(receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],true);
+        } => {}
+    }
+}
+
+#[tokio::test]
+async fn live_discards_a_waiting_frame_when_eof_is_ready_at_the_cooldown_boundary() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    tokio::time::pause();
+    tx.unbounded_send(BrainInput::Audio(vec![3])).unwrap();
+    tx.unbounded_send(frame(22, 0, 0)).unwrap();
+    assert!(futures::poll!(events.next()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    drop(tx);
+    tokio::time::resume();
+    let client = tokio::spawn(async move { events.try_collect::<Vec<_>>().await.unwrap() });
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+        true
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap(), [BrainEvent::Finished]);
+}
+
+#[test]
+fn live_scene_attribution_survives_deep_backlog_without_starving_input() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut ws, tx, mut events) = live_with_first_frame().await;
+        ws.get_ref().set_nodelay(true).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        // The single blocking worker runs the gate, JPEG B, then the marker.
+        let (release, gate) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(3)));
+        tx.unbounded_send(frame(22, 16, 8)).unwrap();
+        assert!(futures::poll!(events.next()).is_pending());
+        let encoded = tokio::task::spawn_blocking(|| ());
+        for _ in 0..512 {
+            ws.feed(Message::text(
+                r#"{"serverContent":{"outputTranscription":{"text":"busy"}}}"#,
+            ))
+            .await
+            .unwrap();
+        }
+        send(
+            &mut ws,
+            json!({"toolCall":{"functionCalls":[{"id":"a","name":"inspect","args":{}}]}}),
+        )
+        .await;
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        encoded.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        // Queue audio after the drain starts. The client must send it even
+        // while event delivery is backpressured and B is waiting to transmit.
+        assert!(matches!(
+            events.try_next().await.unwrap(),
+            Some(BrainEvent::TextDelta(_))
+        ));
+        tx.unbounded_send(BrainInput::Audio(vec![5])).unwrap();
+        drop(tx);
+        for _ in 1..32 {
+            assert!(matches!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::TextDelta(_))
+            ));
+        }
+        let audio = tokio::time::timeout(Duration::from_secs(1), receive(&mut ws))
+            .await
+            .unwrap();
+        assert!(audio["realtimeInput"]["audio"].is_object());
+        for _ in 32..512 {
+            assert!(matches!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::TextDelta(_))
+            ));
+        }
+        assert!(matches!(events.try_next().await.unwrap(),
+            Some(BrainEvent::Update { envelope, .. }) if envelope.observation_id == Some(11)));
+        let client = tokio::spawn(events.try_collect::<Vec<_>>());
+        assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+        assert_eq!(
+            receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+            true
+        );
+        send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+        assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
+    });
+}
+
+#[tokio::test]
+async fn openai_rejects_non_string_tool_call_id() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let deltas = [
+            json!({"tool_calls":[{"index":4,"id":"a","function":{"name":"text","arguments":""}}]}),
+            json!({"tool_calls":[{"id":2,"function":{"name":"text","arguments":{"text":"B","finish_on_success":true}}}]}),
+        ];
+        Request::read(&listener)
+            .await
+            .chat(&deltas, "tool_calls")
+            .await;
+    });
+    let input = stream::iter([BrainInput::Text("go".into())]).boxed();
+    let events = model.open(context(), input).collect::<Vec<_>>().await;
+    assert!(matches!(events.as_slice(), [Err(ModelError::Protocol(_))]));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_sends_immediately_eligible_screenshot_before_eof() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let server = tokio::spawn(async move {
+        let mut ws = live_server(&listener, true).await;
+        assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+        let video = receive(&mut ws).await;
+        assert_eq!(video["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+        let data = video["realtimeInput"]["video"]["data"].as_str().unwrap();
+        assert_eq!(
+            image::load_from_memory(&STANDARD.decode(data).unwrap())
+                .unwrap()
+                .width(),
+            16
+        );
+        assert_eq!(
+            receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+            true
+        );
+        send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    });
+    let events = run(&*live, vec![BrainInput::Audio(vec![55]), frame(11, 16, 8)]).await;
+    assert_eq!(events, [BrainEvent::Finished]);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_coalesces_ready_newer_observation_at_cooldown_expiry() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    tokio::time::pause();
+    tx.unbounded_send(frame(22, 16, 8)).unwrap();
+    assert!(futures::poll!(events.next()).is_pending());
+    // Keep the client unpolled until the queued F3 and timer are both ready.
+    tx.unbounded_send(frame(33, 24, 8)).unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let client = tokio::spawn(events.try_collect::<Vec<_>>());
+    let video = receive(&mut ws).await;
+    let data = video["realtimeInput"]["video"]["data"].as_str().unwrap();
+    assert_eq!(
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .width(),
+        24
+    );
+    drop(tx);
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
+}
+
+#[tokio::test]
+async fn live_admits_post_deadline_screenshot_before_eof_even_after_cached_frame() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    tokio::time::pause();
+    tx.unbounded_send(BrainInput::Audio(vec![1])).unwrap();
+    tx.unbounded_send(frame(22, 16, 8)).unwrap();
+    assert!(futures::poll!(events.next()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    // Resume the client with the timer, fresh capture and EOF all ready.
+    tx.unbounded_send(frame(33, 24, 8)).unwrap();
+    drop(tx);
+    tokio::time::resume();
+    let client = tokio::spawn(events.try_collect::<Vec<_>>());
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    let video = receive(&mut ws).await;
+    let data = video["realtimeInput"]["video"]["data"]
+        .as_str()
+        .expect("expected fresh video before audioStreamEnd");
+    assert_eq!(
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .width(),
+        24
+    );
+    assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+        true
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
+}
+
+#[tokio::test]
+async fn live_cooldown_drain_reaches_latest_observation_across_interleaved_audio_and_tokio_mpsc() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let input = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
+    let mut events = live.open(context(), input);
+    tx.send(frame(11, 8, 8)).await.unwrap();
+    let mut ws = tokio::select! {
+        event = events.next() => panic!("unexpected event: {event:?}"),
+        ws = async {
+            let mut ws = live_server(&listener, true).await;
+            assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
+            ws
+        } => ws,
+    };
+    tokio::time::pause();
+    tx.send(frame(22, 16, 8)).await.unwrap();
+    assert!(futures::poll!(events.next()).is_pending());
+    assert_eq!(tx.capacity(), 16);
+    for sample in [1, 2] {
+        tx.send(BrainInput::Audio(vec![sample])).await.unwrap();
+    }
+    tx.send(frame(33, 24, 8)).await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let client = tokio::spawn(events.try_collect::<Vec<_>>());
+    for sample in [1_i16, 2] {
+        let audio = receive(&mut ws).await;
+        assert_eq!(
+            audio["realtimeInput"]["audio"]["data"],
+            STANDARD.encode(sample.to_le_bytes())
+        );
+    }
+    let video = receive(&mut ws).await;
+    let data = video["realtimeInput"]["video"]["data"].as_str().unwrap();
+    assert_eq!(
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .width(),
+        24
+    );
+    drop(tx);
+    assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+        true
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
+}
+
+#[tokio::test]
+async fn live_cooldown_expiry_drains_cached_and_fresh_observations_before_eof() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    tokio::time::pause();
+    tx.unbounded_send(BrainInput::Audio(vec![1])).unwrap();
+    tx.unbounded_send(frame(22, 16, 8)).unwrap();
+    assert!(futures::poll!(events.next()).is_pending());
+
+    // Resume with both the timer and F3 ready, followed by fresh F4 and EOF.
+    tx.unbounded_send(frame(33, 24, 8)).unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tx.unbounded_send(frame(44, 32, 8)).unwrap();
+    drop(tx);
+    tokio::time::resume();
+
+    let client = tokio::spawn(events.try_collect::<Vec<_>>());
+    assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    let video = receive(&mut ws).await;
+    let data = video["realtimeInput"]["video"]["data"].as_str().unwrap();
+    assert_eq!(
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .width(),
+        32
+    );
+    assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+        true
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
+}
+
+#[tokio::test]
+async fn chat_tools_distinguish_stop_from_completion_and_normalize_string_query_prefix() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        let tools = req.json()["tools"].as_array().unwrap().clone();
+        let stop_desc = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "stop")
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let click_desc = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "click")
+            .unwrap()["function"]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(stop_desc.contains("Never call stop to complete"));
+        assert!(click_desc.contains("uncertain"));
+        req.chat(
+            &[
+                json!({"tool_calls":[{"index":0,"id":"q1","type":"function","function":{"name":"click","arguments":r#"{"target":"query: Issues tab"}"#}}]}),
+                json!({"tool_calls":[{"index":1,"id":"q2","type":"function","function":{"name":"click","arguments":r#"{"target":"Query:  RUN "}"#}}]}),
+                json!({"tool_calls":[{"index":2,"id":"q3","type":"function","function":{"name":"click","arguments":r#"{"target":"query:"}"#}}]}),
+            ],
+            "tool_calls",
+        )
+        .await;
+    });
+    let events = run(&*model, vec![BrainInput::Text("Issues".into())]).await;
+    assert_eq!(events.len(), 3);
+    assert!(matches!(
+        &events[0],
+        BrainEvent::Update {
+            update: deskdive::control::Update::Ready(deskdive::control::Action::Click {
+                target: deskdive::models::Target::Query(q),
+                ..
+            }),
+            ..
+        } if q == "Issues tab"
+    ));
+    assert!(matches!(
+        &events[1],
+        BrainEvent::Update {
+            update: deskdive::control::Update::Ready(deskdive::control::Action::Click {
+                target: deskdive::models::Target::Query(q),
+                ..
+            }),
+            ..
+        } if q == "RUN"
+    ));
+    assert!(matches!(
+        &events[2],
+        BrainEvent::Update {
+            update: deskdive::control::Update::Ready(deskdive::control::Action::Click {
+                target: deskdive::models::Target::Query(q),
+                ..
+            }),
+            ..
+        } if q == "query:"
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn openai_unindexed_continuation_matches_known_call_id_across_multiple_calls() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let deltas = [
+            json!({"tool_calls":[
+                {"index":0,"id":"c1","function":{"name":"text","arguments":"{\"text\":"}},
+                {"index":1,"id":"c2","function":{"name":"key","arguments":"{\"chord\":[\"Enter\"]}"}}
+            ]}),
+            json!({"tool_calls":[{"id":"c1","function":{"arguments":"\"hi\"}"}}]}),
+        ];
+        Request::read(&listener)
+            .await
+            .chat(&deltas, "tool_calls")
+            .await;
+    });
+    let events = run(&*model, vec![BrainInput::Text("go".into())]).await;
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        &events[0],
+        BrainEvent::Update {
+            update: deskdive::control::Update::Ready(deskdive::control::Action::Text(s)),
+            ..
+        } if s == "hi"
+    ));
+    assert!(matches!(
+        &events[1],
+        BrainEvent::Update {
+            update: deskdive::control::Update::Ready(deskdive::control::Action::Key { chord }),
+            ..
+        } if chord == &["Enter"]
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_cooldown_drain_handles_over_64_audio_packets_before_fresh_frame_and_eof() {
+    let (mut ws, tx, mut events) = live_with_first_frame().await;
+    tokio::time::pause();
+    tx.unbounded_send(frame(22, 16, 8)).unwrap();
+    assert!(futures::poll!(events.next()).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for i in 0_i16..66 {
+        tx.unbounded_send(BrainInput::Audio(vec![i])).unwrap();
+    }
+    tx.unbounded_send(frame(33, 24, 8)).unwrap();
+    drop(tx);
+    tokio::time::resume();
+
+    let client = tokio::spawn(events.try_collect::<Vec<_>>());
+    for _ in 0..66 {
+        assert!(receive(&mut ws).await["realtimeInput"]["audio"].is_object());
+    }
+    let video = receive(&mut ws).await;
+    let data = video["realtimeInput"]["video"]["data"].as_str().unwrap();
+    assert_eq!(
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .width(),
+        24
+    );
+    assert_eq!(
+        receive(&mut ws).await["realtimeInput"]["audioStreamEnd"],
+        true
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(client.await.unwrap().unwrap(), [BrainEvent::Finished]);
+}
+
+#[test]
+fn live_defers_tool_result_until_cancellation_behind_transcription_is_processed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (mut ws, tx, mut events) = live_with_first_frame().await;
+        ws.get_ref().set_nodelay(true).unwrap();
+        send(
+            &mut ws,
+            json!({"toolCall":{"functionCalls":[{"id":"job","name":"clear","args":{}}]}}),
+        )
+        .await;
+        let Some(Ok(BrainEvent::Update { envelope, .. })) = events.next().await else {
+            panic!("expected tool update");
+        };
+        assert_eq!(envelope.command_id, "job");
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let (release, gate) = std::sync::mpsc::channel();
+        let worker = tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(3)));
+        tx.unbounded_send(frame(22, 16, 8)).unwrap();
+        assert!(futures::poll!(events.next()).is_pending());
+        let encoded = tokio::task::spawn_blocking(|| ());
+
+        send(
+            &mut ws,
+            json!({"serverContent":{"inputTranscription":{"text":"wait"}}}),
+        )
+        .await;
+        send(&mut ws, json!({"toolCallCancellation":{"ids":["job"]}})).await;
+        tx.unbounded_send(tool_result("job")).unwrap();
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        encoded.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(tx);
+
+        let client = tokio::spawn(events.try_collect::<Vec<_>>());
+        send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+        let out = client.await.unwrap().unwrap();
+        assert!(
+            out.iter().any(|e| matches!(
+                e,
+                BrainEvent::Update {
+                    envelope,
+                    update: deskdive::control::Update::Cancelled(_),
+                } if envelope.command_id == "job"
+            )),
+            "expected Cancelled update, got {out:?}"
+        );
+        assert!(matches!(
+            ws.next().await,
+            None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+        ));
+    });
+}

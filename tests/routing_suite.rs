@@ -897,3 +897,73 @@ fn example_profiles_resolve_offline_without_provider_credentials() {
         assert_eq!(caps.brain_audio_input, matches!(brain, "live" | "router"));
     }
 }
+
+#[tokio::test]
+async fn target_guidance_follows_the_selected_motor() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mut config = RoutingConfig::from_toml_str(&format!(
+        r#"
+        [routing]
+        brain="chat"
+        motor="direct"
+        speech="disabled"
+        verify="os"
+        [profiles.chat]
+        adapter="openai-compat"
+        endpoint="{endpoint}"
+        [profiles.vision]
+        adapter="openai-grounding"
+        endpoint="{endpoint}"
+        [profiles.vla]
+        adapter="vla-msgpack"
+        [profiles.gateway]
+        adapter="aggregate"
+        endpoint="{endpoint}"
+        api_key_env="CARGO_PKG_NAME"
+    "#
+    ))
+    .unwrap();
+    for (motor, expected) in [
+        ("direct", "Text grounding is unavailable"),
+        ("vision", "A grounding model locates the target"),
+        ("vla", "A grounding model locates the target"),
+        ("gateway", "only with a grounding model"),
+        ("standalone", "only with a grounding model"),
+    ] {
+        let brain = if motor == "standalone" {
+            deskdive::models::brain::build(&config.profiles["chat"], None).unwrap()
+        } else {
+            config.routing.motor = motor.into();
+            build_models(&config).unwrap().brain
+        };
+        let input = stream::iter([BrainInput::Text("click".into())]).boxed();
+        let client = tokio::spawn(brain.open(ctx(), input).try_collect::<Vec<_>>());
+        let (socket, _, body) = read_request(&listener, "chat/completions").await;
+        respond(
+            socket,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        )
+        .await;
+        client.await.unwrap().unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["messages"][0]["role"], "user");
+        let click = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "click")
+            .unwrap();
+        let target = &click["function"]["parameters"]["properties"]["target"];
+        let guidance = target["description"].as_str().unwrap();
+        assert!(guidance.contains(expected), "{motor}: {guidance}");
+        assert!(guidance.ends_with("Never guess its position."));
+        if motor == "direct" {
+            assert!(target["properties"].get("query").is_none(), "{target}");
+            assert_eq!(target["required"], serde_json::json!(["point"]));
+        } else {
+            assert!(target["properties"].get("query").is_some(), "{target}");
+        }
+    }
+}

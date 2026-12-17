@@ -33,7 +33,7 @@ Prebuilt v0.3.0 Release assets (with `SHA256SUMS` verification):
 - `deskdive-x86_64-apple-darwin.tar.gz`
 - `deskdive-x86_64-pc-windows-msvc.zip`
 
-Primary tested on Linux X11; prebuilt macOS (`ScreenCaptureKit` on macOS 14+ with Quartz fallback) and Windows archives ship on every release with `SHA256SUMS`.
+Primarily tested on Linux X11; prebuilt macOS (`ScreenCaptureKit` on macOS 14+ with Quartz fallback) and Windows archives ship on every release with `SHA256SUMS`.
 
 ## CLI Reference (`deskdive 0.3.0`)
 

@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use deskdive::{
     audio::{AudioBackend, AudioError},
-    control::{ControlConfig, ControlHandle, ControlStatus, Envelope, start_control},
+    control::{
+        Action, ControlConfig, ControlHandle, ControlStatus, Envelope, Update, start_control,
+    },
     desktop::*,
     models::*,
     overlay::*,
@@ -49,11 +51,15 @@ impl<T> Events<T> {
 
 #[derive(Default)]
 pub struct Harness {
+    pub preview_surface: FakeOverlay,
     pub input: Events<InputEvent>,
     pub hud: Events<OverlayEvent>,
     pub tokens: Mutex<Vec<CancellationToken>>,
     pub actuator: tokio::sync::Mutex<()>,
+    pub preview_gate: tokio::sync::Mutex<()>,
+    pub preview_ack: tokio::sync::Mutex<()>,
     pub brains: Mutex<Vec<(Ctx, UnboundedSender<BrainEvent>)>>,
+    pub retired: Mutex<Vec<String>>,
     pub brain_inputs: Arc<Mutex<Vec<BrainInput>>>,
     pub goals: Mutex<Vec<MotorGoal>>,
     pub motor_events: Mutex<Option<Vec<MotorEvent>>>,
@@ -82,17 +88,23 @@ pub fn config() -> ControlConfig {
         review_timeout: Duration::from_secs(10),
         model_timeout: Duration::from_secs(30),
         capture: CaptureRequest::default(),
+        ..Default::default()
     }
 }
 
 impl Harness {
     pub async fn start(self: &Arc<Self>) -> ControlHandle {
+        self.start_with_config(config()).await
+    }
+
+    pub async fn start_with_config(self: &Arc<Self>, config: ControlConfig) -> ControlHandle {
         start_control(
-            config(),
+            config,
             self.clone(),
             self.clone(),
             Some(self.clone()),
             ModelBundle {
+                decider: Arc::new(NoopDecider),
                 speech: self.clone(),
                 brain: self.clone(),
                 motor: self.clone(),
@@ -104,8 +116,31 @@ impl Harness {
         .unwrap()
     }
 
+    pub fn last_review(&self) -> ReviewPrompt {
+        self.scenes
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|scene| match &scene.pill {
+                PillState::Reviewing(prompt) => Some(prompt.clone()),
+                _ => None,
+            })
+            .expect("review presented")
+    }
+
+    pub fn confirm(&self, review_id: u64) {
+        self.hud
+            .push(OverlayEvent::ConfirmClicked(ReviewActivation {
+                review_id,
+                presentation_id: self.last_review().presentation_id,
+                verified_origin: true,
+            }));
+    }
+
     pub fn physical(&self, kind: InputKind) {
         self.input.push(InputEvent {
+            server_time_ms: None,
             at: Instant::now(),
             source: InputSource::Physical,
             kind,
@@ -156,6 +191,7 @@ impl DesktopBackend for Harness {
                 frame: Arc::new(frame),
                 monitors: vec![],
                 active_window: Some(WindowInfo {
+                    editable: Some(true),
                     id: self.window.load(Ordering::Relaxed).to_string(),
                     title: "Draft".into(),
                     app: Some("Editor".into()),
@@ -216,11 +252,44 @@ impl DesktopBackend for Harness {
             capture_exclusion: true,
             input_injection: !self.capture_only.load(Ordering::Relaxed),
             physical_input_monitoring: true,
+            keyboard_confirmation: false,
+            intervention: Some(deskdive::desktop::InterventionCapability {
+                source: deskdive::desktop::InterventionSource::Fake,
+                relinquishment_bound: std::time::Duration::from_millis(50),
+            }),
         }
     }
 }
 
 impl Overlay for Harness {
+    fn presentation_slot(&self) -> &PresentationSlot {
+        self.preview_surface.presentation_slot()
+    }
+
+    fn supports_confirmation(&self) -> bool {
+        true
+    }
+
+    fn present_reserved(
+        &self,
+        scene: Scene,
+        context: HudContext,
+        ticket: PresentationTicket,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async move {
+            if matches!(context.presentation, HudPresentation::DryRun(_)) {
+                self.log("preview queued");
+                let _permit = self.preview_gate.lock().await;
+                self.preview_surface
+                    .present_reserved(scene.clone(), context.clone(), ticket)
+                    .await?;
+                self.log("preview drawn");
+                let _ack = self.preview_ack.lock().await;
+            }
+            self.present_hud(scene, context).await
+        })
+    }
+
     fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async move {
             self.log("present");
@@ -305,6 +374,12 @@ impl Speech for Harness {
 }
 
 impl Brain for Harness {
+    fn retire_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.retired.lock().unwrap().push(session_id.into());
+        })
+    }
+
     fn open(&self, ctx: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
         self.log("brain");
         let (tx, rx) = mpsc::unbounded();
@@ -389,5 +464,134 @@ impl Verify for Harness {
                 reason: "matched".into(),
             })
         })
+    }
+}
+
+pub fn query_click(label: &str) -> Update {
+    Update::Ready(Action::Click {
+        target: Target::Query(label.into()),
+        button: MouseButton::Left,
+        count: 1,
+    })
+}
+
+#[derive(Default)]
+pub struct Recorder {
+    pub io: Arc<Harness>,
+    pub shown: Mutex<Vec<(Scene, HudContext)>>,
+    pub cues: Mutex<Vec<HudCue>>,
+    pub recognition: Events<Result<SpeechEvent, ModelError>>,
+    pub microphone: Mutex<Option<tokio_util::sync::CancellationToken>>,
+}
+
+impl Speech for Recorder {
+    fn open(&self, ctx: Ctx, _: Input<Pcm>) -> Output<SpeechEvent> {
+        *self.microphone.lock().unwrap() = Some(ctx.cancellation_token);
+        self.recognition.stream().boxed()
+    }
+}
+
+impl Overlay for Recorder {
+    fn presentation_slot(&self) -> &PresentationSlot {
+        self.io.presentation_slot()
+    }
+
+    fn supports_confirmation(&self) -> bool {
+        true
+    }
+
+    fn present(&self, scene: Scene) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.io.present(scene)
+    }
+
+    fn present_hud(
+        &self,
+        scene: Scene,
+        context: HudContext,
+    ) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async move {
+            self.present(scene.clone()).await?;
+            self.shown.lock().unwrap().push((scene, context));
+            Ok(())
+        })
+    }
+
+    fn invalidate_feedback(&self, _generation_id: u64) {
+        self.io.log("invalidate");
+    }
+
+    fn feedback(&self, cue: HudCue) {
+        self.cues.lock().unwrap().push(cue);
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<OverlayEvent, OverlayError>> {
+        Overlay::events(self.io.as_ref())
+    }
+
+    fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.io.hide_for_capture()
+    }
+
+    fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
+        self.io.restore_after_capture()
+    }
+}
+
+impl Recorder {
+    pub fn listening(duplex: bool) -> Arc<Self> {
+        Arc::new(Self {
+            io: Arc::new(Harness {
+                capabilities: ModelCapabilities {
+                    speech_input: true,
+                    brain_audio_input: duplex,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    pub async fn start(self: &Arc<Self>) -> ControlHandle {
+        self.start_with(self.io.clone(), self.io.clone()).await
+    }
+
+    pub async fn start_with(
+        self: &Arc<Self>,
+        desktop: Arc<dyn DesktopBackend>,
+        verify: Arc<dyn Verify>,
+    ) -> ControlHandle {
+        start_control(
+            config(),
+            desktop,
+            self.clone(),
+            Some(self.io.clone()),
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                speech: self.clone(),
+                brain: self.io.clone(),
+                motor: self.io.clone(),
+                verify,
+                capabilities: self.io.capabilities,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    pub fn last(&self) -> (Scene, HudContext) {
+        self.shown.lock().unwrap().last().unwrap().clone()
+    }
+
+    pub fn partials(&self) -> Vec<String> {
+        self.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|cue| match &cue.kind {
+                HudCueKind::Partial(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
     }
 }

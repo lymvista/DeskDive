@@ -1,20 +1,20 @@
 //! Only complete function calls become control updates. No partial text or
 //! provider-supplied sequence number can execute a desktop action.
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{BrainEvent, Ctx, ModelError};
 use crate::{
-    control::{Action, Envelope, Update},
+    control::{Action, ActionBlock, ControlError, ControlValidation, Envelope, Update},
     desktop::{MouseButton, NormPoint, Rect},
     models::Target,
     overlay::OverlayShape,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum FinishOnSuccess {
+pub(in crate::models) enum FinishOnSuccess {
     #[default]
     Never,
     OnExecuted,
@@ -32,7 +32,7 @@ impl FinishOnSuccess {
     }
 }
 
-pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
+pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     let coordinate = json!({"type":"number", "minimum":0, "maximum":1});
     let point = json!({
         "type":"object",
@@ -42,7 +42,7 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     let string = json!({"type":"string"});
     let guidance = match motor {
         super::MotorMode::Grounded => {
-            r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Reserve point coordinates for explicit or unlabeled locations."#
+            r#"Provide an object with a short query naming only the visible control label (2-4 words, e.g. Issues tab, without surrounding landmarks). A grounding model locates the target. Use query only, never coordinates."#
         }
         super::MotorMode::Direct => {
             r#"Use {"point":{"x":0.75,"y":0.2}} with normalized screen coordinates for a clearly visible target. Text grounding is unavailable."#
@@ -57,6 +57,12 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
             "properties":{"point":point},
             "required":["point"]
+        })
+    } else if motor == super::MotorMode::Grounded {
+        json!({
+            "type":"object",
+            "description":format!("{guidance} If the requested control is absent, obscured or ambiguous, explain that without acting. Never guess its position."),
+            "properties":{"query":string}, "required":["query"], "additionalProperties":false
         })
     } else {
         json!({
@@ -176,6 +182,24 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             }}),
             &["shapes"],
         ),
+        function(
+            "action_block",
+            "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item. A review stops the sequence.",
+            json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
+                "items":{"type":"object","additionalProperties":false,"properties":{
+                    "move":{"type":"object","properties":{"target":target},"required":["target"]},
+                    "click":{"type":"object","properties":{"target":target,
+                        "button":{"type":"string","enum":["left","middle","right"]},
+                        "count":{"type":"integer","minimum":1,"maximum":255}},
+                        "required":["target"]},
+                    "type_text":{"type":"object","properties":{"text":string},"required":["text"]},
+                    "press_key":{"type":"object","properties":{"chord":{"type":"array","items":string,"minItems":1}},"required":["chord"]},
+                    "scroll":{"type":"object","properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}},"required":["target","delta"]},
+                    "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]}
+                }}
+            }}),
+            &["steps"],
+        ),
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
             "semantic_action",
@@ -190,9 +214,8 @@ pub(super) fn declarations(motor: super::MotorMode) -> Vec<Value> {
     ]
 }
 
-pub(super) fn chat_declarations(motor: super::MotorMode) -> Vec<Value> {
-    let mut tools = declarations(motor);
-    for tool in &mut tools {
+pub(in crate::models) fn allow_finish_on_success(tools: &mut [Value]) {
+    for tool in tools {
         if FinishOnSuccess::for_tool(tool["name"].as_str().unwrap_or_default())
             != FinishOnSuccess::Never
         {
@@ -202,23 +225,296 @@ pub(super) fn chat_declarations(motor: super::MotorMode) -> Vec<Value> {
             });
         }
     }
-    tools
 }
 
-pub(super) fn chat_update(
+// Gemini's Schema protobuf rejects additionalProperties.
+pub(in crate::models) fn strip_additional_properties(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("additionalProperties");
+            for child in map.values_mut() {
+                strip_additional_properties(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_additional_properties(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+const TARGET_ERROR: &str = r#"TARGET_MODE_MISMATCH: Use query only, e.g. {"query":"Save"}, for each target or drag endpoint. Omit coordinates."#;
+
+const TARGET_MODE_MISMATCH: &str = "TARGET_MODE_MISMATCH";
+
+pub(in crate::models) struct ToolError {
+    pub error: ModelError,
+    code: &'static str,
+}
+
+impl ToolError {
+    pub(in crate::models) fn is_target_mismatch(&self) -> bool {
+        self.code == TARGET_MODE_MISMATCH
+    }
+}
+
+impl From<ModelError> for ToolError {
+    fn from(error: ModelError) -> Self {
+        Self {
+            error,
+            code: "INVALID_TOOL_ARGUMENTS",
+        }
+    }
+}
+
+pub(in crate::models) fn feedback<T>(result: &Result<T, ToolError>) -> Value {
+    match result {
+        Err(failure) => {
+            json!({"status":"failed","code":failure.code,"error":failure.error.to_string()})
+        }
+        Ok(_) => {
+            json!({"status":"skipped","error":"Skipped due to another invalid call. Retry the corrected batch."})
+        }
+    }
+}
+
+pub(in crate::models) struct RejectedBatch {
+    pub error: ModelError,
+    pub responses: Vec<Value>,
+}
+
+/// Stage all calls in provider order. Even skipped siblings need a tool result.
+pub(in crate::models) fn batch<'a>(
+    motor: super::MotorMode,
+    calls: impl Iterator<Item = &'a super::chat::Call>,
+    chat: bool,
+) -> Result<(Vec<Update>, FinishOnSuccess), RejectedBatch> {
+    let results: Vec<_> = calls
+        .map(|call| checked(motor, &call.name, call.args()?, chat))
+        .collect();
+    let mut finish = FinishOnSuccess::Never;
+    let mut updates = Vec::with_capacity(results.len());
+    if let Some(index) = results.iter().position(Result::is_err) {
+        let responses = results.iter().map(feedback).collect();
+        let mut results = results;
+        let failure = results.swap_remove(index).unwrap_err();
+        return Err(RejectedBatch {
+            error: failure.error,
+            responses,
+        });
+    }
+    if let [Ok((_, rule))] = results.as_slice() {
+        finish = *rule;
+    }
+    updates.extend(results.into_iter().flatten().map(|(update, _)| update));
+    Ok((updates, finish))
+}
+
+fn serialized_coordinates(text: &str) -> bool {
+    serde_json::from_str::<Value>(text.trim()).is_ok_and(|v| {
+        v.as_object().is_some_and(|o| {
+            o.contains_key("bounds")
+                || o.contains_key("point")
+                || o.contains_key("x")
+                || o.contains_key("y")
+        })
+    })
+}
+
+fn valid_query_str(text: &str) -> bool {
+    let trimmed = text.trim();
+    let query = trimmed
+        .get(..6)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("query:"))
+        .map_or(trimmed, |prefix| {
+            let _ = prefix;
+            trimmed[6..].trim()
+        });
+    !query.is_empty() && !serialized_coordinates(query) && !coordinate_pair(query)
+}
+
+fn query_only(value: &Value) -> bool {
+    value.as_str().is_some_and(valid_query_str)
+        || (value.as_object().is_some_and(|o| o.len() == 1)
+            && value["query"].as_str().is_some_and(valid_query_str))
+}
+
+fn check_block_mode(motor: super::MotorMode, steps: &Value) -> Result<(), ToolError> {
+    let Some(steps) = steps.as_array() else {
+        return Ok(());
+    };
+    for step in steps {
+        for name in ["move", "click", "scroll"] {
+            if let Some(args) = step.get(name) {
+                check_mode(motor, name, args)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl ActionBlock {
+    /// Experimental opt-in decoder. Never run this on streamed text fragments.
+    /// Each argument is a JSON string. Separate complete steps with semicolons.
+    pub fn parse_terse(line: &str, motor: super::MotorMode) -> Result<Self, ModelError> {
+        let syntax = || invalid("Expected a complete click, type or key proposal");
+        if line.contains(['\r', '\n']) {
+            return Err(syntax());
+        }
+        let mut rest = line.trim();
+        let mut steps = Vec::new();
+        loop {
+            if steps.len() == Self::MAX_STEPS {
+                return Err(invalid("Expected 1 to 3 steps"));
+            }
+            let (verb, arg) = rest.split_once(' ').ok_or_else(syntax)?;
+            let (field, raw) = arg.trim_start().split_once('=').ok_or_else(syntax)?;
+            let grounded = verb == "click" && motor == super::MotorMode::Grounded;
+            if grounded
+                && (matches!(field, "x" | "y" | "point" | "bounds")
+                    || raw.starts_with(['{', '['])
+                    || coordinate_pair(raw))
+            {
+                return Err(invalid(TARGET_ERROR));
+            }
+            let mut values = serde_json::Deserializer::from_str(raw).into_iter::<String>();
+            let value = values.next().and_then(Result::ok).ok_or_else(syntax)?;
+            let step = match (verb, field) {
+                ("click", "target") => {
+                    json!({"click":{"target":{"query":value},"button":"left","count":1}})
+                }
+                ("type", "text") => json!({"type_text":{"text":value}}),
+                ("key", "name") => {
+                    json!({"press_key":{"chord":value.split('+').map(str::trim).collect::<Vec<_>>()}})
+                }
+                _ => return Err(syntax()),
+            };
+            steps.push(step);
+            rest = raw[values.byte_offset()..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            rest = rest.strip_prefix(';').ok_or_else(syntax)?.trim_start();
+        }
+        let (Update::Block(block), _) =
+            checked(motor, "action_block", json!({"steps":steps}), false)
+                .map_err(|failure| failure.error)?
+        else {
+            unreachable!()
+        };
+        Ok(block)
+    }
+}
+
+fn coordinate_pair(query: &str) -> bool {
+    let mut parts = query
+        .trim_matches([' ', '(', ')', '[', ']'])
+        .split([',', ' '])
+        .filter(|v| !v.is_empty());
+    (0..2).all(|_| parts.next().is_some_and(|v| v.parse::<f64>().is_ok())) && parts.next().is_none()
+}
+
+fn check_mode(motor: super::MotorMode, name: &str, args: &Value) -> Result<(), ToolError> {
+    if motor == super::MotorMode::Grounded {
+        let valid = match name {
+            "action_block" => {
+                check_block_mode(motor, &args["steps"])?;
+                true
+            }
+            "semantic_action" => !args["target"].as_str().is_some_and(serialized_coordinates),
+            "drag" => {
+                query_only(&args["from"])
+                    && query_only(&args["to"])
+                    && args.get("point").is_none()
+                    && args.get("bounds").is_none()
+                    && args.get("target").is_none()
+            }
+            "click" | "move" | "scroll" | "inspect" => {
+                (name == "inspect" && args.is_object() && args["target"].is_null()
+                    || query_only(&args["target"]))
+                    && ["point", "bounds", "from", "to"]
+                        .iter()
+                        .all(|key| args.get(key).is_none())
+            }
+            _ => true,
+        };
+        if !valid {
+            return Err(ToolError {
+                error: invalid(TARGET_ERROR),
+                code: TARGET_MODE_MISMATCH,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn check_fields(name: &str, args: &Value, chat: bool) -> Result<(), ModelError> {
+    // Top-level keys do not vary with motor mode.
+    static SCHEMAS: LazyLock<Vec<Value>> =
+        LazyLock::new(|| declarations(super::MotorMode::Unspecified));
+    let schema = SCHEMAS
+        .iter()
+        .find(|tool| tool["name"] == name)
+        .ok_or_else(|| invalid("Unknown desktop tool"))?;
+    if args.as_object().is_some_and(|args| {
+        args.keys().any(|key| {
+            !(chat && key == "finish_on_success")
+                && schema["parameters"]["properties"].get(key).is_none()
+        })
+    }) {
+        return Err(invalid(
+            "Unexpected tool argument. Use only declared fields.",
+        ));
+    }
+    Ok(())
+}
+
+/// A typed gateway action is externally tagged. Check the original fields
+/// before serde can discard an extra coordinate next to a valid target.
+pub(in crate::models) fn gateway_update(
+    motor: super::MotorMode,
+    value: Value,
+) -> Result<Update, ToolError> {
+    if let Some(steps) = value.get("block") {
+        check_block_mode(motor, steps)?;
+    }
+    if let Some(args) = value.get("semantic_action") {
+        check_mode(motor, "semantic_action", args)?;
+    }
+    if let Some(action) = value["ready"].as_object() {
+        for (name, args) in action {
+            check_mode(motor, name, args)?;
+            // Typed text and wait carry a string and a Duration, respectively.
+            if !matches!(name.as_str(), "text" | "wait") {
+                check_fields(name, args, false)?;
+            }
+        }
+    }
+    validated(serde_json::from_value(value).map_err(|_| super::transport::invalid_response())?)
+        .map_err(Into::into)
+}
+
+/// Check the raw object before the permissive legacy target parser can discard fields.
+pub(in crate::models) fn checked(
+    motor: super::MotorMode,
     name: &str,
     args: Value,
-) -> Result<(Update, FinishOnSuccess), ModelError> {
-    let finish = match args.get("finish_on_success") {
-        None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
-        Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
-        Some(_) => {
-            let err = invalid("finish_on_success must be a boolean");
-            warn_rejected(name, &args, &err);
-            return Err(err);
-        }
+    chat: bool,
+) -> Result<(Update, FinishOnSuccess), ToolError> {
+    let validate = || -> Result<_, ToolError> {
+        check_mode(motor, name, &args)?;
+        let finish = match args.get("finish_on_success") {
+            None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
+            Some(Value::Bool(true)) => FinishOnSuccess::for_tool(name),
+            Some(_) => return Err(invalid("finish_on_success must be a boolean").into()),
+        };
+        let update = parse(name, &args).and_then(validated)?;
+        check_fields(name, &args, chat)?;
+        Ok((update, finish))
     };
-    Ok((update(name, args)?, finish))
+    validate().inspect_err(|failure| warn_rejected(name, &args, &failure.error))
 }
 
 // Only declared field names and numbers in numeric fields are safe to show.
@@ -249,7 +545,7 @@ fn sanitized(args: &Value, schema: &Value) -> Value {
     }
 }
 
-pub(super) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
+pub(in crate::models) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
     let tool = declarations(super::MotorMode::Unspecified)
         .into_iter()
         .find(|tool| tool["name"] == name)
@@ -262,10 +558,11 @@ pub(super) fn warn_rejected(name: &str, args: &Value, error: &ModelError) {
     );
 }
 
-pub(super) fn update(name: &str, args: Value) -> Result<Update, ModelError> {
-    parse(name, &args)
-        .and_then(validated)
-        .inspect_err(|error| warn_rejected(name, &args, error))
+#[cfg(test)]
+pub(in crate::models) fn update(name: &str, args: Value) -> Result<Update, ModelError> {
+    checked(super::MotorMode::Unspecified, name, args, false)
+        .map(|(update, _)| update)
+        .map_err(|failure| failure.error)
 }
 
 fn invalid(message: impl Into<String>) -> ModelError {
@@ -402,6 +699,28 @@ fn parse(name: &str, args: &Value) -> Result<Update, ModelError> {
             .ok_or_else(|| invalid(format!("{key} must be a string")))
     };
     let action = match name {
+        "action_block" => {
+            let mut steps = args["steps"].clone();
+            if let Some(items) = steps.as_array_mut() {
+                for item in items {
+                    let Some(map) = item.as_object_mut() else {
+                        continue;
+                    };
+                    for variant in ["move", "click", "scroll"] {
+                        if let Some(body) = map.get_mut(variant).and_then(Value::as_object_mut)
+                            && let Some(raw) = body.get("target")
+                            && raw.is_string()
+                            && let Ok(Target::Query(q)) = target(raw, "target")
+                        {
+                            body.insert("target".into(), json!({"query": q}));
+                        }
+                    }
+                }
+            }
+            return serde_json::from_value(steps)
+                .map(Update::Block)
+                .map_err(|_| invalid("Expected 1 to 3 complete action steps"));
+        }
         "annotate" => {
             let shapes = match args.get("shapes") {
                 Some(Value::Array(shapes)) if !shapes.is_empty() && shapes.len() <= 16 => shapes,
@@ -504,145 +823,16 @@ pub fn valid_point(p: NormPoint) -> bool {
     (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)
 }
 
-fn check_point(field: &str, p: NormPoint) -> Result<(), ModelError> {
-    if valid_point(p) {
-        return Ok(());
-    }
-    let axis = if (0.0..=1.0).contains(&p.x) { "y" } else { "x" };
-    Err(invalid(format!(
-        "{field}.{axis} must be in [0,1]. Express x and y as fractions of screen width and height."
-    )))
-}
-
-fn check_target(field: &str, target: &Target) -> Result<(), ModelError> {
-    match target {
-        Target::Point(p) => check_point(&format!("{field}.point"), *p),
-        Target::Query(query) if query.trim().is_empty() => {
-            Err(invalid(format!("{field}.query must be a nonblank string")))
-        }
-        Target::Query(_) => Ok(()),
-    }
-}
-
-fn valid_circle(center: NormPoint, radius_px: f64) -> bool {
-    valid_point(center) && radius_px.is_finite() && radius_px > 0.0
-}
-
-/// Also check typed updates arriving from the aggregate adapter or batch scene deltas.
-pub fn validated(update: Update) -> Result<Update, ModelError> {
-    // Only the aggregate gateway supplies typed cancellations here. Preserve
-    // the distinction from the locally generated Live tool withdrawal even
-    // when the gateway happens to send the same reason.
-    if let Update::Cancelled(reason) = &update
-        && reason == Update::LIVE_TOOL_CANCELLED
-    {
-        return Ok(Update::Cancelled(format!("Gateway: {reason}")));
-    }
-    if let Update::SemanticAction {
-        intent,
-        target,
-        expected_effect,
-    } = &update
-    {
-        if intent.trim().is_empty() {
-            return Err(invalid("intent must be a nonblank string"));
-        }
-        if target.trim().is_empty() && !intent.eq_ignore_ascii_case("clipboard_paste") {
-            return Err(invalid("target must be a nonblank string"));
-        }
-        if expected_effect.trim().is_empty() {
-            return Err(invalid("expected_effect must describe the expected change"));
-        }
-    }
-    if let Update::SceneDelta { changes, .. } = &update {
-        for (i, shape) in changes.iter().enumerate() {
-            match shape {
-                OverlayShape::Circle { center, radius_px } => {
-                    check_point(&format!("shapes[{i}].circle.center"), *center)?;
-                    if !valid_circle(*center, *radius_px) {
-                        return Err(invalid(format!(
-                            "shapes[{i}].circle.radius_px must be a positive number in pixels"
-                        )));
-                    }
-                }
-                OverlayShape::Box { bounds } => {
-                    if bounds.width == 0 || bounds.height == 0 {
-                        return Err(invalid(format!(
-                            "shapes[{i}].box.bounds.width and .height must be positive pixel counts"
-                        )));
-                    }
-                }
-                OverlayShape::Arrow { from, to } => {
-                    check_point(&format!("shapes[{i}].arrow.from"), *from)?;
-                    check_point(&format!("shapes[{i}].arrow.to"), *to)?;
-                }
-                OverlayShape::Label { at, .. } => {
-                    check_point(&format!("shapes[{i}].label.at"), *at)?;
-                }
-            }
-        }
-        return Ok(update);
-    }
-    let Update::Ready(action) = &update else {
-        return Ok(update);
-    };
-    match action {
-        Action::Click { count: 0, .. } => {
-            return Err(invalid("count must be an integer in [1,255]"));
-        }
-        Action::Click { target, .. }
-        | Action::Move { target }
-        | Action::Inspect {
-            target: Some(target),
-        } => check_target("target", target)?,
-        Action::Scroll { target, delta } => {
-            check_target("target", target)?;
-            if *delta == 0 || !(-20..=20).contains(delta) {
-                return Err(invalid(
-                    "scroll.delta must be a nonzero integer in [-20,20]",
-                ));
-            }
-        }
-        Action::Drag { from, to } => {
-            check_target("from", from)?;
-            check_target("to", to)?;
-        }
-        Action::Key { chord } => {
-            if chord.is_empty() || chord.iter().any(|k| k.trim().is_empty()) {
-                return Err(invalid(
-                    "chord must be a nonempty array of nonblank key names",
-                ));
-            }
-        }
-        Action::Circle { center, radius_px } => {
-            check_point("center", *center)?;
-            if !valid_circle(*center, *radius_px) {
-                return Err(invalid("radius_px must be a positive number in pixels"));
-            }
-        }
-        Action::Box { bounds } => {
-            if bounds.width == 0 || bounds.height == 0 {
-                return Err(invalid(
-                    "bounds.width and bounds.height must be positive pixel counts",
-                ));
-            }
-        }
-        Action::Arrow { from, to } => {
-            check_point("from", *from)?;
-            check_point("to", *to)?;
-        }
-        Action::Label { at, .. } => check_point("at", *at)?,
-        Action::Inspect { target: None }
-        | Action::Text(_)
-        | Action::Wait(_)
-        | Action::Stop
-        | Action::Clear => {}
-    }
+fn validated(update: Update) -> Result<Update, ModelError> {
+    ControlValidation::update(&update).map_err(|error| match error {
+        ControlError::InvalidRequest(reason) => invalid(reason),
+        other => invalid(other.to_string()),
+    })?;
     Ok(update)
 }
 
 #[derive(Default, Clone, Copy)]
-pub(super) struct Scene {
+pub(in crate::models) struct Scene {
     pub observation_id: Option<u64>,
     pub revision: u64,
 }
@@ -678,18 +868,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scene_delta_allows_clear_and_checks_every_shape() {
-        let delta = |changes| Update::SceneDelta {
-            base_revision: 13,
-            changes,
-        };
-        assert_eq!(validated(delta(vec![])).unwrap(), delta(vec![]));
-        let circle = |radius_px| OverlayShape::Circle {
-            center: NormPoint { x: 0.5, y: 0.5 },
-            radius_px,
-        };
-        assert!(validated(delta(vec![circle(0.5); 17])).is_ok());
-        assert!(validated(delta(vec![circle(0.5), circle(f64::INFINITY)])).is_err());
+    fn block_schema_and_gateway_enforce_the_same_grounded_targets() {
+        let mode = super::super::MotorMode::Grounded;
+        let steps = json!([{"wait":{"ms":1}},{"move":{"target":{"point":{"x":0.2,"y":0.4}}}}]);
+        let args = json!({"steps":steps});
+        assert!(
+            checked(mode, "action_block", args.clone(), false)
+                .unwrap_err()
+                .is_target_mismatch()
+        );
+        assert!(
+            gateway_update(mode, json!({"block":steps}))
+                .unwrap_err()
+                .is_target_mismatch()
+        );
+        assert!(matches!(update("action_block", args), Ok(Update::Block(_))));
+        assert!(update("action_block", json!({"steps":steps,"extra":1})).is_err());
+        assert!(
+            update(
+                "action_block",
+                json!({"steps":[{"wait":{"ms":1,"extra":1}}]})
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -765,6 +966,76 @@ mod tests {
         assert!(
             err.to_string().contains("shapes[0]") && !err.to_string().contains("PRIVATE"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn grounded_mode_accepts_plain_string_labels_and_defaulted_action_block_clicks() {
+        for (name, args) in [
+            ("click", json!({"target":"COUNT"})),
+            ("move", json!({"target":"query: NEXT"})),
+            ("scroll", json!({"target":"List","delta":-3})),
+            ("drag", json!({"from":"File","to":"Bin"})),
+            (
+                "action_block",
+                json!({"steps":[
+                    {"click":{"target":"COUNT"}},
+                    {"click":{"target":{"query":"NEXT"}}},
+                    {"type_text":{"text":"ok"}}
+                ]}),
+            ),
+        ] {
+            let parsed = checked(super::super::MotorMode::Grounded, name, args, true)
+                .unwrap_or_else(|e| panic!("{name} failed: {}", e.error));
+            if name == "action_block"
+                && let (Update::Block(block), _) = parsed
+            {
+                assert_eq!(block.steps().len(), 3);
+                assert!(matches!(
+                    &block.steps()[0],
+                    crate::control::ActionBlockStep::Click {
+                        target: Target::Query(q),
+                        button: MouseButton::Left,
+                        count: 1,
+                    } if q == "COUNT"
+                ));
+            }
+        }
+
+        for bad in [
+            json!({"target":""}),
+            json!({"target":"0.3,0.4"}),
+            json!({"target":"query: 0.3,0.4"}),
+            json!({"target":"{\"point\":{\"x\":0,\"y\":1}}"}),
+            json!({"target":{"query":"Save","point":{"x":0,"y":1}}}),
+        ] {
+            let err = checked(super::super::MotorMode::Grounded, "click", bad, true)
+                .expect_err("coordinates must fail TARGET_MODE_MISMATCH");
+            assert!(err.is_target_mismatch(), "{}", err.error);
+        }
+
+        assert!(
+            checked(
+                super::super::MotorMode::Grounded,
+                "action_block",
+                json!({"steps":[{"click":{"target":"0.2,0.5"}}]}),
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            checked(
+                super::super::MotorMode::Grounded,
+                "action_block",
+                json!({"steps":[
+                    {"type_text":{"text":"1"}},
+                    {"type_text":{"text":"2"}},
+                    {"type_text":{"text":"3"}},
+                    {"type_text":{"text":"4"}}
+                ]}),
+                true,
+            )
+            .is_err()
         );
     }
 }

@@ -2,8 +2,20 @@
 //! events and acknowledgements cross the native overlay worker boundary.
 use super::native::{Surfaces, UiInput};
 use super::*;
+use crate::desktop::macos::Screen;
 use crate::desktop::{CoordinateMapper, macos::screens};
-use std::sync::{Mutex, mpsc};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+mod viewport;
+mod wake;
+use wake::Signal;
+type Wake = Arc<dyn Fn() + Send + Sync>;
 use tiny_skia::Pixmap;
 
 mod appkit;
@@ -22,23 +34,83 @@ pub fn run_with_appkit<T: Send + 'static>(
     let app = Application::launch()?;
     let (tx, rx) = mpsc::channel();
     *MAIN.lock().unwrap() = Some(tx);
-    let worker = std::thread::spawn(run);
+    // Set the flag before posting, including during panic unwinding. Thread
+    // is_finished() can still be false when the final event is consumed.
+    struct Finished(Arc<AtomicBool>);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+            appkit::post_wake();
+        }
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let finished = Finished(done.clone());
+    let worker = std::thread::spawn(move || {
+        let _finished = finished;
+        run()
+    });
     let mut windows = None;
-    while !worker.is_finished() {
+    loop {
         let _pool = Pool::new();
         while let Ok(task) = rx.try_recv() {
             task(&mut windows);
         }
+        if done.load(Ordering::Acquire) {
+            break;
+        }
         app.pump(windows.as_mut());
     }
     MAIN.lock().unwrap().take();
+    while let Ok(task) = rx.try_recv() {
+        task(&mut windows);
+    }
     drop(windows);
+    NativeOverlay::clear_status_items();
     worker
         .join()
         .map_err(|_| OverlayError::Backend("run_with_appkit worker".into()))
 }
 
-pub(super) struct Panels(mpsc::Sender<Task>);
+impl NativeOverlay {
+    pub(crate) fn wake_hover() {
+        appkit::post_wake();
+    }
+
+    pub(crate) fn dispatch_appkit(task: impl FnOnce() + Send + 'static) -> bool {
+        let Some(tx) = MAIN.lock().unwrap().clone() else {
+            return false;
+        };
+        if tx.send(Box::new(move |_| task())).is_err() {
+            return false;
+        }
+        appkit::post_wake();
+        true
+    }
+}
+
+pub(super) struct Panels {
+    sender: mpsc::Sender<Task>,
+    signal: Arc<Signal>,
+    layout: Option<(Rect, Vec<crate::desktop::MonitorInfo>)>,
+    displays: std::cell::RefCell<Vec<appkit::Display>>,
+    canvas_reset: bool,
+}
+
+struct Frame {
+    screens: Vec<Screen>,
+    dock: appkit::Display,
+    pill_input: Option<InputShape>,
+    panel_input: Option<InputShape>,
+    face: FaceKind,
+    workspace: Rect,
+    rebuild: bool,
+    patches: Vec<(Rect, Pixmap)>,
+    pill: Pixmap,
+    pill_bounds: Rect,
+    pill_dirty: bool,
+    panel: Option<(Pixmap, Rect)>,
+    panel_dirty: bool,
+}
 
 fn disconnected() -> OverlayError {
     OverlayError::Unavailable("run_with_appkit".into())
@@ -47,14 +119,22 @@ fn disconnected() -> OverlayError {
 impl Panels {
     pub(super) fn new() -> Result<Self, OverlayError> {
         let sender = MAIN.lock().unwrap().clone().ok_or_else(disconnected)?;
-        Self::dispatch(&sender, |windows| {
+        let signal = Arc::new(Signal::default());
+        let events = signal.clone();
+        Self::dispatch(&sender, move |windows| {
             if windows.is_some() {
                 return Err(OverlayError::Unavailable("NSPanel (duplicate)".into()));
             }
-            *windows = Some(Windows::new()?);
+            *windows = Some(Windows::new(events)?);
             Ok(())
         })?;
-        Ok(Self(sender))
+        Ok(Self {
+            sender,
+            signal,
+            layout: None,
+            displays: Default::default(),
+            canvas_reset: false,
+        })
     }
 
     fn dispatch<T: Send + 'static>(
@@ -67,6 +147,7 @@ impl Panels {
                 let _ = tx.send(task(windows));
             }))
             .map_err(|_| disconnected())?;
+        appkit::post_wake();
         rx.recv().map_err(|_| disconnected())?
     }
 
@@ -74,7 +155,7 @@ impl Panels {
         &self,
         task: impl FnOnce(&mut Windows) -> Result<T, OverlayError> + Send + 'static,
     ) -> Result<T, OverlayError> {
-        Self::dispatch(&self.0, move |state| {
+        Self::dispatch(&self.sender, move |state| {
             task(state.as_mut().ok_or_else(disconnected)?)
         })
     }
@@ -82,54 +163,141 @@ impl Panels {
 
 impl Drop for Panels {
     fn drop(&mut self) {
-        let _ = self.0.send(Box::new(|windows| {
+        let _ = self.sender.send(Box::new(|windows| {
             windows.take();
         }));
+        appkit::post_wake();
     }
 }
 
-fn dock_screen() -> Result<crate::desktop::MonitorInfo, OverlayError> {
-    let screens = screens().map_err(|e| OverlayError::Backend(e.to_string()))?;
-    screens
-        .iter()
-        .find(|s| s.info().primary)
-        .or_else(|| screens.first())
-        .map(|s| s.info())
-        .ok_or_else(|| OverlayError::Backend("no screens".into()))
-}
-
 impl Surfaces for Panels {
+    fn poll_interval(&self) -> Option<Duration> {
+        None
+    }
+    fn waker(&self) -> Option<Wake> {
+        let signal = self.signal.clone();
+        Some(Arc::new(move || signal.notify()))
+    }
+    fn wait(&mut self, timeout: Option<Duration>) -> Result<(), OverlayError> {
+        self.signal.wait(timeout);
+        Ok(())
+    }
+    fn set_wake(&mut self, wake: Wake) {
+        let _ = self.call(move |w| {
+            w.wake = Some(wake);
+            Ok(())
+        });
+    }
+    fn take_canvas_reset(&mut self) -> bool {
+        std::mem::take(&mut self.canvas_reset)
+    }
+    fn supports_partial_canvas_updates(&self) -> bool {
+        true
+    }
+    fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
+        if self.displays.borrow().is_empty() {
+            self.workspace()?;
+        }
+        Ok(self
+            .displays
+            .borrow()
+            .iter()
+            .map(|display| {
+                let mut info = display.screen.info();
+                info.work_area = Some(display.usable);
+                info.scale_factor = display.scale;
+                info
+            })
+            .collect())
+    }
+
+    fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
+        if self.displays.borrow().is_empty() {
+            self.workspace()?;
+        }
+        let displays = self.displays.borrow();
+        let dock = displays
+            .iter()
+            .find(|d| d.screen.id.to_string() == u.dock_id || u.dock_id.is_empty())
+            .copied()
+            .ok_or_else(|| OverlayError::Unavailable("NSScreenNumber".into()))?;
+        let screens: Vec<_> = displays.iter().map(|d| d.screen).collect();
+        let layout = (u.workspace, screens.iter().map(Screen::info).collect());
+        let rebuild = self.layout.as_ref() != Some(&layout);
+        if rebuild && u.canvas.is_none() {
+            self.canvas_reset = true;
+        }
+        let mut patches = Vec::new();
+        if let Some(canvas) = u.canvas {
+            let full = Rect {
+                x: 0,
+                y: 0,
+                width: canvas.width(),
+                height: canvas.height(),
+            };
+            if let Some(damage) = u.damage
+                && !rebuild
+            {
+                for &area in damage {
+                    if let Some((r, _)) = viewport::clamp_viewport(area, full) {
+                        let patch = tiny_skia::IntRect::from_xywh(r.x, r.y, r.width, r.height)
+                            .and_then(|b| canvas.clone_rect(b))
+                            .ok_or_else(|| OverlayError::Backend("Canvas damage bounds".into()))?;
+                        patches.push((r, patch));
+                    }
+                }
+            } else {
+                patches.push((full, canvas.clone()));
+            }
+        }
+        let uploaded = !patches.is_empty();
+        let frame = Frame {
+            screens,
+            dock,
+            pill_input: u.pill_input,
+            panel_input: u.panel_input,
+            face: u.face,
+            workspace: u.workspace,
+            rebuild,
+            patches,
+            pill: u.pill.clone(),
+            pill_bounds: u.pill_bounds,
+            pill_dirty: u.pill_dirty,
+            panel: u.panel.map(|(p, b)| (p.clone(), b)),
+            panel_dirty: u.panel_dirty,
+        };
+        self.call(move |w| w.draw(frame))?;
+        if uploaded {
+            self.layout = Some(layout);
+            self.canvas_reset = false;
+        }
+        Ok(())
+    }
+
     fn capture_excluded(&self) -> Result<bool, OverlayError> {
         self.call(|windows| Ok(windows.excluded))
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
-        screens()
-            .and_then(|s| CoordinateMapper::new(s.iter().map(|s| s.info()).collect()))
+        let displays = self.call(|_| {
+            screens()
+                .map_err(|e| OverlayError::Backend(e.to_string()))?
+                .into_iter()
+                .map(appkit::Display::new)
+                .collect::<ResultOf<Vec<_>>>()
+        })?;
+        let bounds = CoordinateMapper::new(displays.iter().map(|d| d.screen.info()).collect())
             .and_then(|m| m.bounds(None))
-            .map_err(|e| OverlayError::Backend(e.to_string()))
+            .map_err(|e| OverlayError::Backend(e.to_string()))?;
+        *self.displays.borrow_mut() = displays;
+        Ok(bounds)
     }
 
-    fn pill_scale(&self) -> Result<f32, OverlayError> {
-        Ok(dock_screen()?.scale_factor.clamp(1.0, 3.0) as f32)
-    }
     fn supports_transient_canvas(&self) -> bool {
         true
     }
     fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
         crate::desktop::macos::hud_pointer().map_err(|e| OverlayError::Backend(e.to_string()))
-    }
-
-    fn pill_dock(&self) -> Result<Rect, OverlayError> {
-        Ok(dock_screen()?.bounds)
-    }
-
-    fn pill_top_inset(&self) -> Result<u32, OverlayError> {
-        let display_id = dock_screen()?
-            .id
-            .parse::<u32>()
-            .map_err(|e| OverlayError::Backend(e.to_string()))?;
-        self.call(move |_| Ok(appkit::pill_top_inset(display_id)))
     }
 
     fn draw(
@@ -139,8 +307,21 @@ impl Surfaces for Panels {
         workspace: Rect,
         pill_bounds: Rect,
     ) -> Result<(), OverlayError> {
-        let (canvas, pill) = (canvas.cloned(), pill.clone());
-        self.call(move |windows| windows.draw(canvas.as_ref(), &pill, workspace, pill_bounds))
+        self.draw_update(DrawUpdate {
+            canvas,
+            pill,
+            workspace,
+            pill_bounds,
+            panel: None,
+            panel_dirty: false,
+            pill_dirty: true,
+            pill_damage: None,
+            damage: None,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: None,
+            panel_input: None,
+        })
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {

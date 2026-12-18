@@ -16,6 +16,10 @@ use tokio_util::sync::CancellationToken;
 
 pub fn ctx() -> Ctx {
     Ctx {
+        budget: None,
+        execution_mode: Default::default(),
+        command_origin: None,
+        memory: Default::default(),
         session_id: "lane-d".into(),
         generation_id: 3,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -31,6 +35,7 @@ pub fn profile(adapter: &str, endpoint: Option<String>) -> ProfileConfig {
         api_key_env: None,
         thinking: None,
         reasoning_effort: None,
+        cache: None,
     }
 }
 

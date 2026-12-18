@@ -11,8 +11,38 @@ use std::{
 };
 
 use super::*;
+use crate::control::ActionPacing;
+
+// Scope the observer to this action future, including its intermediate glide samples.
+tokio::task_local! {
+    // Trajectory rows already carry their own deadlines and interpolation.
+    static SAMPLED: ();
+    static MOTION: Box<dyn Fn((i32, i32)) + Send + Sync>;
+}
+
+impl dyn DesktopBackend {
+    pub(crate) async fn with_sample_timing<T>(playback: impl Future<Output = T>) -> T {
+        SAMPLED.scope((), playback).await
+    }
+
+    pub(crate) async fn with_motion_feedback<T>(
+        send: impl Fn((i32, i32)) + Send + Sync + 'static,
+        action: impl Future<Output = T>,
+    ) -> T {
+        MOTION.scope(Box::new(send), action).await
+    }
+}
 
 const HISTORY_LEN: usize = 16;
+/// Maximum RGBA allocation retained by one backend, excluding caller-owned frames.
+pub const FRAME_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+
+struct Slot {
+    meta: ObservationMeta,
+    frame: Option<Arc<RgbaImage>>,
+    active_window: Option<WindowInfo>,
+    pointer: Option<PointerState>,
+}
 
 pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
@@ -24,7 +54,17 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
     fn click_count(&self, _count: u8) {}
     fn wheel(&self, delta: i32) -> Result<(), DesktopError>;
+    fn before_key(&self, _key: &str, _pressed: bool) -> Result<(), DesktopError> {
+        Ok(())
+    }
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError>;
+    fn paste_chord(&self) -> Vec<String> {
+        ctrl_v()
+    }
+    /// A layout-dependent key can leave modifiers down if rollback also fails.
+    fn key_needs_release(&self, _key: &str) -> bool {
+        false
+    }
     fn type_text(&self, text: &str) -> impl Future<Output = Result<(), DesktopError>> + Send;
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
     fn caps(&self) -> Capabilities;
@@ -47,7 +87,7 @@ pub(super) async fn type_chars(
 
 #[derive(Default)]
 pub(super) struct DesktopCore {
-    history: Mutex<VecDeque<Observation>>,
+    history: Mutex<VecDeque<Slot>>,
     sequence: AtomicU64,
     actions: tokio::sync::Mutex<()>,
     interrupt: Mutex<CancellationToken>,
@@ -76,7 +116,31 @@ impl DesktopCore {
     }
 
     pub(super) fn observations(&self) -> Vec<Observation> {
-        self.history.lock().unwrap().iter().cloned().collect()
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|slot| {
+                Some(Observation {
+                    observation_id: slot.meta.observation_id,
+                    captured_at: slot.meta.captured_at,
+                    bounds: slot.meta.bounds,
+                    frame: slot.frame.clone()?,
+                    monitors: slot.meta.monitors.clone(),
+                    active_window: slot.active_window.clone(),
+                    pointer: slot.pointer,
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn metadata(&self) -> Vec<ObservationMeta> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|slot| slot.meta.clone())
+            .collect()
     }
 
     pub(super) fn held(&self) -> Vec<Held> {
@@ -102,11 +166,11 @@ impl DesktopCore {
 
     fn resolve(&self, id: u64, monitors: &[MonitorInfo]) -> Result<Rect, DesktopError> {
         let mut history = self.history.lock().unwrap();
-        history.retain(|o| o.monitors == monitors);
+        history.retain(|o| o.meta.monitors == monitors);
         history
             .iter()
-            .find(|o| o.observation_id == id)
-            .map(|o| o.bounds)
+            .find(|o| o.meta.observation_id == id)
+            .map(|o| o.meta.bounds)
             .ok_or(DesktopError::StaleObservation(id))
     }
 }
@@ -157,11 +221,42 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
         active_window,
         pointer,
     };
-    history.retain(|o| o.monitors == obs.monitors);
+    history.retain(|o| o.meta.monitors == obs.monitors);
     if history.len() == HISTORY_LEN {
         history.pop_front();
     }
-    history.push_back(obs.clone());
+    // Reserve the new allocation first. Count Vec capacity, including any
+    // unused space in native buffers, and drop old Arcs before insertion.
+    let bytes = obs.frame.as_raw().capacity();
+    let cache = bytes <= FRAME_HISTORY_BYTES;
+    let mut free = if cache {
+        FRAME_HISTORY_BYTES - bytes
+    } else {
+        FRAME_HISTORY_BYTES
+    };
+    for slot in history.iter_mut().rev() {
+        if let Some(frame) = &slot.frame {
+            if let Some(left) = free.checked_sub(frame.as_raw().capacity()) {
+                free = left;
+            } else {
+                slot.frame = None;
+                free = 0;
+            }
+        }
+    }
+    history.push_back(Slot {
+        meta: ObservationMeta {
+            observation_id: obs.observation_id,
+            captured_at,
+            bounds,
+            frame_size: obs.frame.dimensions(),
+            monitor_id: request.monitor_id,
+            monitors: obs.monitors.clone(),
+        },
+        frame: cache.then(|| obs.frame.clone()),
+        active_window: obs.active_window.clone(),
+        pointer: obs.pointer,
+    });
     Ok(obs)
 }
 
@@ -171,6 +266,7 @@ struct Action<'a, D: Driver> {
     token: CancellationToken,
     interrupted: CancellationToken,
     armed: bool,
+    pacing: ActionPacing,
 }
 
 impl<D: Driver> Drop for Action<'_, D> {
@@ -191,14 +287,23 @@ impl<D: Driver> Action<'_, D> {
     }
 
     fn set(&self, input: Held, pressed: bool) -> Result<(), DesktopError> {
+        if pressed && let Held::Key(key) = &input {
+            self.check()?;
+            self.driver.before_key(key, true)?;
+        }
         let mut held = self.driver.core().held.lock().unwrap();
         self.check()?;
         if pressed {
             if held.contains(&input) {
                 return Err(DesktopError::InvalidInput(format!("duplicate {input:?}")));
             }
-            input.send(self.driver, true)?;
-            held.push(input);
+            let result = input.send(self.driver, true);
+            if result.is_ok()
+                || matches!(&input, Held::Key(key) if self.driver.key_needs_release(key))
+            {
+                held.push(input);
+            }
+            result?;
         } else {
             input.send(self.driver, false)?;
             held.retain(|v| v != &input);
@@ -214,6 +319,7 @@ impl<D: Driver> Action<'_, D> {
         self.check()?;
         self.driver.move_to(point.0, point.1)?;
         crate::models::motor::telemetry::record_first_motion();
+        let _ = MOTION.try_with(|send| send(point));
         Ok(())
     }
 
@@ -259,6 +365,11 @@ impl<D: Driver> Action<'_, D> {
         let dx = f64::from(to.0) - f64::from(from.0);
         let dy = f64::from(to.1) - f64::from(from.1);
         let duration_ms = (90.0 + 0.20 * dx.hypot(dy)).clamp(90.0, 220.0).round() as u64;
+        let duration_ms = match self.pacing {
+            ActionPacing::Calm => duration_ms * 3 / 2,
+            ActionPacing::Standard => duration_ms,
+            ActionPacing::Fast => duration_ms / 3,
+        };
         let steps = (duration_ms * 60).div_ceil(1000).max(1);
         let started = Instant::now();
         let mut last = from;
@@ -275,7 +386,10 @@ impl<D: Driver> Action<'_, D> {
             }
 
             let t = i as f64 / steps as f64;
-            let eased = 1.0 - (1.0 - t).powi(2);
+            let eased = match self.pacing {
+                ActionPacing::Calm => t * t * (3.0 - 2.0 * t),
+                ActionPacing::Standard | ActionPacing::Fast => 1.0 - (1.0 - t).powi(2),
+            };
             let point = (
                 (f64::from(from.0) + dx * eased).round() as i32,
                 (f64::from(from.1) + dy * eased).round() as i32,
@@ -299,8 +413,25 @@ impl<D: Driver> Action<'_, D> {
         self.check()?;
         let monitors = self.driver.monitors()?;
         let bounds = self.driver.core().resolve(id, &monitors)?;
+        let target_pixel = |point: NormPoint| {
+            let (x, y) = point.to_pixel(bounds)?;
+            if !monitors.iter().any(|monitor| monitor.bounds.contains(x, y)) {
+                return Err(DesktopError::InvalidInput(
+                    "Target outside active displays".into(),
+                ));
+            }
+            Ok((x, y))
+        };
+        let sampled = SAMPLED.try_with(|_| ()).is_ok();
         match p {
-            Primitive::Move { point } => self.motion(point.to_pixel(bounds)?)?,
+            Primitive::Move { point } => {
+                let target = target_pixel(*point)?;
+                if sampled {
+                    self.motion(target)?;
+                } else {
+                    self.glide_to(id, target, &monitors).await?;
+                }
+            }
             Primitive::Press { button } => self.set(Held::Button(*button), true)?,
             Primitive::Release { button } => self.set(Held::Button(*button), false)?,
             Primitive::Click {
@@ -311,34 +442,49 @@ impl<D: Driver> Action<'_, D> {
                 if *count == 0 {
                     return Err(DesktopError::InvalidInput("count=0".into()));
                 }
-                self.glide_to(id, point.to_pixel(bounds)?, &monitors)
-                    .await?;
+                let target = target_pixel(*point)?;
+                self.glide_to(id, target, &monitors).await?;
                 tokio::task::yield_now().await;
-                self.check()?;
-                self.resolve_current(id)?;
+                let (hover, hold) = match self.pacing {
+                    ActionPacing::Calm => (300, 32),
+                    ActionPacing::Standard => (24, 16),
+                    ActionPacing::Fast => (4, 4),
+                };
+                let mut next_press = Instant::now() + Duration::from_millis(hover);
                 for i in 1..=*count {
-                    if i > 1 {
-                        self.wait_until(Instant::now() + Duration::from_millis(50))
-                            .await?;
-                        self.resolve_current(id)?;
+                    self.wait_until(next_press).await?;
+                    self.resolve_current(id)?;
+                    if self.pacing == ActionPacing::Calm
+                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
+                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
+                                < 3.0
+                        })
+                    {
+                        return Err(DesktopError::Cancelled);
                     }
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
+                    let pressed = Instant::now();
+                    next_press = pressed + Duration::from_millis(50);
+                    self.wait_until(pressed + Duration::from_millis(hold))
+                        .await?;
                     self.set(Held::Button(*button), false)?;
                 }
                 self.driver.click_count(0);
             }
             Primitive::Drag { from, to, button } => {
-                let from = from.to_pixel(bounds)?;
-                let to = to.to_pixel(bounds)?;
-                self.motion(from)?;
+                let from = target_pixel(*from)?;
+                let to = target_pixel(*to)?;
+                self.glide_to(id, from, &monitors).await?;
                 self.set(Held::Button(*button), true)?;
                 self.travel(id, from, to, &monitors).await?;
                 self.set(Held::Button(*button), false)?;
             }
             Primitive::Scroll { target, delta } => {
-                self.glide_to(id, target.to_pixel(bounds)?, &monitors)
-                    .await?;
+                let target = target_pixel(*target)?;
+                if !sampled {
+                    self.glide_to(id, target, &monitors).await?;
+                }
                 tokio::task::yield_now().await;
                 self.check()?;
                 self.resolve_current(id)?;
@@ -394,6 +540,16 @@ impl<D: Driver> DesktopBackend for D {
         primitive: Primitive,
         token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        self.apply_paced(observation_id, primitive, ActionPacing::Standard, token)
+    }
+
+    fn apply_paced(
+        &self,
+        observation_id: u64,
+        primitive: Primitive,
+        pacing: ActionPacing,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         let core = self.core();
         let interrupted = core.interrupt.lock().unwrap().clone();
         Box::pin(async move {
@@ -404,6 +560,7 @@ impl<D: Driver> DesktopBackend for D {
                 token,
                 interrupted,
                 armed: true,
+                pacing,
             };
             let result = action.run(observation_id, &primitive).await;
             action.armed = false;
@@ -435,7 +592,98 @@ impl<D: Driver> DesktopBackend for D {
         self.caps()
     }
 
+    fn paste_chord(&self) -> Vec<String> {
+        Driver::paste_chord(self)
+    }
+
     fn capture_backend(&self) -> Option<&'static str> {
         Driver::capture_backend(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone, Default)]
+    struct PartialPress {
+        desktop: FakeDesktop,
+        modifier_down: Arc<AtomicBool>,
+        can_release: Arc<AtomicBool>,
+    }
+
+    impl Driver for PartialPress {
+        fn core(&self) -> &DesktopCore {
+            self.desktop.core()
+        }
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.desktop.monitors()
+        }
+        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+            self.desktop.capture(bounds)
+        }
+        fn active_window(&self) -> Result<Option<WindowInfo>, DesktopError> {
+            Ok(None)
+        }
+        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+            Ok(None)
+        }
+        fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+            assert_eq!(key, "!");
+            if pressed {
+                // Shift succeeded, then the symbol and the rollback both failed.
+                self.modifier_down.store(true, Ordering::Relaxed);
+            } else if self.can_release.load(Ordering::Relaxed) {
+                assert!(
+                    self.modifier_down.swap(false, Ordering::Relaxed),
+                    "released twice"
+                );
+                return Ok(());
+            }
+            Err(DesktopError::Backend("partial chord".into()))
+        }
+        fn key_needs_release(&self, _: &str) -> bool {
+            self.modifier_down.load(Ordering::Relaxed)
+        }
+        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+        fn caps(&self) -> Capabilities {
+            self.desktop.caps()
+        }
+    }
+
+    #[tokio::test]
+    async fn release_all_retries_residual_strokes_after_a_failed_press_and_rollback() {
+        let driver = PartialPress::default();
+        let frame = driver.observe(CaptureRequest::default()).await.unwrap();
+        let chord = Primitive::Key {
+            chord: vec!["!".into()],
+        };
+        assert!(
+            driver
+                .apply(frame.observation_id, chord, CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(driver.modifier_down.load(Ordering::Relaxed));
+        assert!(driver.release_all_inputs().await.is_err());
+        driver.can_release.store(true, Ordering::Relaxed);
+        driver.release_all_inputs().await.unwrap();
+        assert!(!driver.modifier_down.load(Ordering::Relaxed));
+        driver.release_all_inputs().await.unwrap();
     }
 }

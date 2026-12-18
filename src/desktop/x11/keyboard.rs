@@ -1,4 +1,32 @@
 use super::*;
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+static REPEAT_GAP_MS: LazyLock<AtomicU64> = LazyLock::new(|| {
+    AtomicU64::new(
+        std::env::var("DESKDIVE_X11_REPEAT_KEY_GAP_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(18),
+    )
+});
+
+impl X11Desktop {
+    /// Process-wide XTest text pacing. Zero disables the repeat delay.
+    pub fn set_repeat_key_gap_ms(ms: u64) {
+        REPEAT_GAP_MS.store(ms, Ordering::Relaxed);
+    }
+}
+
+fn repeat_gap_ms(previous: Option<u8>, code: u8) -> u64 {
+    if previous == Some(code) {
+        REPEAT_GAP_MS.load(Ordering::Relaxed)
+    } else {
+        0
+    }
+}
 
 const SHIFT: u32 = 0xffe1;
 pub(crate) const ESCAPE: u32 = 0xff1b;
@@ -207,12 +235,20 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         .reply()?
         .mask
         .contains(KeyButMask::LOCK);
+    let mut previous = None;
     for ch in text.chars() {
         let sym = char_symbol(ch);
         let (code, shift) = match map.lookup(sym) {
             Some((code, shift)) => (code, shift ^ (ch.is_alphabetic() && caps)),
             None => (temporary.bind(sym).await?, false),
         };
+        // X clients can coalesce adjacent release/press pairs as autorepeat.
+        // Wait before pressing Shift so cancellation cannot strand a modifier.
+        let gap = repeat_gap_ms(previous, code);
+        if gap != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
+        }
+        previous = Some(code);
         if shift {
             let (modifier, _) = map.lookup(SHIFT).ok_or("XK_Shift_L")?;
             send(conn, modifier, true)?;
@@ -250,6 +286,16 @@ pub(crate) fn editor_symbol(conn: &RustConnection, code: u8, state: KeyButMask) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pacing_only_applies_to_adjacent_equal_keycodes() {
+        assert_eq!(repeat_gap_ms(None, 38), 0);
+        assert_eq!(repeat_gap_ms(Some(37), 38), 0);
+        assert_eq!(
+            repeat_gap_ms(Some(38), 38),
+            REPEAT_GAP_MS.load(Ordering::Relaxed)
+        );
+    }
+
     #[test]
     fn unicode_uses_x11_keysym_encoding() {
         assert_eq!(symbol("CTRL"), Some(0xffe3));

@@ -221,6 +221,7 @@ mod tests {
             },
             scale_factor: 1.0,
             primary: false,
+            work_area: None,
         };
         assert!(CoordinateMapper::new(vec![monitor(i32::MIN), monitor(i32::MAX)]).is_err());
     }

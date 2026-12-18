@@ -15,11 +15,17 @@ pub(crate) const PILL_ATOM: &[u8] = b"_DESKDIVE_PILL";
 /// Only XTEST slave devices are synthetic. Unknown IDs count as human input.
 pub struct XInputSources {
     synthetic: Vec<u16>,
+    pointers: Vec<u16>,
 }
 
 impl XInputSources {
     pub fn from_devices(devices: &[xinput::XIDeviceInfo]) -> Self {
         Self {
+            pointers: devices
+                .iter()
+                .filter(|d| d.enabled && d.type_ == DeviceType::SLAVE_POINTER)
+                .map(|d| d.deviceid)
+                .collect(),
             synthetic: devices
                 .iter()
                 .filter(|d| {
@@ -40,7 +46,20 @@ impl XInputSources {
         }
     }
 
-    pub(super) fn query(conn: &RustConnection) -> XResult<Self> {
+    // Unknown sources still cause takeover, but cannot authorize a review.
+    pub fn physical_pointer(&self, sourceid: u16) -> bool {
+        self.pointers.contains(&sourceid) && self.classify(sourceid) == InputSource::Physical
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allow_source_for_test(&mut self, sourceid: u16) {
+        self.synthetic.retain(|&id| id != sourceid);
+        if !self.pointers.contains(&sourceid) {
+            self.pointers.push(sourceid);
+        }
+    }
+
+    pub(crate) fn query(conn: &RustConnection) -> XResult<Self> {
         let version = conn.xinput_xi_query_version(2, 1)?.reply()?;
         if (version.major_version, version.minor_version) < (2, 1) {
             return Err("XI 2.1".into());
@@ -48,7 +67,7 @@ impl XInputSources {
         Self::devices(conn)
     }
 
-    fn devices(conn: &RustConnection) -> XResult<Self> {
+    pub(crate) fn devices(conn: &RustConnection) -> XResult<Self> {
         Ok(Self::from_devices(
             &conn.xinput_xi_query_device(Device::ALL)?.reply()?.infos,
         ))
@@ -114,12 +133,11 @@ impl Subscription {
     }
 
     fn convert(&mut self, event: Event) -> XResult<Option<InputEvent>> {
-        let at = Instant::now();
         let pressed = matches!(
             &event,
             Event::XinputRawButtonPress(_) | Event::XinputRawKeyPress(_)
         );
-        let (sourceid, kind) = match event {
+        let (sourceid, server_ms, kind) = match event {
             Event::XinputHierarchy(_) => {
                 self.sources = XInputSources::devices(&self.conn)?;
                 return Ok(None);
@@ -141,6 +159,7 @@ impl Subscription {
                 };
                 (
                     e.sourceid,
+                    e.time,
                     InputKind::Key {
                         key: key.into(),
                         pressed,
@@ -153,7 +172,7 @@ impl Subscription {
                 if dx == 0.0 && dy == 0.0 {
                     return Ok(None);
                 }
-                (e.sourceid, InputKind::Motion { dx, dy })
+                (e.sourceid, e.time, InputKind::Motion { dx, dy })
             }
             Event::XinputRawButtonPress(e) | Event::XinputRawButtonRelease(e) => {
                 let kind = match e.detail {
@@ -171,13 +190,14 @@ impl Subscription {
                     },
                     _ => return Ok(None),
                 };
-                (e.sourceid, kind)
+                (e.sourceid, e.time, kind)
             }
             _ => return Ok(None),
         };
         Ok(Some(InputEvent {
             source: self.sources.classify(sourceid),
-            at,
+            at: Instant::now(),
+            server_time_ms: Some(server_ms),
             kind,
         }))
     }
@@ -245,6 +265,27 @@ pub(super) fn subscribe() -> BoxStream<'static, Result<InputEvent, DesktopError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn a_drifting_server_never_moves_takeover_into_the_future() {
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let mut subscription = Subscription::open().unwrap();
+        for time in [42, 90_042, 90_392, u32::MAX - 100, 249] {
+            let press = xinput::RawKeyPressEvent {
+                time,
+                detail: u32::from(subscription.escape),
+                ..Default::default()
+            };
+            let event = subscription
+                .convert(Event::XinputRawKeyPress(press))
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.at, Instant::now());
+            assert_eq!(event.server_time_ms, Some(time));
+        }
+    }
+
     #[test]
     fn raw_axes_follow_mask_and_signed_fixed_point() {
         let raw = [xinput::Fp3232 {

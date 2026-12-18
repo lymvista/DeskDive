@@ -54,7 +54,36 @@ impl Segment {
     }
 }
 
+impl X11Desktop {
+    /// Alpha is normally opaque even when XWayland has masked the root.
+    pub fn blank_capture_diagnostic(
+        frame: &RgbaImage,
+        gnome_wayland: bool,
+    ) -> Option<&'static str> {
+        (gnome_wayland && frame.pixels().all(|p| p[0] | p[1] | p[2] == 0)).then_some(
+            "GNOME XWayland returned a blank desktop. For capture only, use a Wayland-enabled build with --session wayland and approve monitor sharing in the GNOME portal (xdg-desktop-portal-gnome, gst-launch-1.0 and the PipeWire plugin). Stock GNOME lacks zwlr_layer_shell_v1 for a visible HUD. Follow guidance in the terminal or sign in to GNOME on Xorg with --session x11 for desktop control."
+        )
+    }
+}
+
+fn gnome_wayland() -> bool {
+    let env = |key| std::env::var(key).unwrap_or_default().to_ascii_lowercase();
+    let session = env("XDG_SESSION_TYPE");
+    (session == "wayland" || (session.is_empty() && !env("WAYLAND_DISPLAY").is_empty()))
+        && [
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_DESKTOP",
+            "DESKTOP_SESSION",
+        ]
+        .into_iter()
+        .any(|key| {
+            let name = env(key);
+            name.contains("gnome") || name == "ubuntu"
+        })
+}
+
 pub(super) struct Capture {
+    gnome_wayland: bool,
     key: ScreenKey,
     composite: Option<composite::CompositeCapture>,
     readback: Readback,
@@ -95,7 +124,14 @@ impl Capture {
             )
         })()
         .ok();
+        let gnome_wayland = gnome_wayland();
+        if gnome_wayland {
+            tracing::warn!(
+                "GNOME may mask XWayland screenshots. Use --session wayland with the ScreenCast portal for capture only and follow guidance in the terminal. Stock GNOME lacks zwlr_layer_shell_v1 for a visible HUD. Sign in on Xorg for desktop control."
+            );
+        }
         Ok(Self {
+            gnome_wayland,
             key: ScreenKey::new(screen, s.root),
             composite: composite::CompositeCapture::new(conn, screen).ok(),
             readback: Readback {
@@ -111,6 +147,14 @@ impl Capture {
     }
 
     pub(super) fn grab(&mut self, conn: &Arc<RustConnection>, b: Rect) -> XResult<RgbaImage> {
+        let frame = self.grab_frame(conn, b)?;
+        if let Some(hint) = X11Desktop::blank_capture_diagnostic(&frame, self.gnome_wayland) {
+            return Err(hint.into());
+        }
+        Ok(frame)
+    }
+
+    fn grab_frame(&mut self, conn: &Arc<RustConnection>, b: Rect) -> XResult<RgbaImage> {
         // A worker can start, map or close during a readback. Retry with the
         // new set of surfaces, never publish a frame spanning the handover.
         for _ in 0..3 {
@@ -168,7 +212,9 @@ impl Capture {
             let image = self.readback.read_drawable(conn, self.key.root, b)?;
             Ok(hidden.matches(&self.key.huds()).then_some(image))
         })();
-        for hook in restore {
+        // A later worker may have failed before joining the unmap stack.
+        // Remap it first so the outer owner restores server order last.
+        for hook in restore.into_iter().rev() {
             if let Err(error) = hook(false) {
                 result = Err(error.into());
             }

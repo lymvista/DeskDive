@@ -1,9 +1,13 @@
 //! ARGB surfaces with server-side backing pixmaps. The Canvas never has an
 //! input region. The Pill is only explicitly focused while editing.
 
+use core::ffi::{c_int, c_short, c_ulong};
 use std::{
     collections::VecDeque,
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tiny_skia::Pixmap;
@@ -14,10 +18,11 @@ use x11rb::{
     protocol::{
         Event,
         composite::ConnectionExt as _,
-        randr::ConnectionExt as _,
+        randr::{ConnectionExt as _, NotifyMask},
         render::ConnectionExt as _,
         shape::{ConnectionExt as _, SK, SO},
         xfixes::{ConnectionExt as _, SelectionEventMask},
+        xinput::{self, ConnectionExt as _, Device, XIEventMask as Mask},
         xproto::{
             AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
             ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask, Gcontext,
@@ -33,7 +38,10 @@ use super::{
     native::{DrawUpdate, Surfaces, UiInput},
     *,
 };
-use crate::desktop::x11::{HideHook, HudRegistration, PILL_ATOM, keyboard};
+use crate::desktop::{
+    InputSource,
+    x11::{HideHook, HudRegistration, PILL_ATOM, XInputSources, keyboard},
+};
 
 type XResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -47,6 +55,15 @@ pub(super) struct Windows {
     root: Window,
     canvas: Layer,
     pill: Layer,
+    panel: Layer,
+    panel_open: bool,
+    panel_mapped: bool,
+    input_mask: InputMask,
+    panel_mask: InputMask,
+    face: FaceKind,
+    reset: bool,
+    work: WorkArea,
+    monitors: std::cell::RefCell<Vec<crate::desktop::MonitorInfo>>,
     gc: Gcontext,
     timestamp_atom: u32,
     queued: VecDeque<Event>,
@@ -55,10 +72,71 @@ pub(super) struct Windows {
     above: u32,
     cm: u32,
     compositor: bool,
+    visible: bool,
     check_cm_at: Option<Instant>,
     can_reconstruct: bool,
     target: Option<GetInputFocusReply>,
     registration: Option<HudRegistration>,
+    sources: XInputSources,
+    wake_rx: UnixStream,
+    wake_tx: Arc<UnixStream>,
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
+unsafe extern "C" {
+    fn poll(fds: *mut PollFd, count: c_ulong, timeout: c_int) -> c_int;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMask {
+    Bounding,
+    Exact(Option<InputShape>),
+}
+
+impl InputMask {
+    fn apply<'a>(
+        self,
+        c: &'a Rc<RustConnection>,
+        window: Window,
+    ) -> XResult<VoidCookie<'a, Rc<RustConnection>>> {
+        Ok(match self {
+            Self::Bounding => {
+                c.shape_combine(SO::SET, SK::INPUT, SK::BOUNDING, window, 0, 0, window)?
+            }
+            Self::Exact(region) => {
+                let mut rows = Vec::new();
+                if let Some(shape) = region {
+                    let r = shape.rect;
+                    for y in r.y..r.y + r.height as i32 {
+                        let inset = (0..=r.width as i32 / 2)
+                            .find(|x| shape.contains(r.x + x, y))
+                            .unwrap_or_default();
+                        rows.push(Rectangle {
+                            x: (r.x + inset) as i16,
+                            y: y as i16,
+                            width: (r.width - 2 * inset as u32) as u16,
+                            height: 1,
+                        });
+                    }
+                }
+                c.shape_rectangles(
+                    SO::SET,
+                    SK::INPUT,
+                    ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &rows,
+                )?
+            }
+        })
+    }
 }
 
 struct Layer {
@@ -93,7 +171,7 @@ impl<'c> Frame<'c> {
         pixels: &Pixmap,
         bounds: Rect,
         damage: Option<&[Rect]>,
-        shaped: bool,
+        solid: bool,
     ) -> XResult<()> {
         if (pixels.width(), pixels.height()) != (bounds.width, bounds.height) {
             return Err("X11 raster does not match window bounds".into());
@@ -132,7 +210,7 @@ impl<'c> Frame<'c> {
         };
         for &region in regions {
             if let Some(r) = clip(region, bounds)? {
-                let image = native_image(c, pixels, r)?;
+                let image = native_image(c, pixels, r, solid)?;
                 self.pending
                     .extend(image.put(c, pixmap, self.gc, r.x, r.y)?);
             }
@@ -157,7 +235,7 @@ impl<'c> Frame<'c> {
                 )?,
             );
         }
-        if shaped {
+        if solid {
             self.pending.push(c.shape_rectangles(
                 SO::SET,
                 SK::BOUNDING,
@@ -167,6 +245,9 @@ impl<'c> Frame<'c> {
                 0,
                 &opaque_regions(pixels),
             )?);
+        } else if damage.is_none() || resized {
+            self.pending
+                .push(c.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, x11rb::NONE)?);
         }
         for &region in regions {
             self.repair(layer, region)?;
@@ -227,7 +308,12 @@ fn clip(region: Rect, bounds: Rect) -> XResult<Option<Rectangle>> {
     }))
 }
 
-fn native_image(conn: &RustConnection, pixels: &Pixmap, r: Rectangle) -> XResult<Image<'static>> {
+fn native_image(
+    conn: &RustConnection,
+    pixels: &Pixmap,
+    r: Rectangle,
+    solid: bool,
+) -> XResult<Image<'static>> {
     let mut image = Image::allocate_native(r.width, r.height, 32, conn.setup())?;
     let little = image.byte_order() == ImageOrder::LsbFirst;
     let stride = pixels.width() as usize * 4;
@@ -235,7 +321,7 @@ fn native_image(conn: &RustConnection, pixels: &Pixmap, r: Rectangle) -> XResult
     let width = usize::from(r.width) * 4;
     for (source, dest) in pixels.data()[start..]
         .chunks(stride)
-        .zip(image.data_mut().chunks_exact_mut(width))
+        .zip(image.data_mut().chunks_mut(width))
     {
         for (&[r, g, b, a], out) in source[..width]
             .as_chunks::<4>()
@@ -243,6 +329,19 @@ fn native_image(conn: &RustConnection, pixels: &Pixmap, r: Rectangle) -> XResult
             .iter()
             .zip(dest.as_chunks_mut::<4>().0)
         {
+            // Shape supplies the binary silhouette without a compositor.
+            // Straight colour keeps antialiased ink from turning black.
+            let [r, g, b, a] = if solid && a != 255 {
+                if a < 128 {
+                    [0; 4]
+                } else {
+                    let ink =
+                        |v: u8| ((u16::from(v) * 255 + u16::from(a) / 2) / u16::from(a)) as u8;
+                    [ink(r), ink(g), ink(b), 255]
+                }
+            } else {
+                [r, g, b, a]
+            };
             *out = if little { [b, g, r, a] } else { [a, r, g, b] };
         }
     }
@@ -366,8 +465,44 @@ impl Windows {
         .check()?;
         let pill = make(
             PILL_ATOM,
-            EventMask::BUTTON_PRESS | EventMask::KEY_PRESS | EventMask::FOCUS_CHANGE,
+            EventMask::KEY_PRESS
+                | EventMask::FOCUS_CHANGE
+                | EventMask::ENTER_WINDOW
+                | EventMask::LEAVE_WINDOW
+                | EventMask::POINTER_MOTION,
         )?;
+        let panel = make(b"_DESKDIVE_PANEL", EventMask::LEAVE_WINDOW)?;
+        conn.change_property32(
+            PropMode::REPLACE,
+            panel,
+            atom(PILL_ATOM)?,
+            AtomEnum::CARDINAL,
+            &[1],
+        )?
+        .check()?;
+        conn.xinput_xi_select_events(
+            panel,
+            &[xinput::EventMask {
+                deviceid: Device::ALL_MASTER.into(),
+                mask: vec![Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::MOTION],
+            }],
+        )?
+        .check()?;
+        let sources = XInputSources::query(&conn)?;
+        conn.xinput_xi_select_events(
+            pill,
+            &[
+                xinput::EventMask {
+                    deviceid: Device::ALL_MASTER.into(),
+                    mask: vec![Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::MOTION],
+                },
+                xinput::EventMask {
+                    deviceid: Device::ALL.into(),
+                    mask: vec![Mask::HIERARCHY],
+                },
+            ],
+        )?
+        .check()?;
         conn.change_window_attributes(
             root,
             &ChangeWindowAttributesAux::new().event_mask(
@@ -377,10 +512,32 @@ impl Windows {
             ),
         )?
         .check()?;
+        if let Ok(cookie) = conn.randr_select_input(
+            root,
+            NotifyMask::SCREEN_CHANGE
+                | NotifyMask::OUTPUT_CHANGE
+                | NotifyMask::CRTC_CHANGE
+                | NotifyMask::RESOURCE_CHANGE,
+        ) {
+            let _ = cookie.check();
+        }
+        let work = WorkArea {
+            current: atom(b"_NET_CURRENT_DESKTOP")?,
+            area: atom(b"_NET_WORKAREA")?,
+            clients: atom(b"_NET_CLIENT_LIST")?,
+            partial: atom(b"_NET_WM_STRUT_PARTIAL")?,
+            strut: atom(b"_NET_WM_STRUT")?,
+            desktop: atom(b"_NET_WM_DESKTOP")?,
+        };
         let gc = conn.generate_id()?;
         conn.create_gc(gc, canvas, &CreateGCAux::new().graphics_exposures(0))?
             .check()?;
+        let (wake_rx, wake_tx) = UnixStream::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        wake_tx.set_nonblocking(true)?;
         Ok(Self {
+            wake_rx,
+            wake_tx: Arc::new(wake_tx),
             conn: Rc::new(conn),
             screen,
             root,
@@ -392,6 +549,18 @@ impl Windows {
                 window: pill,
                 backing: None,
             },
+            panel: Layer {
+                window: panel,
+                backing: None,
+            },
+            panel_open: false,
+            panel_mapped: false,
+            input_mask: InputMask::Bounding,
+            panel_mask: InputMask::Exact(None),
+            face: FaceKind::Pill,
+            reset: false,
+            work,
+            monitors: Default::default(),
             gc,
             timestamp_atom,
             queued: VecDeque::new(),
@@ -400,10 +569,12 @@ impl Windows {
             above,
             cm,
             compositor,
+            visible: false,
             check_cm_at: (!watches_cm).then(Instant::now),
             can_reconstruct,
             target: None,
             registration: None,
+            sources,
         })
     }
 
@@ -432,7 +603,7 @@ impl Windows {
     }
 
     fn raise(&self) -> XResult<()> {
-        for id in [self.canvas.window, self.pill.window] {
+        for id in [self.canvas.window, self.pill.window, self.panel.window] {
             self.conn
                 .configure_window(id, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?
                 .check()?;
@@ -444,33 +615,54 @@ impl Windows {
         Ok(self.conn.get_selection_owner(self.cm)?.reply()?.owner != x11rb::NONE)
     }
 
-    fn show(&self, visible: bool) -> XResult<()> {
+    fn show(&mut self, visible: bool) -> XResult<()> {
+        // Disarm before any unmap can fail. Re-arm only once all
+        // surfaces and their stacking order have been restored.
+        let was_visible = self.visible;
+        self.visible = false;
+        let pill = self.pill.window;
         let c = &self.conn;
+        for window in [pill, self.panel.window] {
+            InputMask::Exact(None).apply(c, window)?.check()?;
+        }
         if visible {
             // A simultaneous capture must see the registration before MapWindow.
             if let Some(registration) = &self.registration {
                 registration.visible(true);
             }
-            for id in [self.canvas.window, self.pill.window] {
+            for id in [self.canvas.window, self.pill.window]
+                .into_iter()
+                .chain(self.panel_open.then_some(self.panel.window))
+            {
                 c.map_window(id)?.check()?;
                 self.ensure_above(id)?;
             }
             self.raise()?;
             if let Some(registration) = &self.registration {
-                registration.after_remap(c, [self.canvas.window, self.pill.window])?;
+                registration.after_remap(c)?;
+            }
+            if self.panel_open {
+                self.panel_mask.apply(c, self.panel.window)?.check()?;
+            }
+            if self.pill.backing.is_some() {
+                self.input_mask.apply(c, pill)?.check()?;
             }
         } else {
             if let Some(registration) = &self.registration {
                 registration.before_unmap(c)?;
             }
+            c.unmap_window(self.panel.window)?.check()?;
             c.unmap_window(self.pill.window)?.check()?;
             c.unmap_window(self.canvas.window)?.check()?;
         }
         c.sync()?;
+        self.visible = visible;
+        self.panel_mapped = visible && self.panel_open;
         if !visible {
-            if self.composited()? {
-                // The manager repaints asynchronously after UnmapNotify.
-                std::thread::sleep(Duration::from_millis(34));
+            if was_visible {
+                // Allow the compositor or exposed clients to repaint before capture.
+                let delay = if self.composited()? { 34 } else { 50 };
+                std::thread::sleep(Duration::from_millis(delay));
                 c.sync()?;
             }
             if let Some(registration) = &self.registration {
@@ -551,6 +743,8 @@ impl Windows {
                 Event::Expose(e) => {
                     let layer = if e.window == self.canvas.window {
                         &self.canvas
+                    } else if e.window == self.panel.window {
+                        &self.panel
                     } else {
                         &self.pill
                     };
@@ -565,6 +759,12 @@ impl Windows {
                     )?;
                 }
                 Event::XfixesSelectionNotify(e) if e.selection == self.cm => check_cm = true,
+                Event::PropertyNotify(e)
+                    if [self.work.current, self.work.area, self.work.clients].contains(&e.atom) =>
+                {
+                    self.monitors.get_mut().clear();
+                    inputs.push(UiInput::Redraw);
+                }
                 Event::PropertyNotify(e) if e.window == self.root => {
                     if e.atom == u32::from(AtomEnum::RESOURCE_MANAGER) {
                         inputs.push(UiInput::Redraw);
@@ -576,10 +776,98 @@ impl Windows {
                 {
                     self.ensure_above(e.window)?;
                 }
-                Event::ButtonPress(e) if e.event == self.pill.window && e.detail == 1 => {
+                Event::XinputHierarchy(_) => {
+                    self.sources = XInputSources::devices(&self.conn)?;
+                }
+                Event::EnterNotify(e) if e.event == self.pill.window => {
+                    inputs.push(UiInput::Motion(e.root_x.into(), e.root_y.into()));
+                }
+                Event::LeaveNotify(e)
+                    if e.event == self.pill.window && e.mode != NotifyMode::GRAB =>
+                {
+                    inputs.push(UiInput::Leave);
+                }
+                Event::MotionNotify(e) if e.event == self.pill.window => {
+                    inputs.push(UiInput::Motion(e.root_x.into(), e.root_y.into()));
+                }
+                Event::XinputMotion(e) if e.event == self.pill.window => {
+                    inputs.push(UiInput::Motion(e.root_x >> 16, e.root_y >> 16));
+                }
+                Event::XinputButtonRelease(e)
+                    if e.response_type & 0x80 == 0
+                        && e.event == self.pill.window
+                        && e.detail == 1
+                        && self.sources.physical_pointer(e.sourceid) =>
+                {
+                    inputs.push(UiInput::Release(e.root_x >> 16, e.root_y >> 16));
+                }
+                Event::LeaveNotify(e)
+                    if e.event == self.panel.window && e.mode != NotifyMode::GRAB =>
+                {
+                    inputs.push(UiInput::PanelHover(None));
+                }
+                Event::XinputMotion(e) if e.event == self.panel.window => {
+                    let (x, y) = (e.event_x >> 16, e.event_y >> 16);
+                    if e.button_mask.first().is_some_and(|b| b & 2 != 0) {
+                        inputs.push(UiInput::PanelDrag(x, y, false));
+                    } else {
+                        inputs.push(UiInput::PanelHover(Some((x, y))));
+                    }
+                }
+                Event::XinputButtonRelease(e)
+                    if e.event == self.panel.window
+                        && e.detail == 1
+                        && e.response_type & 0x80 == 0
+                        && self.sources.physical_pointer(e.sourceid) =>
+                {
+                    inputs.push(UiInput::PanelDrag(e.event_x >> 16, e.event_y >> 16, true));
+                }
+                Event::XinputButtonPress(e)
+                    if e.response_type & 0x80 == 0
+                        && self.sources.physical_pointer(e.sourceid)
+                        && matches!(e.detail, 4 | 5) =>
+                {
+                    let delta = if e.detail == 4 { -1 } else { 1 };
+                    if e.event == self.panel.window {
+                        inputs.push(UiInput::PanelScroll(delta));
+                    } else if e.event == self.pill.window && self.face == FaceKind::Trusted {
+                        inputs.push(UiInput::CardScroll(delta));
+                    }
+                }
+                Event::XinputButtonPress(e)
+                    if e.response_type & 0x80 == 0
+                        && e.event == self.panel.window
+                        && e.detail == 1
+                        && self.sources.physical_pointer(e.sourceid) =>
+                {
+                    inputs.push(UiInput::PanelClick(e.event_x >> 16, e.event_y >> 16));
+                }
+                Event::XinputButtonPress(e)
+                    if e.response_type & 0x80 == 0
+                        && e.event == self.pill.window
+                        && e.detail == 3
+                        && self.sources.physical_pointer(e.sourceid) =>
+                {
+                    inputs.push(UiInput::TogglePanel);
+                }
+                Event::XinputButtonPress(e)
+                    if e.response_type & 0x80 == 0
+                        && e.event == self.pill.window
+                        && e.detail == 1 =>
+                {
+                    let physical = self.sources.physical_pointer(e.sourceid);
+                    if physical {
+                        inputs.push(UiInput::Press(e.root_x >> 16, e.root_y >> 16));
+                    }
                     inputs.push(UiInput::RootClick {
-                        local: (e.event_x.into(), e.event_y.into()),
-                        root: (e.root_x.into(), e.root_y.into()),
+                        source: if physical {
+                            InputSource::Physical
+                        } else {
+                            InputSource::Synthetic
+                        },
+                        // XI2 positions are signed 16.16 fixed point.
+                        local: (e.event_x >> 16, e.event_y >> 16),
+                        root: (e.root_x >> 16, e.root_y >> 16),
                         time: e.time,
                         predates: pre_marker,
                     });
@@ -612,7 +900,12 @@ impl Windows {
                     self.target = None;
                     inputs.push(UiInput::FocusLost);
                 }
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    self.monitors.get_mut().clear();
+                    inputs.push(UiInput::Redraw);
+                }
                 Event::ConfigureNotify(e) if e.window == self.root => {
+                    self.monitors.get_mut().clear();
                     if let Some(registration) = &self.registration {
                         registration.changed();
                     }
@@ -637,25 +930,24 @@ impl Windows {
                 if let Some(registration) = &self.registration {
                     registration.compositor(composited);
                 }
-                // Drop the old bounding shape. Until the new frame arrives,
-                // never expose transparent ARGB pixels to an uncomposited root.
-                if composited {
-                    self.conn
-                        .shape_mask(SO::SET, SK::BOUNDING, self.canvas.window, 0, 0, x11rb::NONE)?
-                        .check()?;
-                } else {
-                    self.conn
-                        .shape_rectangles(
+                // No previous ARGB pixels, opaque fallback or stale hits
+                // may show while the retained frame is being rebuilt.
+                let mut blank = Frame::new(&self.conn, self.gc);
+                for layer in [&self.canvas, &self.pill, &self.panel] {
+                    for kind in [SK::INPUT, SK::BOUNDING] {
+                        blank.pending.push(self.conn.shape_rectangles(
                             SO::SET,
-                            SK::BOUNDING,
+                            kind,
                             ClipOrdering::UNSORTED,
-                            self.canvas.window,
+                            layer.window,
                             0,
                             0,
                             &[],
-                        )?
-                        .check()?;
+                        )?);
+                    }
                 }
+                blank.finish()?;
+                self.reset = true;
                 inputs.push(UiInput::Redraw);
             }
         }
@@ -664,6 +956,139 @@ impl Windows {
         }
         Ok(inputs)
     }
+}
+
+struct WorkArea {
+    area: u32,
+    current: u32,
+    clients: u32,
+    partial: u32,
+    strut: u32,
+    desktop: u32,
+}
+
+impl WorkArea {
+    fn update(
+        &self,
+        c: &RustConnection,
+        root: Window,
+        workspace: Rect,
+        displays: &mut [crate::desktop::MonitorInfo],
+    ) -> XResult<()> {
+        let read = |id, atom, offset, count| -> XResult<Vec<u32>> {
+            let reply = c
+                .get_property(false, id, atom, AtomEnum::CARDINAL, offset, count)?
+                .reply()?;
+            Ok(reply.value32().into_iter().flatten().collect())
+        };
+        let desktop = read(root, self.current, 0, 1)?
+            .first()
+            .copied()
+            .unwrap_or_default();
+        let area = read(root, self.area, desktop.saturating_mul(4), 4)?;
+        let fallback = match area.as_slice() {
+            &[x, y, width, height] => Some(Rect {
+                x: x as i32,
+                y: y as i32,
+                width,
+                height,
+            }),
+            _ => None,
+        };
+        // Batch the client queries. A dock can disappear while we read it.
+        let clients = c
+            .get_property(false, root, self.clients, AtomEnum::WINDOW, 0, u32::MAX)?
+            .reply()?;
+        let mut requests = Vec::new();
+        for client in clients.value32().into_iter().flatten() {
+            requests.push((
+                client,
+                c.get_property(false, client, self.partial, AtomEnum::CARDINAL, 0, 12)?,
+                c.get_property(false, client, self.strut, AtomEnum::CARDINAL, 0, 4)?,
+            ));
+        }
+        let mut docks = Vec::new();
+        for (client, partial, legacy) in requests {
+            let Ok(reply) = partial.reply() else { continue };
+            let values = if reply.value_len == 12 {
+                reply
+            } else if let Ok(old) = legacy.reply()
+                && old.value_len == 4
+            {
+                old
+            } else {
+                continue;
+            };
+            if let Ok(owner) = read(client, self.desktop, 0, 1)
+                && owner
+                    .first()
+                    .is_some_and(|id| *id != desktop && *id != u32::MAX)
+            {
+                continue;
+            }
+            if let Some(values) = values.value32() {
+                docks.push(values.collect::<Vec<_>>());
+            }
+        }
+        for d in displays {
+            d.work_area = usable(d.bounds, workspace, fallback, &docks);
+        }
+        Ok(())
+    }
+}
+
+// EWMH strut endpoints are inclusive and relative to the entire root.
+// A partial reservation on one output need not shorten its neighbour.
+fn usable(bounds: Rect, root: Rect, global: Option<Rect>, docks: &[Vec<u32>]) -> Option<Rect> {
+    let edges = |r: Rect| {
+        [
+            r.x,
+            r.x.saturating_add_unsigned(r.width),
+            r.y,
+            r.y.saturating_add_unsigned(r.height),
+        ]
+    };
+    let root = edges(root);
+    let monitor = edges(bounds);
+    let mut area = monitor;
+    for edge in 0..4 {
+        let mut limit = 0;
+        let mut specified = false;
+        for dock in docks {
+            if dock[edge] == 0 {
+                continue;
+            }
+            specified = true;
+            let axis = if edge < 2 { 2 } else { 0 };
+            let i = 4 + 2 * edge;
+            if dock.len() == 4
+                || (i64::from(dock[i]) < i64::from(monitor[axis + 1])
+                    && i64::from(dock[i + 1]) >= i64::from(monitor[axis]))
+            {
+                limit = limit.max(dock[edge]);
+            }
+        }
+        let near = edge % 2 == 0;
+        let cutoff = if !specified {
+            global.map(edges).unwrap_or(monitor)[edge]
+        } else if near {
+            root[edge].saturating_add_unsigned(limit)
+        } else {
+            root[edge].saturating_sub_unsigned(limit)
+        };
+        area[edge] = if near {
+            area[edge].max(cutoff)
+        } else {
+            area[edge].min(cutoff)
+        };
+    }
+    let [x, right, y, bottom] = area;
+    (right > x && bottom > y && (global.is_some() || !docks.is_empty())).then(|| Rect {
+        x,
+        y,
+        width: right.abs_diff(x),
+        height: bottom.abs_diff(y),
+    })
 }
 
 fn xft_scale(resources: &[u8]) -> Option<f32> {
@@ -684,15 +1109,15 @@ fn xft_scale(resources: &[u8]) -> Option<f32> {
 fn opaque_regions(pixels: &Pixmap) -> Vec<Rectangle> {
     let mut regions = Vec::new();
     let width = pixels.width() as usize;
-    for (y, row) in pixels.data().chunks_exact(width * 4).enumerate() {
+    for (y, row) in pixels.data().chunks(width * 4).enumerate() {
         let mut x = 0;
         while x < width {
-            if row[x * 4 + 3] < 32 {
+            if row[x * 4 + 3] < 128 {
                 x += 1;
                 continue;
             }
             let start = x;
-            while x < width && row[x * 4 + 3] >= 32 {
+            while x < width && row[x * 4 + 3] >= 128 {
                 x += 1;
             }
             regions.push(Rectangle {
@@ -707,12 +1132,69 @@ fn opaque_regions(pixels: &Pixmap) -> Vec<Rectangle> {
 }
 
 impl Surfaces for Windows {
+    fn poll_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let tx = self.wake_tx.clone();
+        Some(Arc::new(move || {
+            // A full socket already guarantees a wake.
+            let _ = (&*tx).write(&[1]);
+        }))
+    }
+
+    fn wait(&mut self, mut timeout: Option<Duration>) -> ResultOf<()> {
+        // Checked requests can move events from the fd into x11rb's queue.
+        if self.queued.is_empty()
+            && let Some(event) = self.conn.poll_for_event().map_err(backend)?
+        {
+            self.queued.push_back(event);
+        }
+        if !self.queued.is_empty() {
+            return Ok(());
+        }
+        if let Some(at) = self.check_cm_at {
+            let remaining = at.saturating_duration_since(Instant::now());
+            timeout = Some(timeout.map_or(remaining, |t| remaining.min(t)));
+        }
+        let ms = timeout.map_or(-1, |d| {
+            d.as_nanos().div_ceil(1_000_000).min(c_int::MAX as u128) as c_int
+        });
+        const POLLIN: c_short = 1;
+        let mut fds = [self.conn.stream().as_raw_fd(), self.wake_rx.as_raw_fd()].map(|fd| PollFd {
+            fd,
+            events: POLLIN,
+            revents: 0,
+        });
+        // SAFETY: both descriptors remain open and poll writes only to this array.
+        if unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, ms) } < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(backend(e));
+            }
+        }
+        if fds[1].revents & POLLIN != 0 {
+            let mut buf = [0; 1024];
+            loop {
+                match self.wake_rx.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(backend(e)),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn set_visibility_hook(&mut self, hook: HideHook) -> Result<(), OverlayError> {
         self.registration = Some(HudRegistration::new(
             self.screen,
             self.root,
             self.canvas.window,
             self.pill.window,
+            Some(self.panel.window),
             self.compositor,
             hook,
         ));
@@ -748,14 +1230,18 @@ impl Surfaces for Windows {
     }
 
     fn supports_partial_canvas_updates(&self) -> bool {
-        true
-    }
-
-    fn supports_transient_canvas(&self) -> bool {
         self.compositor
     }
 
-    fn pill_scale(&self) -> Result<f32, OverlayError> {
+    fn supports_transient_canvas(&self) -> bool {
+        true
+    }
+
+    fn take_canvas_reset(&mut self) -> bool {
+        self.reset
+    }
+
+    fn ui_scale(&self, _display: &crate::desktop::MonitorInfo) -> Result<f32, OverlayError> {
         if let Ok(cookie) = self.conn.get_property(
             false,
             self.root,
@@ -773,6 +1259,17 @@ impl Surfaces for Windows {
         Ok(1.0)
     }
 
+    fn displays(&self) -> Result<Vec<crate::desktop::MonitorInfo>, OverlayError> {
+        if self.monitors.borrow().is_empty() {
+            let mut displays = self.enumerate()?;
+            self.work
+                .update(&self.conn, self.root, self.workspace()?, &mut displays)
+                .map_err(backend)?;
+            *self.monitors.borrow_mut() = displays;
+        }
+        Ok(self.monitors.borrow().clone())
+    }
+
     fn workspace(&self) -> Result<Rect, OverlayError> {
         let geom = self
             .conn
@@ -787,26 +1284,6 @@ impl Surfaces for Windows {
             height: geom.height.into(),
         })
     }
-    fn pill_dock(&self) -> Result<Rect, OverlayError> {
-        // The primary RandR monitor hosts the Pill; the root window is the
-        // union of every display, including dead space between them.
-        if let Ok(cookie) = self.conn.randr_get_monitors(self.root, true)
-            && let Ok(reply) = cookie.reply()
-            && let Some(m) = reply
-                .monitors
-                .iter()
-                .find(|m| m.primary)
-                .or_else(|| reply.monitors.first())
-        {
-            return Ok(Rect {
-                x: m.x.into(),
-                y: m.y.into(),
-                width: m.width.into(),
-                height: m.height.into(),
-            });
-        }
-        self.workspace()
-    }
     fn draw(
         &mut self,
         canvas: Option<&Pixmap>,
@@ -814,18 +1291,120 @@ impl Surfaces for Windows {
         workspace: Rect,
         pill_bounds: Rect,
     ) -> Result<(), OverlayError> {
-        self.draw_update(DrawUpdate {
-            canvas,
-            pill,
-            workspace,
-            pill_bounds,
-            damage: None,
-            pill_dirty: true,
-            pill_damage: None,
-        })
+        self.commit_frame(
+            DrawUpdate {
+                canvas,
+                pill,
+                panel: None,
+                panel_dirty: false,
+                workspace,
+                pill_bounds,
+                damage: None,
+                pill_dirty: true,
+                pill_damage: None,
+                dock_id: "",
+                face: super::FaceKind::Pill,
+                pill_input: None,
+                panel_input: None,
+            },
+            false,
+        )
     }
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> Result<(), OverlayError> {
+        self.commit_frame(update, true)
+    }
+    fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
+        self.show(visible).map_err(backend)
+    }
+    fn set_editing(&mut self, editing: bool) -> Result<(), OverlayError> {
+        self.editing(editing).map_err(backend)
+    }
+    fn poll(&mut self) -> Result<Vec<UiInput>, OverlayError> {
+        self.inputs().map_err(backend)
+    }
+}
+
+impl Windows {
+    fn enumerate(&self) -> Result<Vec<crate::desktop::MonitorInfo>, OverlayError> {
+        if let Ok(cookie) = self.conn.randr_get_monitors(self.root, true)
+            && let Ok(reply) = cookie.reply()
+            && !reply.monitors.is_empty()
+        {
+            return reply
+                .monitors
+                .into_iter()
+                .map(|m| {
+                    let name = self
+                        .conn
+                        .get_atom_name(m.name)
+                        .map_err(backend)?
+                        .reply()
+                        .map_err(backend)?
+                        .name;
+                    Ok(crate::desktop::MonitorInfo {
+                        id: String::from_utf8_lossy(&name).into_owned(),
+                        bounds: Rect {
+                            x: m.x.into(),
+                            y: m.y.into(),
+                            width: m.width.into(),
+                            height: m.height.into(),
+                        },
+                        scale_factor: 1.0,
+                        primary: m.primary,
+                        work_area: None,
+                    })
+                })
+                .collect();
+        }
+        Ok(vec![crate::desktop::MonitorInfo {
+            id: self.root.to_string(),
+            bounds: self.workspace()?,
+            scale_factor: 1.0,
+            primary: true,
+            work_area: None,
+        }])
+    }
+
+    fn commit_frame(
+        &mut self,
+        update: DrawUpdate<'_>,
+        update_input: bool,
+    ) -> Result<(), OverlayError> {
+        let next = if update_input {
+            InputMask::Exact(update.pill_input)
+        } else {
+            InputMask::Bounding
+        };
+        let panel_mask = InputMask::Exact(update.panel_input);
+        let pill_changed = self.reset
+            || next != self.input_mask
+            || self.face != update.face
+            || self
+                .pill
+                .backing
+                .as_ref()
+                .is_none_or(|b| b.bounds != update.pill_bounds)
+            || !update_input;
+        let panel_changed = self.reset
+            || panel_mask != self.panel_mask
+            || update.panel.is_some() != self.panel_mapped
+            || update.panel_dirty
+                && self.panel.backing.as_ref().map(|b| b.bounds) != update.panel.map(|(_, r)| r);
         let mut frame = Frame::new(&self.conn, self.gc);
+        if self.visible {
+            for (window, changed) in [
+                (self.pill.window, pill_changed),
+                (self.panel.window, panel_changed),
+            ] {
+                if changed {
+                    frame.pending.push(
+                        InputMask::Exact(None)
+                            .apply(&self.conn, window)
+                            .map_err(backend)?,
+                    );
+                }
+            }
+        }
         if let Some(canvas) = update.canvas {
             frame
                 .draw(
@@ -837,7 +1416,7 @@ impl Surfaces for Windows {
                 )
                 .map_err(backend)?;
         }
-        if update.pill_dirty {
+        if update.pill_dirty || self.reset {
             // Only the orb pulses. Its pixels never change the outer shape.
             let orb = update.pill_damage.filter(|_| {
                 self.pill
@@ -851,20 +1430,53 @@ impl Surfaces for Windows {
                     update.pill,
                     update.pill_bounds,
                     orb.as_ref().map(std::slice::from_ref),
-                    orb.is_none(),
+                    !self.compositor,
                 )
                 .map_err(backend)?;
         }
-        frame.finish().map_err(backend)
-    }
-    fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
-        self.show(visible).map_err(backend)
-    }
-    fn set_editing(&mut self, editing: bool) -> Result<(), OverlayError> {
-        self.editing(editing).map_err(backend)
-    }
-    fn poll(&mut self) -> Result<Vec<UiInput>, OverlayError> {
-        self.inputs().map_err(backend)
+        if self.visible && pill_changed {
+            frame
+                .pending
+                .push(next.apply(&self.conn, self.pill.window).map_err(backend)?);
+        }
+        let panel = self.panel.window;
+        if let Some((pixels, bounds)) = update.panel {
+            if update.panel_dirty || !self.panel_mapped || self.reset {
+                frame
+                    .draw(&mut self.panel, pixels, bounds, None, !self.compositor)
+                    .map_err(backend)?;
+                if self.visible && !self.panel_mapped {
+                    frame
+                        .pending
+                        .push(self.conn.map_window(panel).map_err(backend)?);
+                    frame.pending.push(
+                        self.conn
+                            .configure_window(
+                                panel,
+                                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                            )
+                            .map_err(backend)?,
+                    );
+                }
+            }
+            if self.visible && panel_changed {
+                frame
+                    .pending
+                    .push(panel_mask.apply(&self.conn, panel).map_err(backend)?);
+            }
+        } else if self.panel_mapped {
+            frame
+                .pending
+                .push(self.conn.unmap_window(panel).map_err(backend)?);
+        }
+        frame.finish().map_err(backend)?;
+        self.reset = false;
+        self.face = update.face;
+        self.input_mask = next;
+        self.panel_mask = panel_mask;
+        self.panel_open = update.panel.is_some();
+        self.panel_mapped = self.visible && self.panel_open;
+        Ok(())
     }
 }
 
@@ -888,25 +1500,71 @@ mod tests {
     }
 
     #[test]
-    fn isolated_xvfb_damage_and_exposure() -> XResult<()> {
-        // This test changes a root property and the CM selection. Keep both
-        // operations on a private server even when DISPLAY is already set.
+    fn top_dock_reserves_only_its_own_monitor() {
+        let root = Rect {
+            x: 0,
+            y: 0,
+            width: 3200,
+            height: 1080,
+        };
+        let global = Some(Rect {
+            y: 32,
+            height: 1048,
+            ..root
+        });
+        let left = Rect {
+            width: 1920,
+            ..root
+        };
+        let right = Rect {
+            x: 1920,
+            width: 1280,
+            ..root
+        };
+        let docks = [vec![0, 0, 32, 0, 0, 0, 0, 0, 0, 1919, 0, 0]];
+        assert_eq!(
+            usable(left, root, global, &docks),
+            Some(Rect {
+                y: 32,
+                height: 1048,
+                ..left
+            })
+        );
+        assert_eq!(usable(right, root, global, &docks), Some(right));
+        assert_eq!(
+            usable(right, root, global, &[]),
+            Some(Rect {
+                y: 32,
+                height: 1048,
+                ..right
+            })
+        );
+    }
+
+    // Always isolate XTest input, root properties and the CM selection.
+    fn isolated(test: &str) -> XResult<bool> {
         const CHILD: &str = "DESKDIVE_XVFB_SURFACE_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new("xvfb-run")
                 .args(["-a", "-n", "152"])
                 .arg(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "overlay::x11::tests::isolated_xvfb_damage_and_exposure",
-                ])
+                .arg("--exact")
+                .arg(format!("overlay::x11::tests::{test}"))
                 .env(CHILD, "1")
                 .status();
             if matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
                 eprintln!("Skipping X11 surface test because xvfb-run is unavailable.");
-                return Ok(());
+                return Ok(false);
             }
             assert!(status?.success());
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[test]
+    fn isolated_xvfb_damage_and_exposure() -> XResult<()> {
+        if !isolated("isolated_xvfb_damage_and_exposure")? {
             return Ok(());
         }
         let mut hud = Windows::new()?;
@@ -933,8 +1591,7 @@ mod tests {
         hud.draw(Some(&canvas), &pill, workspace, pill_bounds)?;
         hud.set_visible(true)?;
         hud.poll()?;
-        // Equal event timestamps on opposite sides of a marker still carry
-        // distinct queue order, even if other X events are interspersed.
+        // Even direct XSendEvent delivery cannot stand in for an XI2 press.
         let press = x11rb::protocol::xproto::ButtonPressEvent {
             response_type: x11rb::protocol::xproto::BUTTON_PRESS_EVENT,
             event: hud.pill.window,
@@ -943,25 +1600,57 @@ mod tests {
             detail: 1,
             ..Default::default()
         };
-        let send = || -> XResult<()> {
-            conn.send_event(false, press.event, EventMask::BUTTON_PRESS, press)?
-                .check()?;
+        conn.send_event(false, press.event, EventMask::NO_EVENT, press)?
+            .check()?;
+        assert!(
+            hud.poll()?
+                .iter()
+                .all(|i| !matches!(i, UiInput::RootClick { .. }))
+        );
+
+        // Exercise the real XI2 queue on both sides of the presentation barrier.
+        use x11rb::protocol::{xproto, xtest::ConnectionExt as _};
+        conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, hud.root, 84, 14, 0)?
+            .check()?;
+        let root = hud.root;
+        let click = || -> XResult<()> {
+            for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+                conn.xtest_fake_input(kind, 1, 0, root, 0, 0, 0)?.check()?;
+            }
             Ok(())
         };
-        send()?;
+        click()?;
         hud.timestamp()?;
-        send()?;
-        let order: Vec<_> = hud
-            .poll()?
+        click()?;
+        let batch = hud.poll()?;
+        assert!(batch.iter().any(|i| matches!(i, UiInput::Motion(84, 14))));
+        assert!(
+            !batch
+                .iter()
+                .any(|i| matches!(i, UiInput::Press(..) | UiInput::Release(..)))
+        );
+        let order: Vec<_> = batch
             .into_iter()
             .filter_map(|input| match input {
-                UiInput::RootClick { predates, time, .. } => Some((predates, time)),
+                UiInput::RootClick {
+                    predates,
+                    source,
+                    local,
+                    ..
+                } => Some((predates, source, local)),
                 _ => None,
             })
             .collect();
-        assert_eq!(order, [(true, 42), (false, 42)]);
+        assert_eq!(
+            order,
+            [
+                (true, InputSource::Synthetic, (4, 4)),
+                (false, InputSource::Synthetic, (4, 4))
+            ]
+        );
         assert_eq!(hud.capture_strategy()?, CaptureStrategy::Hide);
-        assert!(!hud.supports_transient_canvas());
+        assert!(hud.supports_transient_canvas());
+        assert!(!hud.supports_partial_canvas_updates());
         assert!(shape(SK::INPUT)?.is_empty());
         assert!(shape(SK::BOUNDING)?.is_empty());
 
@@ -973,7 +1662,8 @@ mod tests {
             b"Xft.dpi: 192\n",
         )?
         .check()?;
-        assert_eq!(hud.pill_scale()?, 2.0);
+        let displays = hud.displays()?;
+        assert_eq!(hud.ui_scale(&displays[0])?, 2.0);
         conn.set_selection_owner(window, hud.cm, x11rb::CURRENT_TIME)?
             .check()?;
         // Do not reconstruct until the registry knows the compositor started.
@@ -982,10 +1672,12 @@ mod tests {
         assert!(hud.supports_transient_canvas());
         assert_eq!(hud.capture_strategy()?, CaptureStrategy::Reconstruct);
         assert!(shape(SK::INPUT)?.is_empty());
-        assert!(!shape(SK::BOUNDING)?.is_empty());
+        assert!(shape(SK::BOUNDING)?.is_empty());
+        assert!(hud.take_canvas_reset());
 
         canvas.fill(tiny_skia::Color::from_rgba8(11, 22, 33, 255));
         hud.draw(Some(&canvas), &pill, workspace, pill_bounds)?;
+        assert!(!shape(SK::BOUNDING)?.is_empty());
         let backing = hud.canvas.backing.as_ref().unwrap().id.pixmap();
         // Paint the entire client buffer a different color to catch a full
         // upload, and put a distinct pixel on the last row to check stride.
@@ -995,10 +1687,16 @@ mod tests {
         hud.draw_update(DrawUpdate {
             canvas: Some(&canvas),
             pill: &pill,
+            panel: None,
+            panel_dirty: false,
             workspace,
             pill_bounds,
             pill_dirty: false,
             pill_damage: None,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: None,
+            panel_input: None,
             damage: Some(&[
                 Rect {
                     x: -2,
@@ -1029,9 +1727,15 @@ mod tests {
             canvas: None,
             damage: None,
             pill: &pill,
+            panel: None,
+            panel_dirty: false,
             workspace,
             pill_bounds,
             pill_dirty: true,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: None,
+            panel_input: None,
             pill_damage: Some(Rect {
                 x: 3,
                 y: 2,
@@ -1044,7 +1748,7 @@ mod tests {
         let corners = conn
             .shape_get_rectangles(hud.pill.window, SK::BOUNDING)?
             .reply()?;
-        assert!(!corners.rectangles.iter().any(|r| (r.x, r.y) == (0, 0)));
+        assert!(corners.rectangles.iter().any(|r| (r.x, r.y) == (0, 0)));
 
         // Disable automatic background restoration and force a real Expose.
         // Only the event handler can put the damaged pixel back.
@@ -1065,10 +1769,11 @@ mod tests {
             .check()?;
         assert_eq!(hud.capture_strategy()?, CaptureStrategy::Hide);
         hud.poll()?;
-        assert!(!hud.supports_transient_canvas());
+        assert!(hud.supports_transient_canvas());
+        assert!(!hud.supports_partial_canvas_updates());
         assert!(shape(SK::BOUNDING)?.is_empty());
         let mut smaller = Pixmap::new(16, 24).unwrap();
-        smaller.data_mut()[..4].copy_from_slice(&[1, 2, 3, 255]);
+        smaller.data_mut()[..8].copy_from_slice(&[128, 0, 0, 128, 0, 0, 0, 127]);
         hud.draw(
             Some(&smaller),
             &pill,
@@ -1080,9 +1785,283 @@ mod tests {
         )?;
         assert!(conn.get_geometry(backing)?.reply().is_err());
         assert!(shape(SK::INPUT)?.is_empty());
+        assert_eq!(pixel(window, 0, 0)?, 0xffff0000);
         let opaque = shape(SK::BOUNDING)?;
         assert_eq!(opaque.len(), 1);
         assert_eq!((opaque[0].width, opaque[0].height), (1, 1));
+
+        let pill_id = hud.pill.window;
+        let input = || -> XResult<_> {
+            Ok(conn
+                .shape_get_rectangles(pill_id, SK::INPUT)?
+                .reply()?
+                .rectangles
+                .into_iter()
+                .map(|r| (r.x, r.y, r.width, r.height))
+                .collect::<Vec<_>>())
+        };
+        assert!(!input()?.is_empty());
+        hud.draw(
+            None,
+            &smaller,
+            workspace,
+            Rect {
+                width: 16,
+                ..pill_bounds
+            },
+        )?;
+        assert_eq!(input()?, [(0, 0, 1, 1)]);
+        hud.set_visible(false)?;
+        assert!(input()?.is_empty());
+        hud.draw(None, &pill, workspace, pill_bounds)?;
+        assert!(input()?.is_empty());
+        hud.set_visible(true)?;
+        assert_eq!(input()?, [(0, 0, 32, 24)]);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_xvfb_wake_drag_and_panel() -> XResult<()> {
+        use x11rb::protocol::{xproto, xtest::ConnectionExt as _};
+        if !isolated("isolated_xvfb_wake_drag_and_panel")? {
+            return Ok(());
+        }
+        let mut hud = Windows::new()?;
+        let conn = hud.conn.clone();
+        let root = hud.root;
+        assert_eq!(hud.poll_interval(), None);
+        hud.poll()?;
+        let wake = hud.waker().unwrap();
+        let start = Instant::now();
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            wake();
+        });
+        hud.wait(Some(Duration::from_secs(2)))?;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        producer.join().unwrap();
+        let workspace = hud.workspace()?;
+        let pill_bounds = Rect {
+            x: 80,
+            y: 10,
+            width: 32,
+            height: 24,
+        };
+        let mut pill = Pixmap::new(32, 24).unwrap();
+        pill.fill(tiny_skia::Color::WHITE);
+        let pill_id = hud.pill.window;
+        let input = || -> XResult<_> {
+            Ok(conn
+                .shape_get_rectangles(pill_id, SK::INPUT)?
+                .reply()?
+                .rectangles)
+        };
+        hud.draw(None, &pill, workspace, pill_bounds)?;
+        hud.set_visible(true)?;
+        hud.draw_update(DrawUpdate {
+            canvas: None,
+            pill: &pill,
+            panel: None,
+            panel_dirty: false,
+            workspace,
+            pill_bounds,
+            damage: None,
+            pill_dirty: true,
+            pill_damage: None,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: None,
+            panel_input: None,
+        })?;
+        assert!(input()?.is_empty());
+        hud.draw_update(DrawUpdate {
+            canvas: None,
+            pill: &pill,
+            panel: None,
+            panel_dirty: false,
+            workspace,
+            pill_bounds,
+            damage: None,
+            pill_dirty: false,
+            pill_damage: None,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: Some(super::InputShape {
+                rect: Rect {
+                    x: 2,
+                    y: 3,
+                    width: 6,
+                    height: 7,
+                },
+                radius_px: 0,
+            }),
+            panel_input: None,
+        })?;
+        hud.set_visible(false)?;
+        hud.set_visible(true)?;
+        assert!(matches!(
+            input()?.as_slice(),
+            [Rectangle {
+                x: 2,
+                y: 3,
+                width: 6,
+                height: 7
+            }]
+        ));
+
+        conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 84, 14, 0)?
+            .check()?;
+        for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, 3, 0, root, 0, 0, 0)?.check()?;
+        }
+        conn.xtest_fake_input(xproto::BUTTON_PRESS_EVENT, 1, 0, root, 0, 0, 0)?
+            .check()?;
+        conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 125, 13, 0)?
+            .check()?;
+        conn.xtest_fake_input(xproto::BUTTON_RELEASE_EVENT, 1, 0, root, 0, 0, 0)?
+            .check()?;
+        // Synthetic XTEST clicks must never open Quick Panel or drive companion drag.
+        let synthetic = hud.poll()?;
+        assert!(!synthetic.iter().any(|i| matches!(
+            i,
+            UiInput::TogglePanel
+                | UiInput::Press(..)
+                | UiInput::Release(..)
+                | UiInput::PanelClick(..)
+        )));
+        assert!(synthetic.iter().any(|i| matches!(
+            i,
+            UiInput::RootClick {
+                source: InputSource::Synthetic,
+                ..
+            }
+        )));
+
+        let xtest_pointer = conn
+            .xinput_xi_query_device(Device::ALL)?
+            .reply()?
+            .infos
+            .into_iter()
+            .find(|d| d.name.ends_with(b" XTEST pointer"))
+            .expect("XTEST pointer")
+            .deviceid;
+        hud.sources.allow_source_for_test(xtest_pointer);
+
+        conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 84, 14, 0)?
+            .check()?;
+        for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+            conn.xtest_fake_input(kind, 3, 0, root, 0, 0, 0)?.check()?;
+        }
+        conn.xtest_fake_input(xproto::BUTTON_PRESS_EVENT, 1, 0, root, 0, 0, 0)?
+            .check()?;
+        conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 125, 13, 0)?
+            .check()?;
+        conn.xtest_fake_input(xproto::BUTTON_RELEASE_EVENT, 1, 0, root, 0, 0, 0)?
+            .check()?;
+        let drag = hud.poll()?;
+        assert!(drag.iter().any(|i| matches!(i, UiInput::TogglePanel)));
+        assert!(drag.iter().any(|i| matches!(i, UiInput::Press(..))));
+        assert!(drag.iter().any(|i| matches!(i, UiInput::Motion(125, 13))));
+        assert!(drag.iter().any(|i| matches!(i, UiInput::Release(125, 13))));
+        assert!(drag.iter().any(|i| matches!(i, UiInput::Leave)));
+
+        let panel_bounds = Rect {
+            x: 130,
+            ..pill_bounds
+        };
+        let click = || -> XResult<()> {
+            for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+                conn.xtest_fake_input(kind, 1, 0, root, 0, 0, 0)?.check()?;
+            }
+            Ok(())
+        };
+        hud.draw_update(DrawUpdate {
+            canvas: None,
+            damage: None,
+            pill: &pill,
+            pill_dirty: false,
+            pill_damage: None,
+            workspace,
+            pill_bounds,
+            panel: Some((&pill, panel_bounds)),
+            panel_dirty: true,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: None,
+            panel_input: Some(InputShape {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    ..pill_bounds
+                },
+                radius_px: 8,
+            }),
+        })?;
+        for name in [PILL_ATOM, b"_DESKDIVE_PANEL"] {
+            let atom = conn.intern_atom(true, name)?.reply()?.atom;
+            let tag = conn
+                .get_property(false, hud.panel.window, atom, AtomEnum::CARDINAL, 0, 1)?
+                .reply()?;
+            assert_eq!(tag.value32().and_then(|mut v| v.next()), Some(1));
+        }
+        // An unchanged panel retains its position even if the next frame
+        // carries different bounds.
+        hud.draw_update(DrawUpdate {
+            canvas: None,
+            damage: None,
+            pill: &pill,
+            pill_dirty: false,
+            pill_damage: None,
+            workspace,
+            pill_bounds,
+            panel: Some((&pill, pill_bounds)),
+            panel_dirty: false,
+            dock_id: "",
+            face: super::FaceKind::Pill,
+            pill_input: None,
+            panel_input: Some(InputShape {
+                rect: Rect {
+                    x: 0,
+                    y: 0,
+                    ..pill_bounds
+                },
+                radius_px: 8,
+            }),
+        })?;
+        conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 135, 16, 0)?
+            .check()?;
+        click()?;
+        let events = hud.poll()?;
+        assert!(
+            events
+                .iter()
+                .any(|i| matches!(i, UiInput::PanelClick(5, 6)))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|i| matches!(i, UiInput::RootClick { .. }))
+        );
+        let regions = conn
+            .shape_get_rectangles(hud.panel.window, SK::INPUT)?
+            .reply()?
+            .rectangles;
+        assert!(!regions.iter().any(|r| (r.x, r.y) == (0, 0)));
+        hud.set_visible(false)?;
+        hud.set_visible(true)?;
+        let remapped = conn
+            .shape_get_rectangles(hud.panel.window, SK::INPUT)?
+            .reply()?
+            .rectangles;
+        let coords = |r: &Rectangle| (r.x, r.y, r.width, r.height);
+        assert!(regions.iter().map(coords).eq(remapped.iter().map(coords)));
+        hud.draw(None, &pill, workspace, pill_bounds)?;
+        click()?;
+        assert!(
+            !hud.poll()?
+                .iter()
+                .any(|i| matches!(i, UiInput::PanelClick(..)))
+        );
         Ok(())
     }
 }

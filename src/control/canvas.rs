@@ -24,14 +24,3 @@ pub(super) fn changes(update: &Update) -> Option<Vec<OverlayShape>> {
 pub(super) fn point(p: NormPoint) -> bool {
     (0.0..=1.0).contains(&p.x) && (0.0..=1.0).contains(&p.y)
 }
-
-pub(super) fn valid(shape: &OverlayShape) -> bool {
-    match shape {
-        OverlayShape::Circle { center, radius_px } => {
-            point(*center) && radius_px.is_finite() && *radius_px > 0.
-        }
-        OverlayShape::Arrow { from, to } => point(*from) && point(*to),
-        OverlayShape::Label { at, .. } => point(*at),
-        OverlayShape::Box { bounds } => bounds.width > 0 && bounds.height > 0,
-    }
-}

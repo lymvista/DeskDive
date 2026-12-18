@@ -8,6 +8,8 @@ enum {
     CaptureLateImage,
     CaptureLateSignal,
     CaptureDisplayError,
+    CaptureHidePanel,
+    CaptureMissingPanel,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
@@ -60,7 +62,8 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
     canvas.windowID = 1;
     pill.windowID = 2;
     other.windowID = 3;
-    content.windows = @[pill, other, canvas];
+    content.windows = fixture->scenario == CaptureMissingPanel || fixture->delivered
+        ? @[pill, canvas] : @[pill, other, canvas];
     handler(content, nil);
 }
 @end
@@ -146,6 +149,7 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
 #define SCContentFilter FixtureFilter
 #define SCStreamConfiguration FixtureConfiguration
 #define SCScreenshotManager FixtureManager
+#define DDFilterEntry DDFixtureFilterEntry
 #define DDCaptureBatch DDFixtureCaptureBatch
 #define dd_has_screenshots dd_fixture_has_screenshots
 #define dd_screenshots dd_fixture_screenshots
@@ -153,20 +157,37 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
 #define dispatch_semaphore_wait fixture_wait
 #include "../../src/desktop/macos/screenshot.m"
 
-int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, uint32_t canvas,
-                        uint32_t pill, uint32_t scenario, CaptureStats *stats) {
-    @autoreleasepool {
-        *stats = (CaptureStats){0};
-        Fixture state = {.stats = stats, .images = images, .now = start, .scenario = scenario};
-        fixture = &state;
-        int64_t status = dd_fixture_screenshots(screens, 2, canvas, pill, &stats->failure);
-        stats->completed = state.delivered;
-        // An expired callback can run after the caller has already received an error.
-        state.now = start + late;
-        deliver(0);
-        deliver(1);
-        stats->late = state.delivered - stats->completed;
-        fixture = NULL;
-        return status;
+int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const uint32_t *ids,
+                        size_t count, uint32_t scenario, CaptureStats *stats) {
+    @synchronized ([FixtureManager class]) {
+        @autoreleasepool {
+            filters = nil;
+            *stats = (CaptureStats){0};
+            Fixture state = {.stats = stats, .images = images, .now = start, .scenario = scenario};
+            fixture = &state;
+            int64_t status = dd_fixture_screenshots(screens, 2, ids, count, &stats->failure);
+            if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel) {
+                const uint32_t visible[] = {1, 2, 3};
+                for (size_t step = 0; step < 2 && !status; ++step) {
+                    for (size_t i = 0; i < 2; ++i) {
+                        CGImageRelease(screens[i].image);
+                        screens[i].image = NULL;
+                        ++screens[i].generation;
+                    }
+                    state.now = start;
+                    size_t active = scenario == CaptureMissingPanel ? 3 : (step ? 0 : 2);
+                    status = dd_fixture_screenshots(screens, 2, visible, active, &stats->failure);
+                }
+            }
+            stats->completed = state.delivered;
+            // An expired callback can run after the caller has already received an error.
+            state.now = start + late;
+            deliver(0);
+            deliver(1);
+            stats->late = state.delivered - stats->completed;
+            filters = nil;
+            fixture = NULL;
+            return status;
+        }
     }
 }

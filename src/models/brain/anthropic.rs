@@ -12,11 +12,15 @@ pub(super) fn request(
     transport: &Transport,
     mut body: Value,
     declarations: Vec<Value>,
+    breakpoint: bool,
 ) -> RequestBuilder {
     body["max_tokens"] = json!(4096);
     body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
         "name":tool["name"], "description":tool["description"], "input_schema":tool["parameters"],
     })).collect());
+    if breakpoint && let Some(tool) = body["tools"].as_array_mut().unwrap().last_mut() {
+        tool["cache_control"] = json!({"type":"ephemeral"});
+    }
     transport
         .post("/messages")
         .header("anthropic-version", "2023-06-01")
@@ -92,13 +96,45 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
     Ok(false)
 }
 
-pub(super) fn assistant(reply: &Reply) -> Result<Value, ModelError> {
+// Object-valued protocols cannot echo malformed JSON. Only the replay
+// has an empty object. Batch validation sees the original and sends feedback.
+pub(super) fn assistant(reply: &Reply) -> Value {
     let mut content = Vec::new();
     if !reply.text.is_empty() {
         content.push(json!({"type":"text","text":reply.text}));
     }
     for call in reply.calls.values() {
-        content.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.args()?}));
+        content.push(json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.args().unwrap_or_else(|_| json!({}))}));
     }
-    Ok(json!({"role":"assistant","content":content}))
+    json!({"role":"assistant","content":content})
+}
+
+pub(in crate::models) fn read_usage(total: &mut Value, record: &Value) {
+    if let Some(start) = record.pointer("/message/usage").filter(|v| v.is_object()) {
+        *total = start.clone();
+    }
+    if let Some(delta) = record["usage"].as_object() {
+        for (key, value) in delta {
+            total[key] = value.clone();
+        }
+    }
+}
+
+// The raw counts are disjoint. Fold them once when charging the attempt,
+// including when the stream ends before message_stop.
+pub(in crate::models) fn usage(total: &mut Value) {
+    let cached = total["cache_read_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
+    let created = total["cache_creation_input_tokens"]
+        .as_u64()
+        .unwrap_or_default();
+    total["cached_input_tokens"] = json!(cached);
+    total["input_tokens"] = json!(
+        total["input_tokens"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_add(cached)
+            .saturating_add(created)
+    );
 }

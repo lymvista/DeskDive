@@ -41,6 +41,7 @@ impl FakeDesktop {
             },
             scale_factor: 1.0,
             primary: true,
+            work_area: None,
         }])
         .unwrap()
     }
@@ -87,6 +88,12 @@ impl FakeDesktop {
         self.state.lock().unwrap().active_window = window;
     }
 
+    /// All actionable slots, including those whose pixels have been evicted.
+    pub fn observation_metadata(&self) -> Vec<ObservationMeta> {
+        self.core.metadata()
+    }
+
+    /// Only observations whose original raster remains resident.
     pub fn observations(&self) -> Vec<Observation> {
         self.core.observations()
     }
@@ -118,8 +125,14 @@ impl FakeDesktop {
     }
 
     pub fn inject_physical(&self, kind: InputKind) {
-        if let InputKind::Scroll { delta } = kind {
-            self.core.wheel(delta);
+        match kind {
+            InputKind::Scroll { delta } => self.core.wheel(delta),
+            InputKind::Motion { dx, dy } => {
+                let mut state = self.state.lock().unwrap();
+                state.pointer.0 += dx.round() as i32;
+                state.pointer.1 += dy.round() as i32;
+            }
+            _ => {}
         }
         self.inject(InputSource::Physical, kind);
     }
@@ -130,6 +143,7 @@ impl FakeDesktop {
 
     fn inject(&self, source: InputSource, kind: InputKind) {
         let _ = self.events.send(InputEvent {
+            server_time_ms: None,
             source,
             kind,
             at: Instant::now(),
@@ -232,6 +246,11 @@ impl Driver for FakeDesktop {
             capture_exclusion: true,
             input_injection: true,
             physical_input_monitoring: true,
+            keyboard_confirmation: false,
+            intervention: Some(crate::desktop::InterventionCapability {
+                source: crate::desktop::InterventionSource::Fake,
+                relinquishment_bound: std::time::Duration::from_millis(50),
+            }),
         }
     }
 

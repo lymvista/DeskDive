@@ -23,6 +23,23 @@ use url::Url;
 
 use crate::models::{Ctx, ModelError, Output};
 
+pub(in crate::models) const RETRY_LIMIT: usize = super::MAX_RETRIES;
+
+pub(in crate::models) fn ollama_endpoint(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if base.ends_with("/api/chat") {
+        return base.to_owned();
+    }
+    format!("{}/api/chat", base.strip_suffix("/api").unwrap_or(base))
+}
+
+pub(in crate::models) fn disable_thinking(profile: &super::ProfileConfig) -> bool {
+    let is_official_openai = profile
+        .endpoint_url()
+        .is_ok_and(|s| Url::parse(s).is_ok_and(|url| url.host_str() == Some("api.openai.com")));
+    !profile.thinking.unwrap_or(is_official_openai)
+}
+
 pub struct Events<T>(mpsc::Sender<Result<T, ModelError>>);
 
 impl<T> Events<T> {
@@ -31,18 +48,6 @@ impl<T> Events<T> {
             .send(Ok(event))
             .await
             .map_err(|_| ModelError::Cancelled)
-    }
-}
-
-async fn scoped<T>(
-    ctx: &Ctx,
-    task: impl Future<Output = Result<T, ModelError>>,
-) -> Result<T, ModelError> {
-    tokio::select! {
-        biased;
-        _ = ctx.cancellation_token.cancelled() => Err(ModelError::Cancelled),
-        _ = sleep_until(ctx.deadline) => Err(ModelError::DeadlineExceeded),
-        result = task => result,
     }
 }
 
@@ -59,18 +64,22 @@ where
     }
     .fuse()
     .boxed();
-    stream::try_unfold((ctx, rx, driver), |(ctx, mut rx, mut driver)| async move {
-        let next = scoped(&ctx, async {
-            tokio::select! {
+    // One absolute deadline covers DNS, both address families, streaming and retries.
+    let deadline = Box::pin(async move { sleep_until(ctx.deadline).await });
+    stream::try_unfold(
+        (deadline, ctx.cancellation_token, rx, driver),
+        |(mut deadline, token, mut rx, mut driver)| async move {
+            let next = tokio::select! {
                 biased;
+                _ = token.cancelled() => return Err(ModelError::Cancelled),
+                _ = &mut deadline => return Err(ModelError::DeadlineExceeded),
                 item = rx.recv() => item,
                 () = &mut driver => rx.recv().await,
             }
-            .transpose()
-        })
-        .await?;
-        Ok(next.map(|value| (value, (ctx, rx, driver))))
-    })
+            .transpose()?;
+            Ok(next.map(|value| (value, (deadline, token, rx, driver))))
+        },
+    )
     .boxed()
 }
 
@@ -102,6 +111,17 @@ async fn connect_addresses(
     preferred: &[SocketAddr],
     other: &[SocketAddr],
 ) -> io::Result<TcpStream> {
+    let started = tokio::time::Instant::now();
+    let result = race_addresses(preferred, other).await;
+    tracing::debug!(
+        connect_ms = started.elapsed().as_millis(),
+        connected = result.is_ok(),
+        "TCP connection"
+    );
+    result
+}
+
+async fn race_addresses(preferred: &[SocketAddr], other: &[SocketAddr]) -> io::Result<TcpStream> {
     let connect = TcpStream::connect(preferred);
     if other.is_empty() {
         return connect.await;
@@ -120,11 +140,17 @@ async fn connect_addresses(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Transport {
     client: Client,
     base: Url,
     headers: HeaderMap,
+}
+
+impl std::fmt::Debug for Transport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transport").finish_non_exhaustive()
+    }
 }
 
 pub fn parse_endpoint(endpoint: &str) -> Result<Url, ModelError> {
@@ -173,13 +199,23 @@ impl Transport {
         })
     }
 
+    pub(in crate::models) fn realtime(url: Url, key: Option<&str>) -> Result<Self, ModelError> {
+        let mut base = url.clone();
+        base.set_query(None);
+        let mut transport = Self::new(base.as_str(), key, "authorization")?;
+        transport.base = url;
+        Ok(transport)
+    }
+
     pub fn websocket(&self) -> bool {
         matches!(self.base.scheme(), "ws" | "wss")
     }
 
     fn url(&self, path: &str) -> String {
         let base = self.base.as_str().trim_end_matches('/');
-        if path.is_empty() || self.base.path().trim_end_matches('/').ends_with(path) {
+        if path == "/api/chat" {
+            ollama_endpoint(base)
+        } else if path.is_empty() || self.base.path().trim_end_matches('/').ends_with(path) {
             base.to_owned()
         } else {
             format!("{base}{path}")
@@ -193,13 +229,14 @@ impl Transport {
     }
 
     pub async fn connect(&self, path: &str) -> Result<Socket, ModelError> {
-        self.connect_with_retry(path, false).await
+        self.connect_metered(path, false, None).await
     }
 
-    pub(in crate::models) async fn connect_with_retry(
+    pub(in crate::models) async fn connect_metered(
         &self,
         path: &str,
         retry_once: bool,
+        meter: Option<&super::UsageMeter>,
     ) -> Result<Socket, ModelError> {
         let url = self.url(path);
         let mut retry = retry_once;
@@ -225,6 +262,9 @@ impl Transport {
                 return Err(ModelError::Transport(message));
             }
             retry = false;
+            if let Some(meter) = meter {
+                meter.record_retry();
+            }
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
     }
@@ -298,7 +338,7 @@ fn error_label(value: &Value) -> Option<String> {
     Some(label.to_owned())
 }
 
-pub(super) fn provider_message(prefix: &str, error: &Value) -> String {
+pub(in crate::models) fn provider_message(prefix: &str, error: &Value) -> String {
     match error_label(&error["code"]).or_else(|| error_label(&error["type"])) {
         Some(label) => format!("{prefix} ({label})"),
         None => prefix.to_owned(),
@@ -341,6 +381,13 @@ fn ws_error(_: WsError) -> ModelError {
     ModelError::Transport("WebSocket connection failed".into())
 }
 
+pub(in crate::models) async fn ping(socket: &mut Socket) -> Result<(), ModelError> {
+    socket
+        .send(Message::Ping(Default::default()))
+        .await
+        .map_err(ws_error)
+}
+
 pub async fn send(socket: &mut Socket, value: Value) -> Result<(), ModelError> {
     socket
         .send(Message::text(value.to_string()))
@@ -348,7 +395,36 @@ pub async fn send(socket: &mut Socket, value: Value) -> Result<(), ModelError> {
         .map_err(ws_error)
 }
 
+// Realtime endpoints may echo a credential even in a string error code.
+// Only a numeric HTTP status is safe to retain from a rejected event.
+pub(in crate::models) async fn receive_live(
+    socket: &mut Socket,
+) -> Result<Option<Value>, ModelError> {
+    let value = receive_packet(socket).await?;
+    if let Some(event) = &value
+        && (!event["error"].is_null() || event["type"] == "error")
+    {
+        let code = event["error"]["code"]
+            .as_u64()
+            .or_else(|| event["code"].as_u64());
+        let message = match code {
+            Some(status @ 100..=599) => format!("Provider rejected the request ({status})"),
+            _ => "Provider rejected the request".to_owned(),
+        };
+        return Err(ModelError::Protocol(message));
+    }
+    Ok(value)
+}
+
 pub async fn receive(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
+    let value = receive_packet(socket).await?;
+    if let Some(event) = &value {
+        check_error(event, "Provider rejected the request")?;
+    }
+    Ok(value)
+}
+
+async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
     while let Some(message) = socket.next().await {
         match message.map_err(ws_error)? {
             Message::Close(Some(frame)) if frame.code != CloseCode::Normal => {
@@ -362,7 +438,6 @@ pub async fn receive(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
             msg if msg.is_text() || msg.is_binary() => {
                 let value: Value =
                     serde_json::from_slice(&msg.into_data()).map_err(|_| invalid_response())?;
-                check_error(&value, "Provider rejected the request")?;
                 return Ok(Some(value));
             }
             _ => {}
@@ -379,14 +454,70 @@ pub struct Records {
     pub done: bool,
 }
 
+pub(in crate::models) struct AttemptError {
+    pub error: ModelError,
+    pub limited: bool,
+}
+
+impl From<ModelError> for AttemptError {
+    fn from(error: ModelError) -> Self {
+        Self {
+            error,
+            limited: false,
+        }
+    }
+}
+
+impl AttemptError {
+    pub(in crate::models) fn non_retryable(mut self) -> Self {
+        self.limited = false;
+        self
+    }
+
+    pub(in crate::models) fn provider(error: ModelError, value: &Value) -> Self {
+        let limited = [&value["code"], &value["type"]].iter().any(|v| {
+            v.as_u64() == Some(429)
+                || matches!(
+                    v.as_str(),
+                    Some("429" | "rate_limit_exceeded" | "rate_limit_error" | "rate_limit")
+                )
+        });
+        Self { error, limited }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::models) struct Recovery(usize);
+
+impl Recovery {
+    pub fn retry(&mut self, error: ModelError) -> Result<(), ModelError> {
+        if self.0 == super::MAX_RETRIES {
+            return Err(error);
+        }
+        self.0 += 1;
+        Ok(())
+    }
+
+    pub(in crate::models) fn attempts(&self) -> usize {
+        self.0
+    }
+}
+
 impl Records {
-    pub async fn send(request: RequestBuilder) -> Result<Self, ModelError> {
-        let response = request
-            .send()
-            .await
-            .map_err(|_| ModelError::Transport("HTTP request failed".into()))?;
+    pub(in crate::models) async fn attempt(request: RequestBuilder) -> Result<Self, AttemptError> {
+        let started = tokio::time::Instant::now();
+        let response = request.send().await;
+        tracing::debug!(
+            request_ms = started.elapsed().as_millis(),
+            "HTTP request to headers"
+        );
+        let response = response.map_err(|_| ModelError::Transport("HTTP request failed".into()))?;
         if !response.status().is_success() {
-            return Err(http_error(response).await);
+            let limited = response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS;
+            return Err(AttemptError {
+                error: http_error(response).await,
+                limited,
+            });
         }
         let single = response
             .headers()
@@ -404,7 +535,7 @@ impl Records {
         })
     }
 
-    pub async fn next(&mut self) -> Result<Option<Value>, ModelError> {
+    pub(in crate::models) async fn next_attempt(&mut self) -> Result<Option<Value>, AttemptError> {
         if self.done {
             return Ok(None);
         }
@@ -442,7 +573,16 @@ impl Records {
             return Ok(None);
         }
         let value: Value = serde_json::from_str(data).map_err(|_| invalid_response())?;
-        check_error(&value, "Provider reported an error")?;
+        check_error(&value, "Provider reported an error").map_err(|e| {
+            AttemptError::provider(
+                e,
+                if value["error"].is_null() {
+                    &value
+                } else {
+                    &value["error"]
+                },
+            )
+        })?;
         Ok(Some(value))
     }
 }
@@ -451,16 +591,48 @@ impl Records {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn happy_eyeballs_uses_one_deadline_and_no_delay_on_fast_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        let start = tokio::time::Instant::now();
+        let socket = connect_addresses(&[], &[target]).await.unwrap();
+        assert_eq!(socket.peer_addr().unwrap(), target);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        let ctx = Ctx {
+            budget: None,
+            execution_mode: Default::default(),
+            command_origin: None,
+            memory: Default::default(),
+            session_id: "deadline".into(),
+            generation_id: 1,
+            deadline: start + Duration::from_secs(1),
+            cancellation_token: Default::default(),
+        };
+        let mut events = output(ctx, |events| async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            events.emit(()).await?;
+            std::future::pending().await
+        });
+        events.try_next().await.unwrap().unwrap();
+        assert!(matches!(
+            events.try_next().await,
+            Err(ModelError::DeadlineExceeded)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
     #[test]
     fn debug_redacts_http_and_websocket_headers() {
         for header in ["authorization", "x-goog-api-key", "x-api-key"] {
             let client = Transport::new(
-                "https://example.test",
+                "https://example.test/private-route",
                 Some("not-a-real-credential"),
                 header,
             )
             .unwrap();
             assert!(!format!("{client:?}").contains("not-a-real-credential"));
+            assert!(!format!("{client:?}").contains("private-route"));
         }
     }
 }

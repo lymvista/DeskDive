@@ -1,4 +1,4 @@
-//! Local readiness checks. Never send credentials, prompts or screen pixels to a probe.
+//! Public checks send no credentials. Only --auth opens authenticated realtime sessions.
 use std::{
     collections::BTreeSet,
     io::{self, Write},
@@ -10,11 +10,9 @@ use std::{
 #[cfg(target_os = "linux")]
 use deskdive::desktop::DesktopBackend;
 use deskdive::{
+    config::{AppConfig, CredentialsStore, EnvFileStore},
     desktop::CaptureRequest,
-    models::{
-        ModelError,
-        routing::{self, RoutingConfig},
-    },
+    models::ModelError,
     overlay::{self, PillState, Scene},
 };
 use futures::{FutureExt, StreamExt};
@@ -31,7 +29,7 @@ struct Check {
 }
 
 #[derive(Default)]
-struct Report(Vec<Check>);
+pub(crate) struct Report(Vec<Check>);
 
 impl Report {
     fn check(
@@ -162,14 +160,29 @@ fn extensions(report: &mut Report) {
     }
 }
 
-/// Wayland has no X11 extensions to probe and no native overlay yet, so it
-/// reports the parts that exist and says plainly which do not.
+/// Probe the overlay independently, even if capture needs additional tools.
 #[cfg(target_os = "linux")]
-async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
+async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
     use deskdive::session::Session;
     #[cfg(feature = "wayland")]
     {
         use deskdive::desktop::wayland::CaptureTool;
+        let shell = deskdive::desktop::wayland::has_layer_shell();
+        let detail = match shell {
+            Some(true) => {
+                "zwlr_layer_shell_v1 available for a transparent, click-through Guide overlay"
+            }
+            Some(false) => {
+                "no zwlr_layer_shell_v1 — capture + terminal/MCP mode only (typical on stock GNOME)"
+            }
+            None => "could not verify zwlr_layer_shell_v1 on the current compositor",
+        };
+        report.check(
+            "Wayland overlay",
+            shell == Some(true),
+            detail,
+            "use Guide/DryRun preview in the terminal or X11/wlroots for an on-screen overlay",
+        );
         if CaptureTool::detect() == CaptureTool::KWin {
             let registration = deskdive::desktop::kwin::inspect_current();
             report.check(
@@ -180,7 +193,14 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             );
         }
     }
-    let fix = "install a Wayland capture tool (grim on wlroots, or spectacle on KDE Plasma); on KDE run deskdive register";
+    report.check(
+        "Input injection",
+        false,
+        "native Wayland is capture-only. Guide cannot click or type",
+        "use --session x11 to drive XWayland windows only",
+    );
+    let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";
+
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
         Err(e) => {
@@ -188,7 +208,7 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             return Ok(());
         }
     };
-    let obs = match desktop.observe(CaptureRequest::default()).await {
+    let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {
             report.check("Wayland capture", false, e.to_string(), fix);
@@ -197,6 +217,17 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     };
     let via = desktop.capture_backend().unwrap_or("Wayland capture");
     report.check("Wayland capture", true, format!("via {via}"), "");
+    #[cfg(feature = "wayland")]
+    if let Some(hint) =
+        deskdive::desktop::wayland::WaylandDesktop::blank_capture_diagnostic(&obs.frame)
+    {
+        report.check(
+            "Wayland image",
+            false,
+            "the captured frame is entirely black",
+            hint,
+        );
+    }
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -214,20 +245,18 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
             "",
         );
     }
-    report.check(
-        "Input injection",
-        false,
-        "not available on Wayland yet (in development)",
-        "use --session x11 to drive XWayland windows only",
-    );
     Ok(())
 }
 
-async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), super::Error> {
+async fn display(
+    report: &mut Report,
+    hud: overlay::HudOptions,
+    request: CaptureRequest,
+) -> Result<(), super::Error> {
     #[cfg(target_os = "linux")]
-    let desktop = {
+    let (desktop, xwayland) = {
         use deskdive::session::{self, Outcome, Session};
-        match session::resolve() {
+        let xwayland = match session::resolve() {
             Outcome::Headless => {
                 report.check(
                     "DISPLAY",
@@ -274,10 +303,11 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
                     report.check("Display control", true, note, "");
                 }
                 if control.backend == Session::Wayland {
-                    return wayland_display(report).await;
+                    return wayland_display(report, request).await;
                 }
+                session == Session::Wayland && control.backend == Session::X11
             }
-        }
+        };
         let display = std::env::var("DISPLAY").unwrap_or_default();
         if display.is_empty() {
             report.check(
@@ -291,10 +321,10 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
         let desktop = deskdive::desktop::X11Desktop::new()?;
         report.check("DISPLAY", true, display, "");
         extensions(report);
-        desktop
+        (desktop, xwayland)
     };
     #[cfg(not(target_os = "linux"))]
-    let desktop = deskdive::desktop::platform_desktop()?;
+    let (desktop, xwayland) = (deskdive::desktop::platform_desktop()?, false);
     let caps = desktop.capabilities();
     let monitoring = caps.physical_input_monitoring
         && !matches!(
@@ -315,13 +345,21 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
         "Input injection",
         caps.input_injection,
         if caps.input_injection {
-            "available"
+            if xwayland {
+                "available for XWayland windows only"
+            } else {
+                "available"
+            }
         } else {
             "unavailable"
         },
-        DISPLAY_FIX,
+        if xwayland {
+            "deskdive doctor --session wayland (or sign in on Xorg)"
+        } else {
+            DISPLAY_FIX
+        },
     );
-    let obs = desktop.observe(CaptureRequest::default()).await?;
+    let obs = desktop.observe(request.clone()).await?;
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -354,7 +392,7 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
         .await?;
     overlay.hide_for_capture().await?;
     let requested = overlay.hud_diagnostics().map(|(_, strategy)| strategy);
-    let capture = desktop.observe(CaptureRequest::default()).await;
+    let capture = desktop.observe(request).await;
     overlay.restore_after_capture().await?;
     // The guarded read may have retired a failed MIT-SHM segment.
     #[cfg(target_os = "linux")]
@@ -369,24 +407,34 @@ async fn display(report: &mut Report, hud: overlay::HudOptions) -> Result<(), su
         "",
     );
     let clean = capture?;
-    let mode = if let Some((scale, strategy)) = overlay.hud_diagnostics() {
+    let diag = overlay.hud_diagnostics();
+    let mode = if let Some((scale, strategy)) = diag {
         report.check("HUD scale", true, format!("{scale:.2}x"), "");
         if requested == Some(overlay::CaptureStrategy::Reconstruct)
             && strategy == overlay::CaptureStrategy::Hide
         {
             "Reconstruct used the Hide fallback for this cycle check".to_owned()
+        } else if strategy == overlay::CaptureStrategy::Hide && !caps.capture_exclusion {
+            "Hide fallback capture cycle check (HUD hidden during capture)".to_owned()
         } else {
             format!("{strategy:?} capture cycle check")
         }
     } else {
         "No native HUD".to_owned()
     };
-    report.check(
-        "Capture exclusion",
-        caps.capture_exclusion && clean.bounds == obs.bounds,
-        mode,
-        DISPLAY_FIX,
-    );
+    let exclusion_ok = clean.bounds == obs.bounds
+        && !clean.frame.is_empty()
+        && (caps.capture_exclusion
+            || matches!(
+                diag,
+                Some((
+                    _,
+                    overlay::CaptureStrategy::Native
+                        | overlay::CaptureStrategy::Hide
+                        | overlay::CaptureStrategy::Reconstruct
+                ))
+            ));
+    report.check("Capture exclusion", exclusion_ok, mode, DISPLAY_FIX);
     Ok(())
 }
 
@@ -400,125 +448,254 @@ fn key_fix(key: &str) -> String {
     }
 }
 
-async fn models(report: &mut Report, config: &RoutingConfig) {
-    let mut keys = BTreeSet::from(["DEEPSEEK_API_KEY", "GEMINI_API_KEY"]);
-    let mut endpoints = BTreeSet::new();
-    for profile in config.profiles.values() {
-        keys.extend(profile.credential_env());
-        if let Ok(endpoint) = profile.endpoint_url()
-            && let Ok(mut url) = Url::parse(endpoint)
-        {
-            url.set_path("/");
-            endpoints.insert(url);
-        }
-    }
-    for key in keys {
-        let present = routing::credential_present(key);
-        report.check(
-            key,
-            present,
-            if present { "present" } else { "missing" },
-            key_fix(key),
-        );
-    }
-    match routing::build_models(config) {
-        Ok(_) => report.check("Model routing", true, "ready", ""),
-        Err(error) => {
-            let fix = match &error {
-                ModelError::MissingEnv { variable, .. } => key_fix(variable),
-                _ => "deskdive doctor --config deskdive.example.toml".into(),
-            };
-            report.check("Model routing", false, error.to_string(), fix);
-        }
-    }
-    // Check each origin without transmitting credentials, paths or model input.
-    let probes = endpoints.into_iter().map(|url| async move {
-        let ok = routing::endpoint_reachable(&url).await;
-        (url, ok)
-    });
-    for (url, ok) in futures::future::join_all(probes).await {
-        let fix = match (url.host_str(), url.port_or_known_default()) {
-            (Some("127.0.0.1"), Some(8001)) => {
-                "engine/vlx/.venv/bin/python engine/grounder/serve.py --model Qwen/Qwen3.5-4B"
-            }
-            (Some("127.0.0.1"), Some(8765)) => {
-                "(cd engine/dexter && .venv/bin/python -m deskdive_dexter --model-dir \"$DEXTER_MODEL_DIR\" --device cuda:0)"
-            }
-            (Some("127.0.0.1"), Some(8000)) => {
-                "(cd engine/vlx && .venv/bin/python -m deskdive_vlx --model-dir \"$VLX_MODEL_DIR\" --device cuda:0)"
-            }
-            _ => "deskdive doctor --config deskdive.example.toml",
-        };
-        report.check(
-            url.origin().ascii_serialization(),
-            ok,
-            if ok {
-                "TCP reachable"
-            } else {
-                "TCP unreachable"
-            },
-            fix,
-        );
+use deskdive::diagnostics::PROBE_TIMEOUT;
+pub use deskdive::diagnostics::{ProbeFailure, probe};
+
+fn local(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(host)) => host == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
-pub async fn run(
-    config: Result<RoutingConfig, super::Error>,
+fn selected_providers(
+    config: &AppConfig,
+    all_routes: bool,
+) -> Result<Vec<(&str, deskdive::config::ProviderConfig)>, ModelError> {
+    let mut selected = Vec::new();
+    for (role, route) in config.routing.iter() {
+        if let Some(provider) = config.active_provider(role, route)? {
+            let resolved = (route.provider(), provider);
+            if !selected.contains(&resolved) {
+                selected.push(resolved);
+            }
+        }
+    }
+    if all_routes {
+        for (name, provider) in &config.providers {
+            if !selected.iter().any(|(active, _)| active == name) {
+                selected.push((name, provider.clone()));
+            }
+        }
+    }
+    Ok(selected)
+}
+
+pub(crate) async fn models(
+    report: &mut Report,
+    config: &AppConfig,
+    store: &dyn CredentialsStore,
+    all_routes: bool,
+) -> Result<(), ModelError> {
+    let selected = selected_providers(config, all_routes)?;
+    let audio = all_routes || config.routing.speech.provider() != "disabled";
+    let mut endpoints = BTreeSet::new();
+    let mut dexter = all_routes;
+    let mut vlx = all_routes;
+    for (_, provider) in &selected {
+        let profile = provider.profile();
+        let key = profile.credential_env();
+        let fix = key
+            .map(key_fix)
+            .unwrap_or_else(|| "Check provider credentials".into());
+        let label = provider
+            .credential_name
+            .as_deref()
+            .or(key)
+            .unwrap_or("Credentials");
+        match store.resolve(provider) {
+            Ok((Some(_), _)) => report.check(label, true, "present", ""),
+            Ok((None, _)) => {}
+            Err(ModelError::MissingEnv { .. }) => report.check(label, false, "missing", fix),
+            Err(_) => report.check(
+                label,
+                false,
+                "credentials file unavailable",
+                "Check credentials file ownership and permissions",
+            ),
+        }
+        if matches!(
+            profile.adapter.as_str(),
+            "disabled" | "os" | "direct" | "passthrough"
+        ) {
+            continue;
+        }
+        let Ok(url) = profile.probe_url() else {
+            report.check(
+                "Provider endpoint",
+                false,
+                "missing",
+                "Configure the provider endpoint",
+            );
+            continue;
+        };
+        if local(&url) {
+            dexter |= profile.adapter == "vla-msgpack";
+            vlx |= matches!(provider.kind.as_str(), "vlx" | "os_then_vlx");
+        }
+        // Public probes intentionally exclude model query parameters.
+        let mut url = url;
+        url.set_query(None);
+        endpoints.insert(url);
+    }
+    #[cfg(target_os = "linux")]
+    if audio {
+        for program in ["arecord", "aplay"] {
+            report.check(
+                program,
+                executable(Command::new(program).arg("--version")).await,
+                "voice audio tool",
+                "sudo apt-get install alsa-utils",
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = audio;
+    if dexter {
+        worker(
+            report,
+            "dexter",
+            13,
+            "torch transformers lerobot dexter_server vla_protocol msgpack websockets PIL",
+        )
+        .await;
+    }
+    if vlx {
+        worker(
+            report,
+            "vlx",
+            12,
+            "torch transformers fla fastapi uvicorn PIL",
+        )
+        .await;
+    }
+    if dexter || vlx {
+        report.check(
+            "nvidia-smi",
+            executable(Command::new("nvidia-smi").arg("-L")).await,
+            "CUDA workers",
+            "Check local worker GPU drivers",
+        );
+    }
+    let probes = endpoints.into_iter().map(|url| async move {
+        let result = probe(&url).await;
+        (url.origin().ascii_serialization(), result)
+    });
+    for (origin, result) in futures::future::join_all(probes).await {
+        match result {
+            Ok(()) => report.check(origin, true, "connected", ""),
+            Err(error) => report.check(
+                origin,
+                false,
+                error.to_string(),
+                match error {
+                    ProbeFailure::Status(401 | 403) | ProbeFailure::WebSocketStatus(401 | 403) => {
+                        "Check provider authentication"
+                    }
+                    _ => "Check the configured provider endpoint and network",
+                },
+            ),
+        }
+    }
+    Ok(())
+}
+
+fn desktop_error_fix(message: &str) -> &'static str {
+    if message.contains("GNOME XWayland") || message.contains("--session wayland") {
+        "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
+    } else {
+        DISPLAY_FIX
+    }
+}
+
+pub async fn run_with_options(
+    config: &AppConfig,
+    store: &dyn CredentialsStore,
+    all_routes: bool,
     json: bool,
     hud: overlay::HudOptions,
 ) -> Result<(), super::Error> {
+    config.validate()?;
     let mut report = Report::default();
-    let config = match config {
-        Ok(config) => config,
-        Err(error) => {
-            let fix = "deskdive doctor --config deskdive.example.toml";
-            if json {
-                report.check("Configuration", false, error.to_string(), fix);
-                report.print(true)?;
-                return Err(error);
-            }
-            return Err(format!("{error}\n  Fix: {fix}").into());
-        }
+    let request = CaptureRequest {
+        monitor_id: config.control.monitor_id.clone(),
+        ..Default::default()
     };
-    if let Err(e) = display(&mut report, hud).await {
-        report.check("Desktop", false, e.to_string(), DISPLAY_FIX);
+    if let Err(e) = display(&mut report, hud, request).await {
+        let message = e.to_string();
+        let fix = desktop_error_fix(&message);
+        report.check("Desktop", false, message, fix);
     }
-    #[cfg(target_os = "linux")]
-    for program in ["arecord", "aplay"] {
-        report.check(
-            program,
-            executable(Command::new(program).arg("--version")).await,
-            "voice audio tool",
-            "sudo apt-get install alsa-utils",
-        );
-    }
-    worker(
-        &mut report,
-        "dexter",
-        13,
-        "torch transformers lerobot dexter_server vla_protocol msgpack websockets PIL",
-    )
-    .await;
-    worker(
-        &mut report,
-        "vlx",
-        12,
-        "torch transformers fla fastapi uvicorn PIL",
-    )
-    .await;
-    report.check(
-        "nvidia-smi",
-        executable(Command::new("nvidia-smi").arg("-L")).await,
-        "optional CUDA workers",
-        if cfg!(windows) {
-            "Start-Process https://www.nvidia.com/drivers/"
-        } else if cfg!(target_os = "macos") {
-            "deskdive run --text-only"
-        } else {
-            "xdg-open https://www.nvidia.com/drivers/"
-        },
-    );
-    models(&mut report, &config).await;
+    models(&mut report, config, store, all_routes).await?;
     report.print(json)?;
     Ok(())
+}
+
+pub async fn run(
+    config: &AppConfig,
+    all_routes: bool,
+    auth: bool,
+    json: bool,
+    hud: overlay::HudOptions,
+) -> Result<(), super::Error> {
+    let path = deskdive::config::default_config_dir()
+        .ok_or("Home directory unavailable")?
+        .join("env");
+    let all_routes =
+        all_routes || std::env::var("DESKDIVE_DOCTOR_ALL_ROUTES").as_deref() == Ok("1");
+    let store = EnvFileStore::new(path);
+    if auth {
+        let selected = selected_providers(config, all_routes)?;
+        let mut report = Report::default();
+        for (name, provider) in selected {
+            if !matches!(
+                provider.profile().adapter.as_str(),
+                "gemini-live" | "qwen-omni-realtime" | "openai-realtime"
+            ) {
+                continue;
+            }
+            let ok = timeout(
+                PROBE_TIMEOUT,
+                deskdive::models::routing::authenticate_realtime(&provider, &store),
+            )
+            .await
+            .unwrap_or(false);
+            report.check(
+                "realtime_auth",
+                ok,
+                if ok {
+                    format!("{name} authenticated")
+                } else {
+                    format!("{name} handshake failed")
+                },
+                "Check the realtime model, endpoint and API key",
+            );
+        }
+        if report.0.is_empty() {
+            report.check(
+                "realtime_auth",
+                false,
+                "No realtime route selected",
+                "Select a realtime provider",
+            );
+        }
+        report.print(json)?;
+        return Ok(());
+    }
+    run_with_options(config, &store, all_routes, json, hud).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DISPLAY_FIX, desktop_error_fix};
+
+    #[test]
+    fn gnome_masked_root_error_avoids_xvfb_suggestion() {
+        let masked = desktop_error_fix("GNOME XWayland returned a blank desktop.");
+        assert!(!masked.contains("xvfb-run"));
+        assert!(masked.contains("--session wayland"));
+        assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
+    }
 }

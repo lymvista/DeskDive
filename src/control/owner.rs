@@ -1,97 +1,55 @@
 //! The only writer of session state. Slow work is polled alongside input and
 //! HUD events. A second operation cannot start until the first one has drained.
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::{StreamExt, future::BoxFuture, stream::BoxStream};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::desktop::{InputEvent, InputKind, InputSource};
-use crate::models::{BrainEvent, BrainInput, Ctx, Output, SpeechEvent};
+use crate::models::{BrainEvent, BrainInput, BudgetGuard, Ctx, Output, Pcm, SpeechEvent};
 use crate::overlay::{HudContext, HudCue, HudCueKind, HudPhase, OverlayEvent, PillState, Scene};
 
 use super::{work::Work, *};
 use SessionState::*;
 
+pub(super) mod admission;
+pub(super) mod authority;
 mod dialogue;
-use dialogue::{BrainStep, Destination, Dialogue, Microphone};
+use dialogue::{Destination, Dialogue, Microphone, ToolCall, TurnWork, next_work};
 mod feedback;
+pub(super) mod session;
 use feedback::ActionFeedback;
-mod review;
+use session::Step;
+pub(super) mod review;
 use review::Pending;
 
 const MAX_AUDIO_CHUNKS: usize = 512;
 const MAX_AUDIO_SAMPLES: usize = 24_000 * 60;
 
 type Job = BoxFuture<'static, (Work, Completion)>;
-
-enum TurnWork {
-    Dialogue(Result<BrainStep, String>),
-    Playback(Result<(), AudioError>),
-    Job(Box<Work>, Completion),
-    Speech(Option<Result<SpeechEvent, ModelError>>),
-}
-
-async fn next_work(
-    dialogue: &mut Option<Dialogue>,
-    playback: &mut Option<BoxFuture<'static, Result<(), AudioError>>>,
-    job: &mut Option<Job>,
-    speech: &mut Option<Microphone>,
-    has_pending: bool,
-) -> TurnWork {
-    let has_job = job.is_some();
-    let busy = has_job || playback.is_some() || has_pending;
-    let has_dialogue = dialogue.is_some();
-    let speech_ready = speech.is_some() && !has_pending && (!has_job || has_dialogue);
-    let audio_sink = dialogue
-        .as_ref()
-        .filter(|_| playback.is_some() && speech_ready)
-        .map(|brain| brain.input.clone());
-    let poll_dialogue = async {
-        dialogue
-            .as_mut()
-            .unwrap()
-            .next_event(has_job, has_pending, busy)
-            .await
-    };
-    let poll_speech = async {
-        if let Some(input) = audio_sink {
-            // We are the only producer. Wait for space for this PCM
-            // chunk plus the outstanding tool result and its frame, but do not
-            // let a closed brain channel impersonate microphone EOF.
-            let _ = input.reserve_many(3).await;
-        }
-        speech.as_mut().unwrap().events.next().await
-    };
-    if busy {
-        tokio::select! {
-            biased;
-            // Urgent withdrawals and errors must preempt busy work.
-            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
-            result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
-                TurnWork::Playback(result)
-            }
-            (work, completion) = async { job.as_mut().unwrap().await }, if job.is_some() => {
-                TurnWork::Job(Box::new(work), completion)
-            }
-            event = poll_speech, if speech_ready => TurnWork::Speech(event),
-        }
-    } else {
-        tokio::select! {
-            biased;
-            // While idle, queued user speech wins over an ordinary Brain completion.
-            event = poll_speech, if speech_ready => TurnWork::Speech(event),
-            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
-        }
-    }
-}
+type MemoryReloadTask = (
+    Reply<()>,
+    tokio::task::JoinHandle<Result<crate::config::MemorySnapshot, ControlError>>,
+);
 
 enum Completion {
-    Prompt(Option<Reply<()>>, Result<BrainInput, ControlError>),
-    Proposed(Destination, Result<(), ControlError>),
-    Rechecked(Destination, Result<Gate, ControlError>),
-    Submitted(Destination, Result<ResultMsg, ControlError>),
+    Prompt(
+        ProposalOrigin,
+        Option<Reply<()>>,
+        Result<BrainInput, ControlError>,
+    ),
+    Admitted(Destination, Update, Result<AdmissionDecision, ControlError>),
+    Proposed(Destination, Result<ResolvedAction, ControlError>),
+    Rechecked(ReviewApproval, Result<Gate, ControlError>),
+    Submitted(
+        Destination,
+        Option<ReviewApproval>,
+        Option<gate::ActionProgress>,
+        Result<ResultMsg, ControlError>,
+    ),
     Observed(Reply<Observation>, Result<Observation, ControlError>),
     Annotated(
         Destination,
@@ -100,11 +58,49 @@ enum Completion {
     ),
 }
 
+#[derive(PartialEq)]
+enum MonitorState {
+    Healthy,
+    Failed,
+    AwaitingPhysicalInput,
+}
+
+type Pricing = Arc<dyn Fn(crate::models::brain::Usage) -> Option<u64> + Send + Sync>;
+
+// Bind the selected route only during construction. Concurrent control owners
+// may use different providers and must never share a process-wide price.
+tokio::task_local! { static ROUTE_PRICING: Pricing; }
+
+impl ControlHandle {
+    /// Start with a quote for cumulative Brain usage in micro-USD. Return
+    /// None when the active route cannot be priced, including partial usage.
+    pub async fn start_with_pricing(
+        config: ControlConfig,
+        desktop: Arc<dyn DesktopBackend>,
+        overlay: Arc<dyn Overlay>,
+        audio: Option<Arc<dyn AudioBackend>>,
+        models: ModelBundle,
+        quote: impl Fn(crate::models::brain::Usage) -> Option<u64> + Send + Sync + 'static,
+    ) -> Result<Self, ControlError> {
+        ROUTE_PRICING
+            .scope(
+                Arc::new(quote),
+                start_control(config, desktop, overlay, audio, models),
+            )
+            .await
+    }
+}
+
 pub(super) struct Owner {
+    pub(super) outcomes: broadcast::Sender<ReviewOutcome>,
+    budget: Option<BudgetGuard>,
+    monitor: MonitorState,
+    review_ctrl: bool,
     status: ControlStatus,
     events: broadcast::Sender<SessionEvent>,
     job: Option<Job>,
     last: Option<Observation>,
+    client_observation: Option<Observation>,
     capture_request: CaptureRequest,
     token: CancellationToken,
     config: ControlConfig,
@@ -113,20 +109,45 @@ pub(super) struct Owner {
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
     shapes: Vec<OverlayShape>,
-    last_escape: Option<Instant>,
+    last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
+    progress: gate::ProgressGuard,
+    verify_budget: work::VerifyBudget,
+    decider_calls_saved: u64,
+    bytes_avoided: u64,
+    block: Option<block::BlockRun>,
     repeats: gate::RepeatGuard,
     pending: Option<Pending>,
-    active_command: Option<String>,
+    active_command: Option<ToolCall>,
     hud_command: Option<Arc<str>>,
     hud_seq: Arc<AtomicU64>,
     has_partial: bool,
     review_observation: Option<u64>,
     instant_turn: bool,
-    audio_queue: VecDeque<Vec<i16>>,
+    command_origin: Option<CommandOrigin>,
+    command_acted: bool,
+    turn_outcome: CommandOutcome,
+    terminal: Option<(Reply<CommandOutcome>, CommandOutcome)>,
+    audio_queue: VecDeque<(u64, Pcm)>,
+    playing_turn: Option<u64>,
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
+    runtime: ControlRuntime,
+    muted: bool,
+    authority: authority::Authority,
+    voice_grant: Option<GrantLease>,
+    memory_reload_task: Option<MemoryReloadTask>,
+    pending_memory: Option<crate::config::MemorySnapshot>,
+    local_locale: crate::i18n::Locale,
+    local_skin: crate::config::SkinId,
+    local_anchor: crate::config::HudAnchor,
+    local_style: crate::config::HudStyle,
+    turn: Option<session::Turn>,
+    turn_id: u64,
+    dry_run_steps: Vec<Step>,
+    last_usage: crate::models::brain::Usage,
+    active_step: Option<Step>,
 }
 
 impl Owner {
@@ -136,9 +157,45 @@ impl Owner {
         overlay: Arc<dyn Overlay>,
         audio: Option<Arc<dyn AudioBackend>>,
         models: ModelBundle,
+        runtime: ControlRuntime,
     ) -> Self {
+        let events = broadcast::channel(256).0;
+        // A bound session meter checks each route at dispatch, including its FreeLocal exemption.
+        let brain_limit = config
+            .max_session_micro_usd
+            .filter(|_| runtime.session_meter.is_none());
+        let budget = brain_limit.map(|limit| {
+            let pricing = runtime
+                .pricing
+                .clone()
+                .or_else(|| ROUTE_PRICING.try_with(Arc::clone).ok());
+            let brain = models.brain.clone();
+            let events = events.clone();
+            let spent = Mutex::new((0_u64, 0_u64));
+            let warned = AtomicBool::new(false);
+            BudgetGuard::new(move || {
+                let (retired_base, current_meter) = &mut *spent.lock().unwrap();
+                if let Some(total) = pricing.as_ref().and_then(|price| price(brain.usage())) {
+                    // A lower cumulative quote starts a new meter after retirement.
+                    if total < *current_meter {
+                        *retired_base = retired_base.saturating_add(*current_meter);
+                    }
+                    *current_meter = total;
+                } else if limit != 0 && !warned.swap(true, Ordering::Relaxed) {
+                    let _ = events.send(SessionEvent::Error(
+                        "Brain pricing unavailable. The session spending limit cannot be verified."
+                            .into(),
+                    ));
+                }
+                retired_base.saturating_add(*current_meter) >= limit
+            })
+        });
         Self {
-            events: broadcast::channel(256).0,
+            outcomes: broadcast::channel(16).0,
+            budget,
+            monitor: MonitorState::Healthy,
+            review_ctrl: false,
+            events,
             status: ControlStatus {
                 session_id: Uuid::new_v4().to_string(),
                 generation_id: 1,
@@ -147,10 +204,13 @@ impl Owner {
                 next_seq: 1,
                 state: Ready,
                 review_id: None,
+                execution_epoch: ExecutionEpoch(1),
+                grant_owner: None,
             },
             token: CancellationToken::new(),
             job: None,
             last: None,
+            client_observation: None,
             capture_request: config.capture.clone(),
             config,
             desktop,
@@ -160,6 +220,11 @@ impl Owner {
             shapes: Vec::new(),
             last_escape: None,
             takeover_until: None,
+            progress: gate::ProgressGuard::default(),
+            verify_budget: work::VerifyBudget::default(),
+            decider_calls_saved: 0,
+            bytes_avoided: 0,
+            block: None,
             repeats: gate::RepeatGuard::default(),
             pending: None,
             active_command: None,
@@ -168,41 +233,83 @@ impl Owner {
             has_partial: false,
             review_observation: None,
             instant_turn: false,
+            command_origin: None,
+            command_acted: false,
+            turn_outcome: CommandOutcome::Completed,
+            terminal: None,
             audio_queue: VecDeque::new(),
+            playing_turn: None,
             dialogue: None,
             speech: None,
             playback: None,
+            runtime,
+            muted: false,
+            authority: authority::Authority::new(),
+            voice_grant: None,
+            memory_reload_task: None,
+            pending_memory: None,
+            local_locale: crate::i18n::Locale::default(),
+            local_skin: crate::config::SkinId::default(),
+            local_anchor: crate::config::HudAnchor::default(),
+            local_style: crate::config::HudStyle::default(),
+            turn: None,
+            turn_id: 0,
+            dry_run_steps: Vec::new(),
+            last_usage: crate::models::brain::Usage::default(),
+            active_step: None,
         }
+    }
+
+    fn spending_limit_reached(&self) -> bool {
+        self.budget.as_ref().is_some_and(BudgetGuard::exceeded)
     }
 
     pub(super) async fn run(
         mut self,
         mut controls: mpsc::Receiver<Control>,
         mut requests: mpsc::Receiver<Request>,
-        inputs: BoxStream<'static, Result<InputEvent, DesktopError>>,
+        mut inputs: BoxStream<'static, Result<InputEvent, DesktopError>>,
         hud: BoxStream<'static, Result<OverlayEvent, OverlayError>>,
     ) {
-        let mut inputs = inputs.fuse();
         let mut hud = hud.fuse();
+        let mut panel = self.overlay.panel_actions().fuse();
+        let mut tray_actions = self
+            .runtime
+            .tray
+            .as_ref()
+            .map(|tray| tray.actions())
+            .unwrap_or_else(|| Box::pin(futures::stream::pending()))
+            .fuse();
+        let mut tray_avail = match self.runtime.tray.as_ref() {
+            Some(tray) => {
+                let mut rx = tray.availability();
+                self.overlay.set_tray_availability(*rx.borrow_and_update());
+                rx
+            }
+            None => tokio::sync::watch::channel(crate::tray::TrayAvailability::Unavailable).1,
+        };
+        let mut watch_tray = self.runtime.tray.is_some();
+        self.overlay.set_motion_trail(self.config.motion_trail);
         let mut state = self.status.state;
         loop {
+            // Arm before testing idle so the last read cannot fall between
+            // the idle check and registration of the receiver wakeup.
+            let feedback_wakeup = self.dialogue.as_ref().and_then(Dialogue::feedback_wakeup);
             let draining_audio = self.finish_if_idle().await;
             if state != self.status.state {
                 state = self.status.state;
                 let _ = self.events.send(SessionEvent::State(state));
+                self.refresh_local_panel();
             }
             let deadline = self
                 .pending
                 .as_ref()
                 .map(|review| review.prompt.deadline)
-                .or_else(|| self.dialogue.as_ref().map(|brain| brain.deadline));
+                .or_else(|| self.dialogue.as_ref().and_then(|brain| brain.deadline));
             let backlogged = self.dialogue.as_ref().and_then(Dialogue::backlogged);
             let has_pending = self.pending.is_some();
             let can_request = self.job.is_none();
-            let has_work = self.dialogue.is_some()
-                || self.job.is_some()
-                || self.playback.is_some()
-                || (self.speech.is_some() && !has_pending);
+            let has_work = self.has_work();
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
@@ -212,17 +319,39 @@ impl Owner {
                         ModelError::DeadlineExceeded.to_string()
                     }).await;
                 }
-                Some(input) = inputs.next() => match input {
-                    Ok(event) => self.input(event).await,
-                    Err(_) => { let _ = self.interrupt(Terminated).await; }
+                input = inputs.next(), if self.monitor != MonitorState::Failed => match input {
+                    Some(Ok(event)) => {
+                        if self.monitor == MonitorState::AwaitingPhysicalInput
+                            && event.source == InputSource::Physical
+                            && self.intervention_available()
+                        {
+                            self.monitor = MonitorState::Healthy;
+                        }
+                        self.input(event).await;
+                    }
+                    failure => {
+                        self.monitor = MonitorState::Failed;
+                        let reason = failure.and_then(Result::err).map_or_else(|| "disconnected".into(), |e| e.to_string());
+                        self.pause_with_error(format!("Physical input monitor unavailable: {reason}")).await;
+                    }
                 },
                 Some(event) = hud.next() => match event {
-                    Ok(event) => self.overlay_event(event).await,
+                    Ok(event) => self.overlay_event(event, &mut inputs).await,
                     Err(_) => { let _ = self.interrupt(Terminated).await; }
                 },
                 control = controls.recv() => match control {
-                    Some(control) => self.control(control).await,
+                    Some(control) => self.control(control, &mut inputs).await,
                     None => break,
+                },
+                Some(action) = panel.next(), if self.runtime.handle_panel_locally => {
+                    self.handle_panel_action(action).await;
+                }
+                Some(action) = tray_actions.next(), if self.runtime.handle_panel_locally => {
+                    self.handle_panel_action(action).await;
+                }
+                res = tray_avail.changed(), if watch_tray && self.runtime.handle_panel_locally => match res {
+                    Ok(()) => self.overlay.set_tray_availability(*tray_avail.borrow_and_update()),
+                    Err(_) => watch_tray = false,
                 },
                 work = next_work(
                     &mut self.dialogue,
@@ -230,73 +359,176 @@ impl Owner {
                     &mut self.job,
                     &mut self.speech,
                     has_pending,
+                    self.status.state,
                 ), if has_work => match work {
                     TurnWork::Dialogue(event) => self.brain_event(event).await,
-                    TurnWork::Playback(result) => {
+                    TurnWork::Playback(Ok(())) => {
+                        // The sink can still hold samples after submission completes.
                         self.playback = None;
-                        if let Err(error) = result {
-                            self.pause_with_error(error).await;
-                        } else {
-                            self.start_playback();
-                        }
+                        self.start_playback();
+                    }
+                    TurnWork::Playback(Err(error)) => {
+                        self.clear_playback();
+                        self.pause_with_error(error).await;
                     }
                     TurnWork::Job(work, completion) => {
                         let work = *work;
+                        self.record_work(&work);
                         self.job = None;
                         self.active_command = None;
                         self.review_observation = match completion {
-                            Completion::Rechecked(..) => self.status.observation_id,
+                            Completion::Admitted(_, _, Ok(AdmissionDecision::Review { .. })) => self.status.observation_id,
+                            Completion::Proposed(..) | Completion::Rechecked(..) => self.review_observation,
                             _ => None,
                         };
-                        self.last = work.last;
-                        self.capture_request = work.capture_request;
-                        self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
+                        if let Completion::Observed(reply, Err(error)) = completion {
+                            let _ = reply.send(Err(error));
+                            continue;
+                        }
+                        if let Some(frame) = &work.last {
+                            self.progress.captured(frame);
+                        }
+                        if matches!(completion, Completion::Observed(..))
+                            && let Some(previous) = self.client_observation.as_ref().or(self.last.as_ref())
+                            && let Some(current) = work.last.as_ref()
+                        {
+                            self.progress.observe(previous, current);
+                        }
+                        if work.client_frame {
+                            self.client_observation = work.last;
+                            if self.dialogue.is_none() {
+                                self.status.observation_id = self.client_id();
+                            }
+                        } else {
+                            self.last = work.last;
+                            self.capture_request = work.capture_request;
+                            self.status.observation_id = self.last.as_ref().map(|o| o.observation_id);
+                            self.client_observation = None;
+                        }
                         match (work.marker, completion) {
-                            (Some(marker), Completion::Submitted(reply, Ok(receipt))) => {
-                                self.annotate(reply, vec![marker], Some(receipt));
+                            (Some(marker), Completion::Submitted(reply, None, None, Ok(receipt))) => {
+                                // Motor-generated annotations did not pass through submit.
+                                match ControlValidation::shape(&marker) {
+                                    Ok(()) => self.annotate(reply, vec![marker], Some(receipt)),
+                                    Err(error) => self.finish_step(reply, None, Err(error)),
+                                }
                             }
                             (_, completion) => self.complete(completion).await,
                         }
                     }
                     TurnWork::Speech(speech) => self.speech_event(speech).await,
                 },
+                _ = async { feedback_wakeup.unwrap().await }, if feedback_wakeup.is_some() => {}
                 permit = async { backlogged.as_ref().unwrap().reserve().await }, if backlogged.is_some() => {
                     // Release the reservation before the sole producer drains feedback first.
                     drop(permit);
                     self.dialogue.as_mut().unwrap().flush_input();
                 }
                 request = requests.recv(), if can_request => match request {
-                    Some(Request::Submit(queued_at, envelope, update, reply)) => {
-                        let reply = Destination { queued: queued_at.elapsed(), ..reply.into() };
+                    Some(Request::Submit(queued_at, owner, envelope, update, reply)) => {
+                        let grant = match owner.filter(|_| self.authority.is_active()) {
+                            Some(owner) => {
+                                match self.authority.acquire(owner, None, Instant::now().into()) {
+                                    Ok(lease) => Some(lease),
+                                    Err(holder) => {
+                                        let _ = reply.send(Err(ControlError::Busy(holder)));
+                                        continue;
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        let reply = Destination {
+                            queued: queued_at.elapsed(),
+                            grant,
+                            caller: Some(reply),
+                            ..Destination::new(self.proposal_origin())
+                        };
                         self.submit(envelope, update, reply).await;
                     }
-                    Some(Request::Observe(request, reply)) => {
+                    Some(Request::Observe(request, roi, reply)) => {
                         if blocked(self.status.state) {
                             let _ = reply.send(Err(ControlError::Blocked(self.status.state)));
                             continue;
                         }
-                        let mut work = self.work();
+                        let mut work = self.client_work();
                         self.job = Some(Box::pin(async move {
-                            let result = work.capture(request).await;
+                            let result = work.capture(request).await.and_then(|frame| {
+                                let bounds = frame.bounds;
+                                if let Some(roi) = roi
+                                    && (roi.width == 0 || roi.height == 0
+                                        || !bounds.contains(roi.x, roi.y)
+                                        || roi.width > bounds.width - roi.x.abs_diff(bounds.x)
+                                        || roi.height > bounds.height - roi.y.abs_diff(bounds.y))
+                                {
+                                    return Err(ControlError::InvalidRoi {
+                                        monitor_id: work.capture_request.monitor_id.take(),
+                                        bounds,
+                                    });
+                                }
+                                Ok(frame)
+                            });
                             (work, Completion::Observed(reply, result))
                         }));
                     }
                     None => break,
                 },
+                reloaded = async { (&mut self.memory_reload_task.as_mut().unwrap().1).await }, if self.memory_reload_task.is_some() => {
+                    let (reply, _) = self.memory_reload_task.take().unwrap();
+                    let result = if self.status.state == Reviewing {
+                        Err(ControlError::Blocked(Reviewing))
+                    } else {
+                        match reloaded {
+                            Ok(Ok(snapshot)) => {
+                                self.apply_memory_snapshot(snapshot);
+                                Ok(())
+                            }
+                            Ok(Err(error)) => Err(error),
+                            Err(_) => Err(ControlError::InvalidRequest("Memory loader unavailable".into())),
+                        }
+                    };
+                    let _ = reply.send(result);
+                }
                 _ = tokio::time::sleep(Duration::from_millis(50)), if draining_audio => {}
             }
         }
         let _ = self.interrupt(Terminated).await;
     }
 
-    async fn control(&mut self, control: Control) {
+    async fn control(
+        &mut self,
+        control: Control,
+        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
+    ) {
         match control {
-            Control::Confirm(id, reply) => self.confirm_review(id, reply.into()).await,
             Control::Cancel(id, reply) => {
                 let _ = reply.send(self.cancel_review(id).await);
             }
             Control::Status(reply) => {
-                let _ = reply.send(Ok(self.status.clone()));
+                let status = self.status_snapshot();
+                let _ = reply.send(Ok(status));
+            }
+            Control::ClientStatus(reply) => {
+                let mut status = self.status_snapshot();
+                if self.dialogue.is_some() || self.client_observation.is_some() {
+                    status.observation_id = self.client_id();
+                }
+                let _ = reply.send(Ok(status));
+            }
+            Control::AcquireGrant(owner, ttl, reply) => {
+                let result = if !self.authority.is_active() {
+                    Err(ControlError::Blocked(self.status.state))
+                } else {
+                    self.require_monitor()
+                        .map(|()| self.authority.acquire(owner, ttl, Instant::now().into()))
+                };
+                let _ = reply.send(result);
+            }
+            Control::ReleaseGrant(id, reply) => {
+                self.authority.release(id);
+                if let Some(reply) = reply {
+                    let _ = reply.send(Ok(()));
+                }
             }
             Control::Subscribe(reply) => {
                 let _ = reply.send(Ok(self.events.subscribe()));
@@ -307,17 +539,85 @@ impl Owner {
             Control::BeginEdit(reply) => {
                 let _ = reply.send(self.begin_edit().await);
             }
+            Control::ReconnectMonitor(reply) => {
+                if self.monitor == MonitorState::Failed {
+                    *inputs = self.desktop.events();
+                    self.monitor = MonitorState::AwaitingPhysicalInput;
+                }
+                let _ = reply.send(Ok(()));
+            }
             Control::Resume(reply) => {
                 let _ = reply.send(self.resume().await);
             }
             Control::Interrupt(envelope, update, reply) => {
-                self.submit(envelope, update, reply.into()).await;
+                let destination = Destination {
+                    caller: Some(reply),
+                    ..Destination::new(self.proposal_origin())
+                };
+                self.submit(envelope, update, destination).await;
             }
-            Control::Command(text, reply) => self.command(text, Some(reply)).await,
+            Control::Command(origin, text, reply) => self.command(origin, text, Some(reply)).await,
+            Control::ResetSession(reason, reply) => {
+                let _ = reply.send(self.reset_session(reason).await);
+            }
+            Control::Pause(reply) => {
+                let result = if self.status.state == Terminated {
+                    Err(ControlError::Blocked(Terminated))
+                } else {
+                    self.interrupt(Paused).await
+                };
+                let _ = reply.send(result);
+            }
+            Control::SetExecutionMode(mode, reply) => {
+                let result = self.apply_execution_mode(mode).await;
+                self.refresh_local_panel();
+                let _ = reply.send(result);
+            }
+            Control::SetPacing(pacing, reply) => {
+                self.config.pacing = pacing;
+                self.refresh_local_panel();
+                let _ = reply.send(Ok(()));
+            }
+            Control::SetMotionTrail(enabled, reply) => {
+                self.config.motion_trail = enabled;
+                self.overlay.set_motion_trail(enabled);
+                self.refresh_local_panel();
+                let _ = reply.send(Ok(()));
+            }
+            Control::SetMuted(muted, reply) => {
+                self.set_muted(muted).await;
+                self.refresh_local_panel();
+                let _ = reply.send(Ok(()));
+            }
+            Control::ReloadMemory(reply) => {
+                if self.status.state == Reviewing {
+                    let _ = reply.send(Err(ControlError::Blocked(Reviewing)));
+                } else if !self.config.memory.enabled {
+                    let _ = reply.send(Ok(()));
+                } else if self.memory_reload_task.is_some() {
+                    let _ = reply.send(Err(ControlError::Blocked(self.status.state)));
+                } else {
+                    let profile = self.config.memory.profile.clone();
+                    let handle = tokio::task::spawn_blocking(move || {
+                        let root = crate::config::default_config_dir().ok_or_else(|| {
+                            ControlError::InvalidRequest("Home directory unavailable".into())
+                        })?;
+                        crate::config::MemoryStore::new(root, &profile)
+                            .map_err(|e| ControlError::InvalidRequest(e.to_string()))?
+                            .load()
+                            .map_err(|e| ControlError::InvalidRequest(e.to_string()))
+                    });
+                    self.memory_reload_task = Some((reply, handle));
+                }
+            }
         }
     }
 
-    async fn overlay_event(&mut self, event: OverlayEvent) {
+    async fn overlay_event(
+        &mut self,
+        event: OverlayEvent,
+        inputs: &mut BoxStream<'static, Result<InputEvent, DesktopError>>,
+    ) {
         match event {
             OverlayEvent::StopClicked => {
                 let _ = self.interrupt(Terminated).await;
@@ -331,19 +631,40 @@ impl Owner {
                 }
             }
             OverlayEvent::ResumeClicked => {
+                if self.monitor == MonitorState::Failed {
+                    *inputs = self.desktop.events();
+                    self.monitor = MonitorState::AwaitingPhysicalInput;
+                    return;
+                }
                 if matches!(self.status.state, Paused | Editing) {
                     let _ = self.resume().await;
                 }
             }
-            OverlayEvent::ConfirmClicked(id) => {
-                self.confirm_review(id, Destination::default()).await
+            OverlayEvent::ConfirmClicked(click) => {
+                if click.verified_origin
+                    && self.overlay.supports_confirmation()
+                    && self.intervention_available()
+                    && self.pending.as_ref().is_none_or(|pending| {
+                        pending.prompt.presentation_id == click.presentation_id
+                    })
+                {
+                    self.activate_review(click.review_id, ReviewOrigin::PhysicalHud)
+                        .await;
+                }
             }
             OverlayEvent::CancelClicked(id) => {
                 let _ = self.cancel_review(id).await;
             }
+            // Only the pending ACP request may consume this event. It can never
+            // activate a desktop review, even if both UI identifiers coincide.
+            OverlayEvent::AgentPermissionDecided { .. } => {}
             OverlayEvent::SubmitCommand(text) => {
+                // Only an explicit commit from the local editor can resume editing.
                 if self.status.state == Editing {
-                    self.command(text, None).await;
+                    match self.resume().await {
+                        Ok(()) => self.command(CommandOrigin::LocalText, text, None).await,
+                        Err(error) => self.report_error(error),
+                    }
                 }
             }
         }
@@ -355,27 +676,60 @@ impl Owner {
         }
         // Physical events can queue while a local speech interruption drains.
         let running = self.status.state == Running
+            || (matches!(self.status.state, Ready | Listening)
+                && self.authority.current_owner().is_some())
+            || self.job.is_some() && self.pending.is_none()
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
         let takeover = match event.kind {
-            InputKind::Key { key, pressed: true }
-                if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc") =>
-            {
+            InputKind::Key {
+                ref key,
+                pressed: true,
+            } if key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc") => {
                 if self
                     .last_escape
-                    .replace(event.at)
-                    .and_then(|last| event.at.checked_duration_since(last))
-                    .is_some_and(|gap| gap <= self.config.double_escape_window)
+                    .as_ref()
+                    .and_then(|last| event.interval_since(last))
+                    .is_some_and(|gap| gap <= DOUBLE_ESCAPE_WINDOW)
                 {
                     self.last_escape = None;
                     let _ = self.interrupt(Terminated).await;
                     return;
                 }
-                self.status.state == Reviewing
+                self.last_escape = Some(event);
+                if !matches!(self.status.state, Paused | Terminated) {
+                    let _ = self.interrupt(Paused).await;
+                }
+                return;
+            }
+            InputKind::Key { key, pressed } if self.status.state == Reviewing => {
+                match key.to_ascii_lowercase().as_str() {
+                    "ctrl" | "control" | "control_l" | "control_r" => {
+                        self.review_ctrl = pressed && self.job.is_none();
+                        return;
+                    }
+                    "enter" | "return" | "ctrl+enter"
+                        if pressed
+                            && (self.review_ctrl || key.eq_ignore_ascii_case("ctrl+enter")) =>
+                    {
+                        self.review_ctrl = false;
+                        self.activate_review(
+                            self.status.review_id.unwrap(),
+                            ReviewOrigin::PhysicalShortcut,
+                        )
+                        .await;
+                        return;
+                    }
+                    _ => pressed,
+                }
             }
             InputKind::Key { pressed, .. } => pressed,
-            // While reviewing, the user owns the pointer and must reach the Pill.
-            InputKind::Motion { dx, dy } => running && dx.hypot(dy) > self.config.deadband_px,
+            // The user must be able to move the pointer to a trusted decision.
+            InputKind::Motion { dx, dy } => {
+                running
+                    && dx.hypot(dy) > self.config.deadband_px
+                    && self.overlay.active_trusted().is_none()
+            }
             InputKind::Button {
                 pressed,
                 on_overlay,
@@ -388,126 +742,81 @@ impl Owner {
         }
     }
 
-    async fn begin_edit(&mut self) -> Result<(), ControlError> {
-        if self.status.state == Terminated {
-            return Err(ControlError::Blocked(Terminated));
+    pub(super) fn refresh_local_panel(&self) {
+        if !self.runtime.handle_panel_locally {
+            return;
         }
-        self.interrupt(Editing).await
-    }
-
-    async fn resume(&mut self) -> Result<(), ControlError> {
-        if self.status.state == Reviewing {
-            return Err(ControlError::Blocked(Reviewing));
+        let settings = crate::daemon::RuntimeSettings {
+            revision: 0,
+            mode: self.config.execution_mode,
+            pacing: self.config.pacing,
+            motion_trail: self.config.motion_trail,
+            skin: self.local_skin.clone(),
+            locale: self.local_locale,
+            hud_anchor: self.local_anchor,
+            hud_style: self.local_style,
+            muted: self.muted,
+        };
+        let panel = crate::overlay::panel::QuickPanel {
+            session_state: Some(self.status.state),
+            settings,
+            ..Default::default()
+        };
+        if let Some(tray) = &self.runtime.tray {
+            let _ = tray.update(panel.clone());
         }
-        if matches!(self.status.state, Terminated | Paused | Editing) {
-            self.last_escape = None;
-            self.status.state = Ready;
-            self.listen();
-            self.present().await?;
-        }
-        Ok(())
+        self.overlay.set_quick_panel(panel);
     }
 
-    fn retire_generation(&mut self) {
-        self.partial(String::new());
-        self.repeats.reset();
-        self.active_command = None;
-        self.hud_command = None;
-        self.review_observation = None;
-        self.instant_turn = false;
-        self.audio_queue.clear();
-        self.takeover_until = None;
-        self.token.cancel();
-        self.dialogue = None;
-        self.speech = None;
-        self.playback = None;
-        self.token = CancellationToken::new();
-        self.status.generation_id += 1;
-    }
-
-    fn report_error(&self, error: impl std::fmt::Display) {
-        let _ = self.events.send(SessionEvent::Error(error.to_string()));
-    }
-
-    async fn pause_with_error(&mut self, error: impl std::fmt::Display) {
-        self.report_error(error);
-        let _ = self.interrupt(Paused).await;
-    }
-
-    async fn interrupt(&mut self, state: SessionState) -> Result<(), ControlError> {
-        let leaving_running = self.status.state == Running && state == Listening;
-        self.overlay.invalidate_feedback(self.status.generation_id);
-        self.retire_generation();
-        self.status.scene_revision += 1;
-        self.status.state = state;
-        self.status.review_id = None;
-        self.pending = None;
-        self.status.observation_id = None;
-        self.last = None;
-        self.shapes.clear();
-        // Poll cancellation while releasing. An in-flight apply may still hold
-        // the backend lock that release_all_inputs needs. A hidden HUD also
-        // needs its paired restore before we present the new state.
-        let job = self.job.take();
-        let (drained, released, flushed) = tokio::join!(
-            async move {
-                match job {
-                    Some(job) => Some(job.await.1),
-                    None => None,
-                }
-            },
-            self.desktop.release_all_inputs(),
-            async {
-                if let Some(audio) = &self.audio {
-                    audio.flush_playback().await?;
-                }
-                Ok::<_, AudioError>(())
+    async fn handle_panel_action(&mut self, action: crate::overlay::panel::PanelAction) {
+        use crate::overlay::panel::PanelAction::*;
+        match action {
+            TogglePanel => {
+                self.overlay.toggle_quick_panel();
+                return;
             }
-        );
-        if let Some(completion) = drained {
-            let interrupted = if blocked(state) {
-                ControlError::Blocked(state)
-            } else {
-                ModelError::Cancelled.into()
-            };
-            match completion {
-                Completion::Proposed(reply, _)
-                | Completion::Rechecked(reply, _)
-                | Completion::Submitted(reply, _)
-                | Completion::Annotated(reply, _, _) => {
-                    self.respond(reply, Err(interrupted));
-                }
-                Completion::Prompt(reply, _) => {
-                    if let Some(reply) = reply {
-                        let _ = reply.send(Err(interrupted));
-                    }
-                }
-                Completion::Observed(reply, _) => {
-                    let _ = reply.send(Err(interrupted));
+            Pause => {
+                if self.status.state != Terminated {
+                    let _ = self.interrupt(Paused).await;
                 }
             }
+            Resume => {
+                let _ = self.resume().await;
+            }
+            Stop | Quit => {
+                let _ = self.interrupt(Terminated).await;
+            }
+            ToggleMute => {
+                self.set_muted(!self.muted).await;
+            }
+            SetMode(mode) => {
+                let _ = self.apply_execution_mode(mode).await;
+            }
+            SetPacing(pacing) => {
+                self.config.pacing = pacing;
+            }
+            SetLocale(locale) => {
+                self.local_locale = locale;
+                self.overlay.set_locale(locale);
+            }
+            SetHudAnchor(anchor) => {
+                self.local_anchor = anchor;
+                self.overlay.set_hud_anchor(anchor);
+            }
+            SetHudStyle(style) => {
+                self.local_style = style;
+                self.overlay.set_hud_style(style);
+            }
+            SelectSkin(skin) => {
+                self.local_skin = skin.clone();
+                self.overlay.set_skin(skin);
+            }
+            ResetSession => {
+                let _ = self.reset_session(SessionResetReason::UserRequested).await;
+            }
+            ShowAgentPermission | ReplayHistory { .. } | OpenConsole => return,
         }
-        if let Err(error) = &released {
-            self.report_error(error);
-        }
-        if let Err(error) = &flushed {
-            self.report_error(error);
-        }
-        if (released.is_err() || flushed.is_err()) && state != Terminated {
-            self.status.state = Paused;
-        }
-        // A replacement command draws Running in its cancellable capture job.
-        if self.status.state != Running {
-            self.present()
-                .await
-                .inspect_err(|error| self.report_error(error))?;
-        }
-        if leaving_running {
-            self.takeover_until = Some(Instant::now());
-        }
-        released?;
-        flushed?;
-        Ok(())
+        self.refresh_local_panel();
     }
 
     pub(super) fn present(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
@@ -518,7 +827,7 @@ impl Owner {
         HudContext {
             generation_id: self.status.generation_id,
             command: self.hud_command.clone(),
-            review_target: None,
+            ..Default::default()
         }
     }
 
@@ -549,7 +858,13 @@ impl Owner {
 
     async fn complete(&mut self, completion: Completion) {
         match completion {
-            Completion::Prompt(reply, result) => {
+            Completion::Prompt(origin, reply, result) => {
+                if !self.permits(&origin) {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(ModelError::Cancelled.into()));
+                    }
+                    return;
+                }
                 if let Ok(BrainInput::Text(text)) = &result {
                     let caps = self.desktop.capabilities();
                     let active = self.last.as_ref().and_then(|o| o.active_window.as_ref());
@@ -564,29 +879,116 @@ impl Owner {
                 if let Err(error) = &result {
                     self.pause_with_error(error).await;
                 }
-                let result = result.map(|input| self.open_brain(input));
+                let result = if result.is_ok() && self.spending_limit_reached() {
+                    let error = ControlError::InvalidRequest("Session spending limit reached".into());
+                    self.pause_with_error(&error).await;
+                    Err(error)
+                } else {
+                    result.map(|input| self.start_turn(input))
+                };
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
             }
+            Completion::Admitted(reply, update, result) => match result {
+                Ok(AdmissionDecision::Allow) => self.execute(update, reply, None),
+                Ok(AdmissionDecision::Plan(action)) => {
+                    let work = self.work_for(&reply);
+                    let frame = work.last.as_ref().expect("plan needs a source frame");
+                    let mut step = Step::new(&update, false).expect("admitted desktop action");
+                    let mut preview = action.preview();
+                    if let Some(preview) = &preview {
+                        let (from, to) = match preview.geometry {
+                            crate::overlay::PreviewGeometry::Target(target) => (None, target.point),
+                            crate::overlay::PreviewGeometry::Drag { from, to } => (Some(from), to),
+                        };
+                        match session::Location::new(frame, from, to) {
+                            Ok(location) => step.location = Some(location),
+                            Err(error) => {
+                                self.finish_step(reply, None, Err(error.into()));
+                                return;
+                            }
+                        }
+                    }
+                    self.dry_run_steps.push(step);
+                    let previews = if let Some(run) = &mut self.block {
+                        run.preview(preview.take(), &frame.monitors);
+                        if let Some(next) = run.next() {
+                            self.admit(next, reply);
+                            return;
+                        }
+                        run.take_previews()
+                    } else {
+                        if let Some(step) = &mut preview {
+                            step.step_index = std::num::NonZeroUsize::new(1);
+                        }
+                        preview.clone().into_iter().collect()
+                    };
+                    let mut scene = self.scene();
+                    scene.bounds = frame.bounds;
+                    let context = self.hud_context();
+                    self.active_command = reply.active_tool();
+                    self.job = Some(Box::pin(async move {
+                        let result = work
+                            .wait(work.overlay.present_dry_run(scene, context, previews))
+                            .await
+                            .map(|()| ResultMsg::Planned { observation_id: action.observation_id, preview });
+                        (work, Completion::Submitted(reply, None, None, result))
+                    }));
+                }
+                Ok(AdmissionDecision::Review { review_id, deadline }) => {
+                    self.propose(update, reply, review_id, deadline);
+                }
+                Ok(AdmissionDecision::Block(reason)) => {
+                    self.finish_step(reply, None, Ok(ResultMsg::Failed(reason)));
+                }
+                Ok(AdmissionDecision::RepeatBlocked) => self.finish_step(reply, None, Ok(self.nack(
+                    "Repeated identical desktop action blocked. Inspect the screen or try a different approach.",
+                ))),
+                Err(error) => self.finish_step(reply, None, Err(error)),
+            },
             Completion::Proposed(reply, result) => {
+                let result = result.map(|pin| {
+                    self.pending.as_mut().expect("active proposal").pin = Some(pin);
+                });
                 if let Err(error) = &result {
                     self.pause_with_error(error).await;
                 }
-                self.respond(
-                    reply,
+                // A tool has one response, delivered after review. Retain only
+                // the counts until then. A local submitter gets the pause now.
+                if result.is_ok() && reply.caller.is_none() && let Some(run) = &mut self.block {
+                    run.discard_tail();
+                    return;
+                }
+                self.finish_step(
+                    reply, None,
                     result.map(|()| self.nack("Awaiting confirmation on the desktop")),
                 );
             }
-            Completion::Rechecked(reply, result) => {
+            Completion::Rechecked(approval, result) => {
                 if let Err(error) = &result {
                     self.report_error(error);
                 }
-                self.rechecked(reply, result).await;
+                self.rechecked(approval, result).await;
             }
-            Completion::Submitted(reply, result) => {
-                if result.is_err() {
-                    let _ = self.desktop.release_all_inputs().await;
+            Completion::Submitted(reply, approval, progress, result) => {
+                let halt = if progress.is_some_and(|progress| self.progress.record(progress)) {
+                    Some(gate::INEFFECTIVE_REASON)
+                } else if self.verify_budget.exhausted(&result) {
+                    Some("Paused after three unsuccessful verifications")
+                } else if matches!(result, Err(ControlError::Desktop(DesktopError::Cancelled))) {
+                    Some("Desktop action cancelled")
+                } else {
+                    None
+                };
+                if let Some(reason) = halt {
+                    self.finalize_active_step(&result);
+                    if matches!(result, Ok(ResultMsg::AppliedUnverified { .. } | ResultMsg::Verified(Evidence { verdict: Verdict::Uncertain { .. }, .. }))) {
+                        self.record_outcome(CommandOutcome::AppliedUnverified);
+                    }
+                    self.pause_with_error(reason).await;
+                } else if result.is_err() && let Err(error) = self.desktop.release_all_inputs().await {
+                    self.pause_with_error(error).await;
                 }
                 let result = match result {
                     Err(ControlError::Desktop(DesktopError::StaleObservation(_))) => {
@@ -594,7 +996,7 @@ impl Owner {
                     }
                     result => result,
                 };
-                self.respond(reply, result);
+                self.finish_step(reply, approval, result);
             }
             Completion::Observed(reply, result) => {
                 let _ = reply.send(result);
@@ -605,13 +1007,17 @@ impl Owner {
                     self.status.scene_revision += 1;
                     receipt.unwrap_or_else(|| self.ack())
                 });
-                self.respond(reply, result);
+                self.finish_step(reply, None, result);
             }
         }
     }
 
     fn context(&self, cancellation_token: CancellationToken) -> Ctx {
         Ctx {
+            budget: self.budget.clone(),
+            memory: self.config.memory.clone(),
+            execution_mode: self.config.execution_mode,
+            command_origin: None,
             session_id: self.status.session_id.clone(),
             generation_id: self.status.generation_id,
             deadline: Instant::now() + self.config.model_timeout,
@@ -619,16 +1025,50 @@ impl Owner {
         }
     }
 
+    fn client_id(&self) -> Option<u64> {
+        self.client_observation
+            .as_ref()
+            .map(|frame| frame.observation_id)
+    }
+
+    fn local_observation_id(&self) -> Option<u64> {
+        self.client_id().or(self.status.observation_id)
+    }
+
+    fn client_work(&self) -> Work {
+        Work {
+            client_frame: true,
+            last: self.client_observation.clone(),
+            ..self.work()
+        }
+    }
+
+    fn work_for(&self, reply: &Destination) -> Work {
+        if reply.caller.is_some() && self.client_observation.is_some() {
+            Work {
+                capture_request: self.target_capture(reply),
+                ..self.client_work()
+            }
+        } else {
+            self.work()
+        }
+    }
+
     fn work(&self) -> Work {
         Work {
             ctx: self.context(self.token.child_token()),
+            pacing: self.config.pacing,
             verify: self.models.verify.clone(),
             motor: self.models.motor.clone(),
+            decider: self.models.decider.clone(),
+            decider_calls_saved: 0,
             continuous: self.models.capabilities.continuous_motor,
             marker: None,
+            location: None,
             desktop: self.desktop.clone(),
             overlay: self.overlay.clone(),
             capture_request: self.capture_request.clone(),
+            client_frame: false,
             last: self.last.clone(),
         }
     }
@@ -657,6 +1097,7 @@ impl Owner {
         &self,
         envelope: &Envelope,
         update: &Update,
+        from_brain: bool,
     ) -> Option<Result<ResultMsg, ControlError>> {
         let status = &self.status;
         if envelope.session_id != status.session_id
@@ -669,15 +1110,33 @@ impl Owner {
         {
             return Some(Ok(self.nack("Stale scene revision")));
         }
-        // Confirmation captures a fresh frame. The tool can still be cancelled
-        // against its original frame, but no other action gets this exception.
+        // Confirmation captures a fresh frame; multi-step blocks can also advance
+        // observations after step one. Cancellation still matches the command's
+        // starting frame for the active tool.
         let cancels_reviewed = matches!(update, Update::Cancelled(_))
-            && self.active_command.as_ref() == Some(&envelope.command_id)
-            && envelope.observation_id == self.review_observation;
-        if envelope.observation_id.is_some()
-            && envelope.observation_id != status.observation_id
-            && !cancels_reviewed
-        {
+            && self
+                .active_command
+                .as_ref()
+                .is_some_and(|tool| tool.command_id == envelope.command_id)
+            && (envelope.observation_id == self.review_observation
+                || self
+                    .block
+                    .as_ref()
+                    .is_some_and(|block| block.observation_id() == envelope.observation_id));
+        let expected = if from_brain && let Some(dialogue) = &self.dialogue {
+            self.last.as_ref().and_then(|frame| {
+                dialogue
+                    .frames
+                    .visible_id(frame.observation_id, status.scene_revision)
+            })
+        } else {
+            self.local_observation_id()
+        };
+        let stale = match envelope.observation_id {
+            Some(id) => Some(id) != expected && !cancels_reviewed,
+            None => from_brain && admission::uses_frame_coordinates(update),
+        };
+        if stale {
             return Some(Ok(self.nack("Stale observation")));
         }
         if blocked(status.state) && !matches!(update, Update::Ready(Action::Stop)) {
@@ -687,17 +1146,53 @@ impl Owner {
     }
 
     fn input_error(&self, update: &Update) -> Option<ControlError> {
-        (!self.desktop.capabilities().input_injection && gate::acts_on_desktop(update)).then(|| {
-            DesktopError::Unavailable(
-                "Input control is not available on this desktop. It can be observed only".into(),
-            )
-            .into()
-        })
+        if self
+            .config
+            .execution_mode
+            .is_stricter_than(ExecutionMode::StepConfirm)
+        {
+            return None;
+        }
+        if !gate::acts_on_desktop(update) {
+            return None;
+        }
+        let caps = self.desktop.capabilities();
+        if !caps.input_injection {
+            return Some(
+                DesktopError::Unavailable(
+                    "Input control is not available on this desktop. It can be observed only"
+                        .into(),
+                )
+                .into(),
+            );
+        }
+        self.require_monitor().err()
     }
 
     async fn submit(&mut self, envelope: Envelope, update: Update, reply: Destination) {
-        if let Some(rejected) = self.reject(&envelope, &update) {
+        let from_brain = reply.caller.is_none() && !self.instant_turn && self.dialogue.is_some();
+        if let Some(rejected) = self.reject(&envelope, &update, from_brain) {
             self.respond(reply, rejected);
+            return;
+        }
+        if let Err(error) = ControlValidation::update(&update) {
+            let result = match error {
+                ControlError::InvalidRequest(reason) if reply.tool.is_some() => {
+                    Ok(ResultMsg::Failed(reason))
+                }
+                other => Err(other),
+            };
+            self.respond(reply, result);
+            return;
+        }
+        if matches!(update, Update::Block(_))
+            && (!self.config.action_block_enabled
+                || self.config.execution_mode == ExecutionMode::Guide)
+        {
+            self.respond(
+                reply,
+                Ok(ResultMsg::Failed("Action blocks are disabled".into())),
+            );
             return;
         }
         if !self.desktop.capabilities().capture
@@ -716,6 +1211,14 @@ impl Owner {
             self.respond(reply, Err(error));
             return;
         }
+        if reply.caller.is_some()
+            && reply.grant.is_none()
+            && gate::acts_on_desktop(&update)
+            && let Some(holder) = self.authority.current_owner()
+        {
+            self.respond(reply, Err(ControlError::Busy(holder)));
+            return;
+        }
         self.status.next_seq += 1;
         if matches!(update, Update::Ready(Action::Stop) | Update::Cancelled(_)) {
             let state = if matches!(update, Update::Cancelled(_)) {
@@ -727,53 +1230,133 @@ impl Owner {
             self.respond(reply, result);
             return;
         }
-        let gate = gate::classify(
-            &update,
-            self.status.next_seq - 1,
-            self.config.review_timeout,
-        );
-        if let Gate::Block(reason) = gate {
-            self.respond(reply, Ok(ResultMsg::Failed(reason)));
+        if reply.caller.is_some() && !matches!(update, Update::Begin(_) | Update::Delta(_)) {
+            self.begin_turn();
+        }
+        if !gate::acts_on_desktop(&update) {
+            self.execute(update, reply, None);
             return;
         }
-        if reply.command_id.is_some()
-            && gate::acts_on_desktop(&update)
-            && self.repeats.blocks(&update)
-        {
-            self.respond(
+        let update = if let Update::Block(block) = update {
+            let block_obs = envelope
+                .observation_id
+                .or_else(|| self.local_observation_id());
+            let (run, first) = block::BlockRun::start(block, block_obs);
+            self.block = Some(run);
+            first
+        } else {
+            update
+        };
+        self.admit(update, reply);
+    }
+
+    fn finish_step(
+        &mut self,
+        reply: Destination,
+        approval: Option<ReviewApproval>,
+        mut result: Result<ResultMsg, ControlError>,
+    ) {
+        self.finalize_active_step(&result);
+        if self.block.is_none() {
+            self.flush_dry_run_steps(&result);
+        }
+        if let Some(mut run) = self.block.take() {
+            if matches!(
+                result,
+                Ok(ResultMsg::AppliedUnverified { .. }
+                    | ResultMsg::Verified(Evidence {
+                        verdict: Verdict::Uncertain { .. },
+                        ..
+                    }))
+            ) {
+                self.record_outcome(CommandOutcome::AppliedUnverified);
+            }
+            match run.advance(result, self.status.state) {
+                std::ops::ControlFlow::Continue(next) => {
+                    self.block = Some(run);
+                    self.admit(next, reply);
+                    return;
+                }
+                std::ops::ControlFlow::Break(message) => {
+                    result = Ok(message);
+                    self.flush_dry_run_steps(&result);
+                }
+            }
+        }
+        if let Some(approval) = approval {
+            self.finish_review(approval, Some(reply), result);
+        } else {
+            self.respond(reply, result);
+        }
+    }
+
+    fn admit(&mut self, mut update: Update, reply: Destination) {
+        if !self.permits(&reply.origin) {
+            self.finish_step(reply, None, Ok(self.nack("Execution authority expired")));
+            return;
+        }
+        ControlValidation::normalize(&mut update);
+        self.active_command = reply.active_tool();
+        let admission = admission::SafetyAdmission {
+            review_id: self.status.next_seq - 1,
+            timeout: self.config.review_timeout,
+            repeated: reply.tool.is_some()
+                && gate::acts_on_desktop(&update)
+                && self.repeats.blocks(&update),
+            visual_context: self.last.is_none()
+                || self.dialogue.is_some()
+                || self.client_observation.is_some(),
+        };
+        let mut work = self.work_for(&reply);
+        self.job = Some(Box::pin(async move {
+            let result = admission.decide(&update, &mut work).await;
+            (work, Completion::Admitted(reply, update, result))
+        }));
+    }
+
+    fn execute(
+        &mut self,
+        update: Update,
+        reply: Destination,
+        review: Option<(ReviewApproval, ResolvedAction)>,
+    ) {
+        let (approval, pin) = review.unzip();
+        if !self.permits(&reply.origin) {
+            self.finish_step(
                 reply,
-                Ok(self.nack(
-                    "Repeated identical desktop action blocked. Inspect the screen or try a different approach.",
-                )),
+                approval,
+                Ok(self.nack("Execution authority expired")),
             );
             return;
         }
-        if let Gate::Review {
-            deadline,
-            review_id,
-        } = gate
-        {
-            self.propose(update, reply, review_id, deadline);
+        if let Some(error) = self.input_error(&update) {
+            self.finish_step(reply, approval, Err(error));
             return;
         }
-        self.execute(update, reply);
-    }
-
-    fn execute(&mut self, update: Update, reply: Destination) {
         let entering = self.status.state != Running;
         self.status.state = Running;
         if let Some(changes) = canvas::changes(&update) {
             self.annotate(reply, changes, None);
             return;
         }
-        let mut work = self.work();
+        if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
+            self.active_step = Step::new(&update, approval.is_some());
+        }
+        let mut work = self.work_for(&reply);
         let instant = self.instant_turn;
+        // The next review capture can also measure a local key/text action.
+        // Always refresh immediately when this input could trigger the halt.
+        let defer = approval.is_some()
+            && reply.tool.is_none()
+            && matches!(update, Update::Ready(Action::Key { .. } | Action::Text(_)))
+            && self.progress.can_defer();
         let presentation = (entering || instant).then(|| (self.scene(), self.hud_context()));
         let cues = self.feedback();
         let fragment = matches!(update, Update::Begin(_) | Update::Delta(_));
         let ack = self.ack();
-        self.active_command = reply.command_id.clone();
+        self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
+            let mut progress = None;
             let result = async {
                 if let Some((scene, context)) = presentation {
                     work.wait(work.overlay.present_hud(scene, context)).await?;
@@ -781,23 +1364,57 @@ impl Owner {
                 if fragment {
                     return Ok(ack);
                 }
+                let raw_desktop = work.desktop.clone();
                 ActionFeedback::attach(&mut work, cues.clone());
+                let acts = gate::acts_on_desktop(&update);
+                let is_move = matches!(update, Update::Ready(Action::Move { .. }));
+                let waits = matches!(update, Update::Ready(Action::Wait(_)));
+                let before = if acts {
+                    Some(work.before().await?)
+                } else {
+                    None
+                };
+                let result = work.execute(update, instant, pin.as_ref()).await?;
                 if instant {
-                    let result = instant::execute(&mut work, update).await?;
-                    // The foreground and scroll position may have changed.
                     work.last = None;
                     return Ok(result);
                 }
-                let feedback = reply.command_id.is_some()
-                    && !matches!(update, Update::Ready(Action::Inspect { .. }));
-                let result = work.execute(update).await?;
-                // Verification already supplies the post-action observation.
-                // Never label the pre-action frame as the Brain's next view.
-                if feedback
-                    && matches!(result, ResultMsg::Executed { .. })
-                    && let Err(failure) = work.after().await
+                if waits
+                    && reply.tool.is_some()
+                    && let ResultMsg::Executed { receipt, .. } = result
+                    && let Err(failure) = work.after(receipt).await
                 {
                     return Ok(failure);
+                }
+                if let Some(before) = before {
+                    if defer && matches!(result, ResultMsg::Executed { .. }) {
+                        progress = Some(gate::ActionProgress::AwaitingCapture(Box::new(before)));
+                        work.last = None;
+                        return Ok(result);
+                    }
+                    if reply.tool.is_none() {
+                        work.desktop = raw_desktop;
+                    }
+                    let already_refreshed = reply.tool.is_none()
+                        && work.continuous
+                        && work
+                            .last
+                            .as_ref()
+                            .is_some_and(|after| after.observation_id != before.observation_id);
+                    // Verified actions already captured their post-action observation.
+                    if !already_refreshed
+                        && let ResultMsg::Executed { receipt, .. } = result
+                        && let Err(failure) = work.after(receipt).await
+                    {
+                        return Ok(failure);
+                    }
+                    if matches!(result, ResultMsg::Executed { .. } | ResultMsg::Verified(_))
+                        && let Some(after) = &work.last
+                        && before.observation_id != after.observation_id
+                    {
+                        let made_progress = gate::progressed_for(is_move, &before, after);
+                        progress = Some(gate::ActionProgress::Compared(made_progress));
+                    }
                 }
                 Ok(result)
             }
@@ -805,7 +1422,10 @@ impl Owner {
             if !fragment {
                 cues.send(HudCueKind::ActionFinished);
             }
-            (work, Completion::Submitted(reply, result))
+            (
+                work,
+                Completion::Submitted(reply, approval, progress, result),
+            )
         }));
     }
 
@@ -815,13 +1435,6 @@ impl Owner {
         changes: Vec<OverlayShape>,
         receipt: Option<ResultMsg>,
     ) {
-        if !changes.iter().all(canvas::valid) {
-            self.respond(
-                reply,
-                Err(ControlError::InvalidRequest("Invalid canvas shape".into())),
-            );
-            return;
-        }
         let mut scene = self.scene();
         let context = self.hud_context();
         scene.revision += 1;
@@ -829,8 +1442,8 @@ impl Owner {
             scene.shapes.clear();
         }
         scene.shapes.extend(changes);
-        let mut work = self.work();
-        self.active_command = reply.command_id.clone();
+        let mut work = self.work_for(&reply);
+        self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
                 if !scene.shapes.is_empty() {

@@ -89,7 +89,7 @@ async fn grounding_accepts_one_leading_thought_block_and_still_requires_complete
     for i in 0..answers.len() {
         let mut events = motor.run(
             ctx(),
-            locate("Close"),
+            locate(&format!("Close tab {i}")),
             stream::iter([observation(1)]).boxed(),
         );
         let result = events.try_next().await;
@@ -117,8 +117,9 @@ async fn openai_grounder_maps_pixels_and_normalized_boxes_back_to_the_display() 
     let mut config = profile("openai-grounding", Some(format!("{url}/v1/")));
     config.model = Some("Holo-3.1".into());
     let motor = motor::build(&config, Some("test-token")).unwrap();
-    for (point, bounds) in [
+    for (query, point, bounds) in [
         (
+            "Downloads button",
             NormPoint { x: 0.25, y: 0.8 },
             Rect {
                 x: -160,
@@ -128,6 +129,7 @@ async fn openai_grounder_maps_pixels_and_normalized_boxes_back_to_the_display() 
             },
         ),
         (
+            "Downloads folder",
             NormPoint { x: 0.5, y: 0.3 },
             Rect {
                 x: -150,
@@ -140,7 +142,7 @@ async fn openai_grounder_maps_pixels_and_normalized_boxes_back_to_the_display() 
         let events = motor
             .run(
                 ctx(),
-                locate("Downloads"),
+                locate(query),
                 stream::iter([observation(23)]).boxed(),
             )
             .try_collect::<Vec<_>>()
@@ -922,15 +924,9 @@ async fn pixel_rect_sizes_and_explicit_units_are_respected_even_at_the_origin() 
     ])
     .await;
     let motor = motor::build(&profile("openai-grounding", Some(endpoint)), None).unwrap();
-    let run = || {
-        motor.run(
-            ctx(),
-            locate("corner"),
-            stream::iter([observation(8)]).boxed(),
-        )
-    };
+    let run = |query| motor.run(ctx(), locate(query), stream::iter([observation(8)]).boxed());
     assert_eq!(
-        run().try_next().await.unwrap(),
+        run("top left corner").try_next().await.unwrap(),
         Some(MotorEvent::Target {
             observation_id: 8,
             point: NormPoint { x: 0.01, y: 0.02 },
@@ -943,7 +939,7 @@ async fn pixel_rect_sizes_and_explicit_units_are_respected_even_at_the_origin() 
         })
     );
     assert!(matches!(
-        run().next().await,
+        run("right corner").next().await,
         Some(Err(ModelError::Protocol(_)))
     ));
     server.await.unwrap();
@@ -1094,4 +1090,109 @@ async fn unsolicited_actions_are_rejected_even_when_the_capture_stream_is_idle()
         Ok(Some(Err(ModelError::Protocol(_))))
     ));
     server.await.unwrap();
+}
+
+#[test]
+fn grounding_cache_verifies_bytes_and_evicts_the_least_recent_hit() {
+    use motor::grounding::cache::{CachedGrounding, GroundingCache, GroundingCacheKey};
+    let mut cache = GroundingCache::new(2);
+    let key = |q| GroundingCacheKey::new(b"view", q, observation(1).bounds);
+    let hit = CachedGrounding {
+        point: NormPoint { x: 0.25, y: 0.5 },
+        bounds: None,
+    };
+    cache.insert(key("a"), b"view", hit);
+    cache.insert(key("b"), b"view", hit);
+    assert_eq!(cache.lookup(&key("a"), b"fake"), None);
+    assert_eq!(cache.lookup(&key("a"), b"view"), Some(hit));
+    cache.insert(key("c"), b"view", hit);
+    assert_eq!(cache.lookup(&key("b"), b"view"), None);
+    assert_eq!(cache.lookup(&key("a"), b"view"), Some(hit));
+}
+
+#[tokio::test]
+async fn locate_reuses_same_frame_and_rebinds_cached_roi_until_pixels_change() {
+    let (url, requests) =
+        fixture::http(vec![json!({"point":[1.,0.]}), json!({"point":[0.,0.]})]).await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    for (id, x) in [(1, 0.75), (1, 0.75), (2, 0.75), (3, 0.25)] {
+        let mut obs = observation(id);
+        let col = if id == 3 { 25 } else { 0 };
+        Arc::make_mut(&mut obs.frame).put_pixel(col, 10, image::Rgba([id as u8; 4]));
+        let goal = locate(r#"{"query":"volume","roi":{"x":-150,"y":70,"width":101,"height":61}}"#);
+        let mut events = motor.run(ctx(), goal, stream::iter([obs]).boxed());
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(MotorEvent::Target {
+                observation_id: id,
+                point: NormPoint { x, y: 0.2 },
+                bounds: None
+            })
+        );
+    }
+    assert_eq!(requests.await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn grounding_publishes_ambiguous_points_in_source_order_without_guessing() {
+    let (url, requests) = fixture::http(vec![json!({"space":"norm1000","candidates":[
+        {"label":"Save left","point":[0,0]},
+        {"label":"Save right","point":[1000,1000]}
+    ]})])
+    .await;
+    let model = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let events = model
+        .run(
+            ctx(),
+            locate(r#"{"query":"Save","roi":{"x":-150,"y":75,"width":101,"height":51}}"#),
+            stream::iter([observation(45)]).boxed(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let [
+        MotorEvent::Candidates {
+            observation_id: 45,
+            candidates,
+        },
+        MotorEvent::Finished {
+            status: MotorStatus::Completed,
+        },
+    ] = events.as_slice()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!(candidates.len(), 2);
+    assert_eq!(candidates[0].point, NormPoint { x: 0.25, y: 0.25 });
+    assert_eq!(candidates[1].point, NormPoint { x: 0.75, y: 0.75 });
+    assert_eq!(candidates[1].label, "Save right");
+    let requests = requests.await.unwrap();
+    assert_eq!(
+        requests[0].body["chat_template_kwargs"]["enable_thinking"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn grounding_reserves_only_cache_misses_and_respects_cancellation_budget() {
+    let (url, requests) = fixture::http(vec![json!({"point":[0.2,0.4]})]).await;
+    let model = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    let mut context = ctx();
+    let run = |query: &str, context| {
+        model
+            .run(
+                context,
+                locate(query),
+                stream::iter([observation(3)]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+    };
+    run("Save", context.clone()).await.unwrap();
+    context.budget = Some(deskdive::models::BudgetGuard::new(|| true));
+    run("Save", context.clone()).await.unwrap();
+    assert!(matches!(
+        run("Print", context).await,
+        Err(ModelError::Unavailable(_))
+    ));
+    assert_eq!(requests.await.unwrap().len(), 1);
 }

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
-    control::{ControlHandle, SessionState},
-    desktop::{InputKind, Primitive},
-    mcp::serve_rw,
+    control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
+    desktop::{FakeDesktop, InputKind, MonitorInfo, Primitive, Rect},
+    mcp::{serve_rw, serve_rw_attached},
     overlay::PillState,
     ui_copy::ERR_MCP_BLOCKED,
 };
@@ -74,19 +74,189 @@ fn call(id: i64, name: &str, arguments: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
 }
 
+async fn attached(control: &ControlHandle, request: Value) -> Value {
+    let line = format!("{request}\n");
+    let mut output = Vec::new();
+    serve_rw_attached(control.clone(), line.as_bytes(), &mut output)
+        .await
+        .unwrap();
+    serde_json::from_slice(&output).unwrap()
+}
+
 #[tokio::test]
-async fn observe_returns_a_png_and_an_envelope_that_fences_act_and_annotate() {
+async fn attached_mcp_declines_conflicting_actions_but_keeps_status_and_stop_available() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let _voice = control
+        .acquire_grant(GrantOwner::Voice, None)
+        .await
+        .unwrap()
+        .unwrap();
+    for request in [
+        call(1, "desktop_act", json!({"action":{"text":"busy"}})),
+        call(
+            2,
+            "desktop_act",
+            json!({"update":{"ready":{"text":"busy"}}}),
+        ),
+        call(3, "overlay_annotate", json!({"shapes":[]})),
+    ] {
+        let reply = attached(&control, request).await;
+        assert_eq!(reply["error"]["code"], -32002);
+        assert_eq!(
+            reply["error"]["data"],
+            json!({"state":"busy","owner":"voice"})
+        );
+    }
+    let status = attached(&control, call(4, "session_status", json!({}))).await;
+    assert!(status["result"]["structuredContent"]["state"].is_string());
+    assert_eq!(
+        control.status().await.unwrap().grant_owner,
+        Some(GrantOwner::Voice)
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    let stop = attached(&control, call(5, "session_stop", json!({}))).await;
+    assert_eq!(stop["result"]["structuredContent"]["state"], "terminated");
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+    let reply = attached(&control, call(6, "session_resume", json!({}))).await;
+    assert_blocked(&reply, "terminated");
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+}
+
+#[tokio::test]
+async fn attached_resume_cannot_end_editing_or_reverse_physical_takeover_during_review() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.begin_edit().await.unwrap();
+    let resume = call(1, "session_resume", json!({}));
+    assert_blocked(&attached(&control, resume.clone()).await, "editing");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Editing);
+    control.resume().await.unwrap();
+    let review = attached(
+        &control,
+        call(
+            2,
+            "desktop_act",
+            json!({"action":{"key":{"chord":["Delete"]}}}),
+        ),
+    )
+    .await;
+    assert_eq!(review["result"]["structuredContent"]["status"], "reviewing");
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    assert_blocked(&attached(&control, resume).await, "paused");
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert_eq!(control.status().await.unwrap().grant_owner, None);
+}
+
+#[tokio::test]
+async fn attached_mcp_keeps_the_grant_through_local_review_and_execution_after_disconnect() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let review = attached(
+        &control,
+        call(
+            1,
+            "desktop_act",
+            json!({"action":{"key":{"chord":["Delete"]}}}),
+        ),
+    )
+    .await;
+    let data = &review["result"]["structuredContent"];
+    assert_eq!(data["status"], "reviewing");
+    let id = data["review_id"].as_u64().unwrap();
+    assert_eq!(
+        control.status().await.unwrap().grant_owner,
+        Some(GrantOwner::Mcp)
+    );
+    let resume = attached(&control, call(2, "session_resume", json!({}))).await;
+    assert_blocked(&resume, "reviewing");
+    assert_eq!(control.status().await.unwrap().review_id, Some(id));
+
+    let hold = io.actuator.lock().await;
+    let mut outcomes = control.review_outcomes();
+    io.confirm(id);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while control.status().await.unwrap().state != SessionState::Running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        control
+            .acquire_grant(GrantOwner::Cli, None)
+            .await
+            .unwrap()
+            .err(),
+        Some(GrantOwner::Mcp)
+    );
+    drop(hold);
+    let (review_id, outcome) = outcomes.recv().await.unwrap();
+    assert_eq!(review_id, id);
+    outcome.unwrap();
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while control.status().await.unwrap().grant_owner.is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn implicit_mcp_actions_use_the_client_capture_during_model_dialogue() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("inspect".into()).await.unwrap();
+    let model_id = control.status().await.unwrap().observation_id.unwrap();
+    let messages = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(2, "desktop_act", json!({"action":{"text":"manual"}})),
+        ],
+    )
+    .await;
+    let meta: Value = serde_json::from_str(
+        messages[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let client_id = meta["observation_id"].as_u64().unwrap();
+    assert_ne!(model_id, client_id);
+    assert_eq!(
+        messages[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert_eq!(
+        io.applied.lock().unwrap().as_slice(),
+        &[(client_id, Primitive::Text("manual".into()))]
+    );
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn observe_returns_a_jpeg_and_an_envelope_that_fences_act_and_annotate() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let replies = exchange(&control, &[call(1, "desktop_observe", json!({}))]).await;
     let result = &replies[0]["result"];
     assert!(result.get("structuredContent").is_none());
-    assert_eq!(result["content"][1]["mimeType"], "image/png");
-    let png = STANDARD
+    assert_eq!(result["content"][1]["mimeType"], "image/jpeg");
+    let jpeg = STANDARD
         .decode(result["content"][1]["data"].as_str().unwrap())
         .unwrap();
     assert_eq!(
-        image::load_from_memory(&png)
+        image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .unwrap()
             .to_rgba8()
             .dimensions(),
@@ -130,12 +300,108 @@ fn assert_blocked(response: &Value, state: &str) {
 }
 
 #[tokio::test]
-async fn physical_pause_and_emergency_lock_reject_desktop_tools_until_explicit_resume() {
+async fn unchanged_observations_refresh_the_envelope_without_resending_pixels() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(2, "desktop_observe", json!({"since_observation_id":1})),
+            call(3, "desktop_observe", json!({"since_observation_id":2})),
+            call(4, "desktop_observe", json!({"since_observation_id":1})),
+        ],
+    )
+    .await;
+    for (id, reply) in [(2, &replies[1]), (3, &replies[2])] {
+        let result = &reply["result"];
+        let meta = &result["structuredContent"];
+        assert_eq!(meta["status"], "unchanged");
+        assert_eq!(meta["observation_id"], id);
+        assert_eq!(meta["envelope"]["observation_id"], id);
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "text");
+    }
+    assert_eq!(replies[3]["result"]["content"][1]["mimeType"], "image/jpeg");
+    // A new transport has not seen this capture, even when it shares the owner.
+    let next = exchange(
+        &control,
+        &[call(
+            5,
+            "desktop_observe",
+            json!({"since_observation_id":4}),
+        )],
+    )
+    .await;
+    assert_eq!(next[0]["result"]["content"][1]["mimeType"], "image/jpeg");
+}
+
+#[tokio::test]
+async fn observe_crops_virtual_pixels_before_resizing_and_preserves_action_bounds() {
+    let bounds = Rect {
+        x: -80,
+        y: 10,
+        width: 80,
+        height: 40,
+    };
+    let desktop = Arc::new(
+        FakeDesktop::with_monitors(vec![MonitorInfo {
+            id: "left".into(),
+            bounds,
+            scale_factor: 2.0,
+            primary: true,
+            work_area: None,
+        }])
+        .unwrap(),
+    );
+    let frame = image::RgbaImage::from_fn(80, 40, |x, _| {
+        if x < 40 {
+            image::Rgba([255, 0, 0, 255])
+        } else {
+            image::Rgba([0, 255, 0, 255])
+        }
+    });
+    desktop.set_frame(frame).unwrap();
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop, io.io.clone()).await;
+    let roi = json!({"x":-40,"y":10,"width":40,"height":20});
+    let replies = exchange(&control, &[
+        call(1, "desktop_observe", json!({"monitor_id":"left","roi":roi,"max_size":[20,20]})),
+        call(2, "desktop_observe", json!({"monitor_id":"left","roi":roi,"max_size":[20,20],"since_observation_id":1})),
+        call(3, "desktop_observe", json!({"monitor_id":"left","roi":{"x":-40,"y":30,"width":40,"height":20},"max_size":[20,20],"since_observation_id":2})),
+    ]).await;
+    let content = &replies[0]["result"]["content"];
+    assert_eq!(content[1]["mimeType"], "image/jpeg");
+    let jpeg = STANDARD
+        .decode(content[1]["data"].as_str().unwrap())
+        .unwrap();
+    let pixels = image::load_from_memory(&jpeg).unwrap().to_rgb8();
+    assert_eq!(pixels.dimensions(), (20, 10));
+    assert!(pixels.pixels().all(|pixel| pixel[1] > 245));
+    let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["bounds"], json!(bounds));
+    assert_eq!(meta["roi"], roi);
+    assert_eq!(meta["width"], 20);
+    assert_eq!(meta["height"], 10);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "unchanged"
+    );
+    assert_eq!(replies[2]["result"]["content"][1]["mimeType"], "image/jpeg");
+}
+
+#[tokio::test]
+async fn remote_resume_cannot_clear_physical_pause_or_stop() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let act = json!({"action":{"text":"example"}});
     exchange(&control, &[call(1, "desktop_act", act.clone())]).await;
-    io.physical(InputKind::Motion { dx: 8., dy: 0. });
+    io.physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    let resume = exchange(&control, &[call(2, "session_resume", json!({}))]).await;
+    assert_blocked(&resume[0], "paused");
     let replies = exchange(
         &control,
         &[
@@ -146,7 +412,7 @@ async fn physical_pause_and_emergency_lock_reject_desktop_tools_until_explicit_r
             call(6, "desktop_act", act.clone()),
             call(7, "desktop_observe", json!({})),
             call(8, "session_resume", json!({})),
-            call(9, "desktop_act", act),
+            call(9, "desktop_act", act.clone()),
         ],
     )
     .await;
@@ -160,12 +426,65 @@ async fn physical_pause_and_emergency_lock_reject_desktop_tools_until_explicit_r
     );
     assert_blocked(&replies[4], "terminated");
     assert_blocked(&replies[5], "terminated");
-    assert_eq!(replies[6]["result"]["structuredContent"]["state"], "ready");
+    assert_blocked(&replies[6], "terminated");
+    assert_blocked(&replies[7], "terminated");
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    control.resume().await.unwrap();
+    let resumed = exchange(&control, &[call(10, "desktop_act", act)]).await;
     assert_eq!(
-        replies[7]["result"]["structuredContent"]["status"],
+        resumed[0]["result"]["structuredContent"]["status"],
         "executed"
     );
     assert_eq!(io.applied.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn stale_action_and_update_schemas_always_obey_the_local_execution_mode() {
+    let requests = [
+        call(1, "desktop_act", json!({"action":{"text":"old client"}})),
+        call(
+            2,
+            "desktop_act",
+            json!({"update":{"ready":{"key":{"chord":["A"]}}}}),
+        ),
+        call(
+            3,
+            "desktop_act",
+            json!({"update":{"semantic_action":{"intent":"focus_window","target":"Draft","expected_effect":"Draft is focused"}}}),
+        ),
+        call(
+            4,
+            "desktop_act",
+            json!({"action":{"text":"bypass"},"execution_mode":"standard"}),
+        ),
+        call(5, "overlay_annotate", json!({"shapes":[]})),
+    ];
+    for mode in [ExecutionMode::Guide, ExecutionMode::DryRun] {
+        let io = Arc::new(Harness::default());
+        let mut config = config();
+        config.execution_mode = mode;
+        let control = io.start_with_config(config).await;
+        let replies = exchange(&control, &requests).await;
+        for reply in &replies[..3] {
+            let result = &reply["result"];
+            let data = &result["structuredContent"];
+            if mode == ExecutionMode::Guide {
+                assert_eq!(result["isError"], true);
+                assert_eq!(data["status"], "failed");
+                assert!(data["reason"].as_str().unwrap().contains("Guide"));
+            } else {
+                assert_eq!(result["isError"], false);
+                assert_eq!(data["status"], "planned");
+                assert_eq!(data["executed"], false);
+            }
+        }
+        assert_eq!(replies[3]["error"]["code"], -32602);
+        assert_eq!(
+            replies[4]["result"]["structuredContent"]["status"],
+            "executed"
+        );
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -199,7 +518,24 @@ async fn mcp_delete_requires_local_review_no_tool_can_confirm_or_bypass_it() {
         control.status().await.unwrap().state,
         SessionState::Reviewing
     );
-    control.confirm_review(review_id).await.unwrap();
+    for key in ["Ctrl", "Enter"] {
+        io.input.push(deskdive::desktop::InputEvent {
+            server_time_ms: None,
+            source: deskdive::desktop::InputSource::Synthetic,
+            at: tokio::time::Instant::now(),
+            kind: InputKind::Key {
+                key: key.into(),
+                pressed: true,
+            },
+        });
+    }
+    assert_eq!(control.status().await.unwrap().review_id, Some(review_id));
+    assert!(io.applied.lock().unwrap().is_empty());
+    let mut outcomes = control.review_outcomes();
+    io.confirm(review_id);
+    let (attempt, result) = outcomes.recv().await.unwrap();
+    assert_eq!(attempt, review_id);
+    result.unwrap();
     assert_eq!(
         *io.applied.lock().unwrap(),
         [(
@@ -313,6 +649,52 @@ async fn pipelined_stop_does_not_wait_for_a_long_action_or_unblock_queued_input(
 }
 
 #[tokio::test]
+async fn observe_rejects_out_of_range_crops_with_display_bounds() {
+    let io = Arc::new(Recorder::default());
+    let desktop = Arc::new(FakeDesktop::new());
+    let control = io.start_with(desktop, io.io.clone()).await;
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "desktop_observe",
+                json!({"monitor_id":"primary","roi":{"x":1279,"y":0,"width":2,"height":1}}),
+            ),
+            call(
+                2,
+                "desktop_observe",
+                json!({"monitor_id":"primary","roi":{"x":-1,"y":0,"width":1,"height":1}}),
+            ),
+            call(
+                3,
+                "desktop_observe",
+                json!({"monitor_id":"primary","roi":{"x":1,"y":0,"width":u32::MAX,"height":1}}),
+            ),
+            call(4, "desktop_observe", json!({"monitor_id":"absent"})),
+        ],
+    )
+    .await;
+    for reply in &replies[..3] {
+        let error = &reply["error"];
+        assert_eq!(error["code"], -32602);
+        assert_eq!(
+            error["data"]["bounds"],
+            json!({"x":0,"y":0,"width":1280,"height":720})
+        );
+        assert_eq!(error["data"]["monitor_id"], "primary");
+        assert!(error["message"].as_str().unwrap().contains("roi"));
+    }
+    assert_eq!(replies[3]["error"]["code"], -32602);
+    assert!(
+        replies[3]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("absent")
+    );
+}
+
+#[tokio::test]
 async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
@@ -322,6 +704,13 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
             call(1, "desktop_observe", json!({"monitor":"secondary"})),
             call(2, "desktop_observe", json!({"max_size":[0,100]})),
             call(3, "desktop_observe", json!({"monitor_id":""})),
+            call(
+                4,
+                "desktop_observe",
+                json!({"roi":{"x":0,"y":1,"width":0,"height":2}}),
+            ),
+            call(5, "desktop_observe", json!({"roi":null})),
+            call(6, "desktop_observe", json!({"since_observation_id":-1})),
         ],
     )
     .await;
@@ -329,4 +718,204 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
         assert_eq!(reply["error"]["code"], -32602);
     }
     assert!(!io.trace.lock().unwrap().contains(&"observe"));
+}
+
+#[tokio::test]
+async fn invalid_roi_on_another_monitor_keeps_the_last_visible_action_frame() {
+    let display = |id: &str, x| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y: 0,
+            width: 160,
+            height: 120,
+        },
+        scale_factor: 1.0,
+        primary: x == 0,
+        work_area: None,
+    };
+    let a = display("A", 0);
+    let b = display("B", 160);
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![a, b.clone()]).unwrap());
+    let io = Arc::new(Recorder::default());
+    let handle = io.start_with(desktop.clone(), io.io.clone()).await;
+    let replies = exchange(
+        &handle,
+        &[
+            call(1, "desktop_observe", json!({"monitor_id":"A"})),
+            call(
+                2,
+                "desktop_observe",
+                json!({"monitor_id":"B","roi":{"x":159,"y":0,"width":10,"height":10}}),
+            ),
+            call(3, "session_status", json!({})),
+            call(4, "desktop_act", json!({"action":{"text":"seen"}})),
+        ],
+    )
+    .await;
+    let shown: Value =
+        serde_json::from_str(replies[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let id = &shown["observation_id"];
+    assert_eq!(
+        replies[1]["error"],
+        json!({
+            "code":-32602, "message":"roi must fit inside the display bounds in virtual desktop pixels",
+            "data":{"monitor_id":"B", "bounds":b.bounds}
+        })
+    );
+    assert_eq!(
+        &replies[2]["result"]["structuredContent"]["observation_id"],
+        id
+    );
+    let receipt = &replies[3]["result"]["structuredContent"];
+    assert_eq!(receipt["status"], "executed");
+    assert_eq!(&receipt["observation_id"], id);
+    assert_eq!(desktop.recorded(), vec![Primitive::Text("seen".into())]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ipc_observation_preserves_monitor_window_and_pointer_geometry() {
+    use deskdive::{
+        config::AppConfig,
+        daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
+        desktop::WindowInfo,
+        mcp::serve_rw_over_ipc,
+        telemetry::JsonlLedger,
+    };
+    let display = |id: &str, x| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y: 0,
+            width: 100,
+            height: 100,
+        },
+        scale_factor: 1.5,
+        primary: x == 0,
+        work_area: None,
+    };
+    let monitors = vec![display("left", -100), display("main", 0)];
+    let desktop = Arc::new(FakeDesktop::with_monitors(monitors.clone()).unwrap());
+    let window = WindowInfo {
+        id: "w1".into(),
+        title: "Notes".into(),
+        app: Some("Editor".into()),
+        editable: Some(true),
+        bounds: Some(monitors[0].bounds),
+    };
+    desktop.set_active_window(Some(window.clone()));
+    desktop.inject_physical(InputKind::Motion { dx: 199., dy: 99. });
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(desktop, io.io.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = DaemonServer::new(
+        control,
+        Arc::new(deskdive::overlay::FakeOverlay::new()),
+        dir.path().join("app.toml"),
+        &AppConfig::default(),
+        JsonlLedger::new(dir.path().join("logs")).unwrap(),
+    )
+    .unwrap();
+    let socket = dir.path().join("run/mcp.sock");
+    let task = spawn_ipc_server(&socket, server.clone()).unwrap();
+    let line = format!("{}\n", call(1, "desktop_observe", json!({})));
+    let mut out = vec![];
+    serve_rw_over_ipc(
+        Arc::new(LocalIpcClient::new(socket)),
+        line.as_bytes(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    server.cancellation_token().cancel();
+    task.await.unwrap().unwrap();
+    let reply: Value = serde_json::from_slice(&out).unwrap();
+    let geometry: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(geometry["monitors"], json!(monitors));
+    assert_eq!(geometry["active_window"], json!(window));
+    assert_eq!(
+        geometry["pointer"],
+        json!({"point":{"x":1.0,"y":1.0},"left":false,"right":false,"scroll":0})
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
+    use deskdive::{
+        config::AppConfig,
+        daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
+        mcp::serve_rw_over_ipc,
+        overlay::FakeOverlay,
+        telemetry::JsonlLedger,
+    };
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let mut app = AppConfig::default();
+        app.control.execution_mode = ExecutionMode::Guide;
+        app.control.action_block_enabled = true;
+        let control = io.start_with_config((&app).into()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new(
+            control.clone(),
+            Arc::new(FakeOverlay::new()),
+            dir.path().join("app.toml"),
+            &app,
+            JsonlLedger::new(dir.path().join("logs")).unwrap(),
+        )
+        .unwrap();
+        let socket = dir.path().join("run/mcp.sock");
+        let task = remote.then(|| spawn_ipc_server(&socket, server.clone()).unwrap());
+        let request = |rpc: Value| {
+            let control = control.clone();
+            let client = Arc::new(LocalIpcClient::new(&socket));
+            async move {
+                if !remote {
+                    return exchange(&control, &[rpc]).await.remove(0);
+                }
+                let line = format!("{rpc}\n");
+                let mut out = vec![];
+                serve_rw_over_ipc(client, line.as_bytes(), &mut out)
+                    .await
+                    .unwrap();
+                serde_json::from_slice(&out).unwrap()
+            }
+        };
+        let annotation = call(
+            1,
+            "overlay_annotate",
+            json!({"shapes":[{"circle":{"center":{"x":0.2,"y":0.4},"radius_px":8.0}}]}),
+        );
+        let draw = request(annotation.clone()).await;
+        assert_eq!(draw["result"]["structuredContent"]["status"], "executed");
+        assert_eq!(io.scenes.lock().unwrap().last().unwrap().shapes.len(), 1);
+        control
+            .set_execution_mode(ExecutionMode::DryRun)
+            .await
+            .unwrap();
+        let plan=request(call(2,"desktop_act",json!({"update":{"block":[{"type_text":{"text":"first"}},{"type_text":{"text":"next"}}]}}))).await;
+        assert_eq!(
+            plan["result"]["structuredContent"]["outcome"],
+            json!({"status":"planned","planned_steps":2})
+        );
+        assert_eq!(plan["result"]["structuredContent"]["executed"], false);
+        control
+            .set_execution_mode(ExecutionMode::StepConfirm)
+            .await
+            .unwrap();
+        let held = request(call(3, "desktop_act", json!({"action":{"text":"review"}}))).await;
+        assert_eq!(held["result"]["structuredContent"]["status"], "reviewing");
+        let id = io.last_review().review_id;
+        assert_blocked(&request(annotation).await, "reviewing");
+        assert_eq!(io.last_review().review_id, id);
+        assert!(io.applied.lock().unwrap().is_empty());
+        if let Some(task) = task {
+            server.cancellation_token().cancel();
+            task.await.unwrap().unwrap();
+        } else {
+            control.stop().await.unwrap();
+        }
+    }
 }

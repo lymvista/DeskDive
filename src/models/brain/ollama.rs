@@ -61,3 +61,7 @@ pub(super) fn assistant(reply: &Reply) -> Result<Value, ModelError> {
     }
     Ok(message)
 }
+
+pub(in crate::models) fn usage(record: &Value) -> Value {
+    json!({"input_tokens":record["prompt_eval_count"],"output_tokens":record["eval_count"]})
+}

@@ -4,7 +4,9 @@ use crate::models::{
     Input, Output,
     motor::{self, telemetry},
 };
-use crate::models::{MotorEvent, MotorGoal, MotorStatus, TimedPointerState};
+use crate::models::{
+    MotorEvent, MotorGoal, MotorStatus, RerankInput, RerankVerdict, TimedPointerState,
+};
 use futures::{StreamExt, stream};
 use std::{collections::VecDeque, sync::Mutex};
 use tokio::sync::mpsc;
@@ -65,7 +67,7 @@ pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
             count,
         } => {
             *button != MouseButton::Middle
-                && !(cfg!(target_os = "macos") && *count > 1)
+                && (*count == 1 || crate::desktop::SUPPORTS_SAMPLED_MULTI_CLICK)
                 && !motor::is_explicit(query)
         }
         MotorGoal::Drag { from, to } => !motor::is_explicit(from) && !motor::is_explicit(to),
@@ -73,32 +75,70 @@ pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
     }
 }
 
+/// Keep verification in virtual desktop pixels, even on a reduced capture.
+pub(super) fn target_roi(screen: Rect, start: HudTarget, end: Option<HudTarget>) -> Option<Rect> {
+    let area = |target: HudTarget| {
+        let (x, y) = target.point;
+        if let Some(bounds) = target.bounds.filter(|r| r.contains(x, y)) {
+            bounds
+        } else if end.is_some() {
+            Rect {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            }
+        } else {
+            Rect {
+                x: x.saturating_sub(80),
+                y: y.saturating_sub(60),
+                width: 160,
+                height: 120,
+            }
+        }
+    };
+    let a = area(start);
+    let b = end.map_or(a, area);
+    let left = a.x.min(b.x).max(screen.x);
+    let top = a.y.min(b.y).max(screen.y);
+    let right = |r: Rect| i64::from(r.x) + i64::from(r.width);
+    let bottom = |r: Rect| i64::from(r.y) + i64::from(r.height);
+    let width = right(a).max(right(b)).min(right(screen)) - i64::from(left);
+    let height = bottom(a).max(bottom(b)).min(bottom(screen)) - i64::from(top);
+    (width > 0 && height > 0).then_some(Rect {
+        x: left,
+        y: top,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
 impl Work {
     pub async fn drive(
         &mut self,
         before: &Observation,
         goal: MotorGoal,
-    ) -> Result<Receipt, ControlError> {
+    ) -> Result<(Receipt, Option<Rect>), ControlError> {
         let started_at = Instant::now();
         let id = before.observation_id;
         let targets = if self.continuous && needs_continuous_samples(&goal) {
             match self.stream_motion(before, &goal).await? {
-                StreamOutcome::Receipt(receipt) => return Ok(receipt),
+                StreamOutcome::Receipt(receipt, roi) => return Ok((receipt, roi)),
                 StreamOutcome::Targets(targets) => targets,
             }
         } else if !self.continuous || matches!(goal, MotorGoal::Locate { .. }) {
-            self.targets(before, goal.clone()).await?
+            self.targets(before, goal.clone(), false).await?
         } else {
             let mut list = Vec::with_capacity(2);
             match &goal {
                 MotorGoal::Drag { from, to } => {
-                    list.push((self.endpoint(before, from).await?, None));
-                    list.push((self.endpoint(before, to).await?, None));
+                    list.push(self.endpoint(before, from).await?);
+                    list.push(self.endpoint(before, to).await?);
                 }
                 MotorGoal::Move { query }
                 | MotorGoal::Click { query, .. }
                 | MotorGoal::Scroll { target: query, .. } => {
-                    list.push((self.endpoint(before, query).await?, None));
+                    list.push(self.endpoint(before, query).await?);
                 }
                 MotorGoal::Locate { .. } => unreachable!(),
             }
@@ -110,6 +150,7 @@ impl Work {
         let end = targets.get(1).map(|t| t.0);
         let primitive = match goal {
             MotorGoal::Locate { .. } => {
+                self.record_pointer(before, None, point)?;
                 self.marker = Some(match bounds {
                     Some(bounds) => OverlayShape::Box { bounds },
                     None => OverlayShape::Circle {
@@ -117,11 +158,12 @@ impl Work {
                         radius_px: 12.,
                     },
                 });
-                return Ok(Receipt {
+                let receipt = Receipt {
                     observation_id: id,
                     started_at,
                     completed_at: Instant::now(),
-                });
+                };
+                return Ok((receipt, None));
             }
             MotorGoal::Move { .. } => Primitive::Move { point },
             MotorGoal::Click { button, count, .. } => Primitive::Click {
@@ -148,26 +190,79 @@ impl Work {
                 }
             }
         };
-        self.apply(id, primitive).await
+        let target = |point: NormPoint, bounds| {
+            point
+                .to_pixel(before.bounds)
+                .map(|point| HudTarget { point, bounds })
+        };
+        let roi = match primitive {
+            Primitive::Click { .. } | Primitive::Scroll { .. } => {
+                target_roi(before.bounds, target(point, bounds)?, None)
+            }
+            Primitive::Drag { from, to, .. } => {
+                let (a, b) = targets.get(1).map_or((None, bounds), |t| (bounds, t.1));
+                target_roi(before.bounds, target(from, a)?, Some(target(to, b)?))
+            }
+            _ => None,
+        };
+        let receipt = self.apply(before, primitive).await?;
+        Ok((receipt, roi))
+    }
+
+    pub(super) async fn locate(
+        &self,
+        frame: &Observation,
+        source: Rect,
+        target: &Target,
+    ) -> Result<HudTarget, ControlError> {
+        let (point, bounds, screen) =
+            if let Some((point, bounds)) = motor::resolve_explicit(target, source)? {
+                (point, bounds, source)
+            } else {
+                let targets = self
+                    .targets(
+                        frame,
+                        MotorGoal::Locate {
+                            query: target.clone(),
+                        },
+                        true,
+                    )
+                    .await?;
+                let [(point, bounds)] = targets.as_slice() else {
+                    return Err(ModelError::Protocol("Expected one motor target".into()).into());
+                };
+                (*point, *bounds, frame.bounds)
+            };
+        let point = point.to_pixel(screen)?;
+        if let Some(r) = bounds
+            && (!r.contains(point.0, point.1)
+                || !frame.bounds.contains(r.x, r.y)
+                || r.width > frame.bounds.width - frame.bounds.x.abs_diff(r.x)
+                || r.height > frame.bounds.height - frame.bounds.y.abs_diff(r.y))
+        {
+            return Err(ModelError::Protocol("Invalid target bounds".into()).into());
+        }
+        Ok(HudTarget { point, bounds })
     }
 
     async fn endpoint(
         &self,
         before: &Observation,
         target: &Target,
-    ) -> Result<NormPoint, ControlError> {
-        if let Some((point, _)) = motor::resolve_explicit(target, before.bounds)? {
-            return Ok(point);
+    ) -> Result<(NormPoint, Option<Rect>), ControlError> {
+        if let Some(location) = motor::resolve_explicit(target, before.bounds)? {
+            return Ok(location);
         }
         self.targets(
             before,
             MotorGoal::Locate {
                 query: target.clone(),
             },
+            false,
         )
         .await?
         .first()
-        .map(|t| t.0)
+        .copied()
         .ok_or_else(|| ModelError::Protocol("Missing motor target".into()).into())
     }
 
@@ -175,18 +270,39 @@ impl Work {
         &self,
         before: &Observation,
         goal: MotorGoal,
+        for_preview: bool,
     ) -> Result<Vec<(NormPoint, Option<Rect>)>, ControlError> {
+        let continuous_locate =
+            for_preview && self.continuous && matches!(goal, MotorGoal::Locate { .. });
         let frames = stream::iter([before.clone()]).boxed();
-        let mut events = self.motor.run(self.ctx.clone(), goal, frames);
+        let mut events = self.motor.run(self.ctx.clone(), goal.clone(), frames);
         let mut targets = Vec::new();
-        while let Some(event) = self.next_event(&mut events).await? {
-            let MotorEvent::Target {
-                observation_id,
-                point,
-                bounds,
-            } = event
-            else {
-                return Err(ModelError::Protocol("Locate cannot actuate input".into()).into());
+        while let Some(event) = self
+            .next_event(&mut events, before, &goal, targets.len())
+            .await?
+        {
+            let (observation_id, point, bounds) = match event {
+                MotorEvent::Target {
+                    observation_id,
+                    point,
+                    bounds,
+                } => (observation_id, point, bounds),
+                // A continuous provider may encode one stationary target as
+                // samples. Extract only its location. Never play these rows.
+                MotorEvent::Samples {
+                    observation_id,
+                    timed_pointer_states: rows,
+                } if continuous_locate => {
+                    let Some(first) = rows.first() else {
+                        return Err(ModelError::Protocol("Empty location".into()).into());
+                    };
+                    let point = first.state.point;
+                    if rows.iter().any(|row| row.state.point != point) {
+                        return Err(ModelError::Protocol("Ambiguous location".into()).into());
+                    }
+                    (observation_id, point, None)
+                }
+                _ => return Err(ModelError::Protocol("Locate cannot actuate input".into()).into()),
             };
             if observation_id != before.observation_id {
                 return Err(DesktopError::StaleObservation(observation_id).into());
@@ -202,8 +318,67 @@ impl Work {
     async fn next_event(
         &self,
         events: &mut Output<MotorEvent>,
+        frame: &Observation,
+        goal: &MotorGoal,
+        endpoint: usize,
     ) -> Result<Option<MotorEvent>, ControlError> {
         match self.wait(async { events.next().await.transpose() }).await? {
+            Some(MotorEvent::Candidates {
+                observation_id,
+                candidates,
+            }) => {
+                if observation_id != frame.observation_id {
+                    return Err(DesktopError::StaleObservation(observation_id).into());
+                }
+                let target = match goal {
+                    MotorGoal::Move { query }
+                    | MotorGoal::Click { query, .. }
+                    | MotorGoal::Locate { query }
+                    | MotorGoal::Scroll { target: query, .. } => query,
+                    MotorGoal::Drag { from, to } => {
+                        if endpoint == 0 {
+                            from
+                        } else {
+                            to
+                        }
+                    }
+                };
+                let Target::Query(query) = target else {
+                    return Err(
+                        ModelError::Protocol("Candidates require a target query".into()).into(),
+                    );
+                };
+                let index = match candidates.len() {
+                    0 => return Err(ModelError::Protocol("Target not found".into()).into()),
+                    1 => 0,
+                    _ => {
+                        let input = RerankInput {
+                            query: query.clone(),
+                            candidates: candidates.iter().map(|c| c.label.clone()).collect(),
+                            frame: Some(frame.frame.clone()),
+                        };
+                        match self
+                            .decide(|decider, ctx| decider.rerank_candidates(ctx, input))
+                            .await?
+                        {
+                            RerankVerdict::Selected { index } => index,
+                            RerankVerdict::Uncertain => {
+                                return Err(
+                                    ModelError::Protocol("Ambiguous motor target".into()).into()
+                                );
+                            }
+                        }
+                    }
+                };
+                let candidate = candidates
+                    .get(index)
+                    .ok_or_else(|| ModelError::Protocol("Invalid candidate index".into()))?;
+                Ok(Some(MotorEvent::Target {
+                    observation_id,
+                    point: candidate.point,
+                    bounds: candidate.bounds,
+                }))
+            }
             Some(MotorEvent::Finished { status }) => match status {
                 MotorStatus::Completed => Ok(None),
                 MotorStatus::TargetNotFound => {
@@ -236,7 +411,9 @@ impl Work {
         // motor stream and any in-flight input before cleanup takes the backend lock.
         let result = {
             let producer = self.produce(before, &frames_at, &latest, tx, &stop);
-            let playback = self.play(before.observation_id, goal, frames, &frames_at);
+            let playback = <dyn DesktopBackend>::with_sample_timing(
+                self.play(before, goal, frames, &frames_at),
+            );
             tokio::pin!(producer, playback);
             tokio::select! {
                 biased;
@@ -276,10 +453,28 @@ impl Work {
         if !targets.is_empty() {
             return Ok(StreamOutcome::Targets(targets));
         }
-        trajectory
+        let receipt = trajectory
             .receipt
-            .map(StreamOutcome::Receipt)
-            .ok_or_else(|| ModelError::Protocol("Missing motor samples".into()).into())
+            .ok_or_else(|| ModelError::Protocol("Missing motor samples".into()))?;
+        let target = |point: NormPoint| {
+            point.to_pixel(before.bounds).ok().map(|point| HudTarget {
+                point,
+                bounds: None,
+            })
+        };
+        let roi = trajectory.press_anchor.and_then(target).and_then(|start| {
+            target_roi(
+                before.bounds,
+                start,
+                trajectory.drag_release.and_then(target),
+            )
+        });
+        if let Some(to) = trajectory.drag_release {
+            self.record_pointer(before, trajectory.press_anchor, to)?;
+        } else if let Some(point) = trajectory.press_anchor.or(trajectory.last_point) {
+            self.record_pointer(before, None, point)?;
+        }
+        Ok(StreamOutcome::Receipt(receipt, roi))
     }
 
     async fn produce(
@@ -347,7 +542,7 @@ impl Work {
 
     async fn play(
         &self,
-        initial_id: u64,
+        before: &Observation,
         goal: &MotorGoal,
         frames: Input<Observation>,
         times: &FrameTimes,
@@ -357,14 +552,14 @@ impl Work {
     ) {
         let mut trajectory = Trajectory::default();
         let result = self
-            .play_inner(initial_id, goal, frames, times, &mut trajectory)
+            .play_inner(before, goal, frames, times, &mut trajectory)
             .await;
         (result, trajectory)
     }
 
     async fn play_inner(
         &self,
-        initial_id: u64,
+        before: &Observation,
         goal: &MotorGoal,
         frames: Input<Observation>,
         times: &FrameTimes,
@@ -384,10 +579,11 @@ impl Work {
                     _ = sleep_until(limit) => {
                         return Err(ModelError::Protocol("Click interval exceeded".into()).into());
                     }
-                    event = self.next_event(&mut events) => event?,
+                    event = self.next_event(&mut events, before, goal, targets.len()) => event?,
                 }
             } else {
-                self.next_event(&mut events).await?
+                self.next_event(&mut events, before, goal, targets.len())
+                    .await?
             };
             let Some(event) = next else {
                 break;
@@ -401,7 +597,7 @@ impl Work {
                     if trajectory.saw_samples {
                         return Err(ModelError::Protocol("Expected motor samples".into()).into());
                     }
-                    if id != initial_id {
+                    if id != before.observation_id {
                         return Err(DesktopError::StaleObservation(id).into());
                     }
                     if !canvas::point(point) {
@@ -432,7 +628,7 @@ impl Work {
                         return Ok(Vec::new());
                     }
                 }
-                MotorEvent::Finished { .. } => unreachable!(),
+                MotorEvent::Candidates { .. } | MotorEvent::Finished { .. } => unreachable!(),
             }
         }
         if !targets.is_empty() {
@@ -444,7 +640,7 @@ impl Work {
             return Err(ModelError::Protocol("Incomplete click trajectory".into()).into());
         }
         if matches!(goal, MotorGoal::Drag { .. })
-            && (trajectory.buttons.contains(&true) || !trajectory.saw_drag_release)
+            && (trajectory.buttons.contains(&true) || trajectory.drag_release.is_none())
         {
             return Err(ModelError::Protocol("Incomplete drag trajectory".into()).into());
         }
@@ -453,7 +649,7 @@ impl Work {
 }
 
 enum StreamOutcome {
-    Receipt(Receipt),
+    Receipt(Receipt, Option<Rect>),
     Targets(Vec<(NormPoint, Option<Rect>)>),
 }
 
@@ -468,10 +664,11 @@ struct Trajectory {
     receipt: Option<Receipt>,
     last_sample_obs_id: u64,
     completed_clicks: u8,
-    click_anchor: Option<NormPoint>,
+    press_anchor: Option<NormPoint>,
+    last_point: Option<NormPoint>,
     last_press_at: Option<Instant>,
     saw_samples: bool,
-    saw_drag_release: bool,
+    drag_release: Option<NormPoint>,
 }
 
 fn is_pure_move(row: &TimedPointerState, buttons: &[bool; 2]) -> bool {
@@ -608,11 +805,12 @@ impl Trajectory {
             }
             let state = row.state;
             let point = if click && (state.left || state.right || self.buttons.contains(&true)) {
-                self.click_anchor.unwrap_or(state.point)
+                self.press_anchor.unwrap_or(state.point)
             } else {
                 state.point
             };
             let mut receipt = work.apply_now(id, Primitive::Move { point }).await?;
+            self.last_point = Some(point);
             let started_at = self.receipt.unwrap_or(receipt).started_at;
             telemetry::record_schedule_drift(
                 receipt.started_at.saturating_duration_since(due),
@@ -645,8 +843,8 @@ impl Trajectory {
                         receipt.started_at.saturating_duration_since(due),
                         true,
                     );
+                    self.press_anchor = Some(point);
                     if click {
-                        self.click_anchor = Some(point);
                         self.last_press_at = Some(now);
                     }
                 } else {
@@ -657,7 +855,7 @@ impl Trajectory {
                         true,
                     );
                     if matches!(goal, MotorGoal::Drag { .. }) && button == MouseButton::Left {
-                        self.saw_drag_release = true;
+                        self.drag_release = Some(point);
                     }
                     if let MotorGoal::Click { count, .. } = goal {
                         self.completed_clicks += 1;
@@ -692,7 +890,7 @@ impl Trajectory {
                 started_at,
                 ..receipt
             });
-            if matches!(goal, MotorGoal::Drag { .. }) && self.saw_drag_release {
+            if self.drag_release.is_some() {
                 return Ok(ApplyOutcome::Complete);
             }
         }

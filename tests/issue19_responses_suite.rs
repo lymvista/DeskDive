@@ -21,6 +21,10 @@ use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 fn context() -> Ctx {
     Ctx {
+        budget: None,
+        execution_mode: Default::default(),
+        command_origin: None,
+        memory: Default::default(),
         session_id: "desk".into(),
         generation_id: 7,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -70,6 +74,7 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         api_key_env: None,
         thinking: None,
         reasoning_effort: None,
+        cache: None,
     }
 }
 
@@ -137,6 +142,14 @@ fn action(id: &str, seq: u64, frame: u64, action: Action) -> BrainEvent {
 async fn run(model: &dyn Brain, input: Vec<BrainInput>) -> Vec<BrainEvent> {
     model
         .open(context(), stream::iter(input).boxed())
+        // These assertions concern conversation events. Receipt order is
+        // checked separately against the HTTP requests.
+        .try_filter(|event| {
+            futures::future::ready(!matches!(
+                event,
+                BrainEvent::EpochStarted { .. } | BrainEvent::FrameDelivery { .. }
+            ))
+        })
         .try_collect()
         .await
         .unwrap()
@@ -277,6 +290,48 @@ async fn transcription_still_retries_when_the_stream_rejection_contains_json() {
         ]
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn responses_charges_reported_usage_before_retry_or_premature_end() {
+    use deskdive::models::BudgetGuard;
+    let usage = json!({"input_tokens":7,"output_tokens":5});
+    for (tail, retryable) in [
+        (
+            json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"},"usage":usage}}),
+            true,
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"usage":usage}}),
+            false,
+        ),
+        (json!({"usage":usage}), false),
+    ] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener), None).unwrap();
+        let mut ctx = context();
+        let metered = model.clone();
+        ctx.budget = Some(BudgetGuard::new(move || metered.usage().output_tokens >= 5));
+        let server = async move {
+            let (socket, _) = responses_request(&listener).await;
+            let progress =
+                json!({"type":"response.in_progress","response":{"usage":{"input_tokens":2}}});
+            sse(socket, &[progress, tail]).await;
+        };
+        let mut events = model.open(ctx, prompt("check"));
+        let ((), result) = tokio::join!(server, events.try_next());
+        let totals = model.usage();
+        assert_eq!(
+            (totals.input_tokens, totals.output_tokens, totals.retries),
+            (7, 5, 0)
+        );
+        if retryable {
+            assert!(matches!(result, Err(ModelError::Unavailable(message))
+                if message == "Session spending limit reached"));
+        } else {
+            assert!(matches!(result, Err(ModelError::Protocol(_))));
+        }
+    }
 }
 
 #[tokio::test]
@@ -507,19 +562,28 @@ async fn cancellation_and_deadline_drop_the_request_without_saving_it() {
     let ctx = context();
     let cancel = ctx.cancellation_token.clone();
     let server = tokio::spawn(async move {
-        let (_stalled, body) = responses_request(&listener).await;
+        let (mut stalled, body) = responses_request(&listener).await;
         assert_eq!(body["input"][0]["content"][0]["text"], "stall");
-        cancel.cancel();
+        let progress = json!({"type":"response.in_progress","response":{"usage":{"input_tokens":8,"output_tokens":2}}});
+        let delta = json!({"type":"response.output_text.delta","delta":"partial"});
+        stalled.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {progress}\n\ndata: {delta}\n\n").as_bytes()).await.unwrap();
         let (socket, retry) = responses_request(&listener).await;
         assert_eq!(retry["input"].as_array().unwrap().len(), 1);
         assert_eq!(retry["input"][0]["content"][0]["text"], "retry");
         sse(socket, &[json!({"type":"response.completed"})]).await;
     });
     let mut stalled = model.open(ctx, prompt("stall"));
+    assert_eq!(
+        stalled.try_next().await.unwrap(),
+        Some(BrainEvent::TextDelta("partial".into()))
+    );
+    cancel.cancel();
     assert!(matches!(
         stalled.try_next().await,
         Err(ModelError::Cancelled)
     ));
+    let usage = model.usage();
+    assert_eq!((usage.input_tokens, usage.output_tokens), (8, 2));
     assert_eq!(
         model
             .open(context(), prompt("retry"))
@@ -585,6 +649,10 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
         ]).await;
         let (socket, last) = responses_request(&listener).await;
         assert_eq!(last["input"][9]["call_id"], "c");
+        assert_eq!(
+            serde_json::from_str::<Value>(last["input"][9]["output"].as_str().unwrap()).unwrap(),
+            json!({"status":"block","outcome":{"status":"aborted","completed_steps":1,"planned_steps":0,"state":"paused","reason":"cancelled"}})
+        );
         sse(socket, &[json!({"type":"response.completed"})]).await;
     });
     assert_eq!(
@@ -606,7 +674,15 @@ async fn tool_calls_are_ordered_reconciled_once_and_followed_by_the_latest_scree
             frame(42, 12, 6),
             result("b"),
             frame(43, 20, 10),
-            result("c"),
+            BrainInput::ToolResult {
+                command_id: "c".into(),
+                result: ResultMsg::Block(deskdive::control::BlockOutcome::Aborted {
+                    completed_steps: 1,
+                    planned_steps: 0,
+                    state: deskdive::control::SessionState::Paused,
+                    reason: "cancelled".into(),
+                }),
+            },
         ],
     )
     .await;
@@ -670,7 +746,7 @@ async fn refusals_are_emitted_and_replayed_once_with_or_without_deltas() {
 }
 
 #[tokio::test]
-async fn local_responses_streams_visible_text_and_replays_the_accepted_screen_and_answer() {
+async fn local_responses_streams_visible_text_and_commits_only_text_and_answer() {
     let listener = bind().await;
     let mut config = RoutingConfig::default();
     config.routing.brain = "local".into();
@@ -701,7 +777,7 @@ async fn local_responses_streams_visible_text_and_replays_the_accepted_screen_an
             input["content"][0],
             json!({"type":"input_text","text":"Where?"})
         );
-        assert_frame(&input["content"][1], (512, 256));
+        assert_frame(&input["content"][1], (1024, 512));
 
         socket
             .write_all(
@@ -741,7 +817,7 @@ data: {"type":"response.completed"}
         assert_eq!(
             next["input"],
             json!([
-                input,
+                {"type":"message","role":"user","content":[input["content"][0]]},
                 {"type":"message","role":"assistant","content":"Up ↑"},
                 {"type":"message","role":"user","content":[{"type":"input_text","text":"Again"}]}
             ])
@@ -757,7 +833,21 @@ data: {"type":"response.completed"}
     release.send(()).unwrap();
     assert_eq!(
         out.try_collect::<Vec<_>>().await.unwrap(),
-        [BrainEvent::TextDelta(" ↑".into()), BrainEvent::Finished]
+        [
+            BrainEvent::TextDelta(" ↑".into()),
+            BrainEvent::EpochStarted {
+                connection_id: deskdive::models::ConnectionId(1),
+                prompt_epoch: brain::history::EpochId(1)
+            },
+            BrainEvent::FrameDelivery {
+                epoch: brain::PromptEpoch {
+                    connection_id: deskdive::models::ConnectionId(1),
+                    prompt_epoch: brain::history::EpochId(1)
+                },
+                delivery: deskdive::frame::FrameDelivery::Sent(4)
+            },
+            BrainEvent::Finished
+        ]
     );
     let next = brain.open(
         context(),
@@ -924,4 +1014,176 @@ async fn delta_only_text_after_call_keeps_explicit_output_index_order() {
         [BrainEvent::Finished]
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn responses_recovers_grounded_mismatch_and_stream_rate_limit_with_trailing_usage() {
+    let listener = bind().await;
+    let model = brain::build_with_vision(
+        &profile(&listener),
+        None,
+        brain::MotorMode::Grounded,
+        Default::default(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, body) = responses_request(&listener).await;
+        assert_frame(&body["input"][0]["content"][1], (4, 4));
+        let click = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "click")
+            .unwrap();
+        assert_eq!(
+            click["parameters"]["properties"]["target"]["required"],
+            json!(["query"])
+        );
+        sse(socket, &[
+            call(0,"bad","click"),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_bad","arguments":r#"{"target":{"query":"Save","point":{"x":0,"y":1}}}"#}),
+            json!({"type":"response.completed"}),
+        ]).await;
+        let (socket, correction) = responses_request(&listener).await;
+        assert_frame(&correction["input"][0]["content"][1], (4, 4));
+        let result = &correction["input"][2];
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(result["call_id"], "bad");
+        assert!(
+            result["output"]
+                .as_str()
+                .unwrap()
+                .contains("TARGET_MODE_MISMATCH")
+        );
+        sse(socket,&[json!({"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded"}}})]).await;
+        let (socket, retry) = responses_request(&listener).await;
+        assert_eq!(retry, correction);
+        sse(socket,&[
+            call(0,"good","click"),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_good","arguments":r#"{"target":{"query":"Save"}}"#}),
+            json!({"type":"response.completed"}),
+            json!({"usage":{
+                "input_tokens":20,
+                "input_tokens_details":{"cached_tokens":8,"text_tokens":12,"image_tokens":8},
+                "output_tokens":5,
+                "output_tokens_details":{"text_tokens":5}
+            }})
+        ]).await;
+    });
+    let input = stream::iter([frame(1, 4, 4), BrainInput::Text("save".into())]).boxed();
+    let out = model
+        .open(context(), input)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(
+        matches!(out.last(),Some(BrainEvent::Update{envelope,..}) if envelope.command_id=="good" && envelope.seq==1)
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|event| matches!(event, BrainEvent::FrameDelivery { .. }))
+            .count(),
+        1
+    );
+    server.await.unwrap();
+    let usage = model.usage();
+    assert_eq!(usage.images_sent, 3);
+    assert_eq!(
+        usage.retries, 2,
+        "one target correction and one stream rate limit"
+    );
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens
+        ),
+        (20, 8, 5)
+    );
+    assert_eq!(
+        (
+            usage.text_input_tokens,
+            usage.image_input_tokens,
+            usage.text_output_tokens
+        ),
+        (12, 8, 5)
+    );
+}
+
+#[tokio::test]
+async fn responses_rate_limit_stops_after_three_attempts() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener), None).unwrap();
+    let server = async {
+        for _ in 0..3 {
+            let (socket, _) = responses_request(&listener).await;
+            respond(
+                socket,
+                "429 Too Many Requests",
+                "application/json",
+                r#"{"error":{"message":"private"}}"#,
+            )
+            .await;
+        }
+    };
+    let mut events = model.open(context(), prompt("check"));
+    let ((), result) = tokio::join!(server, events.try_next());
+    assert!(matches!(result,Err(ModelError::Transport(message)) if message=="HTTP 429"));
+}
+
+#[tokio::test]
+async fn responses_replaces_the_live_frame_and_retires_the_session() {
+    let listener = bind().await;
+    let mut profile = profile(&listener);
+    profile.cache = Some(deskdive::config::ProviderCacheConfig {
+        prompt_cache_key: Some("stable".into()),
+        ..Default::default()
+    });
+    let brain = brain::build(&profile, None).unwrap();
+    let server = tokio::spawn(async move {
+        let mut bodies = Vec::new();
+        for _ in 0..3 {
+            let (socket, body) = responses_request(&listener).await;
+            bodies.push(body);
+            sse(socket, &[json!({"type":"response.completed","response":{"usage":{"input_tokens":12,"input_tokens_details":{"text_tokens":5,"image_tokens":7,"cached_tokens":3,"cached_tokens_details":{"image_tokens":3}}}}})]).await;
+        }
+        bodies
+    });
+    for id in 1..=3 {
+        if id == 3 {
+            brain.retire_session("desk").await;
+        }
+        let mut ctx = context();
+        ctx.execution_mode = deskdive::control::ExecutionMode::Guide;
+        let items = [
+            frame(id, id as u32 + 4, 4),
+            BrainInput::Text(format!("request {id}")),
+        ];
+        brain
+            .open(ctx, stream::iter(items).boxed())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies[1].to_string().matches("data:image/jpeg").count(), 1);
+    assert!(bodies[1].to_string().contains("request 1"));
+    assert!(!bodies[2].to_string().contains("request 2"));
+    assert_eq!(bodies[1]["prompt_cache_key"], "stable");
+    assert!(
+        bodies[1]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "click")
+    );
+    let usage = brain.usage();
+    assert_eq!(
+        (
+            usage.text_input_tokens,
+            usage.image_input_tokens,
+            usage.cached_image_input_tokens
+        ),
+        (15, 21, 9)
+    );
 }

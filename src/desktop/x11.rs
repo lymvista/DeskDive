@@ -89,9 +89,18 @@ struct HudWindows {
     epoch: u64,
     canvas: Window,
     pill: Window,
+    panel: Option<Window>,
     visible: bool,
     composited: bool,
     hook: HideHook,
+}
+
+impl HudWindows {
+    // Registration covers the entire lifetime of each XID, including the
+    // intervals when the Quick Panel is closed or being mapped.
+    fn surfaces(&self) -> impl Iterator<Item = Window> {
+        [self.canvas, self.pill].into_iter().chain(self.panel)
+    }
 }
 
 struct HudSnapshot {
@@ -103,7 +112,7 @@ impl HudSnapshot {
     fn owner(&self, window: Window) -> Option<u64> {
         self.windows
             .iter()
-            .find(|h| h.visible && (h.canvas == window || h.pill == window))
+            .find(|h| h.visible && h.surfaces().any(|w| w == window))
             .map(|h| h.id)
     }
 
@@ -144,6 +153,7 @@ impl HudRegistration {
         root: Window,
         canvas: Window,
         pill: Window,
+        panel: Option<Window>,
         compositor: bool,
         hook: HideHook,
     ) -> Self {
@@ -168,6 +178,7 @@ impl HudRegistration {
             epoch: 0,
             canvas,
             pill,
+            panel,
             visible: false,
             composited: compositor,
             hook,
@@ -195,15 +206,20 @@ impl HudRegistration {
         Ok(())
     }
 
-    pub(crate) fn after_remap(&self, conn: &RustConnection, windows: [u32; 2]) -> XResult<()> {
+    pub(crate) fn after_remap(&self, conn: &RustConnection) -> XResult<()> {
         let mut stack = self.screen.stack.lock().unwrap();
-        if !stack.hidden.is_empty() && !stack.hidden.contains(&self.id) {
-            // A newly mapped HUD belongs above the original snapshot.
-            stack.order.retain(|(owner, _)| *owner != self.id);
-            stack.order.extend(windows.map(|window| (self.id, window)));
+        if stack.hidden.is_empty() {
+            return Ok(());
         }
-        if stack.hidden.as_slice() == [self.id] {
-            let huds = self.screen.key.huds();
+        let huds = self.screen.key.huds();
+        if !stack.hidden.contains(&self.id) {
+            if !stack.order.iter().any(|(owner, _)| *owner == self.id) {
+                // A newly mapped HUD belongs above the original snapshot.
+                if let Some(hud) = huds.windows.iter().find(|h| h.id == self.id) {
+                    stack.order.extend(hud.surfaces().map(|w| (self.id, w)));
+                }
+            }
+        } else if stack.hidden.as_slice() == [self.id] {
             for &(id, window) in &stack.order {
                 // A retired worker's XIDs may already belong to a replacement.
                 if huds.owner(window) == Some(id) {
@@ -270,13 +286,19 @@ impl X11Desktop {
         let conn = Arc::new(conn);
         let root = conn.setup().roots[screen].root;
         let capture = capture::Capture::new(&conn, screen).map_err(backend)?;
+        let monitoring = events::XInputSources::query(&conn).is_ok();
         let capabilities = Capabilities {
             capture: true,
             capture_exclusion: true, // redirected sources or a synchronized hide
             input_injection: conn
                 .xtest_get_version(2, 2)
                 .is_ok_and(|v| v.reply().is_ok()),
-            physical_input_monitoring: events::XInputSources::query(&conn).is_ok(),
+            physical_input_monitoring: monitoring,
+            keyboard_confirmation: false,
+            intervention: monitoring.then_some(crate::desktop::InterventionCapability {
+                source: crate::desktop::InterventionSource::XInput2,
+                relinquishment_bound: std::time::Duration::from_millis(100),
+            }),
         };
         Ok(Self {
             core: Arc::default(),
@@ -316,6 +338,7 @@ impl X11Desktop {
                         m.height_in_millimeters,
                     ),
                     primary: m.primary,
+                    work_area: None,
                 });
             }
         }
@@ -337,6 +360,7 @@ impl X11Desktop {
                     s.height_in_millimeters.into(),
                 ),
                 primary: true,
+                work_area: None,
             });
         }
         if !monitors.iter().any(|m| m.primary) {
@@ -384,6 +408,7 @@ impl X11Desktop {
             let geom = conn.get_geometry(id)?.reply()?;
             let pos = conn.translate_coordinates(id, self.root, 0, 0)?.reply()?;
             return Ok(Some(WindowInfo {
+                editable: None, // WM_CLASS identifies the client, not its focused widget.
                 id: id.to_string(),
                 title: String::from_utf8_lossy(&title)
                     .trim_end_matches('\0')
@@ -532,7 +557,7 @@ mod tests {
     fn registration_follows_its_screen_and_epoch() {
         let key = ScreenKey::new(17, 42);
         let register =
-            |canvas| HudRegistration::new(17, 42, canvas, 4, false, Arc::new(|_| Ok(())));
+            |canvas| HudRegistration::new(17, 42, canvas, 4, None, false, Arc::new(|_| Ok(())));
         let old = register(1);
         old.visible(true);
         let active = register(2);
@@ -606,6 +631,14 @@ mod tests {
     const RED: [u8; 4] = [255, 0, 0, 255];
     const GREEN: [u8; 4] = [0, 255, 0, 255];
 
+    #[test]
+    fn gnome_blank_capture_distinguishes_portal_capture_from_visible_desktop_control() {
+        let frame = RgbaImage::new(1, 1);
+        let hint = X11Desktop::blank_capture_diagnostic(&frame, true).unwrap();
+        assert!(hint.contains("capture only") && hint.contains("zwlr_layer_shell_v1"));
+        assert!(hint.contains("terminal") && hint.contains("--session x11"));
+    }
+
     #[tokio::test]
     async fn isolated_xvfb_plain_capture() -> XResult<()> {
         if std::env::var_os(CHILD).is_none() {
@@ -616,21 +649,24 @@ mod tests {
         let clean = desktop.capture(BOUNDS)?;
         let lower = X11Overlay::new()?;
         let first = watch_hud(&c, &desktop, &lower)?;
+        verify_failed_hide(&c, &desktop, &first)?;
         let upper = X11Overlay::new()?;
         let huds = [first, watch_hud(&c, &desktop, &upper)?];
         let before = hud_stack(&c, desktop.root, &huds)?;
-        assert_eq!(before.last(), Some(&huds[1].pill));
+        assert_eq!(before.last().copied(), huds[1].panel);
 
         lower.hide_for_capture().await?;
         for (hud, state) in huds.iter().zip([MapState::UNMAPPED, MapState::VIEWABLE]) {
-            assert_eq!(c.get_window_attributes(hud.pill)?.reply()?.map_state, state);
+            for window in hud.surfaces() {
+                assert_eq!(c.get_window_attributes(window)?.reply()?.map_state, state);
+            }
         }
         let observation = desktop.observe(CaptureRequest::default()).await?;
         lower.restore_after_capture().await?;
         assert_eq!(*observation.frame, clean);
         check_windows(&c, &huds, true)?;
         let after = hud_stack(&c, desktop.root, &huds)?;
-        assert_eq!(after.last(), Some(&huds[1].pill));
+        assert_eq!(after.last().copied(), huds[1].panel);
         assert_eq!(after, before);
 
         // A new HUD first shown during the hide belongs above both existing HUDs.
@@ -639,12 +675,86 @@ mod tests {
         let third = watch_hud(&c, &desktop, &newest)?;
         lower.restore_after_capture().await?;
         let mut expected = before;
-        expected.extend([third.canvas, third.pill]);
+        expected.extend([third.canvas, third.pill, third.panel.unwrap()]);
         let [first, second] = huds;
         assert_eq!(
             hud_stack(&c, desktop.root, &[first, second, third])?,
             expected
         );
+        Ok(())
+    }
+
+    fn verify_failed_hide(
+        c: &RustConnection,
+        desktop: &X11Desktop,
+        first: &HudWindows,
+    ) -> XResult<()> {
+        let (other, screen) = x11rb::connect(None)?;
+        let root = desktop.root;
+        let canvas = shaped_popup(&other, root)?;
+        let pill = shaped_popup(&other, root)?;
+        let panel = shaped_popup(&other, root)?;
+        // The second owner fails while disarming input, before it can join
+        // the shared unmap stack. Recovery restores input and raises its HUD.
+        let transition = move |hide| -> XResult<()> {
+            if hide {
+                for window in [panel, x11rb::NONE] {
+                    other
+                        .shape_rectangles(
+                            SO::SET,
+                            SK::INPUT,
+                            ClipOrdering::UNSORTED,
+                            window,
+                            0,
+                            0,
+                            &[],
+                        )?
+                        .check()?;
+                }
+            } else {
+                other
+                    .shape_mask(SO::SET, SK::INPUT, panel, 0, 0, x11rb::NONE)?
+                    .check()?;
+                other
+                    .configure_window(
+                        panel,
+                        &ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+                    )?
+                    .check()?;
+            }
+            Ok(())
+        };
+        let hook = Arc::new(move |hide| transition(hide).map_err(|e| e.to_string()));
+        let second = HudRegistration::new(screen, root, canvas, pill, Some(panel), false, hook);
+        second.visible(true);
+        c.configure_window(
+            first.pill,
+            &ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE),
+        )?
+        .check()?;
+        let before = c.query_tree(root)?.reply()?.children;
+        assert!(desktop.capture(BOUNDS).is_err());
+        // Preserve snapshot stack order when an existing owner failed before before_unmap.
+        let lower_reg = HudRegistration {
+            id: first.id,
+            screen: HUD.lock().unwrap().windows[0].screen.clone(),
+        };
+        let second_clone = HudRegistration {
+            id: second.id,
+            screen: HUD.lock().unwrap().windows[1].screen.clone(),
+        };
+        lower_reg.before_unmap(c)?;
+        second_clone.after_remap(c)?;
+        lower_reg.after_remap(c)?;
+        std::mem::forget((lower_reg, second_clone));
+        check_windows(c, std::slice::from_ref(first), true)?;
+        assert!(
+            !c.shape_get_rectangles(panel, SK::INPUT)?
+                .reply()?
+                .rectangles
+                .is_empty()
+        );
+        assert_eq!(c.query_tree(root)?.reply()?.children, before);
         Ok(())
     }
 
@@ -705,7 +815,7 @@ mod tests {
         let key = ScreenKey::new(desktop.screen, desktop.root);
         let hud = key.huds().windows.pop().unwrap();
         assert!(!hud.visible);
-        block_on(overlay.present(Scene {
+        let scene = Scene {
             revision: 1,
             bounds: BOUNDS,
             shapes: vec![OverlayShape::Box {
@@ -716,14 +826,38 @@ mod tests {
                     height: 85,
                 },
             }],
-            pill: PillState::Running,
-        }))?;
-        for window in [hud.canvas, hud.pill] {
+            pill: PillState::Ready,
+        };
+        let panel = hud
+            .panel
+            .expect("the Quick Panel must be registered before mapping");
+        for window in [hud.canvas, hud.pill, panel] {
             c.change_window_attributes(
                 window,
                 &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
             )?
             .check()?;
+        }
+        block_on(overlay.present_hud(scene.clone(), Default::default()))?;
+        assert_eq!(
+            c.get_window_attributes(panel)?.reply()?.map_state,
+            MapState::UNMAPPED
+        );
+        let closed = hud
+            .composited
+            .then(|| desktop.capture(BOUNDS))
+            .transpose()?;
+        overlay.toggle_quick_panel();
+        block_on(overlay.present_hud(scene, Default::default()))?;
+        assert_eq!(
+            c.get_window_attributes(panel)?.reply()?.map_state,
+            MapState::VIEWABLE
+        );
+        if let Some(closed) = closed {
+            assert!(
+                desktop.capture(BOUNDS)? == closed,
+                "Quick Panel leaked into capture"
+            );
         }
         Ok(hud)
     }
@@ -733,13 +867,13 @@ mod tests {
             .reply()?
             .children
             .into_iter()
-            .filter(|w| huds.iter().any(|h| *w == h.canvas || *w == h.pill))
+            .filter(|w| huds.iter().any(|h| h.surfaces().any(|id| id == *w)))
             .collect())
     }
 
     fn check_windows(c: &RustConnection, huds: &[HudWindows], hidden: bool) -> XResult<()> {
         let mut expected = Vec::new();
-        for window in huds.iter().flat_map(|h| [h.canvas, h.pill]) {
+        for window in huds.iter().flat_map(HudWindows::surfaces) {
             assert_eq!(
                 c.get_window_attributes(window)?.reply()?.map_state,
                 MapState::VIEWABLE
@@ -926,10 +1060,14 @@ mod tests {
         check_windows(c, huds, true)?;
         let split = || -> XResult<()> {
             let before = hud_stack(c, root, huds)?;
-            assert_eq!(before.len(), 2 * huds.len());
+            assert_eq!(before.len(), 3 * huds.len());
             assert_eq!(desktop.capture(BOUNDS)?, clean_root);
             let after = hud_stack(c, root, huds)?;
-            assert_eq!(before.last(), after.last(), "fallback changed topmost Pill");
+            assert_eq!(
+                before.last(),
+                after.last(),
+                "fallback changed topmost HUD window"
+            );
             assert_eq!(before, after);
             check_windows(c, huds, true)
         };

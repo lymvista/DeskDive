@@ -4,6 +4,7 @@ use std::io;
 use std::ptr::null_mut;
 
 use windows_sys::Win32::{
+    Foundation::POINT,
     Graphics::Gdi::*,
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
@@ -23,51 +24,37 @@ impl PhysicalPixels {
         }
         Ok(Self(previous))
     }
+
+    pub(crate) fn cursor(&self) -> io::Result<POINT> {
+        let mut point = POINT::default();
+        if unsafe { GetPhysicalCursorPos(&mut point) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(point)
+    }
+
+    pub(crate) fn workspace(&self) -> io::Result<Rect> {
+        unsafe {
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width <= 0 || height <= 0 {
+                return Err(io::Error::other(
+                    "GetSystemMetrics(SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN)",
+                ));
+            }
+            Ok(Rect {
+                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                width: width as u32,
+                height: height as u32,
+            })
+        }
+    }
 }
 
 impl Drop for PhysicalPixels {
     fn drop(&mut self) {
         unsafe { SetThreadDpiAwarenessContext(self.0) };
-    }
-}
-
-pub(crate) fn workspace() -> io::Result<Rect> {
-    let _pixels = PhysicalPixels::enter()?;
-    unsafe {
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        if width <= 0 || height <= 0 {
-            return Err(io::Error::other(
-                "GetSystemMetrics(SM_CXVIRTUALSCREEN/SM_CYVIRTUALSCREEN)",
-            ));
-        }
-        Ok(Rect {
-            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-            width: width as u32,
-            height: height as u32,
-        })
-    }
-}
-
-/// The primary display, whose top-left corner is the virtual-desktop
-/// origin. The Pill docks here rather than in the virtual-desktop union.
-pub(crate) fn primary() -> io::Result<Rect> {
-    let _pixels = PhysicalPixels::enter()?;
-    unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
-        if width <= 0 || height <= 0 {
-            return Err(io::Error::other(
-                "GetSystemMetrics(SM_CXSCREEN/SM_CYSCREEN)",
-            ));
-        }
-        Ok(Rect {
-            x: 0,
-            y: 0,
-            width: width as u32,
-            height: height as u32,
-        })
     }
 }
 
@@ -80,6 +67,7 @@ pub(crate) struct Dib {
     previous: HGDIOBJ,
     bits: *mut u8,
     len: usize,
+    pub(crate) size: (u32, u32),
 }
 
 impl Dib {
@@ -109,6 +97,7 @@ impl Dib {
                 previous: null_mut(),
                 bits: null_mut(),
                 len: len as usize,
+                size: (width, height),
             };
             if dib.screen.is_null() {
                 return Err(io::Error::last_os_error());
@@ -133,20 +122,21 @@ impl Dib {
     }
 
     /// Copy tiny-skia's premultiplied RGBA into GDI's premultiplied BGRA.
-    pub(crate) fn upload(&mut self, rgba: &[u8]) -> io::Result<HDC> {
+    pub(crate) fn upload_rects(
+        &mut self,
+        rgba: &[u8],
+        damage: &[Rect],
+    ) -> io::Result<Option<(HDC, Rect)>> {
+        use super::win32_plan::{copy_bgra, dirty_union};
         if rgba.len() != self.len {
             return Err(io::Error::other("DIB dimensions do not match the surface"));
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(rgba.as_ptr(), self.bits, self.len);
-            for pixel in std::slice::from_raw_parts_mut(self.bits, self.len)
-                .as_chunks_mut::<4>()
-                .0
-            {
-                pixel.swap(0, 2);
-            }
-        }
-        Ok(self.dc)
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.bits, self.len) };
+        let (width, height) = self.size;
+        Ok(
+            dirty_union(width, height, damage, |r| copy_bgra(dst, rgba, width, r))
+                .map(|r| (self.dc, r)),
+        )
     }
 
     pub(super) fn capture(bounds: Rect) -> io::Result<RgbaImage> {

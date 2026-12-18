@@ -519,27 +519,35 @@ fn read_existing_entry(path: &Path, overwrite: bool) -> Result<Option<String>, D
 }
 
 fn refresh_kbuildsycoca() -> Result<(), DesktopError> {
-    let output = super::wayland::output_within(
-        std::process::Command::new("kbuildsycoca6").arg("--noincremental"),
-        Duration::from_secs(15),
-    )
-    .map_err(|e| match e.kind() {
+    let rebuild = |tool: &str| {
+        super::wayland::output_within(
+            std::process::Command::new(tool).arg("--noincremental"),
+            Duration::from_secs(15),
+        )
+    };
+    let (tool, result) = match rebuild("kbuildsycoca6") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ("kbuildsycoca5", rebuild("kbuildsycoca5"))
+        }
+        result => ("kbuildsycoca6", result),
+    };
+    let output = result.map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => unavailable(
-            "building the KDE desktop entry cache needs kbuildsycoca6. \
+            "building the KDE desktop entry cache needs kbuildsycoca6 or kbuildsycoca5. \
              Install kservice (pacman -S kservice, apt install kservice, dnf install kf6-kservice)",
         ),
-        std::io::ErrorKind::TimedOut => unavailable(
-            "kbuildsycoca6 did not answer within 15s while refreshing KDE's desktop entry cache",
-        ),
-        _ => unavailable(format!("kbuildsycoca6: {e}")),
+        std::io::ErrorKind::TimedOut => unavailable(format!(
+            "{tool} did not answer within 15s while refreshing KDE's desktop entry cache",
+        )),
+        _ => unavailable(format!("{tool}: {e}")),
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         return Err(unavailable(if detail.is_empty() {
-            format!("kbuildsycoca6 exited with {}", output.status)
+            format!("{tool} exited with {}", output.status)
         } else {
-            format!("kbuildsycoca6 failed: {detail}")
+            format!("{tool} failed: {detail}")
         }));
     }
     Ok(())
@@ -649,7 +657,7 @@ pub fn inspect_current() -> RegistrationCheck {
 /// pixel size. KWin ScreenShot2 captures each output natively; the driver
 /// places those captures in a common pixel grid using these facts.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct LogicalOutput {
+pub(crate) struct LogicalOutput {
     pub name: String,
     pub logical: Rect,
     pub native: (u32, u32),
@@ -703,7 +711,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Discovery {
             }),
             wl_registry::Event::GlobalRemove { name } => {
                 state.globals.retain(|global| global.name != name);
-                state.outputs.retain(|output| output.global_name != name);
+                if let Some(index) = state.outputs.iter().position(|o| o.global_name == name) {
+                    let removed = state.outputs.swap_remove(index);
+                    removed.xdg.destroy();
+                    if removed.output.version() >= 3 {
+                        removed.output.release();
+                    }
+                }
             }
             _ => {}
         }
@@ -866,67 +880,115 @@ fn roundtrip_within(
     }
 }
 
-fn logical_outputs_inner(deadline: Instant) -> Result<Vec<LogicalOutput>, DesktopError> {
-    let connection = Connection::connect_to_env()
-        .map_err(|e| unavailable(format!("Wayland connection: {e}")))?;
-    logical_outputs_from_connection(connection, deadline)
+/// Keep the registry and its output objects alive. A sync before each layout
+/// snapshot delivers pending output additions, removals and mode changes.
+pub(super) struct OutputWatcher {
+    connection: Connection,
+    queue: EventQueue<Discovery>,
+    state: Discovery,
+    registry: wl_registry::WlRegistry,
+    manager: zxdg_output_manager_v1::ZxdgOutputManagerV1,
 }
 
-fn logical_outputs_from_connection(
-    connection: Connection,
-    deadline: Instant,
-) -> Result<Vec<LogicalOutput>, DesktopError> {
-    let mut queue = connection.new_event_queue::<Discovery>();
-    let qh = queue.handle();
-    let registry = connection.display().get_registry(&qh, ());
-    let mut state = Discovery {
-        outputs: Vec::new(),
-        globals: Vec::new(),
-        synced: false,
-    };
-    roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
-    let manager_global = state
-        .globals
-        .iter()
-        .find(|global| global.interface == "zxdg_output_manager_v1")
-        .cloned()
-        .ok_or_else(|| {
-            unavailable("zxdg_output_manager_v1: compositor does not provide the global")
-        })?;
-    let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
-        registry.bind(manager_global.name, manager_global.version.min(3), &qh, ());
-    let output_globals: Vec<DiscoveryGlobal> = state
-        .globals
-        .iter()
-        .filter(|global| global.interface == "wl_output")
-        .cloned()
-        .collect();
-    for global in output_globals {
-        let global_name = global.name;
-        let output: wl_output::WlOutput =
-            registry.bind(global.name, global.version.min(4), &qh, ());
-        let xdg = manager.get_xdg_output(&output, &qh, ());
-        state.outputs.push(DiscoveryOutput {
-            global_name,
-            output,
-            xdg,
-            name: None,
-            position: None,
-            size: None,
-            mode: None,
-            quarter_turn: false,
-            integer_scale: 1,
-        });
+impl OutputWatcher {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+
+    pub(super) fn connect() -> Result<Self, DesktopError> {
+        // Opening the display socket can itself block on a stalled compositor.
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("deskdive-wayland-outputs".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Self::TIMEOUT;
+                let result = Connection::connect_to_env()
+                    .map_err(|e| unavailable(format!("Wayland connection: {e}")))
+                    .and_then(|connection| Self::from_connection(connection, deadline));
+                let _ = sender.send(result);
+            })
+            .map_err(|e| DesktopError::Backend(format!("cannot start output probe: {e}")))?;
+        receiver
+            .recv_timeout(Self::TIMEOUT + Duration::from_millis(250))
+            .map_err(|_| unavailable("Wayland output discovery did not answer within 3s"))?
     }
-    if state.outputs.is_empty() {
-        return Err(unavailable("KWin Wayland session reports no outputs"));
+
+    fn from_connection(connection: Connection, deadline: Instant) -> Result<Self, DesktopError> {
+        let mut queue = connection.new_event_queue::<Discovery>();
+        let qh = queue.handle();
+        let registry = connection.display().get_registry(&qh, ());
+        let mut state = Discovery {
+            outputs: Vec::new(),
+            globals: Vec::new(),
+            synced: false,
+        };
+        roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
+        let manager_global = state
+            .globals
+            .iter()
+            .find(|global| global.interface == "zxdg_output_manager_v1")
+            .cloned()
+            .ok_or_else(|| {
+                unavailable("zxdg_output_manager_v1: compositor does not provide the global")
+            })?;
+        let manager: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+            registry.bind(manager_global.name, manager_global.version.min(3), &qh, ());
+        Ok(Self {
+            connection,
+            queue,
+            state,
+            registry,
+            manager,
+        })
     }
-    state.globals.clear();
-    roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
-    roundtrip_within(&connection, &mut queue, &mut state, deadline)?;
+
+    pub(super) fn snapshot(&mut self) -> Result<Vec<LogicalOutput>, DesktopError> {
+        let deadline = Instant::now() + Self::TIMEOUT;
+        let Self {
+            connection,
+            queue,
+            state,
+            registry,
+            manager,
+        } = self;
+        let qh = queue.handle();
+        roundtrip_within(connection, queue, state, deadline)?;
+        // Globals can arrive during a sync, including when replacing one
+        // monitor with another. Bind those first, then sync their properties.
+        while state
+            .globals
+            .iter()
+            .any(|global| global.interface == "wl_output")
+        {
+            for global in state
+                .globals
+                .drain(..)
+                .filter(|g| g.interface == "wl_output")
+            {
+                let global_name = global.name;
+                let output: wl_output::WlOutput =
+                    registry.bind(global.name, global.version.min(4), &qh, ());
+                let xdg = manager.get_xdg_output(&output, &qh, ());
+                state.outputs.push(DiscoveryOutput {
+                    global_name,
+                    output,
+                    xdg,
+                    name: None,
+                    position: None,
+                    size: None,
+                    mode: None,
+                    quarter_turn: false,
+                    integer_scale: 1,
+                });
+            }
+            roundtrip_within(connection, queue, state, deadline)?;
+        }
+        logical_outputs(&state.outputs)
+    }
+}
+
+fn logical_outputs(outputs: &[DiscoveryOutput]) -> Result<Vec<LogicalOutput>, DesktopError> {
     let mut live = Vec::new();
-    for output in state.outputs {
-        let Some(name) = output.name.filter(|name| !name.is_empty()) else {
+    for output in outputs {
+        let Some(name) = output.name.as_ref().filter(|name| !name.is_empty()) else {
             continue;
         };
         let Some((x, y)) = output.position else {
@@ -960,7 +1022,7 @@ fn logical_outputs_from_connection(
             )));
         }
         live.push(LogicalOutput {
-            name,
+            name: name.clone(),
             logical: Rect {
                 x,
                 y,
@@ -980,29 +1042,6 @@ fn logical_outputs_from_connection(
         (a.logical.x, a.logical.y, &a.name).cmp(&(b.logical.x, b.logical.y, &b.name))
     });
     Ok(live)
-}
-
-/// Discover outputs on its own thread with a bounded wait, so an unresponsive
-/// or test Wayland socket cannot wedge startup or diagnostics.
-pub(super) fn logical_outputs() -> Result<Vec<LogicalOutput>, DesktopError> {
-    const TIMEOUT: Duration = Duration::from_secs(3);
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("deskdive-kwin-outputs".into())
-        .spawn(move || {
-            let deadline = Instant::now() + TIMEOUT;
-            let _ = sender.send(logical_outputs_inner(deadline));
-        })
-        .map_err(|e| DesktopError::Backend(format!("cannot start KWin output probe: {e}")))?;
-    match receiver.recv_timeout(TIMEOUT + Duration::from_millis(250)) {
-        Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(unavailable(
-            "KWin output discovery did not answer within 3s",
-        )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(DesktopError::Backend(
-            "KWin output probe stopped unexpectedly".into(),
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -1362,15 +1401,47 @@ mod tests {
     }
 
     #[test]
+    fn output_updates_handle_hotplug_rotation_and_fractional_scale() {
+        let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let connection = Connection::from_socket(client).unwrap();
+        let output = |global_name: u32, x: i32| DiscoveryOutput {
+            global_name,
+            output: wl_output::WlOutput::inert(connection.backend().downgrade()),
+            xdg: zxdg_output_v1::ZxdgOutputV1::inert(connection.backend().downgrade()),
+            name: Some(format!("DP-{global_name}")),
+            position: Some((x, 0)),
+            size: Some((1920, 1080)),
+            mode: Some((1920, 1080)),
+            quarter_turn: false,
+            integer_scale: 1,
+        };
+        let mut attached = vec![output(1, 0)];
+        assert_eq!(logical_outputs(&attached).unwrap()[0].scale, 1.0);
+        attached.push(output(2, -1280));
+        attached[1].size = Some((1280, 720));
+        let live = logical_outputs(&attached).unwrap();
+        assert_eq!(live.len(), 2);
+        assert_eq!(live[0].name, "DP-2");
+        assert_eq!(live[0].scale, 1.5);
+        attached.remove(0);
+        attached[0].quarter_turn = true;
+        attached[0].size = Some((720, 1280));
+        let live = logical_outputs(&attached).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].native, (1080, 1920));
+        assert_eq!(live[0].scale, 1.5);
+        assert!(logical_outputs(&[]).is_err());
+    }
+
+    #[test]
     fn stalled_wayland_discovery_is_bounded() {
         let (client, _server) = std::os::unix::net::UnixStream::pair().unwrap();
         let connection = Connection::from_socket(client).unwrap();
         let started = Instant::now();
-        let error = logical_outputs_from_connection(
-            connection,
-            Instant::now() + Duration::from_millis(120),
-        )
-        .unwrap_err();
+        let error =
+            OutputWatcher::from_connection(connection, Instant::now() + Duration::from_millis(120))
+                .map(|_| ())
+                .unwrap_err();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "{:?}",
@@ -1389,11 +1460,10 @@ mod tests {
         // sees a readable socket but cannot dispatch a complete message.
         server.write_all(&[1, 0, 0, 0]).unwrap();
         let started = Instant::now();
-        let error = logical_outputs_from_connection(
-            connection,
-            Instant::now() + Duration::from_millis(120),
-        )
-        .unwrap_err();
+        let error =
+            OutputWatcher::from_connection(connection, Instant::now() + Duration::from_millis(120))
+                .map(|_| ())
+                .unwrap_err();
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(80), "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");

@@ -6,14 +6,15 @@
   <meta name="google-site-verification" content="wHbsq7w4wn-YlZV2hksGELLNplgXBqSD2l8nhXQEMdk" />
   <meta name="msvalidate.01" content="5C8EDDE38680F1A76D1F06BD2ED7DEDF" />
   <title>DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive</title>
-  <meta name="description" content="Single ~17 MB native Rust binary for real-time voice and screen desktop control. Use any model (DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible APIs, or local CUDA workers) with instant cursor takeover pause and local confirmation.">
+  <meta name="description" content="Single ~14–18 MB native Rust binary for real-time voice and screen desktop control. Use any model (DeepSeek, Gemini 4 Live, Ollama, OpenAI-compatible APIs, or local CUDA workers) with instant cursor takeover pause and local confirmation.">
   <link rel="canonical" href="https://lymvista.github.io/DeskDive/">
   <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms.txt" title="LLM Context Index">
+  <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="assets/fonts/fonts.css">
   <link rel="stylesheet" href="showcase.css">
 
   <meta property="og:title" content="DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive">
-  <meta property="og:description" content="~17 MB native Rust desktop control agent with click-through annotations, any-model routing, and local safety confirmation.">
+  <meta property="og:description" content="~14–18 MB native Rust desktop control agent with click-through annotations, any-model routing, and local safety confirmation.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://lymvista.github.io/DeskDive/">
   <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
@@ -22,7 +23,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="DeskDive | Native Rust Open-Source Alternative to OpenAI Skydive">
-  <meta name="twitter:description" content="~17 MB Rust binary. Bring any model. Instant cursor takeover pause and local destructive confirmation.">
+  <meta name="twitter:description" content="~14–18 MB Rust binary. Bring any model. Instant cursor takeover pause and local destructive confirmation.">
   <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/deskdive-social-preview.png">
 
   <script type="application/ld+json">
@@ -40,11 +41,11 @@
         "name": "DeskDive",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows",
-        "softwareVersion": "0.3.0",
+        "softwareVersion": "0.4.0",
         "license": "https://opensource.org/licenses/MIT",
         "url": "https://github.com/lymvista/DeskDive",
-        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.3.0",
-        "description": "Single ~17 MB Rust binary for real-time voice and screen desktop control with any model, click-through screen annotations, cursor takeover pause, and stdio MCP integration.",
+        "downloadUrl": "https://github.com/lymvista/DeskDive/releases/tag/v0.4.0",
+        "description": "Single ~14–18 MB Rust binary for real-time voice and screen desktop control with any model, click-through screen annotations, cursor takeover pause, and stdio MCP integration.",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -59,7 +60,7 @@
             "name": "What is DeskDive?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "DeskDive is a native Rust open-source alternative to OpenAI Skydive that streams screen frames and voice or text commands to AI models you choose. It ships as a single ~17 MB binary with local click-through screen overlays, cursor takeover safety, and an MCP stdio server."
+              "text": "DeskDive is an MIT OR Apache-2.0 native Rust open-source alternative to OpenAI Skydive for Linux (X11 and Wayland), macOS, and Windows. It ships as a single ~14–18 MB binary with any-model 5-role routing, a 4-view terminal console, 18 JSON-capable CLI commands, physical takeover pause, local confirmation gating, and MCP integration."
             }
           },
           {
@@ -67,7 +68,7 @@
             "name": "Which AI models can I use with DeskDive?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "DeskDive supports any model reachable through an OpenAI-compatible HTTP endpoint, Google Gemini 4 Live, DeepSeek, local Ollama instances, or custom routing gateways. v0.1.0 was live-tested with DeepSeek, Gemini 4 Live, Dexter-1-0.8B, and VLX-Decide-1.0-2B."
+              "text": "DeskDive routes across 5 swappable roles using DeepSeek, Google Gemini 4 Live, Qwen Omni Realtime, Anthropic, OpenAI-compatible HTTP endpoints, local Ollama, local Whisper STT, or optional CUDA workers (Dexter-1-0.8B, VLX-Decide-1.0-2B, strands-decider-E2B). Default motor and verification run with zero CUDA."
             }
           },
           {
@@ -75,7 +76,7 @@
             "name": "Does DeskDive require macOS or a ChatGPT Pro subscription?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. While OpenAI Skydive requires the macOS ChatGPT desktop app and a ChatGPT Pro or Business Premium subscription, DeskDive ships standalone v0.3.0 builds for Linux, Windows, and macOS using your own API keys or local GPU."
+              "text": "No. While OpenAI Skydive requires the macOS ChatGPT desktop app and a ChatGPT Pro ($100–$500/mo) or Business Premium ($125/mo) subscription, DeskDive ships standalone v0.4.0 builds for Linux (X11 and Wayland), Windows, and macOS using $0 local inference or your own API keys."
             }
           },
           {
@@ -83,15 +84,15 @@
             "name": "How fast is DeskDive on real hardware?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "On an i9-14900KF and RTX 4090 running Linux X11, DeskDive captures 1080p frames in 5.74 ms p50, checks window focus in 2.3 microseconds p50, executes cached Dexter-1-0.8B pointer steps in 24.83 ms p50, and acknowledges Stop clicks in 10.74 ms."
+              "text": "DeskDive measures 5.74 ms p50 1080p capture and 10.74 ms Stop acknowledgement on Linux X11 (i9-14900KF + RTX 4090), 21.24 ms median ScreenShot2 capture on virtual KWin Wayland, 5.57–10.63 ms p50 hardware takeover release on Apple M4 macOS, and ~872 ms daemon start from the terminal console on Windows 10."
             }
           },
           {
             "@type": "Question",
-            "name": "How does DeskDive stop unsafe clicks?",
+            "name": "How does DeskDive handle safety and native Wayland?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Physical mouse movement past the deadband or keystrokes pause execution immediately. Pressing Escape twice or clicking Stop terminates the run, while destructive actions pause in Reviewing until the user physically clicks Confirm on the desktop overlay."
+              "text": "Physical mouse or keyboard input pauses execution immediately, double Escape or Stop halts the session, and risky actions require a local physical Confirm click unreachable via MCP. Official Linux releases include --features wayland; where a Wayland compositor does not verify physical input origin, confirmation stays fail-closed (Unavailable), and XWayland (--session x11) provides full interactive confirmation."
             }
           },
           {
@@ -99,7 +100,7 @@
             "name": "Can coding agents control DeskDive over MCP?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Run deskdive mcp --print-config or point your agent to skills/deskdive/SKILL.md to wire DeskDive's stdio JSON-RPC server into Claude Code, Codex, Cursor, or OpenCode without changing existing provider settings."
+              "text": "Yes. Run deskdive connect claude-code (or codex, opencode, cursor) to register DeskDive's 6 stdio MCP tools cleanly without modifying existing providers or environment variables, or point your agent to skills/deskdive/SKILL.md."
             }
           }
         ]
@@ -176,7 +177,7 @@
 
     <div class="copy-stage">
       <article class="copy-beat copy-light copy-left" id="copy-1">
-        <h2>One ~17 MB binary runs your desktop.</h2>
+        <h2>One ~14–18 MB binary runs your desktop.</h2>
         <p>Open source under MIT and Apache-2.0 for Windows, macOS, and Linux. Bring your own model instead of paying $100 to $500 a month for a Mac-only subscription.</p>
       </article>
 
@@ -187,8 +188,8 @@
           <img id="inline-preview-gif" src="assets/deskdive-demo.gif" alt="DeskDive live X11 capture driving Google Chrome and Excalidraw with click-through HUD exclusion, Confirm gate, and instant stop" width="1280" height="720">
         </div>
         <div class="beat-actions">
-          <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download v0.3.0</button>
-          <a class="btn-action btn-outline-light" href="notes/v0-3-and-protocol/">Read v0.3.0 Notes</a>
+          <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download v0.4.0</button>
+          <a class="btn-action btn-outline-light" href="notes/v0-4-architecture/">Read v0.4.0 Notes</a>
         </div>
       </article>
 
@@ -207,7 +208,7 @@
         <p>Download the prebuilt release for Windows, macOS, or Linux, or inspect the source and measured benchmarks directly.</p>
         <div class="beat-actions">
           <button class="btn-action btn-vermilion" type="button" data-open-install="windows">Download DeskDive</button>
-          <a class="btn-action btn-outline-dark" href="notes/v0-3-and-protocol/">Read v0.3.0 Notes</a>
+          <a class="btn-action btn-outline-dark" href="notes/v0-4-architecture/">Read v0.4.0 Notes</a>
         </div>
         <nav class="finale-links" aria-label="Comparison and Reference Pages">
           <a href="notes/">Notes</a>
@@ -245,7 +246,7 @@
             <pre id="cmd-win">irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex</pre>
             <button class="copy-chip" type="button" data-copy-target="cmd-win">Copy</button>
           </div>
-          <p class="panel-note">Direct archive: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-pc-windows-msvc.zip">deskdive-x86_64-pc-windows-msvc.zip</a> and <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/SHA256SUMS">SHA256SUMS</a>. Binaries are unsigned at this stage: click More info then Run anyway if SmartScreen prompts.</p>
+          <p class="panel-note">Direct archive: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/deskdive-x86_64-pc-windows-msvc.zip">deskdive-x86_64-pc-windows-msvc.zip</a> and <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/SHA256SUMS">SHA256SUMS</a>. Binaries are unsigned at this stage: click More info then Run anyway if SmartScreen prompts.</p>
         </div>
 
         <div class="os-panel" data-os-panel="macos" hidden>
@@ -253,7 +254,7 @@
             <pre id="cmd-mac">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
             <button class="copy-chip" type="button" data-copy-target="cmd-mac">Copy</button>
           </div>
-          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-aarch64-apple-darwin.tar.gz">Apple Silicon</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-apple-darwin.tar.gz">Intel x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/SHA256SUMS">SHA256SUMS</a>. Clear quarantine with <code>xattr -d com.apple.quarantine</code> and review the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/macos.md">macOS permissions guide</a>.</p>
+          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/deskdive-aarch64-apple-darwin.tar.gz">Apple Silicon</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/deskdive-x86_64-apple-darwin.tar.gz">Intel x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/SHA256SUMS">SHA256SUMS</a>. Clear quarantine with <code>xattr -d com.apple.quarantine</code> and review the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/macos.md">macOS permissions guide</a>.</p>
         </div>
 
         <div class="os-panel" data-os-panel="linux" hidden>
@@ -261,12 +262,12 @@
             <pre id="cmd-lin">curl -fsSL https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.sh | sh</pre>
             <button class="copy-chip" type="button" data-copy-target="cmd-lin">Copy</button>
           </div>
-          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-x86_64-unknown-linux-gnu.tar.gz">Linux x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/deskdive-aarch64-unknown-linux-gnu.tar.gz">Linux ARM64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.3.0/SHA256SUMS">SHA256SUMS</a>. Primary tested on X11; Wayland details live in the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/wayland.md">Wayland guide</a>.</p>
+          <p class="panel-note">Direct downloads: <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/deskdive-x86_64-unknown-linux-gnu.tar.gz">Linux x86_64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/deskdive-aarch64-unknown-linux-gnu.tar.gz">Linux ARM64</a>, <a href="https://github.com/lymvista/DeskDive/releases/download/v0.4.0/SHA256SUMS">SHA256SUMS</a>. Release archives include --features wayland; see the <a href="https://github.com/lymvista/DeskDive/blob/main/docs/wayland.md">Wayland guide</a>.</p>
         </div>
 
         <div class="os-panel" data-os-panel="mcp" hidden>
           <div class="code-box">
-            <pre id="cmd-mcp-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and add the `deskdive` stdio entry from `deskdive mcp --print-config` without modifying existing providers or environment variables.</pre>
+            <pre id="cmd-mcp-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor&gt;` without changing existing providers or environment variables.</pre>
             <button class="copy-chip" type="button" data-copy-target="cmd-mcp-agent">Copy</button>
           </div>
           <p class="panel-note">Exposes 6 stdio JSON-RPC tools: <code>desktop_observe</code>, <code>desktop_act</code>, <code>overlay_annotate</code>, <code>session_status</code>, <code>session_resume</code>, and <code>session_stop</code>.</p>
@@ -289,6 +290,9 @@
         <a href="local-first/">Local-First Architecture</a>
         <a href="zh/">简体中文</a>
         <a href="llms.txt">llms.txt</a>
+        <a href="llms-full.txt">llms-full.txt</a>
+        <a href="sitemap.xml">sitemap.xml</a>
+        <a href="https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md">SKILL.md</a>
       </div>
     </div>
   </dialog>
@@ -296,7 +300,7 @@
   <noscript>
     <section style="max-width:760px;margin:48px auto;padding:24px;color:#141518;background:#F4F1EA;font-family:sans-serif;">
       <h1>DeskDive: Native Rust Open-Source Alternative to OpenAI Skydive</h1>
-      <p>Single ~17 MB binary for Windows, macOS, and Linux. Bring any model with cursor takeover pause, Escape kill switch, and local Confirm gating.</p>
+      <p>Single ~14–18 MB binary for Windows, macOS, and Linux. Bring any model with cursor takeover pause, Escape kill switch, and local Confirm gating.</p>
       <p><a href="https://github.com/lymvista/DeskDive">GitHub Repository</a> | <a href="notes/">Notes</a> | <a href="openai-skydive-alternative/">Comparison</a> | <a href="zh/">Chinese</a></p>
     </section>
   </noscript>

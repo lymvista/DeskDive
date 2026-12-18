@@ -10,6 +10,7 @@ typedef struct {
     uint32_t display;
     uint32_t width;
     uint32_t height;
+    uint64_t generation;
     CGImageRef image;
 } DDScreenshot;
 
@@ -44,7 +45,7 @@ typedef struct {
     _screens = count == 1 ? &_single : calloc(count, sizeof(*_screens));
     if (!_screens) return nil;
     for (size_t i = 0; i < count; ++i) {
-        _screens[i] = (DDScreenshot){screens[i].display, screens[i].width, screens[i].height, NULL};
+        _screens[i] = (DDScreenshot){screens[i].display, screens[i].width, screens[i].height, screens[i].generation, NULL};
     }
     _lock = OS_UNFAIR_LOCK_INIT;
     _done = dispatch_semaphore_create(0);
@@ -87,7 +88,7 @@ typedef struct {
         if (dispatch_time(DISPATCH_TIME_NOW, 0) >= _deadline) {
             _status = ETIMEDOUT;
             finished = YES;
-        } else if (image) {
+        } else if (image && !error) {
             _screens[index].image = CGImageRetain(image);
             finished = --_pending == 0;
         } else {
@@ -135,64 +136,102 @@ bool dd_has_screenshots(void) {
     return available;
 }
 
-int64_t dd_screenshots(DDScreenshot *screens, size_t count, uint32_t canvas,
-                       uint32_t pill, uint32_t *failure) {
+typedef struct {
+    uint64_t generation;
+    uint32_t display, ids[3];
+} DDFilterKey;
+extern bool dd_filter_covers(DDFilterKey old, DDFilterKey next);
+
+@interface DDFilterEntry : NSObject
+@property DDFilterKey key;
+@property(strong) SCDisplay *display;
+@property(strong) SCContentFilter *filter;
+@end
+@implementation DDFilterEntry
+@end
+
+static NSMutableDictionary<NSNumber *, DDFilterEntry *> *filters;
+int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excluded_ids,
+                       size_t excluded_count, uint32_t *failure) {
     *failure = 0;
     if (!count) return 0;
+    if (excluded_count > 3 || (excluded_count && !excluded_ids)) return INT64_MIN;
     @autoreleasepool {
         if (!dd_has_screenshots()) return ENOTSUP;
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
         DDCaptureBatch *batch = [[DDCaptureBatch alloc] initWithScreens:screens count:count
             deadline:deadline];
         if (!batch) return ENOMEM;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-            onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *err) {
-            if (dispatch_time(DISPATCH_TIME_NOW, 0) >= deadline) return;
-            if (!content) {
+        DDFilterKey key = {.generation = screens[0].generation};
+        for (size_t i = 0; i < excluded_count; ++i) {
+            if (!excluded_ids[i]) return INT64_MIN;
+            key.ids[i] = excluded_ids[i];
+        }
+        // Snapshot strong references before leaving the lock. No caller-owned
+        // arrays escape into a completion that may run after the timeout.
+        NSMutableDictionary<NSNumber *, DDFilterEntry *> *entries = [NSMutableDictionary new];
+        @synchronized ([DDFilterEntry class]) {
+            if (!filters) filters = [NSMutableDictionary new];
+            for (size_t i = 0; i < count; ++i) {
+                key.display = screens[i].display;
+                NSNumber *number = @(key.display);
+                DDFilterEntry *cached = filters[number];
+                if (cached && dd_filter_covers(cached.key, key)) {
+                    cached.key = key;
+                    entries[number] = cached;
+                } else {
+                    [filters removeObjectForKey:number];
+                }
+            }
+        }
+        void (^submit)(SCShareableContent *, NSError *) = ^(SCShareableContent *content, NSError *err) {
+            if (![batch canSubmit]) return;
+            if (err || (!content && entries.count != count)) {
                 [batch fail:err ? err.code : EIO display:0];
                 return;
             }
-
-            NSArray<SCWindow *> *excluded = @[];
-            if (canvas || pill) {
-                NSMutableArray<SCWindow *> *matches = [NSMutableArray arrayWithCapacity:2];
-                bool needCanvas = canvas != 0, needPill = pill != 0;
-                for (SCWindow *window in content.windows) {
-                    uint32_t id = window.windowID;
-                    if (!id || (id != canvas && id != pill)) continue;
-                    [matches addObject:window];
-                    if (id == canvas) needCanvas = false;
-                    if (id == pill) needPill = false;
-                    if (!needCanvas && !needPill) break;
+            if (content) {
+                NSMutableArray<SCWindow *> *matches = [NSMutableArray arrayWithCapacity:excluded_count];
+                for (size_t j = 0; j < excluded_count; ++j) {
+                    for (SCWindow *window in content.windows) {
+                        if (window.windowID == key.ids[j]) {
+                            [matches addObject:window];
+                            break;
+                        }
+                    }
                 }
-                if (needCanvas || needPill) {
+                if (matches.count != excluded_count) {
                     [batch fail:INT64_MIN display:0];
                     return;
                 }
-                excluded = matches;
+                for (SCDisplay *display in content.displays) {
+                    NSNumber *number = @(display.displayID);
+                    if (entries[number]) continue;
+                    DDFilterKey current = key;
+                    current.display = display.displayID;
+                    DDFilterEntry *entry = [DDFilterEntry new];
+                    entry.key = current;
+                    entry.display = display;
+                    entry.filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:matches];
+                    if (!entry.filter) {
+                        [batch fail:EIO display:display.displayID];
+                        return;
+                    }
+                    entries[number] = entry;
+                }
             }
-
-            NSArray<SCDisplay *> *displays = content.displays;
             for (size_t i = 0; i < count; ++i) {
                 const DDScreenshot *screen = &batch->_screens[i];
-                SCDisplay *target = nil;
-                for (SCDisplay *display in displays) {
-                    if (display.displayID == screen->display) {
-                        target = display;
-                        break;
-                    }
-                }
-                if (!target) {
+                SCContentFilter *filter = entries[@(screen->display)].filter;
+                if (!filter) {
                     [batch fail:ENODEV display:screen->display];
                     return;
                 }
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target
-                    excludingWindows:excluded];
                 SCStreamConfiguration *config = [SCStreamConfiguration new];
                 config.width = screen->width;
                 config.height = screen->height;
                 config.showsCursor = NO;
-                if (!filter || !config) {
+                if (!config) {
                     [batch fail:EIO display:screen->display];
                     return;
                 }
@@ -202,8 +241,22 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, uint32_t canvas,
                     [batch complete:i image:image error:error];
                 }];
             }
-        }];
-        return [batch takeImages:screens count:count failure:failure];
+        };
+        if (entries.count == count) submit(nil, nil);
+        else [SCShareableContent getShareableContentExcludingDesktopWindows:excluded_count == 0
+            onScreenWindowsOnly:YES completionHandler:submit];
+
+        int64_t status = [batch takeImages:screens count:count failure:failure];
+        @synchronized ([DDFilterEntry class]) {
+            for (size_t i = 0; i < count; ++i) {
+                NSNumber *number = @(screens[i].display);
+                DDFilterEntry *existing = filters[number];
+                if (existing && existing.key.generation > key.generation) continue;
+                if (!status) filters[number] = entries[number];
+                else [filters removeObjectForKey:number];
+            }
+        }
+        return status;
     }
 }
 #pragma clang diagnostic pop

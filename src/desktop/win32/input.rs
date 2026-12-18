@@ -1,16 +1,44 @@
 use std::cell::{Cell, OnceCell};
+use std::collections::VecDeque;
 use std::sync::mpsc;
 
 use tokio::sync::broadcast;
 use windows_sys::Win32::{
-    Foundation::{LRESULT, WAIT_FAILED, WPARAM},
+    Foundation::{LRESULT, POINT, WAIT_FAILED, WPARAM},
     System::LibraryLoader::GetModuleHandleW,
     UI::Input::KeyboardAndMouse::*,
 };
 
 use super::*;
+use win32_plan::{
+    absolute, is_extended_key,
+    overlay_presses::{self, OverlayPress},
+    symbol_keys,
+};
 
 const MARKER: usize = 0x4444_5645;
+
+// A later mouse-down must not overwrite an earlier Stop or Cancel
+// while the HUD thread is still waiting to dispatch its messages.
+static OVERLAY_PRESSES: Mutex<VecDeque<OverlayPress>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> {
+    let mut point = POINT { x, y };
+    unsafe {
+        if InSendMessageEx(null()) != ISMEX_NOSEND
+            || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut point) == 0
+        {
+            return None;
+        }
+        overlay_presses::take(
+            &mut OVERLAY_PRESSES.lock().unwrap(),
+            hwnd as usize,
+            GetMessageTime() as u32,
+            point.x,
+            point.y,
+        )
+    }
+}
 
 pub(crate) fn is_own_input() -> bool {
     unsafe { GetMessageExtraInfo() as usize == MARKER }
@@ -57,20 +85,11 @@ fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> Result<(), De
     }])
 }
 
-fn absolute(pixel: i32, origin: i32, extent: u32) -> Result<i32, DesktopError> {
-    let offset = i64::from(pixel) - i64::from(origin);
-    if !(0..i64::from(extent)).contains(&offset) {
-        return Err(DesktopError::InvalidInput(format!(
-            "Screen coordinate {pixel}"
-        )));
-    }
-    // SendInput quantizes an unsigned 16-bit axis into pixel bins. Aim
-    // at the center of the target pixel, including on negative-origin screens.
-    Ok(((2 * offset + 1) * 32768 / i64::from(extent)) as i32)
-}
-
 pub(super) fn move_to(x: i32, y: i32) -> Result<(), DesktopError> {
-    let bounds = gdi::workspace().map_err(backend)?;
+    // Keep the thread in the same physical coordinate space for the metrics
+    // lookup and SendInput, including when a Tokio worker changes between moves.
+    let pixels = PhysicalPixels::enter().map_err(backend)?;
+    let bounds = pixels.workspace().map_err(backend)?;
     mouse(
         absolute(x, bounds.x, bounds.width)?,
         absolute(y, bounds.y, bounds.height)?,
@@ -110,7 +129,7 @@ fn keyboard(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn virtual_key(key: &str) -> Option<u16> {
+fn named_key(key: &str) -> Option<u16> {
     Some(match key.to_ascii_lowercase().as_str() {
         "ctrl" | "control" => VK_CONTROL,
         "alt" => VK_MENU,
@@ -132,17 +151,9 @@ fn virtual_key(key: &str) -> Option<u16> {
         "pageup" => VK_PRIOR,
         "pagedown" => VK_NEXT,
         "capslock" => VK_CAPITAL,
-        name if name.len() == 1 => {
-            let byte = name.as_bytes()[0];
-            if byte.is_ascii_alphanumeric() {
-                u16::from(byte.to_ascii_uppercase())
-            } else {
-                let code = unsafe { VkKeyScanW(u16::from(byte)) };
-                if code == -1 {
-                    return None;
-                }
-                code as u16 & 0xff
-            }
+        // Key names such as Ctrl+C are case insensitive.
+        name if name.len() == 1 && name.as_bytes()[0].is_ascii_alphabetic() => {
+            u16::from(name.as_bytes()[0].to_ascii_uppercase())
         }
         name => {
             let number = name.strip_prefix('f')?.parse::<u16>().ok()?;
@@ -154,37 +165,73 @@ fn virtual_key(key: &str) -> Option<u16> {
     })
 }
 
-/// Whether `SendInput` needs `KEYEVENTF_EXTENDEDKEY` for this key.
-///
-/// `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` drops the `0xE0` prefix for the
-/// arrow/navigation keys, which share scan codes with the numeric keypad.
-/// Without the flag Windows reports the keypad scan code, so browsers see
-/// e.g. `code="Numpad2"` for ArrowDown. Match those virtual keys explicitly
-/// and keep the prefix check for keys that do carry it (e.g. `VK_LWIN`).
-fn is_extended_key(vk: u16, scan_code: u32) -> bool {
-    matches!(
-        vk,
-        VK_LEFT
-            | VK_RIGHT
-            | VK_UP
-            | VK_DOWN
-            | VK_HOME
-            | VK_END
-            | VK_PRIOR
-            | VK_NEXT
-            | VK_INSERT
-            | VK_DELETE
-    ) || scan_code >> 8 == 0xe0
+#[derive(Default, Clone, Copy)]
+struct Stroke {
+    vk: u16,
+    scan: u32,
 }
 
-pub(super) fn key(key: &str, pressed: bool) -> Result<(), DesktopError> {
-    let vk = virtual_key(key).ok_or_else(|| DesktopError::InvalidInput(key.to_owned()))?;
-    let code = unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_VSC_EX) };
-    let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
-    if is_extended_key(vk, code) {
-        flags |= KEYEVENTF_EXTENDEDKEY;
+impl Stroke {
+    fn send(self, pressed: bool) -> Result<(), DesktopError> {
+        let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
+        if is_extended_key(self.vk, self.scan) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        send(&[keyboard(self.vk, self.scan as u16 & 0xff, flags)])
     }
-    send(&[keyboard(vk, code as u16 & 0xff, flags)])
+}
+
+// One driver "key" may include layout-dependent modifiers. Keep the exact
+// strokes until release, even if focus or keyboard layout changes mid-chord.
+#[derive(Default)]
+pub(super) struct Keys(win32_plan::Keys<Stroke>);
+
+impl Keys {
+    pub(super) fn held(&self, key: &str) -> bool {
+        self.0.held(key)
+    }
+
+    fn resolve(&self, key: &str, layout: HKL) -> Option<Vec<u16>> {
+        if let Some(vk) = named_key(key) {
+            return Some(vec![vk]);
+        }
+        let mut units = key.encode_utf16();
+        let ch = units.next()?;
+        if units.next().is_some() || ch < 0x20 {
+            return None;
+        }
+        let code = unsafe {
+            if layout.is_null() {
+                VkKeyScanW(ch)
+            } else {
+                VkKeyScanExW(ch, layout)
+            }
+        };
+        symbol_keys(code, |vk| {
+            self.0.strokes().any(|stroke| stroke.vk == vk)
+                || unsafe { GetAsyncKeyState(vk.into()) < 0 }
+        })
+    }
+
+    pub(super) fn set(&mut self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        let invalid = || DesktopError::InvalidInput(key.to_owned());
+        if !pressed {
+            if !self.held(key) {
+                return Err(invalid());
+            }
+            return self.0.release(key, |stroke| stroke.send(false));
+        }
+        let layout = unsafe {
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+            GetKeyboardLayout(thread)
+        };
+        let keys = self.resolve(key, layout).ok_or_else(invalid)?;
+        let strokes = keys.into_iter().map(|vk| Stroke {
+            vk,
+            scan: unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) },
+        });
+        self.0.press(key, strokes, Stroke::send)
+    }
 }
 
 pub(super) fn type_char(ch: char) -> Result<(), DesktopError> {
@@ -224,6 +271,7 @@ fn source(flags: u32, injected: u32, marker: usize) -> InputSource {
 impl Watch {
     fn emit(&self, source: InputSource, kind: InputKind) {
         let _ = self.tx.send(Ok(InputEvent {
+            server_time_ms: None,
             source,
             at: Instant::now(),
             kind,
@@ -234,6 +282,11 @@ impl Watch {
         // Track both sources so the next hardware delta never includes a
         // preceding SendInput jump.
         let previous = self.cursor.replace(event.pt);
+        let origin = source(
+            event.flags,
+            LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
+            event.dwExtraInfo,
+        );
         let kind = match message {
             WM_MOUSEMOVE => InputKind::Motion {
                 dx: f64::from(event.pt.x) - f64::from(previous.x),
@@ -253,8 +306,25 @@ impl Watch {
                     WM_MBUTTONDOWN | WM_MBUTTONUP => MouseButton::Middle,
                     _ => return,
                 };
-                let on_overlay =
-                    unsafe { !GetPropW(WindowFromPoint(event.pt), PILL_PROPERTY).is_null() };
+                let at = Instant::now();
+                // Windows may dispatch the hook in a virtualized DPI context,
+                // even though the watcher entered per-monitor mode at startup.
+                let window = PhysicalPixels::enter()
+                    .map(|_pixels| unsafe { WindowFromPoint(event.pt) })
+                    .unwrap_or(null_mut());
+                let on_overlay = unsafe { !GetPropW(window, PILL_PROPERTY).is_null() };
+                if message == WM_LBUTTONDOWN && on_overlay && origin == InputSource::Physical {
+                    overlay_presses::record(
+                        &mut OVERLAY_PRESSES.lock().unwrap(),
+                        OverlayPress {
+                            window: window as usize,
+                            time: event.time,
+                            x: event.pt.x,
+                            y: event.pt.y,
+                            at,
+                        },
+                    );
+                }
                 InputKind::Button {
                     button,
                     pressed: matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN),
@@ -262,7 +332,7 @@ impl Watch {
                 }
             }
         };
-        self.emit(source(event.flags, LLMHF_INJECTED, event.dwExtraInfo), kind);
+        self.emit(origin, kind);
     }
 
     fn on_key(&self, event: &KBDLLHOOKSTRUCT) {
@@ -341,11 +411,8 @@ fn watch(
     tx: &broadcast::Sender<Result<InputEvent, String>>,
     ready: mpsc::SyncSender<()>,
 ) -> io::Result<()> {
-    let _pixels = PhysicalPixels::enter()?;
-    let mut cursor = POINT::default();
-    if unsafe { GetPhysicalCursorPos(&mut cursor) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let pixels = PhysicalPixels::enter()?;
+    let cursor = pixels.cursor()?;
     WATCH.with(|state| {
         let _ = state.set(Watch {
             tx: tx.clone(),
@@ -404,19 +471,6 @@ pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn virtual_screen_pixels_round_trip_through_sendinput() {
-        let origin = -2560;
-        for extent in [1_u32, 1920, 2560 + 3840] {
-            for offset in 0..extent {
-                let axis = absolute(origin + offset as i32, origin, extent).unwrap();
-                assert_eq!((axis as u32 * extent) >> 16, offset);
-            }
-            assert!(absolute(origin - 1, origin, extent).is_err());
-            assert!(absolute(origin + extent as i32, origin, extent).is_err());
-        }
-    }
 
     #[test]
     fn injected_flags_and_own_marker_each_identify_synthetic_events() {

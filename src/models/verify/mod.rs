@@ -3,19 +3,21 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use xxhash_rust::xxh3::Xxh3;
 
 use super::{
-    Check, Ctx, ModelError, OsPredicate, ProfileConfig, Verdict, Verify,
-    motor::{cancellable, vision},
+    Check, Ctx, Decider, ModelError, OsPredicate, ProfileConfig, Verdict, Verify, decider,
+    motor::cancellable,
 };
-use crate::desktop::{Observation, Rect};
+use crate::{
+    desktop::Rect,
+    frame::{FrameGate, RoiComparison},
+};
 
 mod visual;
-use visual::{Policy, Visual};
+pub(super) use visual::Visual;
 
-/// Use `os_then_vlx` to ask SystemOne only when local evidence is inconclusive.
-/// The `systemone` profile sends every check to the worker.
+/// Targeted checks use local evidence first. Without a target region,
+/// `os_then_vlx` also tries OS predicates before asking SystemOne.
 pub fn build(
     profile: &ProfileConfig,
     api_key: Option<&str>,
@@ -23,8 +25,8 @@ pub fn build(
     policy(profile, api_key, None)
 }
 
-/// When no typed predicate is supplied, test for a change inside this
-/// rectangle in virtual desktop pixels. Unrelated pixel changes are ignored.
+/// Override the action's target region in virtual desktop pixels.
+/// A typed predicate still takes precedence over pixel changes.
 pub fn build_with_roi(
     profile: &ProfileConfig,
     api_key: Option<&str>,
@@ -33,34 +35,28 @@ pub fn build_with_roi(
     policy(profile, api_key, Some(roi))
 }
 
-fn policy(
+pub(super) fn policy(
     profile: &ProfileConfig,
     api_key: Option<&str>,
     roi: Option<Rect>,
 ) -> Result<Arc<dyn Verify>, ModelError> {
     match profile.adapter.as_str() {
         "os" => Ok(Arc::new(Os(roi))),
-        "systemone" | "os_then_vlx" => {
-            let endpoint = profile.endpoint_url()?;
-            Ok(Arc::new(Visual {
-                http: vision::Http::new(endpoint, "systemone", profile.model.clone(), api_key)?,
-                policy: if profile.adapter == "os_then_vlx" {
-                    Policy::OsThenVlx
-                } else {
-                    Policy::SystemOne
-                },
-                roi,
-            }))
-        }
-        "cloud-verify" => Ok(Arc::new(Visual {
-            http: vision::Http::chat(profile, api_key)?,
-            policy: Policy::Cloud,
+        _ => Ok(Arc::new(Visual {
+            decider: decider::bind(profile, api_key, Default::default())?,
+            os_first: profile.adapter == "os_then_vlx",
             roi,
         })),
-        other => Err(ModelError::Config(format!(
-            "Unknown verifier adapter: {other}"
-        ))),
     }
+}
+
+/// Prefer local predicates and region evidence before consulting the supplied decider.
+pub fn build_with_decider(decider: Arc<dyn Decider>, roi: Option<Rect>) -> Arc<dyn Verify> {
+    Arc::new(Visual {
+        decider,
+        os_first: true,
+        roi,
+    })
 }
 
 pub(crate) struct Os(pub Option<Rect>);
@@ -86,7 +82,7 @@ fn unknown() -> Verdict {
     }
 }
 
-fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
+pub(super) fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
     match &check.predicate {
         Some(OsPredicate::WindowTitleContains(needle)) => {
             let Some(window) = &check.after.active_window else {
@@ -131,32 +127,43 @@ fn evaluate(check: &Check, roi: Option<Rect>) -> Verdict {
             "Clipboard matches",
             "Clipboard does not match",
         ),
-        None => roi.map_or_else(unknown, |roi| pixel_change(check, roi)),
+        None => pixel_change(check, roi),
     }
 }
 
-fn pixel_change(check: &Check, roi: Rect) -> Verdict {
-    let (before, after) = (&check.before, &check.after);
-    if before.bounds != after.bounds || before.frame.dimensions() != after.frame.dimensions() {
-        return unknown();
-    }
-    let Some((x, y, w, h)) = vision::frame_roi(before, roi) else {
+fn pixel_change(check: &Check, explicit: Option<Rect>) -> Verdict {
+    let Some(roi) = explicit.or(check.target_roi) else {
         return unknown();
     };
-    let digest = |obs: &Observation| {
-        let mut hash = Xxh3::new();
-        let stride = obs.frame.width() as usize * 4;
-        for row in y..y + h {
-            let offset = row as usize * stride + x as usize * 4;
-            hash.update(&obs.frame.as_raw()[offset..offset + w as usize * 4]);
+    let mut gate = FrameGate::default();
+    match gate.compare_roi(&check.before, &check.after, roi) {
+        RoiComparison::MeaningfulChange => Verdict::Confirmed {
+            reason: "Region changed".into(),
+        },
+        RoiComparison::Inconclusive => unknown(),
+        RoiComparison::Unchanged | RoiComparison::CursorFlickerOnly if explicit.is_some() => {
+            Verdict::Contradicted {
+                reason: "Region did not change".into(),
+            }
         }
-        hash.digest()
-    };
-    verdict(
-        digest(before) != digest(after),
-        "Region changed",
-        "Region did not change",
-    )
+        _ => {
+            // A target is a hint about where to look, not an assertion that
+            // the effect is visible there. Compare without advancing the live gate.
+            gate.observe(&check.before);
+            gate.mark_sent(check.before.observation_id);
+            let delta = gate.observe(&check.after);
+            let reason = if delta.dirty_rect.is_some() {
+                "Screen changed outside the target region"
+            } else if delta.send_frame {
+                "Window changed without a visible target change"
+            } else {
+                "No visible change at the target or elsewhere"
+            };
+            Verdict::Uncertain {
+                reason: reason.into(),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -164,12 +171,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_modes_build_offline_and_a_cloud_verifier_needs_a_destination() {
-        for adapter in ["os", "os_then_vlx", "systemone"] {
-            let profile = toml::from_str(&format!("adapter='{adapter}'")).unwrap();
-            assert!(build(&profile, None).is_ok());
+    fn remote_status_change_is_evidence_but_does_not_prove_the_expected_effect() {
+        use crate::desktop::Observation;
+        use image::{Rgba, RgbaImage};
+        let before = Observation {
+            observation_id: 1,
+            captured_at: tokio::time::Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            frame: Arc::new(RgbaImage::new(1280, 720)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        };
+        let mut after = before.clone();
+        after.observation_id = 2;
+        let roi = Rect {
+            x: 90,
+            y: 110,
+            width: 160,
+            height: 120,
+        };
+        for x in 1120..1250 {
+            Arc::make_mut(&mut after.frame).put_pixel(x, 690, Rgba([255; 4]));
         }
-        let profile = toml::from_str("adapter='cloud-verify'").unwrap();
-        assert!(matches!(build(&profile, None), Err(ModelError::Config(_))));
+        let check = Check {
+            before,
+            after,
+            target_roi: Some(roi),
+            expected_effect: "Build succeeded".into(),
+            stop_condition: None,
+            predicate: None,
+        };
+        assert!(
+            matches!(evaluate(&check,None),Verdict::Uncertain{reason} if reason.contains("outside"))
+        );
+        assert!(matches!(
+            evaluate(&check, Some(roi)),
+            Verdict::Contradicted { .. }
+        ));
     }
 }

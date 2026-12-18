@@ -174,15 +174,18 @@ impl CompositeCapture {
         if !desktop.contains(&region) {
             return Err("root resized".into());
         }
-        let children = tree.reply()?.children;
-        if huds
-            .iter()
-            .any(|h| !children.contains(&h.canvas) || !children.contains(&h.pill))
-        {
-            return Err("HUD left the root stack".into());
+        // QueryTree includes unmapped children. Removing the registered XIDs
+        // before testing visibility also covers a panel opening mid-scan.
+        let mut children = tree.reply()?.children;
+        for window in huds.iter().flat_map(HudWindows::surfaces) {
+            let index = children
+                .iter()
+                .rposition(|&w| w == window)
+                .ok_or("HUD left the root stack")?;
+            children.remove(index);
         }
 
-        let layers = self.visible_layers(c, huds, region, children)?;
+        let layers = self.visible_layers(c, region, children)?;
         Ok(Plan {
             owner,
             desktop,
@@ -193,18 +196,13 @@ impl CompositeCapture {
     fn visible_layers(
         &self,
         c: &RustConnection,
-        huds: &[HudWindows],
         region: IntRect,
         children: Vec<Window>,
     ) -> XResult<Vec<Layer>> {
         let root = &c.setup().roots[self.screen];
         // Pipeline attributes and geometry, including override-redirect popups.
         let mut pending = Vec::new();
-        for w in children
-            .into_iter()
-            .rev()
-            .filter(|&w| !huds.iter().any(|h| w == h.canvas || w == h.pill))
-        {
+        for w in children.into_iter().rev() {
             pending.push((w, c.get_window_attributes(w)?, c.get_geometry(w)?));
         }
         let mut layers = Vec::new();

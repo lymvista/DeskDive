@@ -32,12 +32,14 @@ fn displays() -> Vec<MonitorInfo> {
             bounds: LEFT,
             scale_factor: 1.25,
             primary: false,
+            work_area: None,
         },
         MonitorInfo {
             id: "right".into(),
             bounds: RIGHT,
             scale_factor: 2.0,
             primary: true,
+            work_area: None,
         },
     ]
 }
@@ -165,6 +167,32 @@ fn drag() -> Primitive {
         to: END,
         button: MouseButton::Left,
     }
+}
+
+#[tokio::test]
+async fn click_and_scroll_in_a_virtual_desktop_gap_do_not_move_or_press() {
+    let desktop = FakeDesktop::with_monitors(displays()).unwrap();
+    let obs = desktop.observe(Default::default()).await.unwrap();
+    let point = NormPoint::from_pixel(obs.bounds, -50, 120).unwrap();
+    let mut events = desktop.events();
+    for action in [
+        Primitive::Click {
+            point,
+            button: MouseButton::Left,
+            count: 1,
+        },
+        Primitive::Scroll {
+            target: point,
+            delta: 1,
+        },
+    ] {
+        assert!(matches!(
+            apply(&desktop, obs.observation_id, action).await,
+            Err(DesktopError::InvalidInput(_))
+        ));
+    }
+    assert!(futures::poll!(events.next()).is_pending());
+    assert!(desktop.recorded().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -361,7 +389,8 @@ fn center(r: Rect) -> (i32, i32) {
 fn review(id: u64, deadline: Instant) -> PillState {
     PillState::Reviewing(ReviewPrompt {
         review_id: id,
-        summary: STATUS_REVIEWING.into(),
+        presentation_id: id + 100,
+        details: ReviewDetails::from_summary(STATUS_REVIEWING),
         deadline,
     })
 }
@@ -381,15 +410,15 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     }
     assert_eq!(frame.canvas.pixel(160, 210).unwrap().alpha(), 0);
     assert_eq!(frame.pill.pixel(0, 0).unwrap().alpha(), 0);
-    let orb = frame.pill.pixel(24, 28).unwrap();
+    let orb = frame.pill.pixel(21, frame.pill.height() / 2 - 3).unwrap();
     assert_eq!(
         [orb.red(), orb.green(), orb.blue(), orb.alpha()],
-        [34, 197, 94, 255]
+        [217, 78, 40, 255]
     );
     let outline = frame.canvas.pixel(300, 350).unwrap();
     assert_eq!(
         [outline.red(), outline.green(), outline.blue()],
-        [225, 237, 244]
+        [244, 241, 234]
     );
     assert!(frame.layout.confirm.is_none());
     let (x, y) = center(frame.layout.editor.unwrap());
@@ -415,7 +444,20 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
         events.next().await.unwrap().unwrap(),
         OverlayEvent::ResumeClicked
     );
+    s.pill = review(23, Instant::now() + Duration::from_secs(5));
+    overlay.present(s.clone()).await.unwrap();
+    let (x, y) = center(PillLayout::new(&s, WORKSPACE).confirm.unwrap());
+    overlay.click(x, y);
+    assert_eq!(
+        events.next().await.unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: 23,
+            presentation_id: 123,
+            verified_origin: true,
+        })
+    );
     let noop = NoopOverlay::new();
+    assert!(!noop.supports_confirmation());
     noop.present(s).await.unwrap();
     assert!(
         timeout(Duration::from_millis(5), noop.events().next())
@@ -439,13 +481,22 @@ fn review_countdown_and_buttons_never_confirm_a_timeout() {
         s.pill.countdown(deadline),
         Some(FMT_AUTO_CANCEL.replace("{}", "0"))
     );
+    let (x, y) = center(layout.cancel.unwrap());
+    assert_eq!(
+        layout.hit_test(&s.pill, x, y, now, InputSource::Synthetic),
+        None
+    );
     let hit = |rect: Rect, when| {
         let (x, y) = center(rect);
-        layout.hit_test(&s.pill, x, y, when)
+        layout.hit_test(&s.pill, x, y, when, InputSource::Physical)
     };
     assert_eq!(
         hit(layout.confirm.unwrap(), now),
-        Some(OverlayEvent::ConfirmClicked(23))
+        Some(OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: 23,
+            presentation_id: 123,
+            verified_origin: true
+        }))
     );
     assert_eq!(
         hit(layout.cancel.unwrap(), now),
@@ -459,7 +510,10 @@ fn review_countdown_and_buttons_never_confirm_a_timeout() {
         hit(layout.stop.unwrap(), deadline),
         Some(OverlayEvent::StopClicked)
     );
-    assert_eq!(layout.hit_test(&s.pill, -1, 30, now), None);
+    assert_eq!(
+        layout.hit_test(&s.pill, -1, 30, now, InputSource::Physical),
+        None
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -654,6 +708,10 @@ mod x11_tests {
         for source in [2, 4, 5, 21, 32, 255] {
             assert_eq!(ids.classify(source), InputSource::Physical);
         }
+        assert!(ids.physical_pointer(21));
+        for source in [2, 15, 27, 32, 255] {
+            assert!(!ids.physical_pointer(source));
+        }
         for source in [15, 27] {
             assert_eq!(ids.classify(source), InputSource::Synthetic);
         }
@@ -705,7 +763,9 @@ mod x11_tests {
                 .args(["-a", "-s", &format!("-screen 0 960x540x24 {flag} MIT-SHM")])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "x11_tests::isolated_xvfb", "--nocapture"])
+                .env("XDG_SESSION_TYPE", "x11")
                 .env(CHILD, mode)
+                .env("DESKDIVE_X11_REPEAT_KEY_GAP_MS", "18")
                 .output();
             if matches!(&result,Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
                 eprintln!("Skipping isolated X11 interaction because xvfb-run is unavailable.");
@@ -767,7 +827,12 @@ mod x11_tests {
         assert_eq!((p.root_x, p.root_y), (959, 539));
         let cancel = CancellationToken::new();
         let mut action = d.apply(id, drag(), cancel.clone());
-        assert!(poll!(&mut action).is_pending());
+        tokio::select! {
+            result = &mut action => panic!("drag ended before press: {result:?}"),
+            result = timeout(Duration::from_secs(2), async {
+                while !matches!(events.next().await.unwrap().unwrap().kind, InputKind::Button { pressed: true, .. }) {}
+            }) => result.unwrap(),
+        }
         assert!(
             conn.query_pointer(root)
                 .unwrap()
@@ -1188,11 +1253,22 @@ mod x11_tests {
             before.frame.get_pixel(x as u32, y as u32)
         );
         overlay.hide_for_capture().await.unwrap();
+        let pill_accepts_input = || {
+            !conn
+                .shape_get_rectangles(pill, SK::INPUT)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .rectangles
+                .is_empty()
+        };
         assert!(!on_screen(canvas) && !on_screen(pill));
+        assert!(!pill_accepts_input());
         let clean = d.observe(Default::default()).await.unwrap();
         assert!(clean.frame == before.frame, "capture included HUD pixels");
         overlay.restore_after_capture().await.unwrap();
         assert!(on_screen(canvas) && on_screen(pill));
+        assert!(pill_accepts_input());
         assert_centered(&s.pill);
         painted().await;
         let restored = d.observe(Default::default()).await.unwrap();
@@ -1233,10 +1309,14 @@ mod x11_tests {
                 .keysyms
         };
         let initial_map = map();
-        let message = "Ab界面操作测试😀字Ω";
+        X11Desktop::set_repeat_key_gap_ms(25);
+        let started = Instant::now();
+        let message = "hello bookkeeper Ab界界面操作测试😀字Ω";
         apply(d, id, Primitive::Text(format!("{message}!")))
             .await
             .unwrap();
+        // ll, oo, kk, ee and the temporary Unicode keycode for 界.
+        assert!(started.elapsed() >= Duration::from_millis(5 * 25));
         for key in ["Backspace", "Enter"] {
             apply(
                 d,
@@ -1276,19 +1356,22 @@ mod x11_tests {
         check(&paused, paused.resume.unwrap()).await;
         assert_eq!(next_overlay(&mut events).await, OverlayEvent::ResumeClicked);
         assert_eq!(focus(), target);
-        for (review_id, confirm) in [(41, true), (42, false)] {
-            s.pill = review(review_id, Instant::now() + Duration::from_secs(4));
-            overlay.present(s.clone()).await.unwrap();
-            let controls = PillLayout::new(&s, WORKSPACE);
-            let (rect, expected) = if confirm {
-                (controls.confirm, OverlayEvent::ConfirmClicked(review_id))
-            } else {
-                (controls.cancel, OverlayEvent::CancelClicked(review_id))
-            };
-            check(&controls, rect.unwrap()).await;
-            assert_eq!(next_overlay(&mut events).await, expected);
-            assert_eq!(focus(), target);
-        }
+        // XTest cannot dismiss a review. The next event still refers to the
+        // same presentation and carries no physical evidence.
+        s.pill = review(41, Instant::now() + Duration::from_secs(4));
+        overlay.present(s.clone()).await.unwrap();
+        let controls = PillLayout::new(&s, WORKSPACE);
+        check(&controls, controls.cancel.unwrap()).await;
+        check(&controls, controls.confirm.unwrap()).await;
+        assert_eq!(
+            next_overlay(&mut events).await,
+            OverlayEvent::ConfirmClicked(ReviewActivation {
+                review_id: 41,
+                presentation_id: 141,
+                verified_origin: false
+            })
+        );
+        assert_eq!(focus(), target);
         s.pill = review(43, Instant::now() + Duration::from_millis(40));
         overlay.present(s.clone()).await.unwrap();
         assert_eq!(

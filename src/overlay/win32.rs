@@ -1,23 +1,29 @@
-//! Both layered windows and the message pump live on the HUD thread.
+//! All three layered windows and the message pump live on the HUD thread.
 
 use std::{
     cell::RefCell,
     io,
     ptr::{null, null_mut},
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 use tiny_skia::Pixmap;
 use windows_sys::{
     Win32::{
         Foundation::{
-            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+            SetLastError, WAIT_FAILED, WPARAM,
         },
         Graphics::{
             Dwm::DwmFlush,
-            Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION},
+            Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, ClientToScreen, ScreenToClient},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            Input::KeyboardAndMouse::{
+                GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+                TRACKMOUSEEVENT, TrackMouseEvent,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -28,8 +34,8 @@ use super::native::{Surfaces, UiInput};
 use super::*;
 use crate::desktop::win32::{
     PILL_PROPERTY, exclude_from_capture,
-    gdi::{self, Dib, PhysicalPixels},
-    is_own_input,
+    gdi::{Dib, PhysicalPixels},
+    is_own_input, take_overlay_press,
 };
 
 const CLASS: PCWSTR = w!("DeskDive.Layer");
@@ -41,6 +47,12 @@ fn backend(error: io::Error) -> OverlayError {
 #[derive(Default)]
 struct Pending {
     inputs: Vec<UiInput>,
+    pill: HWND,
+    panel: HWND,
+    region: Option<InputShape>,
+    panel_region: Option<InputShape>,
+    face: Option<FaceKind>,
+    tracking: HWND,
     high_surrogate: Option<u16>,
 }
 
@@ -68,23 +80,122 @@ thread_local! {
     static PENDING: RefCell<Pending> = RefCell::default();
 }
 
+// WinUser.h defines this message alongside TrackMouseEvent. windows-sys
+// exports the name only under the separate Controls feature.
+const WM_MOUSELEAVE: u32 = 0x02a3;
+const WAKE: u32 = WM_APP + 1;
+
+fn emit(input: UiInput) {
+    PENDING.with_borrow_mut(|s| s.inputs.push(input));
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (pill, panel) = PENDING.with_borrow(|s| (s.pill == hwnd, s.panel == hwnd));
+    let accepts = |x, y| {
+        PENDING.with_borrow(|s| {
+            let mask = if panel { s.panel_region } else { s.region };
+            (pill || panel) && mask.is_some_and(|shape| shape.contains(x, y))
+        })
+    };
+    let x = i32::from(lp as i16);
+    let y = i32::from((lp >> 16) as i16);
+    let global = || {
+        let mut point = POINT { x, y };
+        (unsafe { ClientToScreen(hwnd, &mut point) } != 0).then_some(point)
+    };
     match msg {
+        WAKE => return 0,
         WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-        WM_NCHITTEST
-            if unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT != 0 =>
-        {
-            return HTTRANSPARENT as LRESULT;
+        WM_NCHITTEST => {
+            let mut point = POINT { x, y };
+            let hit = unsafe { ScreenToClient(hwnd, &mut point) } != 0 && accepts(point.x, point.y);
+            return if hit {
+                HTCLIENT as LRESULT
+            } else {
+                HTTRANSPARENT as LRESULT
+            };
         }
-        WM_LBUTTONDOWN if !is_own_input() => {
-            let x = i32::from(lp as i16);
-            let y = i32::from((lp >> 16) as i16);
-            PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Click(x, y)));
+        WM_LBUTTONDOWN if accepts(x, y) && !is_own_input() => {
+            if let Some(at) = take_overlay_press(hwnd, x, y) {
+                if panel {
+                    unsafe { SetCapture(hwnd) };
+                    emit(UiInput::PanelClick(x, y));
+                } else if let Some(p) = global() {
+                    unsafe { SetCapture(hwnd) };
+                    emit(UiInput::Click(
+                        x,
+                        y,
+                        crate::desktop::InputSource::Physical,
+                        at,
+                    ));
+                    emit(UiInput::Press(p.x, p.y));
+                }
+            }
         }
-        WM_CHAR if unsafe { GetFocus() } == hwnd => {
+        WM_MOUSEWHEEL if (pill || panel) && !is_own_input() => {
+            let rows = -i32::from((wp >> 16) as i16).signum();
+            if panel {
+                emit(UiInput::PanelScroll(rows));
+            } else if PENDING.with_borrow(|s| s.face == Some(FaceKind::Trusted)) {
+                emit(UiInput::CardScroll(rows));
+            }
+        }
+        WM_MOUSEMOVE if (pill || panel) && !is_own_input() => {
+            if PENDING.with_borrow(|s| s.tracking != hwnd) {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if unsafe { TrackMouseEvent(&mut track) } != 0 {
+                    PENDING.with_borrow_mut(|s| s.tracking = hwnd);
+                }
+            }
+            if panel {
+                if unsafe { GetCapture() } == hwnd {
+                    emit(UiInput::PanelDrag(x, y, false));
+                } else {
+                    emit(UiInput::PanelHover(accepts(x, y).then_some((x, y))));
+                }
+            } else if let Some(p) = global() {
+                emit(UiInput::Motion(p.x, p.y));
+            }
+        }
+        WM_MOUSELEAVE if pill || panel => {
+            PENDING.with_borrow_mut(|s| {
+                if s.tracking == hwnd {
+                    s.tracking = null_mut();
+                }
+            });
+            if !is_own_input() {
+                emit(if panel {
+                    UiInput::PanelHover(None)
+                } else {
+                    UiInput::Leave
+                });
+            }
+        }
+        WM_LBUTTONUP if (pill || panel) && !is_own_input() => {
+            if panel {
+                emit(UiInput::PanelDrag(x, y, true));
+            } else if let Some(p) = global() {
+                emit(UiInput::Release(p.x, p.y));
+            }
+            // ReleaseCapture synchronously sends WM_CAPTURECHANGED. Finish
+            // the click or snap before that message cancels any pending drag.
+            if unsafe { GetCapture() } == hwnd {
+                unsafe { ReleaseCapture() };
+            }
+        }
+        WM_CAPTURECHANGED if pill => {
+            emit(UiInput::CancelDrag);
+        }
+        WM_RBUTTONUP if pill && !is_own_input() => emit(UiInput::TogglePanel),
+        WM_CHAR if !is_own_input() && unsafe { GetFocus() } == hwnd => {
             PENDING.with_borrow_mut(|state| state.character(wp as u16));
         }
-        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE => {
             PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Redraw));
         }
         WM_CLOSE => PENDING.with_borrow_mut(|state| state.inputs.push(UiInput::Escape)),
@@ -93,7 +204,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     0
 }
 
-struct Layer(HWND);
+struct Layer {
+    hwnd: HWND,
+    dib: Option<Dib>,
+    bounds: Option<Rect>,
+}
 
 impl Layer {
     fn new(extra: WINDOW_EX_STYLE) -> Result<Self, OverlayError> {
@@ -118,12 +233,110 @@ impl Layer {
                 io::Error::last_os_error().to_string(),
             ));
         }
-        Ok(Self(hwnd))
+        Ok(Self {
+            hwnd,
+            dib: None,
+            bounds: None,
+        })
     }
 
-    fn draw(&self, image: &Pixmap, bounds: Rect) -> Result<(), OverlayError> {
-        let mut bitmap = Dib::new(bounds.width, bounds.height).map_err(backend)?;
-        let dc = bitmap.upload(image.data()).map_err(backend)?;
+    fn passthrough(&self, pass: bool) -> ResultOf<()> {
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
+            if style == 0 {
+                return Err(backend(io::Error::last_os_error()));
+            }
+            let next = if pass {
+                style | WS_EX_TRANSPARENT
+            } else {
+                style & !WS_EX_TRANSPARENT
+            };
+            SetLastError(0);
+            if SetWindowLongW(self.hwnd, GWL_EXSTYLE, next as i32) == 0 && GetLastError() != 0 {
+                return Err(backend(io::Error::last_os_error()));
+            }
+        }
+        Ok(())
+    }
+
+    // HTTRANSPARENT alone cannot pass a hit to another process. Preserve
+    // premultiplied coverage inside the face and zero all four channels in
+    // every clear corner. Shadows live on the pass-through Canvas.
+    fn chrome(
+        &mut self,
+        image: &Pixmap,
+        bounds: Rect,
+        damage: Option<Rect>,
+        input: Option<InputShape>,
+    ) -> ResultOf<()> {
+        let mut cropped;
+        let pixels = if let Some(shape) = input
+            && shape.radius_px > 0
+        {
+            cropped = image.clone();
+            let width = cropped.width() as usize;
+            let r = shape.radius_px as usize;
+            let h = cropped.height() as usize;
+            for (y, row) in cropped.pixels_mut().chunks_mut(width).enumerate() {
+                if y >= r && y + r < h {
+                    continue;
+                }
+                for x in 0..r.min(width) {
+                    if shape.contains(x as i32, y as i32) {
+                        break;
+                    }
+                    row[x] = tiny_skia::PremultipliedColorU8::TRANSPARENT;
+                    row[width - 1 - x] = tiny_skia::PremultipliedColorU8::TRANSPARENT;
+                }
+            }
+            &cropped
+        } else {
+            image
+        };
+        self.draw(pixels, bounds, damage.as_ref().map(std::slice::from_ref))
+    }
+
+    fn draw(
+        &mut self,
+        image: &Pixmap,
+        bounds: Rect,
+        damage: Option<&[Rect]>,
+    ) -> Result<(), OverlayError> {
+        let size = (bounds.width, bounds.height);
+        if (image.width(), image.height()) != size {
+            return Err(backend(io::Error::other(
+                "Surface dimensions do not match bounds",
+            )));
+        }
+        if self.dib.as_ref().is_none_or(|dib| dib.size != size) {
+            self.dib = Some(Dib::new(bounds.width, bounds.height).map_err(backend)?);
+            self.bounds = None;
+        }
+        let full = [Rect {
+            x: 0,
+            y: 0,
+            ..bounds
+        }];
+        let damage = if self.bounds == Some(bounds) {
+            damage.unwrap_or(&full)
+        } else {
+            &full
+        };
+        let Some((dc, r)) = self
+            .dib
+            .as_mut()
+            .unwrap()
+            .upload_rects(image.data(), damage)
+            .map_err(backend)?
+        else {
+            return Ok(());
+        };
+        let dirty = RECT {
+            left: r.x,
+            top: r.y,
+            right: r.x + r.width as i32,
+            bottom: r.y + r.height as i32,
+        };
         let location = POINT {
             x: bounds.x,
             y: bounds.y,
@@ -138,22 +351,23 @@ impl Layer {
             SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let ok = unsafe {
-            UpdateLayeredWindow(
-                self.0,
-                null_mut(),
-                &location,
-                &size,
-                dc,
-                &POINT::default(),
-                0,
-                &blend,
-                ULW_ALPHA,
-            )
+        let origin = POINT::default();
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            pptDst: &location,
+            psize: &size,
+            hdcSrc: dc,
+            pptSrc: &origin,
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &dirty,
+            ..Default::default()
         };
-        if ok == 0 {
+        if unsafe { UpdateLayeredWindowIndirect(self.hwnd, &info) } == 0 {
+            self.bounds = None;
             return Err(backend(io::Error::last_os_error()));
         }
+        self.bounds = Some(bounds);
         Ok(())
     }
 }
@@ -161,8 +375,8 @@ impl Layer {
 impl Drop for Layer {
     fn drop(&mut self) {
         unsafe {
-            RemovePropW(self.0, PILL_PROPERTY);
-            DestroyWindow(self.0);
+            RemovePropW(self.hwnd, PILL_PROPERTY);
+            DestroyWindow(self.hwnd);
         }
     }
 }
@@ -170,10 +384,13 @@ impl Drop for Layer {
 pub(super) struct Windows {
     canvas: Layer,
     pill: Layer,
+    panel: Layer,
+    panel_visible: bool,
+    wake: Arc<Mutex<isize>>,
     excluded: bool,
     visible: bool,
     target: Option<HWND>,
-    _pixels: PhysicalPixels,
+    pixels: PhysicalPixels,
 }
 
 impl Windows {
@@ -195,28 +412,40 @@ impl Windows {
             }
         }
         let canvas = Layer::new(WS_EX_TRANSPARENT)?;
-        let pill = Layer::new(0)?;
-        if unsafe { SetPropW(pill.0, PILL_PROPERTY, pill.0) } == 0 {
-            return Err(backend(io::Error::last_os_error()));
+        let pill = Layer::new(WS_EX_TRANSPARENT)?;
+        let panel = Layer::new(WS_EX_TRANSPARENT)?;
+        for hwnd in [pill.hwnd, panel.hwnd] {
+            if unsafe { SetPropW(hwnd, PILL_PROPERTY, hwnd) } == 0 {
+                return Err(backend(io::Error::last_os_error()));
+            }
         }
-        let excluded = exclude_from_capture(canvas.0) & exclude_from_capture(pill.0);
+        let excluded = exclude_from_capture(canvas.hwnd)
+            & exclude_from_capture(pill.hwnd)
+            & exclude_from_capture(panel.hwnd);
+        PENDING.with_borrow_mut(|s| {
+            s.pill = pill.hwnd;
+            s.panel = panel.hwnd;
+        });
         Ok(Self {
+            wake: Arc::new(Mutex::new(canvas.hwnd as isize)),
             canvas,
             pill,
+            panel,
+            panel_visible: false,
             excluded,
             visible: false,
             target: None,
-            _pixels: pixels,
+            pixels,
         })
     }
 
     fn focus_editor(&self) -> Result<(), OverlayError> {
         unsafe {
-            if GetForegroundWindow() != self.pill.0 && SetForegroundWindow(self.pill.0) == 0 {
+            if GetForegroundWindow() != self.pill.hwnd && SetForegroundWindow(self.pill.hwnd) == 0 {
                 return Err(OverlayError::Backend("SetForegroundWindow".into()));
             }
-            SetFocus(self.pill.0);
-            if GetFocus() != self.pill.0 {
+            SetFocus(self.pill.hwnd);
+            if GetFocus() != self.pill.hwnd {
                 return Err(backend(io::Error::last_os_error()));
             }
         }
@@ -225,30 +454,111 @@ impl Windows {
 }
 
 impl Surfaces for Windows {
+    fn supports_partial_canvas_updates(&self) -> bool {
+        true
+    }
+    fn poll_interval(&self) -> Option<Duration> {
+        None
+    }
+    fn waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let wake = self.wake.clone();
+        Some(Arc::new(move || {
+            // Serialize with teardown so an old waker cannot post to a reused handle.
+            let hwnd = wake.lock().unwrap();
+            if *hwnd != 0 {
+                unsafe { PostMessageW(*hwnd as HWND, WAKE, 0, 0) };
+            }
+        }))
+    }
+    fn wait(&mut self, timeout: Option<Duration>) -> ResultOf<()> {
+        // A synchronous window message may already have buffered input.
+        if PENDING.with_borrow(|s| !s.inputs.is_empty()) {
+            return Ok(());
+        }
+        let ms = timeout.map_or(u32::MAX, |t| {
+            t.as_nanos()
+                .div_ceil(1_000_000)
+                .min(u128::from(u32::MAX - 1)) as u32
+        });
+        if unsafe { MsgWaitForMultipleObjectsEx(0, null(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) }
+            == WAIT_FAILED
+        {
+            return Err(backend(io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+    fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
+        crate::desktop::win32::enumerate_monitors()
+            .map_err(|e| OverlayError::Backend(e.to_string()))
+    }
+
+    fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
+        let (pill, panel, face) = PENDING.with_borrow(|s| (s.region, s.panel_region, s.face));
+        let pill_changed =
+            pill != u.pill_input || face != Some(u.face) || self.pill.bounds != Some(u.pill_bounds);
+        let panel_changed = panel != u.panel_input || self.panel.bounds != u.panel.map(|(_, b)| b);
+        if pill_changed && pill.is_some() {
+            PENDING.with_borrow_mut(|s| s.region = None);
+            self.pill.passthrough(true)?;
+        }
+        if panel_changed && panel.is_some() {
+            PENDING.with_borrow_mut(|s| s.panel_region = None);
+            self.panel.passthrough(true)?;
+        }
+        if let Some(image) = u.canvas {
+            self.canvas.draw(image, u.workspace, u.damage)?;
+        }
+        if u.pill_dirty || pill_changed {
+            self.pill
+                .chrome(u.pill, u.pill_bounds, u.pill_damage, u.pill_input)?;
+        }
+        match u.panel {
+            Some((image, bounds)) if u.panel_dirty || !self.panel_visible || panel_changed => {
+                self.panel.chrome(image, bounds, None, u.panel_input)?;
+                if self.visible && !self.panel_visible {
+                    unsafe { ShowWindow(self.panel.hwnd, SW_SHOWNOACTIVATE) };
+                }
+                self.panel_visible = true;
+            }
+            None if self.panel_visible => {
+                unsafe {
+                    if GetCapture() == self.panel.hwnd {
+                        ReleaseCapture();
+                    }
+                    ShowWindow(self.panel.hwnd, SW_HIDE);
+                }
+                self.panel_visible = false;
+            }
+            _ => {}
+        }
+        if pill_changed && u.pill_input.is_some() {
+            self.pill.passthrough(false)?;
+        }
+        if panel_changed && u.panel_input.is_some() {
+            self.panel.passthrough(false)?;
+        }
+        PENDING.with_borrow_mut(|s| {
+            s.region = u.pill_input;
+            s.panel_region = u.panel_input;
+            s.face = Some(u.face);
+        });
+        Ok(())
+    }
+
     fn capture_excluded(&self) -> Result<bool, OverlayError> {
         Ok(self.excluded)
     }
 
     fn workspace(&self) -> Result<Rect, OverlayError> {
-        gdi::workspace().map_err(backend)
+        self.pixels.workspace().map_err(backend)
     }
 
-    fn pill_scale(&self) -> Result<f32, OverlayError> {
-        Ok(
-            (unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.pill.0) } as f32 / 96.0)
-                .clamp(1.0, 3.0),
-        )
-    }
     fn supports_transient_canvas(&self) -> bool {
         true
     }
     fn pointer_position(&self) -> Result<Option<(i32, i32)>, OverlayError> {
-        let mut p = POINT::default();
-        Ok((unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y)))
-    }
-
-    fn pill_dock(&self) -> Result<Rect, OverlayError> {
-        gdi::primary().map_err(backend)
+        let point = self.pixels.cursor().map_err(backend)?;
+        Ok(Some((point.x, point.y)))
     }
 
     fn draw(
@@ -259,9 +569,9 @@ impl Surfaces for Windows {
         pill_bounds: Rect,
     ) -> Result<(), OverlayError> {
         if let Some(image) = canvas {
-            self.canvas.draw(image, workspace)?;
+            self.canvas.draw(image, workspace, None)?;
         }
-        self.pill.draw(pill, pill_bounds)
+        self.pill.draw(pill, pill_bounds, None)
     }
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
@@ -270,11 +580,14 @@ impl Surfaces for Windows {
         }
         let command = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         unsafe {
-            ShowWindow(self.canvas.0, command);
-            ShowWindow(self.pill.0, command);
+            ShowWindow(self.canvas.hwnd, command);
+            ShowWindow(self.pill.hwnd, command);
+            if self.panel_visible {
+                ShowWindow(self.panel.hwnd, command);
+            }
         }
         self.visible = visible;
-        if !visible {
+        if !visible && !self.excluded {
             // Without native exclusion, wait for the compositor before the
             // caller acquires the desktop DC for capture.
             let result = unsafe { DwmFlush() };
@@ -283,7 +596,7 @@ impl Surfaces for Windows {
                 let _ = self.set_visible(true);
                 return Err(OverlayError::Backend(format!("DwmFlush: {result:#x}")));
             }
-        } else if self.target.is_some() {
+        } else if visible && self.target.is_some() {
             self.focus_editor()?;
         }
         Ok(())
@@ -304,7 +617,7 @@ impl Surfaces for Windows {
             PENDING.with_borrow_mut(|state| state.high_surrogate = None);
             unsafe {
                 // If the user switched apps, honor that choice.
-                if GetForegroundWindow() == self.pill.0
+                if GetForegroundWindow() == self.pill.hwnd
                     && IsWindow(target) != 0
                     && SetForegroundWindow(target) == 0
                 {
@@ -327,7 +640,7 @@ impl Surfaces for Windows {
             }
         }
         let mut inputs = PENDING.with_borrow_mut(|state| std::mem::take(&mut state.inputs));
-        if self.visible && self.target.is_some() && unsafe { GetFocus() } != self.pill.0 {
+        if self.visible && self.target.is_some() && unsafe { GetFocus() } != self.pill.hwnd {
             self.set_editing(false)?;
             inputs.push(UiInput::FocusLost);
         }
@@ -337,13 +650,33 @@ impl Surfaces for Windows {
 
 impl Drop for Windows {
     fn drop(&mut self) {
+        *self.wake.lock().unwrap() = 0;
         let _ = self.set_editing(false);
+        PENDING.with_borrow_mut(|s| *s = Pending::default());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_up_finishes_drag_before_capture_change() {
+        let windows = Windows::new().unwrap();
+        let hwnd = windows.pill.hwnd;
+        unsafe {
+            SetCapture(hwnd);
+            assert_eq!(GetCapture(), hwnd);
+            procedure(hwnd, WM_LBUTTONUP, 0, 0);
+            assert!(GetCapture().is_null());
+        }
+        PENDING.with_borrow(|state| {
+            assert!(matches!(
+                state.inputs.as_slice(),
+                [.., UiInput::Release(..), UiInput::CancelDrag]
+            ));
+        });
+    }
 
     #[test]
     fn editor_decodes_surrogate_pairs_and_control_characters() {

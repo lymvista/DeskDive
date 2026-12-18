@@ -20,9 +20,12 @@ pub(crate) mod macos;
 pub mod wayland;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
+#[path = "win32/plan.rs"]
+pub mod win32_plan;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+pub use driver::FRAME_HISTORY_BYTES;
 use driver::{DesktopCore, Driver};
 pub use fake::FakeDesktop;
 pub use geometry::{CoordinateMapper, LogicalPoint};
@@ -94,6 +97,20 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
     }
 }
 
+fn ctrl_v() -> Vec<String> {
+    vec!["Ctrl".into(), "v".into()]
+}
+
+/// Quartz needs an explicit click count on the event for a multi-click.
+pub(crate) const SUPPORTS_SAMPLED_MULTI_CLICK: bool = !cfg!(target_os = "macos");
+
+/// Primary modifier and the browser history shortcuts for this desktop.
+pub(crate) const BROWSER_SHORTCUTS: (&str, [&str; 2], [&str; 2]) = if cfg!(target_os = "macos") {
+    ("Cmd", ["Cmd", "["], ["Cmd", "]"])
+} else {
+    ("Ctrl", ["Alt", "Left"], ["Alt", "Right"])
+};
+
 pub trait DesktopBackend: Send + Sync {
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>>;
 
@@ -106,9 +123,24 @@ pub trait DesktopBackend: Send + Sync {
         cancellation_token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>>;
 
+    fn apply_paced(
+        &self,
+        observation_id: u64,
+        primitive: Primitive,
+        pacing: crate::control::ActionPacing,
+        cancellation_token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        let _ = pacing;
+        self.apply(observation_id, primitive, cancellation_token)
+    }
+
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>>;
     fn capabilities(&self) -> Capabilities;
+    /// Native shortcut for pasting the current clipboard contents.
+    fn paste_chord(&self) -> Vec<String> {
+        ctrl_v()
+    }
     /// Name of the capture helper, when one is used, for diagnostics.
     fn capture_backend(&self) -> Option<&'static str> {
         None
@@ -135,6 +167,37 @@ pub struct Observation {
     pub pointer: Option<PointerState>,
 }
 
+/// Capture identity and source geometry survive eviction of the raster.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservationMeta {
+    pub observation_id: u64,
+    pub captured_at: Instant,
+    pub bounds: Rect,
+    pub frame_size: (u32, u32),
+    /// None denotes a virtual desktop capture, even on a single display.
+    pub monitor_id: Option<String>,
+    pub monitors: Vec<MonitorInfo>,
+}
+
+impl MonitorInfo {
+    /// Signed offset from the desktop coordinate origin in physical pixels.
+    pub fn virtual_origin(&self) -> (i32, i32) {
+        (self.bounds.x, self.bounds.y)
+    }
+
+    /// Logical bounds local to this display. Keep the physical origin separate
+    /// so fractional DPI never scales another display's offset.
+    pub fn logical_bounds(&self) -> Rect {
+        let logical = |pixels| (f64::from(pixels) / self.scale_factor).round().max(1.) as u32;
+        Rect {
+            x: 0,
+            y: 0,
+            width: logical(self.bounds.width),
+            height: logical(self.bounds.height),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MonitorInfo {
     pub id: String,
@@ -142,6 +205,8 @@ pub struct MonitorInfo {
     /// Physical pixels per logical unit.
     pub scale_factor: f64,
     pub primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_area: Option<Rect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +214,9 @@ pub struct WindowInfo {
     pub id: String,
     pub title: String,
     pub app: Option<String>,
+    /// Whether the focused control is known to accept text edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editable: Option<bool>,
     pub bounds: Option<Rect>,
 }
 
@@ -226,8 +294,22 @@ pub enum InputSource {
 #[derive(Clone, Debug, PartialEq)]
 pub struct InputEvent {
     pub source: InputSource,
+    /// Local receipt time, used for takeover and never projected from a device clock.
     pub at: Instant,
+    /// Wrapping server clock for intervals between input events only.
+    pub server_time_ms: Option<u32>,
     pub kind: InputKind,
+}
+
+impl InputEvent {
+    pub(crate) fn interval_since(&self, earlier: &Self) -> Option<std::time::Duration> {
+        match (self.server_time_ms, earlier.server_time_ms) {
+            (Some(now), Some(then)) => Some(std::time::Duration::from_millis(
+                now.wrapping_sub(then).into(),
+            )),
+            _ => self.at.checked_duration_since(earlier.at),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,12 +334,31 @@ pub enum InputKind {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InterventionSource {
+    XInput2,
+    Win32LowLevelHook,
+    QuartzEventTap,
+    Fake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterventionCapability {
+    pub source: InterventionSource,
+    pub relinquishment_bound: std::time::Duration,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
     pub capture: bool,
     pub capture_exclusion: bool,
     pub input_injection: bool,
     pub physical_input_monitoring: bool,
+    /// Requires proof of physical origin and exclusive chord consumption.
+    #[serde(default)]
+    pub keyboard_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervention: Option<InterventionCapability>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

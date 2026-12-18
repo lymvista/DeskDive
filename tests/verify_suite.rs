@@ -9,7 +9,8 @@ use deskdive::{
     },
     models::{
         Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelCapabilities,
-        ModelError, OsPredicate, Output, Pcm, Speech, SpeechEvent, Verdict, motor, verify,
+        ModelError, NoopDecider, OsPredicate, Output, Pcm, Speech, SpeechEvent, Verdict, motor,
+        verify,
     },
 };
 use futures::{
@@ -32,6 +33,7 @@ use serde_json::{Value, json};
 
 fn check(predicate: Option<OsPredicate>) -> Check {
     Check {
+        target_roi: None,
         before: observation(31),
         after: observation(32),
         expected_effect: "Did the folder change to Downloads?".into(),
@@ -42,6 +44,7 @@ fn check(predicate: Option<OsPredicate>) -> Check {
 
 fn window(id: &str, title: &str) -> WindowInfo {
     WindowInfo {
+        editable: None,
         id: id.into(),
         title: title.into(),
         app: Some("Files".into()),
@@ -122,6 +125,7 @@ async fn pixel_change_hashes_only_the_requested_desktop_roi_and_requires_stable_
     };
     let verifier = verify::build_with_roi(&profile("os", None), None, roi).unwrap();
     let mut pixels = check(None);
+    pixels.target_roi = Some(pixels.before.bounds);
     Arc::make_mut(&mut pixels.after.frame).put_pixel(24, 10, image::Rgba([255; 4]));
     assert!(matches!(
         verifier.assess(ctx(), pixels.clone()).await.unwrap(),
@@ -147,6 +151,152 @@ fn systemone(effect: f64, stop: f64) -> Value {
         },
         "usage":{"latency_ms":4.125}
     })
+}
+
+#[tokio::test]
+async fn unchanged_auto_roi_sends_both_full_frames_but_a_changed_target_resolves_locally() {
+    for adapter in ["os", "systemone", "os_then_vlx", "cloud-verify"] {
+        let responses = match adapter {
+            "os" => vec![],
+            "cloud-verify" => vec![json!({"verdict":"confirmed","reason":"Folder visible"})],
+            _ => vec![systemone(0.95, 0.3)],
+        };
+        let (url, requests) = fixture::http([responses.clone(), responses].concat()).await;
+        let mut config = profile(adapter, Some(url));
+        config.model = Some("vision".into());
+        let verifier = verify::build(&config, None).unwrap();
+        let mut input = check(None);
+        input.target_roi = Some(deskdive::desktop::Rect {
+            x: -150,
+            y: 70,
+            width: 101,
+            height: 61,
+        });
+        // Only a distant 7x12 status indicator changes after the click.
+        image::imageops::replace(
+            Arc::make_mut(&mut input.after.frame),
+            &image::RgbaImage::from_pixel(7, 12, image::Rgba([255; 4])),
+            92,
+            37,
+        );
+        let unchanged = verifier.assess(ctx(), input.clone()).await.unwrap();
+        if adapter == "os" {
+            assert!(matches!(unchanged,Verdict::Uncertain{reason} if reason.contains("outside")));
+        } else {
+            assert!(matches!(unchanged, Verdict::Confirmed { .. }));
+        }
+        let expected = [input.before.frame.clone(), input.after.frame.clone()];
+        Arc::make_mut(&mut input.after.frame).put_pixel(25, 10, image::Rgba([255; 4]));
+        assert!(
+            matches!(
+                verifier.assess(ctx(), input.clone()).await.unwrap(),
+                Verdict::Confirmed { .. }
+            ),
+            "{adapter}"
+        );
+        input.after.bounds.x += 1;
+        let verdict = verifier.assess(ctx(), input).await.unwrap();
+        if adapter == "os" {
+            assert!(matches!(verdict, Verdict::Uncertain { .. }));
+        } else {
+            assert!(matches!(verdict, Verdict::Confirmed { .. }), "{adapter}");
+        }
+        let requests = requests.await.unwrap();
+        if adapter == "os" {
+            assert!(requests.is_empty());
+            continue;
+        }
+        assert_eq!(requests.len(), 2);
+        let body = &requests[0].body;
+        let images = if adapter == "cloud-verify" {
+            let content = &body["messages"][0]["content"];
+            [
+                &content[1]["image_url"]["url"],
+                &content[2]["image_url"]["url"],
+            ]
+        } else {
+            assert!(
+                requests[0]
+                    .headers
+                    .starts_with("POST /v1/systemone HTTP/1.1")
+            );
+            [&body["before"], &body["after"]]
+        };
+        for (data, frame) in images.into_iter().zip(expected) {
+            let png = STANDARD
+                .decode(
+                    data.as_str()
+                        .unwrap()
+                        .strip_prefix("data:image/png;base64,")
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), *frame);
+        }
+    }
+}
+
+#[tokio::test]
+async fn aggregate_verifies_the_effective_roi_locally_and_forwards_it_only_when_uncertain() {
+    use deskdive::models::routing::{RoutingConfig, build_models};
+
+    let roi = deskdive::desktop::Rect {
+        x: -150,
+        y: 70,
+        width: 101,
+        height: 61,
+    };
+    for verify_roi in [None, Some(roi)] {
+        let count = if verify_roi.is_some() { 1 } else { 2 };
+        let (url, requests) = fixture::http(vec![
+            json!({"confirmed":{"reason":"Folder visible"}});
+            count
+        ])
+        .await;
+        let mut gateway = profile("aggregate", Some(url));
+        gateway.api_key_env = Some("CARGO_PKG_NAME".into());
+        let mut config = RoutingConfig {
+            verify_roi,
+            ..Default::default()
+        };
+        config.routing.verify = "gateway".into();
+        config.profiles.insert("gateway".into(), gateway);
+        let verifier = build_models(&config).unwrap().verify;
+        let mut input = check(None);
+        input.target_roi = Some(if verify_roi.is_some() {
+            input.before.bounds
+        } else {
+            roi
+        });
+        Arc::make_mut(&mut input.after.frame).put_pixel(24, 10, image::Rgba([255; 4]));
+        let first = verifier.assess(ctx(), input.clone()).await.unwrap();
+        if verify_roi.is_some() {
+            assert!(matches!(first, Verdict::Contradicted { .. }));
+        } else {
+            assert_eq!(
+                first,
+                Verdict::Confirmed {
+                    reason: "Folder visible".into()
+                }
+            );
+        }
+        Arc::make_mut(&mut input.after.frame).put_pixel(25, 10, image::Rgba([255; 4]));
+        assert!(matches!(
+            verifier.assess(ctx(), input.clone()).await.unwrap(),
+            Verdict::Confirmed { .. }
+        ));
+        input.after.bounds.x += 1;
+        assert_eq!(
+            verifier.assess(ctx(), input).await.unwrap(),
+            Verdict::Confirmed {
+                reason: "Folder visible".into()
+            }
+        );
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), count);
+        assert!(requests[0].headers.starts_with("POST /verify HTTP/1.1"));
+        assert_eq!(requests[0].body["input"]["target_roi"], json!(roi));
+    }
 }
 
 #[tokio::test]
@@ -342,6 +492,7 @@ impl Brain for Disabled {
 
 fn offline() -> ModelBundle {
     ModelBundle {
+        decider: Arc::new(NoopDecider),
         speech: Arc::new(Disabled),
         brain: Arc::new(Disabled),
         motor: motor::build(&profile("direct", None), None).unwrap(),
@@ -671,4 +822,344 @@ async fn cancelling_systemone_while_waiting_for_a_response_stops_the_request() {
             .unwrap(),
         Err(ModelError::Cancelled)
     ));
+}
+
+#[test]
+fn frame_gate_compares_against_the_acknowledged_scene() {
+    use deskdive::{
+        desktop::{MonitorInfo, Rect},
+        frame::{FrameGate, FrameReason},
+    };
+    let mut gate = FrameGate::default();
+    let mut first = observation(1);
+    first.bounds = Rect {
+        x: -400,
+        y: 20,
+        width: 1024,
+        height: 640,
+    };
+    first.frame = Arc::new(image::RgbaImage::new(512, 320));
+    first.active_window = Some(window("1", "old"));
+    assert_eq!(gate.observe(&first).reason, FrameReason::Initial);
+    gate.mark_sent(1);
+    let mut next = first.clone();
+    next.observation_id = 2;
+    Arc::make_mut(&mut next.frame).put_pixel(21, 11, image::Rgba([255; 4]));
+    let changed = gate.observe(&next);
+    assert_eq!(changed.reason, FrameReason::ContentChanged);
+    assert!(changed.send_frame);
+    assert_eq!(
+        changed.dirty_rect,
+        Some(Rect {
+            x: -360,
+            y: 40,
+            width: 4,
+            height: 4
+        })
+    );
+    assert_eq!(gate.observe(&next), changed);
+    let same = gate.observe(&first);
+    assert_eq!(same.reason, FrameReason::Unchanged);
+    assert!(!same.send_frame);
+    assert_eq!(same.dirty_rect, None);
+    next.frame = first.frame.clone();
+    next.active_window = Some(window("2", "new"));
+    let focus = gate.observe(&next);
+    assert_eq!(focus.reason, FrameReason::FocusChanged);
+    assert!(focus.os_delta.focus_changed && focus.os_delta.title_changed);
+    assert_eq!(focus.dirty_rect, None);
+    gate.mark_sent(2);
+    next.monitors.push(MonitorInfo {
+        id: "left".into(),
+        bounds: next.bounds,
+        scale_factor: 1.,
+        primary: true,
+        work_area: None,
+    });
+    assert_eq!(gate.observe(&next).reason, FrameReason::MonitorChanged);
+    next.monitors.clear();
+    next.bounds.x += 1;
+    assert_eq!(gate.observe(&next).reason, FrameReason::GeometryChanged);
+}
+
+#[tokio::test]
+async fn cloud_roi_resolves_caret_jitter_and_transitions_locally() {
+    use deskdive::frame::{FrameGate, RoiComparison};
+    let mut input = check(None);
+    let roi = input.before.bounds;
+    let gate = FrameGate::default();
+    let mut config = profile("cloud-verify", Some("http://127.0.0.1:1/v1".into()));
+    config.model = Some("vision".into());
+    let verifier = verify::build_with_roi(&config, None, roi).unwrap();
+    let compare = |c: &Check| gate.compare_roi(&c.before, &c.after, roi);
+    for p in Arc::make_mut(&mut input.after.frame).pixels_mut() {
+        p[0] += 2;
+    }
+    assert_eq!(compare(&input), RoiComparison::Unchanged);
+    for y in 10..26 {
+        Arc::make_mut(&mut input.after.frame).put_pixel(10, y, image::Rgba([255; 4]));
+    }
+    assert_eq!(compare(&input), RoiComparison::CursorFlickerOnly);
+    assert!(matches!(
+        verifier.assess(ctx(), input.clone()).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+    for x in 11..35 {
+        Arc::make_mut(&mut input.after.frame).put_pixel(x, 12, image::Rgba([255; 4]));
+    }
+    assert_eq!(compare(&input), RoiComparison::MeaningfulChange);
+    assert!(matches!(
+        verifier.assess(ctx(), input.clone()).await.unwrap(),
+        Verdict::Confirmed { .. }
+    ));
+    input.predicate = Some(OsPredicate::ClipboardMatches {
+        expected_digest: 1,
+        actual_digest: 2,
+    });
+    assert!(matches!(
+        verifier.assess(ctx(), input.clone()).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+    assert_eq!(
+        gate.compare_roi(
+            &input.before,
+            &input.after,
+            deskdive::desktop::Rect {
+                x: roi.x - 1,
+                ..roi
+            }
+        ),
+        RoiComparison::Inconclusive
+    );
+    input.after.frame = Arc::new(image::RgbaImage::new(100, 50));
+    assert_eq!(compare(&input), RoiComparison::Inconclusive);
+}
+
+#[test]
+fn dirty_bounds_cover_the_source_bin_on_a_scaled_capture() {
+    use deskdive::frame::{FrameGate, FrameSignature};
+    let mut obs = observation(1);
+    obs.bounds.width = 600;
+    obs.bounds.height = 320;
+    obs.frame = Arc::new(image::RgbaImage::new(300, 160));
+    let mut gate = FrameGate::default();
+    gate.observe(&obs);
+    gate.mark_sent(1);
+    obs.observation_id = 2;
+    Arc::make_mut(&mut obs.frame).put_pixel(3, 0, image::Rgba([255; 4]));
+    let signature = FrameSignature::new(&obs.frame);
+    assert_eq!(signature.luma[3], 255);
+    assert_eq!(
+        signature.digest,
+        xxhash_rust::xxh3::xxh3_64(signature.luma.as_slice())
+    );
+    let dirty = gate.observe(&obs).dirty_rect.unwrap();
+    assert_eq!((dirty.x, dirty.width), (-194, 2));
+}
+
+#[tokio::test]
+async fn decider_backends_bound_history_validate_indices_and_fail_closed_on_risk() {
+    use deskdive::{
+        control::{Action, Update},
+        models::{
+            AddressabilityVerdict, RerankInput, RerankVerdict, RiskEscalation, RiskInput, decider,
+        },
+    };
+    for (adapter, path) in [
+        ("sglang-omni", "/v1/chat/completions"),
+        ("ollama", "/api/chat"),
+        ("vlx", "/v1/decider"),
+    ] {
+        let replies = [
+            json!({"verdict":"command"}),
+            json!({"verdict":"selected","index":2}),
+            json!({"verdict":"uncertain"}),
+        ];
+        let (url, requests) = fixture::http(
+            replies
+                .into_iter()
+                .map(|reply| match adapter {
+                    "ollama" => json!({"message":{"content":reply.to_string()}}),
+                    "sglang-omni" => json!({"choices":[{"message":{"content":reply.to_string()}}]}),
+                    _ => reply,
+                })
+                .collect(),
+        )
+        .await;
+        let mut cfg = profile(adapter, Some(url));
+        cfg.model = Some("short".into());
+        let remote = decider::build(&cfg, None).unwrap();
+        let mut lines = vec!["discard".into(); 4];
+        lines.extend(vec!["界".repeat(300); 8]);
+        assert_eq!(
+            remote
+                .addressability_with_context(ctx(), "that one?".into(), lines)
+                .await
+                .unwrap(),
+            AddressabilityVerdict::Command
+        );
+        let input = RerankInput {
+            query: "item".into(),
+            candidates: vec!["A".into(), "B".into()],
+            frame: Some(observation(1).frame),
+        };
+        assert_eq!(
+            remote.rerank_candidates(ctx(), input).await.unwrap(),
+            RerankVerdict::Uncertain
+        );
+        assert_eq!(
+            remote
+                .risk_escalation(
+                    ctx(),
+                    RiskInput {
+                        update: Update::Ready(Action::Stop),
+                        frame: None
+                    }
+                )
+                .await
+                .unwrap(),
+            RiskEscalation::Review
+        );
+        let req = requests.await.unwrap();
+        assert!(req[0].headers.starts_with(&format!("POST {path} HTTP")));
+        let body = req[0].body.to_string();
+        assert!(!body.contains("discard"));
+        assert_eq!(body.matches('界').count(), 2000);
+        assert!(!body.contains("base64,"));
+        let image = &req[1].body;
+        match adapter {
+            "ollama" => {
+                assert_eq!(image["format"], "json");
+                assert!(
+                    image["messages"][0]["images"][0]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("iVBOR")
+                );
+            }
+            "vlx" => assert_eq!(image["images"].as_array().unwrap().len(), 1),
+            _ => assert_eq!(image["messages"][0]["content"][1]["type"], "image_url"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn injected_decider_receives_frames_only_after_local_evidence_runs_out() {
+    use deskdive::models::LocalDecider;
+    let verifier = verify::build_with_decider(Arc::new(LocalDecider::default()), None);
+    let input = check(Some(OsPredicate::ClipboardMatches {
+        expected_digest: 1,
+        actual_digest: 1,
+    }));
+    assert!(matches!(
+        verifier.assess(ctx(), input).await.unwrap(),
+        Verdict::Confirmed { .. }
+    ));
+    assert!(matches!(
+        verifier.assess(ctx(), check(None)).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn composite_decider_only_sends_ambiguous_evidence_and_never_relaxes_review() {
+    use deskdive::{
+        control::{Action, Update},
+        models::{
+            RerankInput, RerankVerdict, RiskEscalation, RiskInput, VerifyFramesInput, decider,
+        },
+    };
+    let (url, requests) = fixture::http(vec![
+        json!({"verdict":"selected","index":1}),
+        systemone(0.8, 0.1),
+        json!({"verdict":"allow"}),
+    ])
+    .await;
+    let cfg = profile("systemone", Some(format!("{url}/v1/systemone")));
+    let d = decider::composite::build(&cfg, None, vec![]).unwrap();
+    let risk = |text: &str| RiskInput {
+        update: Update::Ready(Action::Text(text.into())),
+        frame: None,
+    };
+    assert_eq!(
+        d.risk_escalation(ctx(), risk("delete all")).await.unwrap(),
+        RiskEscalation::Review
+    );
+    let mut list = RerankInput {
+        query: "Open".into(),
+        candidates: vec!["Open".into(), "Open file".into()],
+        frame: None,
+    };
+    assert_eq!(
+        d.rerank_candidates(ctx(), list.clone()).await.unwrap(),
+        RerankVerdict::Selected { index: 0 }
+    );
+    list.query = "first document".into();
+    assert_eq!(
+        d.rerank_candidates(ctx(), list).await.unwrap(),
+        RerankVerdict::Selected { index: 1 }
+    );
+    let mut pair = VerifyFramesInput {
+        before: observation(1).frame,
+        after: observation(2).frame,
+        expected_effect: "changed".into(),
+        stop_condition: None,
+    };
+    assert!(matches!(
+        d.verify_frames(ctx(), pair.clone()).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+    Arc::make_mut(&mut pair.after).put_pixel(3, 2, image::Rgba([250; 4]));
+    assert!(matches!(
+        d.verify_frames(ctx(), pair).await.unwrap(),
+        Verdict::Confirmed { .. }
+    ));
+    assert_eq!(
+        d.risk_escalation(ctx(), risk("hello")).await.unwrap(),
+        RiskEscalation::Allow
+    );
+    let requests = requests.await.unwrap();
+    assert_eq!(requests[0].body["mode"], "rerank");
+    assert!(requests[1].headers.starts_with("POST /v1/systemone "));
+    assert_eq!(requests[2].body["mode"], "risk_escalation");
+    assert_eq!(
+        d.risk_escalation(ctx(), risk("hello")).await.unwrap(),
+        RiskEscalation::Review
+    );
+}
+
+#[tokio::test]
+async fn paid_decider_rejects_exhausted_budget_cancellation_and_oversized_input_before_connecting()
+{
+    use deskdive::models::{BudgetGuard, decider};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let d = decider::build(
+        &profile(
+            "openai-compat",
+            Some(format!("http://{}", listener.local_addr().unwrap())),
+        ),
+        Some("token"),
+    )
+    .unwrap();
+    let mut exhausted = ctx();
+    exhausted.budget = Some(BudgetGuard::new(|| true));
+    assert!(matches!(
+        d.addressability(exhausted, "hello".into()).await,
+        Err(ModelError::Unavailable(_))
+    ));
+    let cancelled = ctx();
+    cancelled.cancellation_token.cancel();
+    assert!(matches!(
+        d.addressability(cancelled, "hello".into()).await,
+        Err(ModelError::Cancelled)
+    ));
+    assert!(matches!(
+        d.addressability(ctx(), "a".repeat(4001)).await,
+        Err(ModelError::Config(_))
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
 }

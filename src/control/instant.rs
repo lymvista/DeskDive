@@ -1,53 +1,8 @@
 //! Recognizes exact local commands and hands their updates to the control gate.
 use url::Url;
 
-use super::{Action, ControlError, NormPoint, ResultMsg, Target, Update, native, work};
-use crate::desktop::{Primitive, Receipt, WindowInfo};
-use tokio::time::Instant;
-
-/// Only called by the owner after normal submission and any required review.
-/// These targets are already known. Neither grounding nor model verification is needed.
-pub(super) async fn execute(
-    work: &mut work::Work,
-    update: Update,
-) -> Result<ResultMsg, ControlError> {
-    let receipt = match update {
-        Update::Ready(Action::Scroll {
-            target: Target::Point(target),
-            delta,
-        }) => {
-            let before = work.before().await?;
-            work.apply(before.observation_id, Primitive::Scroll { target, delta })
-                .await?
-        }
-        Update::Ready(Action::Key { chord }) => {
-            let before = work.capture(work.capture_request.clone()).await?;
-            if !is_browser(before.active_window.as_ref()) {
-                return Ok(ResultMsg::Failed(
-                    "Focused window is no longer a browser".into(),
-                ));
-            }
-            work.apply(before.observation_id, Primitive::Key { chord })
-                .await?
-        }
-        Update::SemanticAction { intent, target, .. } if intent == "open_url" => {
-            let before = work.before().await?;
-            let started_at = Instant::now();
-            work.wait(native::launch(&intent, &target)).await?;
-            Receipt {
-                observation_id: before.observation_id,
-                started_at,
-                completed_at: Instant::now(),
-            }
-        }
-        _ => {
-            return Err(ControlError::InvalidRequest(
-                "Unsupported local command".into(),
-            ));
-        }
-    };
-    Ok(work::executed(receipt, None))
-}
+use super::{Action, NormPoint, Target, Update};
+use crate::desktop::WindowInfo;
 
 pub(super) fn parse(text: &str) -> Option<Update> {
     let text = text.trim();
@@ -87,27 +42,14 @@ pub(super) fn parse_browser(text: &str, active_window: Option<&WindowInfo>) -> O
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let mac = cfg!(target_os = "macos");
-    let modifier = if mac { "Cmd" } else { "Ctrl" };
+    let (modifier, back, forward) = crate::desktop::BROWSER_SHORTCUTS;
     let keys: &[&str] = match phrase.trim_end_matches(['.', '!', '。', '！']) {
         "next tab" | "下一个标签页" => &["Ctrl", "Tab"],
         "previous tab" | "prev tab" | "上一个标签页" => &["Ctrl", "Shift", "Tab"],
         "select all" | "全选" => &[modifier, "a"],
         "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载" => &[modifier, "r"],
-        "back" | "go back" | "后退" | "返回上一页" => {
-            if mac {
-                &["Cmd", "["]
-            } else {
-                &["Alt", "Left"]
-            }
-        }
-        "forward" | "go forward" | "前进" => {
-            if mac {
-                &["Cmd", "]"]
-            } else {
-                &["Alt", "Right"]
-            }
-        }
+        "back" | "go back" | "后退" | "返回上一页" => &back,
+        "forward" | "go forward" | "前进" => &forward,
         "find" | "查找" | "页内查找" => &[modifier, "f"],
         _ => return None,
     };
@@ -153,7 +95,7 @@ fn scroll_delta(phrase: &str) -> Option<i32> {
     }
 }
 
-fn is_browser(window: Option<&WindowInfo>) -> bool {
+pub(super) fn is_browser(window: Option<&WindowInfo>) -> bool {
     const NAMES: &[&str] = &[
         "firefox", "chrome", "chromium", "brave", "safari", "vivaldi", "opera",
     ];
@@ -279,6 +221,7 @@ mod tests {
     #[test]
     fn tab_switching_requires_a_browser_name_or_token() {
         let window = |app: &str, title: &str| WindowInfo {
+            editable: None,
             id: String::new(),
             title: title.into(),
             app: Some(app.into()),
@@ -375,6 +318,7 @@ mod tests {
     #[test]
     fn browser_shortcuts_are_exact_and_require_browser_focus() {
         let mut window = WindowInfo {
+            editable: None,
             id: String::new(),
             title: "Inbox".into(),
             app: Some("Firefox".into()),

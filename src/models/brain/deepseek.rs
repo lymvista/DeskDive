@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::{ModelError, ProfileConfig};
 
 #[derive(Clone)]
-pub(super) enum Mode {
+pub(in crate::models) enum Mode {
     Fast,
     Reasoning { effort: String },
 }
@@ -25,6 +25,9 @@ impl Mode {
     }
 
     pub fn configure(&self, request: &mut Value) {
+        if request["stream"] != false {
+            request["stream_options"] = json!({"include_usage":true});
+        }
         match self {
             Self::Fast => request["thinking"] = json!({"type":"disabled"}),
             Self::Reasoning { effort } => {

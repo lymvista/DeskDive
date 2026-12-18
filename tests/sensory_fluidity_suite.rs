@@ -32,6 +32,7 @@ fn monitor(x: i32, width: u32) -> MonitorInfo {
             width,
             height: 175,
         },
+        work_area: None,
     }
 }
 
@@ -139,6 +140,14 @@ async fn cancellation_between_clicks_or_ticks_has_no_tail() {
         let mut action = d.apply(id, primitive.clone(), token.clone());
         assert!(poll!(&mut action).is_pending());
         assert!(poll!(&mut action).is_pending());
+        if matches!(primitive, Primitive::Click { .. }) {
+            advance(Duration::from_millis(25)).await;
+            assert!(poll!(&mut action).is_pending());
+            assert_eq!(d.held_buttons(), [MouseButton::Left]);
+            advance(Duration::from_millis(17)).await;
+            assert!(poll!(&mut action).is_pending());
+            assert!(d.held_buttons().is_empty());
+        }
         token.cancel();
         assert!(matches!(action.await, Err(DesktopError::Cancelled)));
         let mut kinds = vec![];
@@ -505,6 +514,7 @@ async fn stalled_capture_is_restored_without_blocking_scheduled_input() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor: Arc::new(SlowReader(io.clone())),
@@ -669,7 +679,7 @@ async fn thousand_coordinates_project_into_the_roi_and_never_clamp() {
                 r#"{"query":"icon","roi":{"x":-150,"y":70,"width":101,"height":61}}"#.into(),
             )
         } else {
-            query()
+            Target::Query(format!("icon {idx}"))
         };
         let event = motor
             .run(
@@ -743,6 +753,7 @@ async fn slow_warmup_does_not_evict_initial_observation() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor: Arc::new(WarmupDelayMotor),
@@ -775,13 +786,21 @@ async fn slow_warmup_does_not_evict_initial_observation() {
 struct SlowPresentOverlay(Arc<Harness>);
 
 impl Overlay for SlowPresentOverlay {
+    fn presentation_slot(&self) -> &PresentationSlot {
+        self.0.presentation_slot()
+    }
+
+    fn supports_confirmation(&self) -> bool {
+        true
+    }
+
     fn present(&self, scene: Scene) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
         let io = self.0.clone();
         let is_running = matches!(scene.pill, PillState::Running);
         Box::pin(async move {
             let fut = io.present(scene);
             if is_running {
-                // Delay past FRAME_PERIOD after confirm_review's recheck so drive_fresh re-captures,
+                // Delay past FRAME_PERIOD after the HUD confirmation's recheck so drive_fresh re-captures,
                 // then change the frame pixel before drive_fresh captures.
                 tokio::time::sleep(Duration::from_millis(45)).await;
                 io.pixel.store(40, Ordering::Relaxed);
@@ -812,6 +831,7 @@ async fn reviewed_continuous_action_aborts_if_refreshed_frame_drifts() {
         Arc::new(SlowPresentOverlay(io.clone())),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor: io.clone(),
@@ -835,7 +855,11 @@ async fn reviewed_continuous_action_aborts_if_refreshed_frame_drifts() {
         .unwrap();
     assert!(matches!(submitted, ResultMsg::Nack { .. }));
     let review_id = control.status().await.unwrap().review_id.unwrap();
-    let result = control.confirm_review(review_id).await.unwrap();
+    let mut outcomes = control.review_outcomes();
+    io.confirm(review_id);
+    let (attempt, result) = outcomes.recv().await.unwrap();
+    assert_eq!(attempt, review_id);
+    let result = result.unwrap();
     assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
     assert!(io.applied.lock().unwrap().is_empty());
 }
@@ -912,6 +936,10 @@ struct CaptureControlOverlay {
 }
 
 impl Overlay for CaptureControlOverlay {
+    fn presentation_slot(&self) -> &PresentationSlot {
+        self.inner.presentation_slot()
+    }
+
     fn present(&self, scene: Scene) -> futures::future::BoxFuture<'_, Result<(), OverlayError>> {
         self.inner.present(scene)
     }
@@ -1039,6 +1067,7 @@ async fn capture_cancel_during_hide_and_local_stop_restore_error() {
         overlay,
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor: io.clone(),
@@ -1086,6 +1115,7 @@ async fn capture_cancel_during_hide_and_local_stop_restore_error() {
         overlay,
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor,
@@ -1129,6 +1159,7 @@ async fn expired_held_drag_burst_aborts_before_moving_pointer() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor,
@@ -1260,6 +1291,7 @@ async fn expired_held_drag_across_pre_move_yield_aborts_before_moving_pointer() 
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor,
@@ -1310,4 +1342,476 @@ async fn expired_held_drag_across_pre_move_yield_aborts_before_moving_pointer() 
         ]
     );
     assert!(io.trace.lock().unwrap().contains(&"release"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn paced_glide_hover_hold_and_single_dwell_for_double_click() {
+    let mut previous = Duration::ZERO;
+    for (pacing, hover, hold) in [
+        (ActionPacing::Fast, 4, 4),
+        (ActionPacing::Standard, 24, 16),
+        (ActionPacing::Calm, 300, 32),
+    ] {
+        let (d, id) = screen(vec![monitor(-300, 538)]).await;
+        let mut events = d.events();
+        let receipt = d
+            .apply_paced(id, click(END, 2), pacing, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut motion = vec![];
+        let mut buttons = vec![];
+        while let Some(Some(e)) = events.next().now_or_never() {
+            let e = e.unwrap();
+            match e.kind {
+                InputKind::Motion { dx, .. } => motion.push((dx, e.at)),
+                InputKind::Button { pressed, .. } => buttons.push((pressed, e.at)),
+                _ => unreachable!(),
+            }
+        }
+        let landed = motion.last().unwrap().1;
+        let travel = landed - receipt.started_at;
+        assert!(travel > previous);
+        previous = travel;
+        if pacing == ActionPacing::Calm {
+            assert!(motion[0].0 < motion[motion.len() / 2].0);
+        }
+        let [(true, first), (false, up), (true, second), (false, last)] = buttons[..] else {
+            panic!("{buttons:?}")
+        };
+        let near = |elapsed: Duration, ms| assert!((ms..=ms + 2).contains(&elapsed.as_millis()));
+        near(first - landed, hover);
+        near(up - first, hold);
+        near(second - first, 50);
+        near(last - second, hold);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn calm_dwell_checks_the_live_cursor_before_press() {
+    let (desktop, id) = screen(vec![monitor(-300, 538)]).await;
+    let mut events = desktop.events();
+    let mut action = desktop.apply_paced(
+        id,
+        click(ZERO, 1),
+        ActionPacing::Calm,
+        CancellationToken::new(),
+    );
+    assert!(poll!(&mut action).is_pending());
+    assert!(poll!(&mut action).is_pending());
+    advance(Duration::from_millis(240)).await;
+    desktop.inject_physical(InputKind::Motion { dx: 5., dy: 0. });
+    assert!(matches!(action.await, Err(DesktopError::Cancelled)));
+    assert_eq!(
+        events.next().await.unwrap().unwrap().source,
+        InputSource::Physical
+    );
+    assert!(events.next().now_or_never().is_none());
+    assert!(desktop.held_buttons().is_empty());
+    assert!(desktop.recorded().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn calm_dwell_clicks_at_two_pixels_and_cancels_at_three() {
+    for dx in [2., 3.] {
+        let (desktop, id) = screen(vec![monitor(-300, 538)]).await;
+        let mut events = desktop.events();
+        let mut action = desktop.apply_paced(
+            id,
+            click(ZERO, 1),
+            ActionPacing::Calm,
+            CancellationToken::new(),
+        );
+        assert!(poll!(&mut action).is_pending());
+        assert!(poll!(&mut action).is_pending());
+        advance(Duration::from_millis(299)).await;
+        desktop.inject_physical(InputKind::Motion { dx, dy: 0. });
+        let result = action.await;
+        let mut buttons = vec![];
+        while let Some(Some(event)) = events.next().now_or_never() {
+            if let InputKind::Button { pressed, .. } = event.unwrap().kind {
+                buttons.push(pressed);
+            }
+        }
+        if dx == 2. {
+            result.unwrap();
+            assert_eq!(buttons, [true, false]);
+        } else {
+            assert!(matches!(result, Err(DesktopError::Cancelled)));
+            assert!(buttons.is_empty());
+        }
+        assert!(desktop.held_buttons().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn move_and_drag_approach_share_the_paced_glide() {
+    let mut previous = Duration::ZERO;
+    for pacing in [
+        ActionPacing::Fast,
+        ActionPacing::Standard,
+        ActionPacing::Calm,
+    ] {
+        let mut paths = vec![];
+        for primitive in [
+            Primitive::Move { point: END },
+            Primitive::Drag {
+                from: END,
+                to: ZERO,
+                button: MouseButton::Left,
+            },
+        ] {
+            let (desktop, id) = screen(vec![monitor(-300, 538)]).await;
+            let mut events = desktop.events();
+            let receipt = desktop
+                .apply_paced(id, primitive, pacing, CancellationToken::new())
+                .await
+                .unwrap();
+            let mut path = vec![];
+            while let Some(Some(event)) = events.next().now_or_never() {
+                let event = event.unwrap();
+                let InputKind::Motion { dx, .. } = event.kind else {
+                    break;
+                };
+                path.push((dx, event.at - receipt.started_at));
+            }
+            assert!(path.len() > 1);
+            assert_eq!(path.iter().map(|sample| sample.0).sum::<f64>(), 537.);
+            paths.push(path);
+        }
+        assert_eq!(paths[0], paths[1]);
+        let duration = paths[0].last().unwrap().1;
+        assert!(duration > previous);
+        previous = duration;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn calm_dwell_token_cancels_without_a_single_button_event() {
+    let (d, id) = screen(vec![monitor(-300, 538)]).await;
+    let token = CancellationToken::new();
+    let mut events = d.events();
+    let mut action = d.apply_paced(id, click(ZERO, 2), ActionPacing::Calm, token.clone());
+    assert!(poll!(&mut action).is_pending());
+    assert!(poll!(&mut action).is_pending());
+    advance(Duration::from_millis(240)).await;
+    token.cancel();
+    assert!(matches!(
+        poll!(&mut action),
+        std::task::Poll::Ready(Err(DesktopError::Cancelled))
+    ));
+    assert!(events.next().now_or_never().is_none());
+    assert!(d.held_buttons().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn physical_escape_during_calm_dwell_through_owner_stops_before_first_press() {
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor(-300, 100)]).unwrap());
+    let mut events = desktop.events();
+    let hud = Arc::new(support::Recorder::default());
+    let io = &hud.io;
+    let control = start_control(
+        ControlConfig {
+            pacing: ActionPacing::Calm,
+            motion_trail: true,
+            ..support::config()
+        },
+        desktop.clone(),
+        hud.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let mut task = Box::pin(submit(
+        &control,
+        Action::Click {
+            target: Target::Point(END),
+            button: MouseButton::Left,
+            count: 2,
+        },
+    ));
+    let mut distance = 0.;
+    while distance < 99. {
+        tokio::select! {
+            result = &mut task => panic!("early completion: {result:?}"),
+            e = events.next() => {
+                let InputKind::Motion {dx,..} = e.unwrap().unwrap().kind else {panic!("unexpected input")};
+                distance += dx;
+            }
+        }
+    }
+    assert!(
+        hud.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c.kind, HudCueKind::Pointer { at: (-201, -20) }))
+    );
+    advance(Duration::from_millis(150)).await;
+    desktop.inject_physical(InputKind::Key {
+        key: "Escape".into(),
+        pressed: true,
+    });
+    assert!(
+        timeout(Duration::from_millis(40), task)
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    while let Some(Some(e)) = events.next().now_or_never() {
+        assert!(!matches!(e.unwrap().kind, InputKind::Button { .. }));
+    }
+    assert!(desktop.recorded().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn sampled_click_uses_the_motor_clock_through_the_desktop_driver() {
+    let io = harness(vec![samples(vec![row(0, 0.9, true), row(40, 0.9, false)])]);
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor(0, 800)]).unwrap());
+    let mut events = desktop.events();
+    let owner = start_control(
+        ControlConfig {
+            pacing: ActionPacing::Calm,
+            ..support::config()
+        },
+        desktop.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        submit(&owner, clicks(1)).await.unwrap(),
+        ResultMsg::Verified(_)
+    ));
+    let first = events.next().await.unwrap().unwrap();
+    assert!(matches!(first.kind, InputKind::Motion { dx: 719., .. }));
+    let pressed = events.next().await.unwrap().unwrap();
+    assert!(matches!(
+        pressed.kind,
+        InputKind::Button { pressed: true, .. }
+    ));
+    assert!(pressed.at - first.at < Duration::from_millis(120));
+    assert!(desktop.held_buttons().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_release_accepts_120_ms_drift_and_rejects_121_even_in_calm() {
+    for drift in [120, 121] {
+        let io = harness(vec![samples(vec![row(0, 0.1, true), row(50, 0.1, false)])]);
+        let control = io
+            .start_with_config(ControlConfig {
+                pacing: ActionPacing::Calm,
+                ..support::config()
+            })
+            .await;
+        let task = tokio::spawn(async move { submit(&control, clicks(1)).await });
+        while io.applied.lock().unwrap().len() < 2 {
+            assert!(!task.is_finished());
+            tokio::task::yield_now().await;
+        }
+        advance(Duration::from_millis(50 + drift)).await;
+        let result = task.await.unwrap();
+        if drift == 120 {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result,Err(ControlError::Model(ModelError::Protocol(msg))) if msg == "Expired trajectory input")
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_trail_and_canvas_replay_without_raw_input() -> Result<(), Box<dyn std::error::Error>>
+{
+    use deskdive::telemetry::history::*;
+    use x11rb::{
+        connection::Connection,
+        protocol::{
+            xinput::{ConnectionExt as _, Device, EventMask, XIEventMask as Mask},
+            xproto::{ConnectionExt as _, ImageFormat},
+        },
+    };
+    const CHILD: &str = "DESKDIVE_XVFB_TRAIL_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new("xvfb-run")
+            .args(["-a", "-n", "182", "-s", "-screen 0 800x600x24"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "native_trail_and_canvas_replay_without_raw_input",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status();
+        if matches!(&status,Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+            eprintln!("Skipping native Canvas test because xvfb-run is unavailable.");
+            return Ok(());
+        }
+        assert!(status?.success());
+        return Ok(());
+    }
+    let (conn, screen) = x11rb::connect(None)?;
+    let root = conn.setup().roots[screen].root;
+    // Advertise compositing in the isolated server so the ARGB canvas stays transparent.
+    let cm = conn.intern_atom(false, b"_NET_WM_CM_S0")?.reply()?.atom;
+    conn.set_selection_owner(root, cm, x11rb::CURRENT_TIME)?
+        .check()?;
+    conn.xinput_xi_query_version(2, 1)?.reply()?;
+    conn.xinput_xi_select_events(
+        root,
+        &[EventMask {
+            deviceid: Device::ALL_MASTER.into(),
+            mask: vec![
+                Mask::RAW_MOTION
+                    | Mask::RAW_BUTTON_PRESS
+                    | Mask::RAW_BUTTON_RELEASE
+                    | Mask::RAW_KEY_PRESS
+                    | Mask::RAW_KEY_RELEASE,
+            ],
+        }],
+    )?
+    .check()?;
+    let overlay = NativeOverlay::new()?;
+    overlay.set_motion_trail(true);
+    let scene = |pill| Scene {
+        revision: 1,
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        },
+        shapes: vec![],
+        pill,
+    };
+    overlay
+        .present_hud(scene(PillState::Running), HudContext::default())
+        .await?;
+    let canvas = conn
+        .query_tree(root)?
+        .reply()?
+        .children
+        .into_iter()
+        .find(|&w| {
+            let g = conn.get_geometry(w).unwrap().reply().unwrap();
+            g.width == 800 && g.height == 600 && g.depth == 32
+        })
+        .expect("transparent canvas");
+    let pixel = |x, y| -> [u8; 4] {
+        conn.get_image(ImageFormat::Z_PIXMAP, canvas, x, y, 1, 1, u32::MAX)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .data
+            .try_into()
+            .unwrap()
+    };
+    let send = |seq, at| {
+        overlay.feedback(HudCue {
+            generation_id: 0,
+            seq,
+            at: Instant::now(),
+            kind: HudCueKind::Pointer { at },
+        })
+    };
+    let burst = |seq| {
+        send(seq, (100, 200));
+        send(seq + 1, (200, 200));
+        send(seq + 2, (200, 300));
+    };
+    let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+    burst(1);
+    wait(130).await;
+    let [b, g, r, a] = pixel(150, 200);
+    assert!(
+        a > 0 && pixel(200, 250)[3] > a,
+        "both tapered legs must survive coalescing"
+    );
+    for (channel, expected) in [(r, 125), (g, 211), (b, 252)] {
+        assert!((i32::from(channel) * 255 / i32::from(a) - expected).abs() <= 4);
+    }
+    assert!(
+        (208..234).all(|x| pixel(x, 300)[3] == 0),
+        "pointer samples alone must not emit a landing ripple"
+    );
+    overlay.feedback(HudCue {
+        generation_id: 0,
+        seq: 4,
+        at: Instant::now(),
+        kind: HudCueKind::Click { at: (200, 300) },
+    });
+    wait(80).await;
+    assert!(
+        (208..234).any(|x| pixel(x, 300)[3] > 0),
+        "click receipt ripple"
+    );
+    wait(190).await;
+    assert!((1..a).contains(&pixel(150, 200)[3]));
+    wait(400).await;
+    assert_eq!(pixel(150, 200)[3], 0);
+    burst(5);
+    wait(100).await;
+    assert!(pixel(150, 200)[3] > 0);
+    overlay.set_motion_trail(false);
+    burst(8);
+    wait(100).await;
+    assert_eq!(pixel(150, 200)[3], 0);
+    overlay.set_motion_trail(true);
+    burst(11);
+    wait(100).await;
+    assert!(pixel(150, 200)[3] > 0);
+
+    overlay.present(scene(PillState::Ready)).await?;
+    let steps = [0.25, 0.5, 0.75]
+        .into_iter()
+        .map(|x| HistoryStep {
+            version: HistoryVersion::V1,
+            action: HistoryAction::Click,
+            descriptor: HistoryDescriptor::Point(HistoryPoint::try_from([x, 0.5]).unwrap()),
+            display_ref: 0,
+            offset_ms: 0,
+            disposition: HistoryDisposition::Executed,
+            confirmed: false,
+            dry_run: false,
+        })
+        .collect::<Vec<_>>();
+    overlay
+        .start_visual_replay(HistorySteps::try_from(steps)?)
+        .await?;
+    assert!(pixel(200, 266)[3] > 0);
+    assert_eq!(pixel(400, 266)[3], 0);
+    wait(1350).await;
+    assert!(pixel(300, 300)[3] > 0 && pixel(400, 266)[3] > 0);
+    assert_eq!(pixel(600, 266)[3], 0);
+    wait(800).await;
+    assert!(pixel(500, 300)[3] > 0 && pixel(600, 266)[3] > 0);
+    overlay.cancel_visual_replay();
+    wait(80).await;
+    for (x, y) in [(200, 266), (400, 266), (600, 266), (300, 300), (500, 300)] {
+        assert_eq!(pixel(x, y)[3], 0);
+    }
+    assert!(
+        conn.poll_for_event()?.is_none(),
+        "unexpected raw mouse or keyboard input"
+    );
+    Ok(())
 }

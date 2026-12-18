@@ -127,6 +127,7 @@ async fn systemone_dialog_round_trip() {
         let after = fixture(state, 2);
         for _ in 0..6 {
             let check = Check {
+                target_roi: None,
                 before: before.clone(),
                 after: after.clone(),
                 expected_effect: "Did the Replace dialog disappear between the two screenshots?".into(),

@@ -107,7 +107,11 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
             Ok(true)
         }
         Value::Null => Ok(choice["message"].is_object()),
-        _ => Err(ModelError::Protocol("Incomplete chat completion".into())),
+        _ => {
+            // A terminal choice can still be followed by a usage-only chunk.
+            reply.truncated = true;
+            Ok(true)
+        }
     }
 }
 
@@ -130,4 +134,16 @@ pub(super) fn assistant(reply: &Reply) -> Value {
         );
     }
     message
+}
+
+pub(in crate::models) fn cache(body: &mut Value, config: &crate::config::ProviderCacheConfig) {
+    if let Some(key) = &config.prompt_cache_key {
+        body["prompt_cache_key"] = json!(key);
+    }
+    if let Some(slot) = config.id_slot {
+        body["id_slot"] = json!(slot);
+    }
+    if let Some(enabled) = config.cache_prompt.or(config.id_slot.map(|_| true)) {
+        body["cache_prompt"] = json!(enabled);
+    }
 }

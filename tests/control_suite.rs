@@ -11,13 +11,14 @@ use deskdive::{
     control::*,
     desktop::{
         Capabilities, CaptureRequest, DesktopBackend, DesktopError, InputEvent, InputKind,
-        InputSource, MouseButton, NormPoint, Observation, PointerState, Primitive, Receipt,
+        InputSource, MouseButton, NormPoint, Observation, PointerState, Primitive, Receipt, Rect,
     },
     models::{
         BrainEvent, BrainInput, Ctx, Input, ModelBundle, ModelCapabilities, ModelError, MotorEvent,
-        MotorGoal, MotorStatus, Output, ProfileConfig, Target, TimedPointerState, Verdict,
+        MotorGoal, MotorStatus, NoopDecider, Output, ProfileConfig, Target, TimedPointerState,
+        Verdict, verify,
     },
-    overlay::{OverlayEvent, OverlayShape, PillState},
+    overlay::{HudCueKind, OverlayEvent, OverlayShape, PillState},
     ui_copy::ERR_DRIFT_CANCELLED,
 };
 use futures::{Stream, StreamExt, future::BoxFuture, stream::BoxStream};
@@ -25,6 +26,13 @@ use tokio::sync::Semaphore;
 use tokio::time::{Instant, timeout};
 
 use support::*;
+
+fn withdraw(command_id: impl Into<String>) -> BrainEvent {
+    BrainEvent::ToolWithdrawn {
+        command_id: command_id.into(),
+        turn_id: 1,
+    }
+}
 
 #[tokio::test]
 async fn stale_generation_or_scene_is_rejected_without_side_effects() {
@@ -100,6 +108,91 @@ fn duplex_harness() -> Arc<Harness> {
     })
 }
 
+async fn dormant_control() -> (Arc<Harness>, ControlHandle) {
+    use deskdive::models::{ConnectionId, brain::history::EpochId};
+    let io = duplex_harness();
+    let control = io.start().await;
+    control
+        .command("describe the display".into())
+        .await
+        .unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    brain
+        .unbounded_send(BrainEvent::EpochStarted {
+            connection_id: ConnectionId(1),
+            prompt_epoch: EpochId(1),
+        })
+        .unwrap();
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    until_state(&control, SessionState::Listening).await;
+    (io, control)
+}
+
+#[tokio::test]
+async fn instant_commands_accept_client_captures_during_dormancy() {
+    for command in ["scroll down", "clear"] {
+        let (io, control) = dormant_control().await;
+        let before = control.status().await.unwrap();
+        let frame = control.observe(CaptureRequest::default()).await.unwrap();
+        assert_ne!(before.observation_id, Some(frame.observation_id));
+        control.command(command.into()).await.unwrap();
+        until_state(&control, SessionState::Listening).await;
+        if command == "scroll down" {
+            assert!(matches!(
+                io.applied.lock().unwrap().as_slice(),
+                [(_, Primitive::Scroll { delta: -3, .. })]
+            ));
+        } else {
+            assert!(control.status().await.unwrap().scene_revision > before.scene_revision);
+        }
+        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn dormant_wake_drains_hidden_capture_before_presenting_the_next_turn() {
+    for voice in [false, true] {
+        let (io, control) = dormant_control().await;
+
+        io.trace.lock().unwrap().clear();
+        io.stall_capture.store(true, Ordering::Relaxed);
+        let observer = control.clone();
+        let capture =
+            tokio::spawn(async move { observer.observe(CaptureRequest::default()).await });
+        until_logged(&io, "capturing").await;
+        io.stall_capture.store(false, Ordering::Relaxed);
+        if voice {
+            io.microphones.lock().unwrap()[0]
+                .unbounded_send(voiced_onset())
+                .unwrap();
+        } else {
+            control.command("describe again".into()).await.unwrap();
+        }
+        let result = timeout(Duration::from_secs(2), capture)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            Err(ControlError::Model(ModelError::Cancelled))
+        ));
+        until_inputs(&io, 4).await;
+        assert_eq!(io.microphones.lock().unwrap().len(), 1);
+        assert_eq!(
+            matches!(io.brain_inputs.lock().unwrap()[2], BrainInput::Audio(_)),
+            voice
+        );
+        let trace = io.trace.lock().unwrap();
+        let hud: Vec<_> = trace
+            .iter()
+            .copied()
+            .filter(|event| matches!(*event, "hide" | "restore" | "present"))
+            .collect();
+        assert_eq!(hud, ["hide", "restore", "present", "hide", "restore"]);
+    }
+}
+
 #[tokio::test]
 async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
     for phase in ["voice", "command", "proposal", "confirmation"] {
@@ -126,7 +219,10 @@ async fn capture_errors_reach_the_console_before_prompt_and_review_pauses() {
             _ => {
                 let id = review(&control, delete()).await;
                 fail_capture();
-                control.confirm_review(id).await.err()
+                click_confirm(&io, &control, id)
+                    .await
+                    .err()
+                    .map(|error| Arc::try_unwrap(error).unwrap())
             }
         };
         if phase != "voice" {
@@ -335,6 +431,7 @@ async fn only_physical_motion_over_the_deadband_cancels_even_a_blocked_actuator(
         );
     until_logged(&io, "holding").await;
     io.input.push(InputEvent {
+        server_time_ms: None,
         source: InputSource::Synthetic,
         at: Instant::now(),
         kind: InputKind::Motion { dx: 300., dy: 300. },
@@ -372,13 +469,18 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
     let mut events = control.events().await.unwrap();
     io.physical(key("Escape"));
     io.input.push(InputEvent {
+        server_time_ms: None,
         kind: key("Escape"),
         source: InputSource::Synthetic,
         at: Instant::now(),
     });
     tokio::time::advance(config().double_escape_window + Duration::from_millis(1)).await;
     io.physical(key("Escape"));
-    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(SessionEvent::State(SessionState::Paused))
+    ));
     io.physical(key("Escape"));
     until_state(&control, SessionState::Terminated).await;
     assert!(matches!(
@@ -488,17 +590,17 @@ async fn review_frees_the_pointer_before_showing_the_prompt_and_requires_the_mat
         on_overlay: true,
     });
     assert_eq!(control.status().await.unwrap().review_id, Some(id));
-    io.hud.push(OverlayEvent::ConfirmClicked(id + 1));
+    io.confirm(id + 1);
     assert!(control.resume().await.is_err());
     assert!(matches!(
         submit(&control, Update::Ready(Action::Clear)).await,
         Err(ControlError::Blocked(SessionState::Reviewing))
     ));
     assert!(io.applied.lock().unwrap().is_empty());
-    io.hud.push(OverlayEvent::ConfirmClicked(id));
+    io.confirm(id);
     until_logged(&io, "apply").await;
     let after = control.status().await.unwrap();
-    assert_eq!(after.state, SessionState::Running);
+    assert_eq!(after.state, SessionState::Ready);
     assert_eq!(after.review_id, None);
     assert_eq!(
         *io.applied.lock().unwrap(),
@@ -509,7 +611,7 @@ async fn review_frees_the_pointer_before_showing_the_prompt_and_requires_the_mat
             }
         )]
     );
-    io.hud.push(OverlayEvent::ConfirmClicked(id));
+    io.confirm(id);
     control.status().await.unwrap();
     assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
@@ -525,13 +627,13 @@ async fn changing_the_focus_or_target_pixels_blocks_confirm_and_discards_the_pro
         } else {
             io.pixel.store(255, Ordering::Relaxed);
         }
-        let result = control.confirm_review(id).await.unwrap();
+        let result = click_confirm(&io, &control, id).await.unwrap();
         assert_eq!(result, ResultMsg::Failed(ERR_DRIFT_CANCELLED.into()));
         let paused = control.status().await.unwrap();
         assert_eq!(paused.state, SessionState::Paused);
         assert_eq!(paused.review_id, None);
         control.resume().await.unwrap();
-        assert!(control.confirm_review(id).await.is_err());
+        assert!(click_confirm(&io, &control, id).await.is_err());
         assert!(io.applied.lock().unwrap().is_empty());
     }
 }
@@ -549,8 +651,8 @@ async fn timeout_does_not_execute_and_late_confirmation_cannot_revive_review() {
     assert_eq!(control.status().await.unwrap().review_id, Some(id));
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert!(control.confirm_review(id).await.is_err());
-    io.hud.push(OverlayEvent::ConfirmClicked(id));
+    assert!(click_confirm(&io, &control, id).await.is_err());
+    io.confirm(id);
     tokio::time::advance(Duration::from_secs(30)).await;
     assert_eq!(control.status().await.unwrap().review_id, None);
     assert!(io.applied.lock().unwrap().is_empty());
@@ -576,13 +678,13 @@ async fn cancellation_paths_discard_reviews_including_clicks_outside_the_hud() {
         let status = until_state(&control, SessionState::Paused).await;
         assert_eq!(status.review_id, None);
         control.resume().await.unwrap();
-        assert!(control.confirm_review(id).await.is_err());
+        assert!(click_confirm(&io, &control, id).await.is_err());
     }
     assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn destructive_intents_labels_shell_commands_and_chords_all_gate_before_motor() {
+async fn destructive_intents_labels_shell_commands_and_chords_only_allow_locate_before_approval() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     for update in [
@@ -608,7 +710,13 @@ async fn destructive_intents_labels_shell_commands_and_chords_all_gate_before_mo
         control.resume().await.unwrap();
     }
     assert!(io.applied.lock().unwrap().is_empty());
-    assert!(!io.trace.lock().unwrap().contains(&"motor"));
+    assert!(
+        io.goals
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|g| matches!(g, MotorGoal::Locate { .. }))
+    );
 }
 
 #[tokio::test]
@@ -617,7 +725,7 @@ async fn emergency_stop_preempts_confirmation_capture_and_restores_the_overlay()
     let control = io.start().await;
     let id = review(&control, delete()).await;
     io.stall_capture.store(true, Ordering::Relaxed);
-    io.hud.push(OverlayEvent::ConfirmClicked(id));
+    io.confirm(id);
     until_logged(&io, "capturing").await;
     io.hud.push(OverlayEvent::StopClicked);
     let stopped = until_state(&control, SessionState::Terminated).await;
@@ -629,11 +737,82 @@ async fn emergency_stop_preempts_confirmation_capture_and_restores_the_overlay()
 }
 
 #[tokio::test]
+async fn destructive_query_waits_for_confirmation_and_uses_the_rechecked_frame() {
+    let hud = Arc::new(Recorder::default());
+    let control = hud.start().await;
+    control.command("send my draft".into()).await.unwrap();
+    let accepted = control.status().await.unwrap();
+    hud.cues.lock().unwrap().clear();
+    let result = submit(&control, query_click("Send message")).await.unwrap();
+    assert!(matches!(result, ResultMsg::Nack { .. }));
+    let (scene, context) = hud.last();
+    let PillState::Reviewing(review) = scene.pill else {
+        panic!("missing local review")
+    };
+    assert_eq!(context.command.as_deref(), Some("send my draft"));
+    assert!(context.review_target().is_some());
+    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
+    assert!(hud.io.applied.lock().unwrap().is_empty());
+    assert!(hud.cues.lock().unwrap().is_empty());
+
+    let result = click_confirm(&hud.io, &control, review.review_id)
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Verified(_)));
+    assert_eq!(hud.last().0.pill, PillState::Running);
+    assert_eq!(hud.last().1.command.as_deref(), Some("send my draft"));
+    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
+    assert!(matches!(
+        hud.io.applied.lock().unwrap().as_slice(),
+        [(3, Primitive::Click { .. })]
+    ));
+    let cues = hud.cues.lock().unwrap();
+    assert!(
+        cues.iter()
+            .all(|c| c.generation_id == accepted.generation_id)
+    );
+    assert!(cues.iter().any(|c| matches!(c.kind, HudCueKind::Target(_))));
+    assert!(
+        cues.iter()
+            .any(|c| matches!(c.kind, HudCueKind::Click { at: (140, 369) }))
+    );
+}
+
+#[tokio::test]
+async fn cancelling_during_review_recheck_cannot_leak_action_cues() {
+    let hud = Arc::new(Recorder::default());
+    let control = hud.start().await;
+    submit(&control, query_click("Delete")).await.unwrap();
+    let review = control.status().await.unwrap();
+    let id = review.review_id.unwrap();
+    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
+    assert!(hud.last().1.review_target().is_some());
+    assert!(hud.io.applied.lock().unwrap().is_empty());
+    hud.io
+        .stall_capture
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut pending = control.review_outcomes();
+    hud.io.confirm(id);
+    until_logged(&hud.io, "capturing").await;
+    control.cancel_review(id).await.unwrap();
+    let (attempt, result) = pending.recv().await.unwrap();
+    assert_eq!(attempt, id);
+    assert!(result.is_err());
+    assert_eq!(hud.last().0.pill, PillState::Paused);
+    assert!(hud.last().1.command.is_none());
+    assert!(hud.last().1.generation_id > review.generation_id);
+    assert!(click_confirm(&hud.io, &control, id).await.is_err());
+    assert_eq!(hud.io.goals.lock().unwrap().len(), 1);
+    assert!(hud.io.applied.lock().unwrap().is_empty());
+    assert!(hud.cues.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fresh_frame() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
     let id = review(&control, semantic("send", "Send message")).await;
-    let result = control.confirm_review(id).await.unwrap();
+    let result = click_confirm(&io, &control, id).await.unwrap();
     assert!(matches!(
         result,
         ResultMsg::Verified(Evidence {
@@ -642,23 +821,30 @@ async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fres
             ..
         })
     ));
-    assert_eq!(
-        *io.applied.lock().unwrap(),
-        [(
+    let applied = io.applied.lock().unwrap();
+    let [
+        (
             2,
             Primitive::Click {
-                point: NormPoint { x: 0.25, y: 0.75 },
+                point,
                 button: MouseButton::Left,
-                count: 1
-            }
-        )]
+                count: 1,
+            },
+        ),
+    ] = applied.as_slice()
+    else {
+        panic!("unexpected input {applied:?}")
+    };
+    assert_eq!(
+        point
+            .to_pixel(io.checks.lock().unwrap()[0].before.bounds)
+            .unwrap(),
+        (140, 369)
     );
     assert_eq!(
         *io.goals.lock().unwrap(),
-        [MotorGoal::Click {
-            query: Target::Query("Send message".into()),
-            button: MouseButton::Left,
-            count: 1,
+        [MotorGoal::Locate {
+            query: Target::Query("Send message".into())
         }]
     );
     let checks = io.checks.lock().unwrap();
@@ -666,6 +852,146 @@ async fn confirmed_semantic_send_is_grounded_once_then_verified_against_the_fres
     assert_eq!(checks[0].before.observation_id, 2);
     assert_eq!(checks[0].after.observation_id, 3);
     assert_eq!(checks[0].expected_effect, "Done");
+    assert_eq!(
+        checks[0].target_roi,
+        Some(Rect {
+            x: 60,
+            y: 309,
+            width: 160,
+            height: 120
+        })
+    );
+}
+
+#[tokio::test]
+async fn grounded_click_confirms_a_change_inside_its_box_without_a_visual_worker() {
+    let io = Arc::new(Harness::default());
+    let profile: ProfileConfig =
+        toml::from_str("adapter='systemone'\nendpoint='http://127.0.0.1:1'").unwrap();
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: verify::build(&profile, None).unwrap(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let before = control.observe(CaptureRequest::default()).await.unwrap();
+    *io.motor_events.lock().unwrap() = Some(vec![
+        MotorEvent::Target {
+            observation_id: before.observation_id,
+            point: NormPoint { x: 0.7, y: 0.5 },
+            bounds: Some(Rect {
+                x: 290,
+                y: 240,
+                width: 140,
+                height: 30,
+            }),
+        },
+        MotorEvent::Finished {
+            status: MotorStatus::Completed,
+        },
+    ]);
+    // The changed pixel at (31, 23) lies inside the target box, over 80
+    // desktop pixels left of the click on this downscaled capture.
+    io.pixel.store(255, Ordering::Relaxed);
+    let result = submit(&control, query_click("Downloads")).await.unwrap();
+    assert!(
+        matches!(
+            result,
+            ResultMsg::Verified(Evidence {
+                verdict: Verdict::Confirmed { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn drag_verifies_both_target_boxes_clipped_to_the_captured_display() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let before = control.observe(CaptureRequest::default()).await.unwrap();
+    let target = |point, bounds| MotorEvent::Target {
+        observation_id: before.observation_id,
+        point,
+        bounds: Some(bounds),
+    };
+    *io.motor_events.lock().unwrap() = Some(vec![
+        target(
+            NormPoint { x: 0., y: 0. },
+            Rect {
+                x: -40,
+                y: 0,
+                width: 70,
+                height: 60,
+            },
+        ),
+        target(
+            NormPoint { x: 0.5, y: 0.5 },
+            Rect {
+                x: 260,
+                y: 220,
+                width: 60,
+                height: 80,
+            },
+        ),
+        MotorEvent::Finished {
+            status: MotorStatus::Completed,
+        },
+    ]);
+    let action = Action::Drag {
+        from: Target::Query("handle".into()),
+        to: Target::Query("panel".into()),
+    };
+    let result = submit(&control, Update::Ready(action)).await.unwrap();
+    assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+    assert_eq!(
+        io.checks.lock().unwrap()[0].target_roi,
+        Some(Rect {
+            x: -20,
+            y: 10,
+            width: 340,
+            height: 290
+        })
+    );
+}
+
+#[tokio::test]
+async fn confirmed_drag_verifies_the_full_union_of_both_pinned_boxes() {
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_config(ControlConfig {
+            execution_mode: ExecutionMode::StepConfirm,
+            ..config()
+        })
+        .await;
+    let drag = Update::Ready(Action::Drag {
+        from: Target::Query(r#"{"bounds":{"x":10,"y":310,"width":81,"height":51}}"#.into()),
+        to: Target::Query(r#"{"bounds":{"x":300,"y":60,"width":121,"height":81}}"#.into()),
+    });
+    let id = review(&control, drag).await;
+    let result = click_confirm(&io, &control, id).await.unwrap();
+    assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+    assert_eq!(
+        io.checks.lock().unwrap()[0].target_roi,
+        Some(Rect {
+            x: 10,
+            y: 60,
+            width: 411,
+            height: 301,
+        })
+    );
 }
 
 #[tokio::test]
@@ -764,6 +1090,15 @@ async fn timed_trajectory_applies_button_edges_and_scroll_once_at_capture_offset
         ResultMsg::Verified(_)
     ));
     let end = NormPoint { x: 0.9, y: 0.5 };
+    assert_eq!(
+        io.checks.lock().unwrap()[0].target_roi,
+        Some(Rect {
+            x: 108,
+            y: 250,
+            width: 448,
+            height: 1
+        })
+    );
     assert_eq!(
         *io.applied.lock().unwrap(),
         [
@@ -882,6 +1217,59 @@ async fn brain_waits_can_repeat_without_injecting_input() {
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
 }
 
+struct AdvancingDesktop(Arc<Harness>);
+
+impl DesktopBackend for AdvancingDesktop {
+    fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        self.0.observe(request)
+    }
+
+    fn apply(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        token: tokio_util::sync::CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        let inner = self.0.clone();
+        Box::pin(async move {
+            let receipt = inner.apply(id, primitive, token).await?;
+            inner.pixel.fetch_add(37, Ordering::Relaxed);
+            Ok(receipt)
+        })
+    }
+
+    fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+        DesktopBackend::events(self.0.as_ref())
+    }
+
+    fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        self.0.release_all_inputs()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.0.capabilities()
+    }
+}
+
+async fn start_responsive(io: &Arc<Harness>) -> ControlHandle {
+    start_control(
+        config(),
+        Arc::new(AdvancingDesktop(io.clone())),
+        io.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execute() {
     let clicks = [0.25, 0.254, 0.258, 0.262].map(|x| {
@@ -894,7 +1282,7 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
     let texts = ["repeat"; 4].map(|text| Update::Ready(Action::Text(text.into())));
     for [first, second, third, fourth] in [clicks, texts] {
         let io = Arc::new(Harness::default());
-        let control = io.start().await;
+        let control = start_responsive(&io).await;
         control.command("repeat".into()).await.unwrap();
         until_inputs(&io, 2).await;
         for (index, update) in [first, second, third].into_iter().enumerate() {
@@ -939,7 +1327,7 @@ async fn fourth_brain_click_or_text_is_blocked_and_a_different_action_can_execut
 #[tokio::test]
 async fn a_new_command_gets_its_own_repeat_streak() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = start_responsive(&io).await;
     let update = Update::Ready(Action::Text("repeat".into()));
     for command in ["first", "second"] {
         let inputs = io.brain_inputs.lock().unwrap().len();
@@ -960,7 +1348,7 @@ async fn a_new_command_gets_its_own_repeat_streak() {
 #[tokio::test]
 async fn direct_desktop_submissions_are_exempt_from_the_repeat_guard() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = start_responsive(&io).await;
     for _ in 0..6 {
         assert!(matches!(
             submit(&control, Update::Ready(Action::Text("repeat".into()))).await,
@@ -973,7 +1361,7 @@ async fn direct_desktop_submissions_are_exempt_from_the_repeat_guard() {
 #[tokio::test]
 async fn each_physically_confirmed_brain_action_counts_once() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = start_responsive(&io).await;
     control.command("review each action".into()).await.unwrap();
     until_inputs(&io, 2).await;
     for applied in 0..3 {
@@ -983,8 +1371,7 @@ async fn each_physically_confirmed_brain_action_counts_once() {
         let reviewing = control.status().await.unwrap();
         assert_eq!(reviewing.state, SessionState::Reviewing);
         assert_eq!(io.applied.lock().unwrap().len(), applied);
-        io.hud
-            .push(OverlayEvent::ConfirmClicked(reviewing.review_id.unwrap()));
+        io.confirm(reviewing.review_id.unwrap());
         let result_index = 2 + applied * 2;
         until_inputs(&io, result_index + 2).await;
         assert!(matches!(&io.brain_inputs.lock().unwrap()[result_index],
@@ -1103,8 +1490,7 @@ async fn final_speech_starts_brain_and_review_returns_only_the_confirmed_tool_re
     let waiting = until_state(&control, SessionState::Reviewing).await;
     assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
     assert!(io.applied.lock().unwrap().is_empty());
-    control
-        .confirm_review(waiting.review_id.unwrap())
+    click_confirm(&io, &control, waiting.review_id.unwrap())
         .await
         .unwrap();
     until_inputs(&io, 3).await;
@@ -1227,7 +1613,7 @@ async fn live_interruption_or_tool_cancellation_preempts_a_blocked_action() {
         control.command("go".into()).await.unwrap();
         until_inputs(&io, 2).await;
         let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
-        let mut envelope = envelope(&control.status().await.unwrap());
+        let envelope = envelope(&control.status().await.unwrap());
         brain
             .unbounded_send(BrainEvent::Update {
                 envelope: envelope.clone(),
@@ -1238,7 +1624,7 @@ async fn live_interruption_or_tool_cancellation_preempts_a_blocked_action() {
         let token = io.tokens.lock().unwrap()[0].clone();
         let mut events = control.events().await.unwrap();
         brain
-            .unbounded_send(BrainEvent::TextDelta("stale".into()))
+            .unbounded_send(BrainEvent::TextDelta("queued text".into()))
             .unwrap();
         brain.unbounded_send(BrainEvent::Audio(vec![42])).unwrap();
         brain
@@ -1248,16 +1634,12 @@ async fn live_interruption_or_tool_cancellation_preempts_a_blocked_action() {
                     seq: envelope.seq + 1,
                     ..envelope.clone()
                 },
-                update: Update::Ready(Action::Text("stale".into())),
+                update: Update::Ready(Action::Text("sibling".into())),
             })
             .unwrap();
-        envelope.seq += 2;
         brain
             .unbounded_send(if cancel_tool {
-                BrainEvent::Update {
-                    envelope,
-                    update: Update::Cancelled("Tool call cancelled".into()),
-                }
+                withdraw(envelope.command_id)
             } else {
                 BrainEvent::Interrupted
             })
@@ -1267,10 +1649,21 @@ async fn live_interruption_or_tool_cancellation_preempts_a_blocked_action() {
             .unwrap();
         assert_eq!(control.status().await.unwrap().state, SessionState::Running);
         assert!(!ctx.cancellation_token.is_cancelled());
-        assert!(!io.trace.lock().unwrap().contains(&"play"));
+        if cancel_tool {
+            until_inputs(&io, 4).await;
+            assert!(
+                matches!(events.try_recv(), Ok(SessionEvent::Text(text)) if text == "queued text")
+            );
+            assert!(matches!(&io.brain_inputs.lock().unwrap()[2],
+                BrainInput::ToolResult {command_id, ..} if command_id == "queued"));
+            assert!(matches!(io.applied.lock().unwrap().as_slice(),
+                [(_, Primitive::Text(text))] if text == "sibling"));
+        } else {
+            assert!(!io.trace.lock().unwrap().contains(&"play"));
+            assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+            assert!(io.applied.lock().unwrap().is_empty());
+        }
         assert!(events.try_recv().is_err());
-        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
-        assert!(io.applied.lock().unwrap().is_empty());
     }
 }
 
@@ -1321,8 +1714,7 @@ async fn an_overfull_queue_cannot_hide_a_withdrawal_and_allow_confirmation() {
     // Remote brain failures must never dismiss a pending human review.
     assert_eq!(control.status().await.unwrap(), waiting);
     assert_eq!(
-        control
-            .confirm_review(waiting.review_id.unwrap())
+        click_confirm(&io, &control, waiting.review_id.unwrap())
             .await
             .unwrap(),
         ResultMsg::Failed("Tool call cancelled before confirmation".into())
@@ -1355,7 +1747,7 @@ async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
         control.command("go".into()).await.unwrap();
         until_inputs(&io, 2).await;
         let (ctx, brain) = io.brains.lock().unwrap()[0].clone();
-        let mut header = envelope(&control.status().await.unwrap());
+        let header = envelope(&control.status().await.unwrap());
         brain
             .unbounded_send(BrainEvent::Update {
                 envelope: header.clone(),
@@ -1363,7 +1755,6 @@ async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
             })
             .unwrap();
         let waiting = until_state(&control, SessionState::Reviewing).await;
-        header.seq += 1;
         brain
             .unbounded_send(BrainEvent::TextDelta("queued".into()))
             .unwrap();
@@ -1371,10 +1762,7 @@ async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
             .unbounded_send(if interrupted {
                 BrainEvent::Interrupted
             } else {
-                BrainEvent::Update {
-                    envelope: header,
-                    update: Update::Cancelled("Tool call cancelled".into()),
-                }
+                withdraw(header.command_id)
             })
             .unwrap();
         if !simultaneous_confirm {
@@ -1383,8 +1771,7 @@ async fn withdrawn_brain_tool_stays_in_review_but_cannot_be_confirmed() {
             assert!(!ctx.cancellation_token.is_cancelled());
         }
         assert_eq!(
-            control
-                .confirm_review(waiting.review_id.unwrap())
+            click_confirm(&io, &control, waiting.review_id.unwrap())
                 .await
                 .unwrap(),
             ResultMsg::Failed("Tool call cancelled before confirmation".into())
@@ -1412,25 +1799,19 @@ async fn unrelated_tool_cancellation_cannot_withdraw_a_local_or_different_review
                 .unwrap()
         };
         let (_, brain) = io.brains.lock().unwrap()[0].clone();
-        let mut queued = envelope(&control.status().await.unwrap());
+        let queued = envelope(&control.status().await.unwrap());
         brain
             .unbounded_send(BrainEvent::Update {
                 envelope: queued.clone(),
                 update: Update::Ready(Action::Text("withdrawn".into())),
             })
             .unwrap();
-        queued.seq += 1;
-        brain
-            .unbounded_send(BrainEvent::Update {
-                envelope: queued,
-                update: Update::Cancelled("Tool call cancelled".into()),
-            })
-            .unwrap();
+        brain.unbounded_send(withdraw(queued.command_id)).unwrap();
         if local {
             brain.unbounded_send(BrainEvent::Interrupted).unwrap();
         }
         assert!(matches!(
-            control.confirm_review(id).await,
+            click_confirm(&io, &control, id).await,
             Ok(ResultMsg::Executed { .. })
         ));
         assert_eq!(io.applied.lock().unwrap().len(), 1);
@@ -1486,6 +1867,7 @@ async fn with_stalled_audio(
         io.clone(),
         Some(audio.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -1760,8 +2142,12 @@ async fn high_risk_expected_effect_requires_review_even_for_a_generic_button_lab
     )
     .await;
     assert!(matches!(&io.scenes.lock().unwrap().last().unwrap().pill,
-        PillState::Reviewing(prompt) if prompt.summary.contains("Submit payment")));
-    assert!(io.goals.lock().unwrap().is_empty());
+        PillState::Reviewing(prompt) if prompt.details.effect.as_deref() == Some("Submit payment")));
+    assert!(matches!(
+        io.goals.lock().unwrap().as_slice(),
+        [MotorGoal::Locate { .. }]
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1837,7 +2223,7 @@ async fn locate_is_read_only_and_scene_deltas_append_until_a_clear() {
 #[tokio::test]
 async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details() {
     let io = Arc::new(Harness::default());
-    let control = io.start().await;
+    let control = start_responsive(&io).await;
     let p = NormPoint { x: 0., y: 1. };
     let q = NormPoint { x: 0.85, y: 0.25 };
     for action in [
@@ -1860,12 +2246,14 @@ async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details(
     ] {
         submit(&control, Update::Ready(action)).await.unwrap();
     }
+    // ProgressGuard captures post-action verification frames for every desktop primitive (including Move),
+    // advancing observation_id monotonically across all four sequential actions.
     assert_eq!(
         *io.applied.lock().unwrap(),
         [
             (1, Primitive::Move { point: p }),
             (
-                1,
+                2,
                 Primitive::Click {
                     point: q,
                     button: MouseButton::Right,
@@ -1873,7 +2261,7 @@ async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details(
                 }
             ),
             (
-                2,
+                3,
                 Primitive::Drag {
                     from: p,
                     to: q,
@@ -1881,7 +2269,7 @@ async fn grounded_direct_actions_keep_normalized_coordinates_and_button_details(
                 }
             ),
             (
-                3,
+                4,
                 Primitive::Scroll {
                     target: p,
                     delta: -3
@@ -2001,7 +2389,10 @@ async fn post_action_capture_failure_invalidates_the_old_frame_without_repeating
     let result = control
         .submit(old.clone(), semantic("clipboard_paste", "once"))
         .await;
-    assert!(matches!(result, Ok(ResultMsg::Failed(reason)) if reason.contains("executed")));
+    assert!(
+        matches!(result, Ok(ResultMsg::AppliedUnverified { receipt, reason })
+        if Some(receipt.observation_id) == old.observation_id && reason.contains("executed"))
+    );
     assert_eq!(control.status().await.unwrap().observation_id, None);
     assert!(matches!(
         control
@@ -2014,8 +2405,9 @@ async fn post_action_capture_failure_invalidates_the_old_frame_without_repeating
         io.trace
             .lock()
             .unwrap()
-            .ends_with(&["hide", "observe", "restore"])
+            .ends_with(&["hide", "observe", "restore", "present"])
     );
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
 }
 
 #[tokio::test(start_paused = true)]
@@ -2031,10 +2423,7 @@ async fn targeted_live_cancellation_prunes_deferred_call_without_interrupting_ac
         seq: header_a.seq + 1,
         ..header_a.clone()
     };
-    let cancel_b = Envelope {
-        seq: header_a.seq + 2,
-        ..header_b.clone()
-    };
+    let cancel_b = withdraw(header_b.command_id.clone());
     brain
         .unbounded_send(BrainEvent::Update {
             envelope: header_a.clone(),
@@ -2048,12 +2437,7 @@ async fn targeted_live_cancellation_prunes_deferred_call_without_interrupting_ac
         })
         .unwrap();
     tokio::task::yield_now().await;
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: cancel_b,
-            update: Update::Cancelled("Tool call cancelled".into()),
-        })
-        .unwrap();
+    brain.unbounded_send(cancel_b).unwrap();
     tokio::task::yield_now().await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -2094,6 +2478,10 @@ async fn idle_speech_wins_over_simultaneous_brain_completion() {
 #[tokio::test]
 async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadline() {
     let expired = Ctx {
+        budget: None,
+        execution_mode: Default::default(),
+        command_origin: None,
+        memory: Default::default(),
         session_id: "p".into(),
         generation_id: 1,
         deadline: Instant::now() - Duration::from_secs(1),
@@ -2108,6 +2496,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
             api_key_env: None,
             thinking: None,
             reasoning_effort: None,
+            cache: None,
         },
         None,
     )
@@ -2149,6 +2538,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: Arc::new(SpeechDeadlineRecorder {
                 io: io.clone(),
                 deadlines: deadlines.clone(),
@@ -2193,6 +2583,7 @@ async fn brain_error_during_local_review_reports_error_without_cancelling_review
         io.clone(),
         None,
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: Arc::new(FailBrain {
                 tx: brain_tx.clone(),
@@ -2227,7 +2618,7 @@ async fn brain_error_during_local_review_reports_error_without_cancelling_review
         SessionState::Reviewing
     );
     assert!(matches!(
-        control.confirm_review(id).await,
+        click_confirm(&io, &control, id).await,
         Ok(ResultMsg::Executed { .. })
     ));
     assert_eq!(io.applied.lock().unwrap().len(), 1);
@@ -2272,6 +2663,7 @@ async fn targeted_live_cancellation_during_playback_keeps_sibling_deferred_call(
         io.clone(),
         Some(audio),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: io.clone(),
             motor: io.clone(),
@@ -2295,10 +2687,7 @@ async fn targeted_live_cancellation_during_playback_keeps_sibling_deferred_call(
         seq: header_a.seq + 1,
         ..header_a.clone()
     };
-    let cancel_b = Envelope {
-        seq: header_a.seq + 2,
-        ..header_b.clone()
-    };
+    let cancel_b = withdraw(header_b.command_id.clone());
     brain
         .unbounded_send(BrainEvent::Update {
             envelope: header_a,
@@ -2311,12 +2700,7 @@ async fn targeted_live_cancellation_during_playback_keeps_sibling_deferred_call(
             update: Update::Ready(Action::Text("drop".into())),
         })
         .unwrap();
-    brain
-        .unbounded_send(BrainEvent::Update {
-            envelope: cancel_b,
-            update: Update::Cancelled("Tool call cancelled".into()),
-        })
-        .unwrap();
+    brain.unbounded_send(cancel_b).unwrap();
     tokio::task::yield_now().await;
     assert!(!io.trace.lock().unwrap().contains(&"flush"));
     assert_eq!(control.status().await.unwrap().state, SessionState::Running);
@@ -2423,6 +2807,7 @@ async fn brain_eof_during_playback_preserves_active_microphone_recognizer() {
             gate: gate.clone(),
         })),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             speech: io.clone(),
             brain: Arc::new(ClosingBrain {
                 calls: calls.clone(),
@@ -2527,9 +2912,18 @@ async fn duplex_onset_requires_300_ms_of_sustained_voice_across_capture_chunks()
     assert_eq!(io.brains.lock().unwrap().len(), 1);
 }
 
+#[derive(Default)]
+struct DuplexEvents(std::sync::Mutex<Events<Result<BrainEvent, ModelError>>>);
+
+impl DuplexEvents {
+    fn push(&self, event: Result<BrainEvent, ModelError>) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
 struct GatedDuplex {
     io: Arc<Harness>,
-    events: Events<Result<BrainEvent, ModelError>>,
+    events: DuplexEvents,
     played: Events<Pcm>,
     release_audio: Semaphore,
     playing: std::sync::atomic::AtomicBool,
@@ -2540,6 +2934,32 @@ struct GatedDuplex {
 }
 
 impl GatedDuplex {
+    async fn read_opening(&self) -> Input<BrainInput> {
+        let mut input = self.input.lock().unwrap().take().unwrap();
+        assert!(matches!(input.next().await, Some(BrainInput::Text(_))));
+        assert!(matches!(
+            input.next().await,
+            Some(BrainInput::Observation { .. })
+        ));
+        input
+    }
+
+    async fn read_single_result(&self) {
+        let mut input = self.read_opening().await;
+        timeout(Duration::from_secs(2), async {
+            assert!(matches!(
+                input.next().await,
+                Some(BrainInput::ToolResult { .. })
+            ));
+            assert!(matches!(
+                input.next().await,
+                Some(BrainInput::Observation { .. })
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
     async fn until_text_read(&self) {
         timeout(Duration::from_secs(2), self.text_read.acquire())
             .await
@@ -2549,9 +2969,29 @@ impl GatedDuplex {
     }
 
     async fn start(io: Arc<Harness>) -> (Arc<Self>, ControlHandle) {
+        let (duplex, control) = Self::connect(io).await;
+        control.command("explain the frame".into()).await.unwrap();
+        (duplex, control)
+    }
+
+    async fn start_responsive(io: Arc<Harness>) -> (Arc<Self>, ControlHandle) {
+        let (duplex, control) =
+            Self::connect_with_desktop(io.clone(), Arc::new(AdvancingDesktop(io))).await;
+        control.command("explain the frame".into()).await.unwrap();
+        (duplex, control)
+    }
+
+    async fn connect(io: Arc<Harness>) -> (Arc<Self>, ControlHandle) {
+        Self::connect_with_desktop(io.clone(), io).await
+    }
+
+    async fn connect_with_desktop(
+        io: Arc<Harness>,
+        desktop: Arc<dyn DesktopBackend>,
+    ) -> (Arc<Self>, ControlHandle) {
         let duplex = Arc::new(Self {
             io: io.clone(),
-            events: Events::default(),
+            events: DuplexEvents::default(),
             played: Events::default(),
             release_audio: Semaphore::new(0),
             playing: Default::default(),
@@ -2562,10 +3002,11 @@ impl GatedDuplex {
         });
         let control = start_control(
             config(),
-            io.clone(),
+            desktop,
             io.clone(),
             Some(duplex.clone()),
             ModelBundle {
+                decider: Arc::new(NoopDecider),
                 brain: duplex.clone(),
                 speech: io.clone(),
                 motor: io.clone(),
@@ -2575,18 +3016,20 @@ impl GatedDuplex {
         )
         .await
         .unwrap();
-        control.command("explain the frame".into()).await.unwrap();
         (duplex, control)
     }
 }
 
 impl deskdive::models::Brain for GatedDuplex {
     fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
-        self.opens.fetch_add(1, Ordering::Relaxed);
         *self.input.lock().unwrap() = Some(input);
+        let mut events = self.events.0.lock().unwrap();
+        if self.opens.fetch_add(1, Ordering::Relaxed) > 0 {
+            *events = Events::default();
+        }
         let finished = self.finished.clone();
         let text_read = self.text_read.clone();
-        self.events
+        events
             .stream()
             .inspect(move |event| {
                 if matches!(event, Ok(BrainEvent::Finished)) {
@@ -2608,6 +3051,7 @@ impl AudioBackend for GatedDuplex {
         Box::pin(async move {
             self.played.push(pcm);
             self.release_audio.acquire().await.unwrap().forget();
+            self.io.log("audio submitted");
             Ok(())
         })
     }
@@ -2644,7 +3088,7 @@ fn queue_text(duplex: &GatedDuplex, status: &ControlStatus, ids: std::ops::Range
 #[tokio::test]
 async fn overflow_nack_follows_all_nine_executed_tools() {
     let io = duplex_harness();
-    let (duplex, control) = GatedDuplex::start(io.clone()).await;
+    let (duplex, control) = GatedDuplex::start_responsive(io.clone()).await;
     let mut input = duplex.input.lock().unwrap().take().unwrap();
     let held = io.actuator.lock().await;
     let mut session = control.events().await.unwrap();
@@ -2700,6 +3144,138 @@ async fn runaway_queue_pauses_after_32_waiting_tools() {
     );
     until_state(&control, SessionState::Paused).await;
     assert!(io.tokens.lock().unwrap()[0].is_cancelled());
+}
+
+#[tokio::test]
+async fn two_finished_markers_bind_queued_tools_to_turn_three() {
+    let io = duplex_harness();
+    let (duplex, control) = GatedDuplex::start(io.clone()).await;
+    let status = control.status().await.unwrap();
+    let first = envelope(&status);
+    duplex.events.push(Ok(BrainEvent::Update {
+        envelope: first.clone(),
+        update: Update::Ready(Action::Text("slow".into())),
+    }));
+    until_logged(&io, "holding").await;
+    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.events.push(Ok(BrainEvent::Finished));
+    queue_text(&duplex, &status, 2..=3);
+    for (id, turn_id) in [(2, 3), (3, 2)] {
+        duplex.events.push(Ok(BrainEvent::ToolWithdrawn {
+            command_id: format!("command-{id}"),
+            turn_id,
+        }));
+    }
+    duplex.events.push(Ok(withdraw(first.command_id)));
+    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.read_single_result().await;
+    until_state(&control, SessionState::Listening).await;
+    assert!(matches!(io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Text(text))] if text == "text-3"));
+}
+
+#[tokio::test]
+async fn finished_then_interrupted_binds_the_replacement_tool_to_turn_three() {
+    let io = duplex_harness();
+    let (duplex, control) = GatedDuplex::start(io.clone()).await;
+    for (id, turn_id) in [("A", 1), ("B", 3)] {
+        io.trace.lock().unwrap().clear();
+        duplex.events.push(Ok(BrainEvent::Update {
+            envelope: Envelope {
+                command_id: id.into(),
+                ..envelope(&control.status().await.unwrap())
+            },
+            update: Update::Ready(Action::Text("slow".into())),
+        }));
+        until_logged(&io, "holding").await;
+        let token = io.tokens.lock().unwrap().last().unwrap().clone();
+        if turn_id == 1 {
+            duplex.events.push(Ok(BrainEvent::Finished));
+            duplex.events.push(Ok(BrainEvent::Interrupted));
+        } else {
+            duplex.events.push(Ok(BrainEvent::ToolWithdrawn {
+                command_id: id.into(),
+                turn_id,
+            }));
+        }
+        timeout(Duration::from_secs(2), token.cancelled())
+            .await
+            .expect("tool still active");
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn late_tool_withdrawal_preserves_newer_playing_and_queued_audio() {
+    for old_playing in [true, false] {
+        let io = duplex_harness();
+        let (duplex, control) = GatedDuplex::start(io.clone()).await;
+        let _input = duplex.read_opening().await;
+        let mut played = duplex.played.stream();
+        let first = envelope(&control.status().await.unwrap());
+        duplex.events.push(Ok(BrainEvent::Update {
+            envelope: first.clone(),
+            update: Update::Ready(Action::Text("slow".into())),
+        }));
+        until_logged(&io, "holding").await;
+        io.trace.lock().unwrap().clear();
+        if old_playing {
+            duplex.events.push(Ok(BrainEvent::Audio(vec![1])));
+            assert_eq!(next_played(&mut played).await, vec![1]);
+            duplex.events.push(Ok(BrainEvent::Audio(vec![11])));
+        }
+        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.events.push(Ok(BrainEvent::Audio(vec![2])));
+        if !old_playing {
+            assert_eq!(next_played(&mut played).await, vec![2]);
+        }
+        duplex.events.push(Ok(BrainEvent::Audio(vec![3])));
+        duplex.events.push(Ok(withdraw(first.command_id)));
+        until_logged(&io, "release").await;
+        assert_eq!(io.trace.lock().unwrap().contains(&"flush"), old_playing);
+        if old_playing {
+            assert_eq!(next_played(&mut played).await, vec![2]);
+        }
+        duplex.release_audio.add_permits(1);
+        assert_eq!(next_played(&mut played).await, vec![3]);
+        duplex.release_audio.add_permits(1);
+        duplex.events.push(Ok(BrainEvent::Finished));
+        until_state(&control, SessionState::Listening).await;
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_flushes_submitted_audio_only_while_its_turn_owns_the_sink() {
+    for playing_turn in [1, 2] {
+        let io = duplex_harness();
+        let (duplex, control) = GatedDuplex::start(io.clone()).await;
+        let mut played = duplex.played.stream();
+        let first = envelope(&control.status().await.unwrap());
+        duplex.events.push(Ok(BrainEvent::Update {
+            envelope: first.clone(),
+            update: Update::Ready(Action::Text("slow".into())),
+        }));
+        until_logged(&io, "holding").await;
+        duplex.playing.store(true, Ordering::Relaxed);
+        for sample in 1..=playing_turn {
+            io.trace.lock().unwrap().clear();
+            if sample == 2 {
+                duplex.events.push(Ok(BrainEvent::Finished));
+            }
+            duplex.events.push(Ok(BrainEvent::Audio(vec![sample])));
+            assert_eq!(next_played(&mut played).await, vec![sample]);
+            duplex.release_audio.add_permits(1);
+            until_logged(&io, "audio submitted").await;
+        }
+        duplex.events.push(Ok(withdraw(first.command_id)));
+        until_logged(&io, "release").await;
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        assert_eq!(
+            io.trace.lock().unwrap().contains(&"flush"),
+            playing_turn == 1
+        );
+    }
 }
 
 #[tokio::test]
@@ -2806,8 +3382,7 @@ async fn cancellation_of_reviewed_delete_matches_only_the_original_tool_and_fram
         .unwrap();
     let review = until_state(&control, SessionState::Reviewing).await;
     let held = io.actuator.lock().await;
-    io.hud
-        .push(OverlayEvent::ConfirmClicked(review.review_id.unwrap()));
+    io.confirm(review.review_id.unwrap());
     let active = until_state(&control, SessionState::Running).await;
     assert_ne!(active.observation_id, origin.observation_id);
     let cancel = Update::Cancelled("cancel".into());
@@ -2943,6 +3518,434 @@ async fn simultaneous_finished_and_speech_keep_the_recognizer_and_start_a_new_tu
             assert!(matches!(prompt, BrainInput::Audio(pcm) if pcm == &voiced_onset()));
         }
     }
+}
+
+#[tokio::test]
+async fn terminal_deferred_withdrawal_preserves_only_already_completed_steps() {
+    for typed in [false, true] {
+        for acted in [false, true] {
+            let io = Arc::new(Harness::default());
+            let (duplex, control) = GatedDuplex::connect(io.clone()).await;
+            let handle = control.clone();
+            let terminal = tokio::spawn(async move {
+                handle
+                    .command_with_origin(CommandOrigin::Cli, "inspect".into())
+                    .await
+            });
+            until_state(&control, SessionState::Running).await;
+            let mut input = duplex.read_opening().await;
+            if acted {
+                queue_text(&duplex, &control.status().await.unwrap(), 1..=1);
+                assert!(matches!(
+                    input.next().await,
+                    Some(BrainInput::ToolResult {
+                        result: ResultMsg::Executed { .. },
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    input.next().await,
+                    Some(BrainInput::Observation { .. })
+                ));
+            }
+            let mut playing = duplex.played.stream();
+            duplex.events.push(Ok(BrainEvent::Audio(vec![1])));
+            assert_eq!(next_played(&mut playing).await, [1]);
+            let header = envelope(&control.status().await.unwrap());
+            duplex.events.push(Ok(BrainEvent::Update {
+                envelope: header.clone(),
+                update: Update::Ready(Action::Text("queued".into())),
+            }));
+            duplex.events.push(Ok(if typed {
+                withdraw(header.command_id)
+            } else {
+                BrainEvent::Update {
+                    envelope: header,
+                    update: Update::Cancelled("withdrawn".into()),
+                }
+            }));
+            duplex.events.push(Ok(BrainEvent::Finished));
+            timeout(Duration::from_secs(2), duplex.finished.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            assert!(!terminal.is_finished());
+            duplex.release_audio.add_permits(1);
+            let outcome = timeout(Duration::from_secs(2), terminal)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(io.applied.lock().unwrap().len(), usize::from(acted));
+            assert_eq!(
+                outcome,
+                if acted {
+                    CommandOutcome::Completed
+                } else {
+                    CommandOutcome::Cancelled
+                },
+                "typed={typed}, acted={acted}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn withdrawal_cancels_an_inflight_dry_run_preview() {
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_config(ControlConfig {
+            execution_mode: ExecutionMode::DryRun,
+            ..config()
+        })
+        .await;
+    let handle = control.clone();
+    let terminal = tokio::spawn(async move {
+        handle
+            .command_with_origin(CommandOrigin::Cli, "inspect".into())
+            .await
+    });
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let header = envelope(&control.status().await.unwrap());
+    let held = io.preview_gate.lock().await;
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header.clone(),
+            update: Update::Ready(Action::Move {
+                target: Target::Point(NormPoint { x: 0.25, y: 0.75 }),
+            }),
+        })
+        .unwrap();
+    until_logged(&io, "preview queued").await;
+    brain.unbounded_send(withdraw(header.command_id)).unwrap();
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    drop(held);
+    let outcome = timeout(Duration::from_secs(2), terminal)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, CommandOutcome::Cancelled);
+    assert!(!io.trace.lock().unwrap().contains(&"preview drawn"));
+    assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn withdrawing_a_committed_preview_allows_the_next_turn_before_ack() {
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_config(ControlConfig {
+            execution_mode: ExecutionMode::DryRun,
+            ..config()
+        })
+        .await;
+    control.command("inspect".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let preview = |header, x| BrainEvent::Update {
+        envelope: header,
+        update: Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x, y: 0.5 }),
+        }),
+    };
+    let first = envelope(&control.status().await.unwrap());
+    let ack = io.preview_ack.lock().await;
+    brain.unbounded_send(preview(first.clone(), 0.25)).unwrap();
+    until_logged(&io, "preview drawn").await;
+    // Queue the second turn while the first receipt is still outstanding.
+    let second = envelope(&control.status().await.unwrap());
+    io.trace.lock().unwrap().clear();
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    brain.unbounded_send(preview(second.clone(), 0.75)).unwrap();
+    brain.unbounded_send(withdraw(first.command_id)).unwrap();
+    until_logged(&io, "release").await;
+    drop(ack);
+    until_inputs(&io, 4).await;
+    let inputs = io.brain_inputs.lock().unwrap();
+    let BrainInput::ToolResult { command_id, result } = &inputs[2] else {
+        panic!("missing preview result")
+    };
+    assert_eq!(command_id, &second.command_id);
+    assert!(
+        matches!(
+            result,
+            ResultMsg::Planned {
+                preview: Some(_),
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+    assert!(io.trace.lock().unwrap().contains(&"preview drawn"));
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_stop_during_an_inflight_job_is_stopped() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let handle = control.clone();
+    let terminal = tokio::spawn(async move {
+        handle
+            .command_with_origin(CommandOrigin::Cli, "inspect".into())
+            .await
+    });
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    io.stall_capture.store(true, Ordering::Relaxed);
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: envelope(&control.status().await.unwrap()),
+            update: Update::Ready(Action::Inspect { target: None }),
+        })
+        .unwrap();
+    until_logged(&io, "capturing").await;
+    control.stop().await.unwrap();
+    assert_eq!(terminal.await.unwrap().unwrap(), CommandOutcome::Stopped);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_interrupted_post_click_capture_preserves_the_review_receipt() {
+    for stop in [false, true] {
+        let io = Arc::new(Harness::default());
+        let control = io
+            .start_with_config(ControlConfig {
+                execution_mode: ExecutionMode::StepConfirm,
+                ..config()
+            })
+            .await;
+        let handle = control.clone();
+        let terminal = tokio::spawn(async move {
+            handle
+                .command_with_origin(CommandOrigin::Cli, "inspect".into())
+                .await
+        });
+        until_inputs(&io, 2).await;
+        let (_, brain) = io.brains.lock().unwrap()[0].clone();
+        let header = envelope(&control.status().await.unwrap());
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: header.clone(),
+                update: query_click("inbox"),
+            })
+            .unwrap();
+        let review = until_state(&control, SessionState::Reviewing).await;
+        let mut outcomes = control.review_outcomes();
+        let held = io.actuator.lock().await;
+        io.confirm(review.review_id.unwrap());
+        until_state(&control, SessionState::Running).await;
+        io.stall_capture.store(true, Ordering::Relaxed);
+        drop(held);
+        until_logged(&io, "capturing").await;
+        if stop {
+            control.stop().await.unwrap();
+        } else {
+            brain.unbounded_send(withdraw(header.command_id)).unwrap();
+            brain.unbounded_send(BrainEvent::Finished).unwrap();
+        }
+        let result = timeout(Duration::from_secs(2), terminal)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, CommandOutcome::AppliedUnverified);
+        let (id, result) = timeout(Duration::from_secs(2), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Some(id), review.review_id);
+        let message = result.unwrap();
+        assert_eq!(message.wire_payload()["retryable"], false);
+        assert!(
+            matches!(message, ResultMsg::AppliedUnverified { receipt, .. }
+            if receipt.observation_id == io.applied.lock().unwrap()[0].0)
+        );
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        assert_eq!(control.status().await.unwrap().observation_id, None);
+        assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn stop_during_client_post_click_capture_returns_non_retryable_receipt() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let frame = control.observe(CaptureRequest::default()).await.unwrap();
+    io.stall_capture.store(true, Ordering::Relaxed);
+    let handle = control.clone();
+    let call = tokio::spawn(async move { submit(&handle, query_click("inbox")).await });
+    until_logged(&io, "capturing").await;
+    control.stop().await.unwrap();
+    let message = call.await.unwrap().unwrap();
+    assert_eq!(message.wire_payload()["retryable"], false);
+    assert!(
+        matches!(message, ResultMsg::AppliedUnverified { receipt, .. }
+        if receipt.observation_id == frame.observation_id)
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn terminal_withdrawal_of_sole_active_tool_is_cancelled() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let handle = control.clone();
+    let outcome = tokio::spawn(async move {
+        handle
+            .command_with_origin(CommandOrigin::Cli, "write".into())
+            .await
+    });
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let header = envelope(&control.status().await.unwrap());
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: header.clone(),
+            update: Update::Ready(Action::Text("slow".into())),
+        })
+        .unwrap();
+    until_logged(&io, "holding").await;
+    brain.unbounded_send(withdraw(header.command_id)).unwrap();
+    brain.unbounded_send(BrainEvent::Finished).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), outcome)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        CommandOutcome::Cancelled
+    );
+    assert_eq!(io.brain_inputs.lock().unwrap().len(), 2);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_stream_cancellation_and_failure_have_distinct_outcomes() {
+    for (error, expected) in [
+        (ModelError::Cancelled, CommandOutcome::Cancelled),
+        (
+            ModelError::Transport("offline".into()),
+            CommandOutcome::Failed,
+        ),
+    ] {
+        let io = Arc::new(Harness::default());
+        let (duplex, control) = GatedDuplex::connect(io.clone()).await;
+        let handle = control.clone();
+        let terminal = tokio::spawn(async move {
+            handle
+                .command_with_origin(CommandOrigin::Cli, "inspect".into())
+                .await
+        });
+        until_state(&control, SessionState::Running).await;
+        let _input = duplex.read_opening().await;
+        duplex.events.push(Ok(BrainEvent::Update {
+            envelope: envelope(&control.status().await.unwrap()),
+            update: Update::Ready(Action::Text("slow".into())),
+        }));
+        until_logged(&io, "holding").await;
+        duplex.events.push(Err(error));
+        assert_eq!(
+            timeout(Duration::from_secs(2), terminal)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    }
+}
+
+#[tokio::test]
+async fn terminal_retirement_does_not_wait_for_unread_microphone_audio() {
+    let io = duplex_harness();
+    let (duplex, control) = GatedDuplex::start(io.clone()).await;
+    let mut input = duplex.read_opening().await;
+    io.microphones.lock().unwrap()[0]
+        .unbounded_send(vec![9])
+        .unwrap();
+    duplex
+        .events
+        .push(Ok(BrainEvent::TextDelta("heard".into())));
+    duplex.until_text_read().await;
+    duplex.events.push(Ok(BrainEvent::Finished));
+    until_state(&control, SessionState::Listening).await;
+    assert!(matches!(input.next().await, Some(BrainInput::Audio(pcm)) if pcm == [9]));
+}
+
+#[tokio::test]
+async fn terminal_feedback_must_be_consumed_even_without_backpressure() {
+    for disconnect in [false, true] {
+        let io = Arc::new(Harness::default());
+        let (duplex, control) = GatedDuplex::start(io.clone()).await;
+        let mut input = duplex.read_opening().await;
+        let mut events = control.events().await.unwrap();
+        let held = io.actuator.lock().await;
+        queue_text(&duplex, &control.status().await.unwrap(), 1..=1);
+        duplex.events.push(Ok(BrainEvent::Finished));
+        duplex.finished.acquire().await.unwrap().forget();
+        drop(held);
+        until_logged(&io, "apply").await;
+        assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+        if disconnect {
+            drop(input);
+        } else {
+            assert!(matches!(
+                input.next().await,
+                Some(BrainInput::ToolResult { .. })
+            ));
+            assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+            assert!(matches!(
+                input.next().await,
+                Some(BrainInput::Observation { .. })
+            ));
+        }
+        // No status request may wake the reactor after the final read or disconnect.
+        timeout(Duration::from_secs(2), async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                SessionEvent::State(SessionState::Ready)
+            ) {}
+        })
+        .await
+        .expect("feedback drain did not wake the owner");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_output_only_waits_for_playback_to_drain() {
+    let io = Arc::new(Harness::default());
+    let (duplex, control) = GatedDuplex::connect(io.clone()).await;
+    let handle = control.clone();
+    let terminal = tokio::spawn(async move {
+        handle
+            .command_with_origin(CommandOrigin::Cli, "read".into())
+            .await
+    });
+    until_state(&control, SessionState::Running).await;
+    let _input = duplex.read_opening().await;
+    assert!(io.microphones.lock().unwrap().is_empty());
+    duplex.playing.store(true, Ordering::Relaxed);
+    duplex.events.push(Ok(BrainEvent::Audio(vec![1])));
+    duplex.release_audio.add_permits(1);
+    until_logged(&io, "audio submitted").await;
+    duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.finished.acquire().await.unwrap().forget();
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    assert!(!terminal.is_finished());
+    duplex.playing.store(false, Ordering::Relaxed);
+    assert_eq!(
+        timeout(Duration::from_millis(100), terminal)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        CommandOutcome::Completed
+    );
 }
 
 #[tokio::test]
@@ -3112,7 +4115,6 @@ async fn duplex_finished_waits_for_work_and_playback_in_either_order() {
             drop(held);
         }
 
-        let idle = until_state(&control, SessionState::Listening).await;
         assert!(
             matches!(timeout(Duration::from_secs(2), session.recv()).await.unwrap(),
             Ok(SessionEvent::Text(text)) if text == "queued")
@@ -3130,6 +4132,7 @@ async fn duplex_finished_waits_for_work_and_playback_in_either_order() {
                 Some(BrainInput::Observation { .. })
             ));
         }
+        let idle = until_state(&control, SessionState::Listening).await;
         assert!(idle.generation_id > status.generation_id);
         assert!(matches!(io.applied.lock().unwrap().as_slice(),
             [(_, Primitive::Text(first)), (_, Primitive::Text(second))]
@@ -3140,6 +4143,10 @@ async fn duplex_finished_waits_for_work_and_playback_in_either_order() {
 struct SwitchingDesktop(Arc<Harness>);
 
 impl DesktopBackend for SwitchingDesktop {
+    fn paste_chord(&self) -> Vec<String> {
+        vec!["Meta".into(), "v".into()]
+    }
+
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         Box::pin(async move {
             let mut frame = self.0.observe(request).await?;
@@ -3188,6 +4195,40 @@ impl DesktopBackend for SwitchingDesktop {
 }
 
 #[tokio::test]
+async fn clipboard_paste_preserves_the_desktop_chord_through_action_feedback() {
+    for modifier in ["Ctrl", "Meta"] {
+        let io = Arc::new(Harness::default());
+        let desktop: Arc<dyn DesktopBackend> = if modifier == "Meta" {
+            Arc::new(SwitchingDesktop(io.clone()))
+        } else {
+            io.clone()
+        };
+        let control = start_control(
+            config(),
+            desktop,
+            io.clone(),
+            None,
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        submit(&control, semantic("clipboard_paste", ""))
+            .await
+            .unwrap();
+        assert!(matches!(io.applied.lock().unwrap().as_slice(),
+            [(_, Primitive::Key { chord })] if chord == &[modifier, "v"]
+        ));
+    }
+}
+
+#[tokio::test]
 async fn next_tab_uses_the_live_foreground_on_first_command_and_after_focus_changes() {
     let io = duplex_harness();
     let control = start_control(
@@ -3196,6 +4237,7 @@ async fn next_tab_uses_the_live_foreground_on_first_command_and_after_focus_chan
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -3358,8 +4400,7 @@ async fn instant_urls_use_the_native_launcher_and_require_destructive_review() {
     let waiting = control.status().await.unwrap();
     assert_eq!(waiting.state, SessionState::Reviewing);
     assert!(
-        control
-            .confirm_review(waiting.review_id.unwrap() + 1)
+        click_confirm(&io, &control, waiting.review_id.unwrap() + 1)
             .await
             .is_err()
     );
@@ -3369,8 +4410,7 @@ async fn instant_urls_use_the_native_launcher_and_require_destructive_review() {
         control.command("clear".into()).await,
         Err(ControlError::Blocked(SessionState::Reviewing))
     ));
-    io.hud
-        .push(OverlayEvent::ConfirmClicked(waiting.review_id.unwrap()));
+    io.confirm(waiting.review_id.unwrap());
     until_state(&control, SessionState::Listening).await;
     assert_eq!(
         fs::read_to_string(&log).unwrap(),
@@ -3382,8 +4422,7 @@ async fn instant_urls_use_the_native_launcher_and_require_destructive_review() {
         .unwrap();
     let waiting = control.status().await.unwrap();
     let mut events = control.events().await.unwrap();
-    io.hud
-        .push(OverlayEvent::ConfirmClicked(waiting.review_id.unwrap()));
+    io.confirm(waiting.review_id.unwrap());
     timeout(Duration::from_secs(2), async {
         let mut failed = false;
         loop {
@@ -3410,7 +4449,7 @@ async fn instant_urls_use_the_native_launcher_and_require_destructive_review() {
     let review = control.status().await.unwrap().review_id.unwrap();
     io.window.store(1, Ordering::Relaxed);
     assert_eq!(
-        control.confirm_review(review).await.unwrap(),
+        click_confirm(&io, &control, review).await.unwrap(),
         ResultMsg::Failed(ERR_DRIFT_CANCELLED.into())
     );
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
@@ -3496,8 +4535,7 @@ async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_run
     }));
     let review = until_state(&control, SessionState::Reviewing).await;
     let held = io.actuator.lock().await;
-    io.hud
-        .push(OverlayEvent::ConfirmClicked(review.review_id.unwrap()));
+    io.confirm(review.review_id.unwrap());
     until_state(&control, SessionState::Running).await;
 
     let mut queued = origin.clone();
@@ -3508,17 +4546,8 @@ async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_run
         update: Update::Ready(Action::Text("after-b".into())),
     }));
     // Stale cancellation of an unqueued tool C must also avoid interrupting A or sending a ToolResult.
-    let mut unknown = origin.clone();
-    unknown.seq += 2;
-    unknown.command_id = "tool-c".into();
-    duplex.events.push(Ok(BrainEvent::Update {
-        envelope: unknown,
-        update: Update::Cancelled("cancel-c".into()),
-    }));
-    duplex.events.push(Ok(BrainEvent::Update {
-        envelope: queued,
-        update: Update::Cancelled("cancel-b".into()),
-    }));
+    duplex.events.push(Ok(withdraw("tool-c")));
+    duplex.events.push(Ok(withdraw(queued.command_id)));
     duplex
         .events
         .push(Ok(BrainEvent::TextDelta("still-running".into())));
@@ -3528,7 +4557,6 @@ async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_run
 
     drop(held);
     duplex.events.push(Ok(BrainEvent::Finished));
-    until_state(&control, SessionState::Listening).await;
     assert!(
         matches!(timeout(Duration::from_secs(2), session.recv()).await.unwrap(), Ok(SessionEvent::Text(text)) if text == "still-running")
     );
@@ -3553,6 +4581,7 @@ async fn cancelling_a_queued_or_stale_other_tool_leaves_the_confirmed_action_run
     })
     .await
     .unwrap();
+    until_state(&control, SessionState::Listening).await;
     assert!(matches!(
         io.applied.lock().unwrap().as_slice(),
         [(_, Primitive::Key { .. })]
@@ -3592,13 +4621,9 @@ async fn cancelling_a_fragmented_queued_tool_after_finished_drops_all_fragments_
         .unwrap()
         .unwrap()
         .forget();
-    duplex.events.push(Ok(BrainEvent::Update {
-        envelope: second,
-        update: Update::Cancelled("cancel-b".into()),
-    }));
+    duplex.events.push(Ok(withdraw(second.command_id)));
     tokio::time::sleep(Duration::from_millis(10)).await;
     drop(held);
-    until_state(&control, SessionState::Listening).await;
 
     timeout(Duration::from_secs(2), async {
         assert!(matches!(input.next().await, Some(BrainInput::Text(_))));
@@ -3617,6 +4642,7 @@ async fn cancelling_a_fragmented_queued_tool_after_finished_drops_all_fragments_
     })
     .await
     .unwrap();
+    until_state(&control, SessionState::Listening).await;
     assert!(matches!(
         io.applied.lock().unwrap().as_slice(),
         [(_, Primitive::Text(text))] if text == "keep"
@@ -3648,15 +4674,11 @@ async fn cancelling_the_last_deferred_live_call_after_job_completion_finishes_th
     assert!(
         matches!(input.next().await, Some(BrainInput::ToolResult { command_id, .. }) if command_id == "command-1")
     );
-    duplex.events.push(Ok(BrainEvent::Update {
-        envelope: Envelope {
-            command_id: "command-2".into(),
-            observation_id: None,
-            seq: 3,
-            ..envelope(&status)
-        },
-        update: Update::Cancelled("Tool call cancelled".into()),
-    }));
+    duplex.events.push(Ok(withdraw("command-2")));
+    assert!(matches!(
+        input.next().await,
+        Some(BrainInput::Observation { .. })
+    ));
     // No status poll or extra brain event should be needed to retire the turn.
     assert!(matches!(
         timeout(Duration::from_secs(2), session.recv())
@@ -3674,7 +4696,7 @@ struct WakingBrain {
     input: std::sync::Mutex<Option<Input<BrainInput>>>,
     phase: Arc<std::sync::atomic::AtomicU8>,
     ordinary_polls: Arc<std::sync::atomic::AtomicUsize>,
-    cancel: Arc<std::sync::Mutex<Option<Envelope>>>,
+    cancel: Arc<std::sync::Mutex<Option<BrainEvent>>>,
 }
 
 impl deskdive::models::Brain for WakingBrain {
@@ -3702,10 +4724,7 @@ impl deskdive::models::Brain for WakingBrain {
                 .compare_exchange(2, 3, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                return Poll::Ready(Some(Ok(BrainEvent::Update {
-                    envelope: cancel.lock().unwrap().take().expect("cancel envelope"),
-                    update: Update::Cancelled("cancel-b".into()),
-                })));
+                return Poll::Ready(Some(Ok(cancel.lock().unwrap().take().expect("withdrawal"))));
             }
             if phase
                 .compare_exchange(3, 4, Ordering::SeqCst, Ordering::SeqCst)
@@ -3738,6 +4757,7 @@ async fn ready_cancellation_beats_draining_a_queued_tool_when_active_job_complet
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: brain.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -3784,16 +4804,10 @@ async fn ready_cancellation_beats_draining_a_queued_tool_when_active_job_complet
     .await
     .unwrap();
 
-    // Trigger wake+Pending on first poll after `tool-a` completes, then Cancelled(tool-b) on the next poll.
-    *brain.cancel.lock().unwrap() = Some(second);
+    // Trigger wake+Pending on first poll after `tool-a` completes, then withdraw tool-b on the next poll.
+    *brain.cancel.lock().unwrap() = Some(withdraw(second.command_id));
     phase.store(1, Ordering::SeqCst);
     drop(held);
-    until_state(&control, SessionState::Listening).await;
-
-    assert!(matches!(
-        io.applied.lock().unwrap().as_slice(),
-        [(_, Primitive::Text(text))] if text == "keep"
-    ));
     timeout(Duration::from_secs(2), async {
         assert!(matches!(input.next().await, Some(BrainInput::Text(_))));
         assert!(matches!(
@@ -3812,6 +4826,12 @@ async fn ready_cancellation_beats_draining_a_queued_tool_when_active_job_complet
     })
     .await
     .unwrap();
+    until_state(&control, SessionState::Listening).await;
+
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Text(text))] if text == "keep"
+    ));
 }
 
 struct CoopBrain {
@@ -3819,7 +4839,7 @@ struct CoopBrain {
     rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<Result<BrainEvent, ModelError>>>>,
     input: std::sync::Mutex<Option<Input<BrainInput>>>,
     phase: Arc<std::sync::atomic::AtomicU8>,
-    cancel: Arc<std::sync::Mutex<Option<Envelope>>>,
+    cancel: Arc<std::sync::Mutex<Option<BrainEvent>>>,
     budget_exhausted: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -3844,11 +4864,8 @@ impl deskdive::models::Brain for CoopBrain {
                     .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
                     .is_ok()
                 {
-                    tx.try_send(Ok(BrainEvent::Update {
-                        envelope: cancel.lock().unwrap().take().expect("cancel envelope"),
-                        update: Update::Cancelled("cancel-b".into()),
-                    }))
-                    .unwrap();
+                    tx.try_send(Ok(cancel.lock().unwrap().take().expect("withdrawal")))
+                        .unwrap();
                     tx.try_send(Ok(BrainEvent::Finished)).unwrap();
                     while tokio::task::coop::has_budget_remaining() {
                         match brx.poll_recv(cx) {
@@ -3899,6 +4916,7 @@ async fn exhausted_coop_budget_cancellation_still_beats_draining_a_queued_tool()
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: brain.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -3943,16 +4961,9 @@ async fn exhausted_coop_budget_cancellation_still_beats_draining_a_queued_tool()
     .unwrap();
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    *brain.cancel.lock().unwrap() = Some(second);
+    *brain.cancel.lock().unwrap() = Some(withdraw(second.command_id));
     phase.store(1, Ordering::SeqCst);
     drop(held);
-    until_state(&control, SessionState::Listening).await;
-
-    assert!(budget_exhausted.load(Ordering::SeqCst));
-    assert!(matches!(
-        io.applied.lock().unwrap().as_slice(),
-        [(_, Primitive::Text(text))] if text == "keep"
-    ));
     timeout(Duration::from_secs(2), async {
         assert!(matches!(input.next().await, Some(BrainInput::Text(_))));
         assert!(matches!(
@@ -3971,12 +4982,19 @@ async fn exhausted_coop_budget_cancellation_still_beats_draining_a_queued_tool()
     })
     .await
     .unwrap();
+    until_state(&control, SessionState::Listening).await;
+
+    assert!(budget_exhausted.load(Ordering::SeqCst));
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Text(text))] if text == "keep"
+    ));
 }
 
 #[tokio::test]
 async fn excess_unconsumed_tool_feedback_emits_error_and_pauses() {
     let io = duplex_harness();
-    let (duplex, control) = GatedDuplex::start(io.clone()).await;
+    let (duplex, control) = GatedDuplex::start_responsive(io.clone()).await;
     let _input = duplex.input.lock().unwrap().take().unwrap();
     let mut session = control.events().await.unwrap();
     let base = control.status().await.unwrap();
@@ -4023,6 +5041,7 @@ async fn instant_tab_switch_invalidates_stale_pre_tab_observation() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -4116,8 +5135,7 @@ async fn interrupted_or_failed_brain_during_review_flushes_playback_while_preser
         );
         assert!(played.try_recv().is_err());
 
-        io.hud
-            .push(OverlayEvent::ConfirmClicked(review.review_id.unwrap()));
+        io.confirm(review.review_id.unwrap());
         until_state(&control, SessionState::Paused).await;
         assert!(io.applied.lock().unwrap().is_empty());
     }
@@ -4196,6 +5214,7 @@ async fn excessive_queued_audio_fails_turn_and_flushes_playback() {
 async fn first_voiced_packets_after_playback_drain_are_not_lost_to_retiring_dialogue() {
     let io = duplex_harness();
     let (duplex, control) = GatedDuplex::start(io.clone()).await;
+    let _input = duplex.read_opening().await;
     let mut played = duplex.played.stream();
     duplex.events.push(Ok(BrainEvent::Audio(vec![1])));
     assert_eq!(next_played(&mut played).await, vec![1]);
@@ -4297,6 +5316,7 @@ async fn instant_tab_switch_rechecks_live_focus_before_sending_key() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -4342,6 +5362,7 @@ async fn voice_tab_switch_from_listening_retires_generation() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: Arc::new(NextTabSpeech),
             motor: io.clone(),
@@ -4401,8 +5422,7 @@ async fn review_deferred_audio_stays_fifo_when_new_audio_arrives_during_confirme
     assert!(played.try_recv().is_err());
 
     let held = io.actuator.lock().await;
-    io.hud
-        .push(OverlayEvent::ConfirmClicked(review.review_id.unwrap()));
+    io.confirm(review.review_id.unwrap());
     until_state(&control, SessionState::Running).await;
 
     duplex.events.push(Ok(BrainEvent::Audio(vec![2])));
@@ -4413,6 +5433,7 @@ async fn review_deferred_audio_stays_fifo_when_new_audio_arrives_during_confirme
     drop(held);
     duplex.release_audio.add_permits(1);
     duplex.events.push(Ok(BrainEvent::Finished));
+    duplex.read_single_result().await;
     until_state(&control, SessionState::Listening).await;
 }
 
@@ -4425,6 +5446,7 @@ async fn browser_shortcuts_use_platform_chords_locally_only_when_driveable() {
         io.clone(),
         Some(io.clone()),
         ModelBundle {
+            decider: Arc::new(NoopDecider),
             brain: io.clone(),
             speech: io.clone(),
             motor: io.clone(),
@@ -4485,6 +5507,7 @@ async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
             io.clone(),
             Some(io.clone()),
             ModelBundle {
+                decider: Arc::new(NoopDecider),
                 brain: io.clone(),
                 speech: io.clone(),
                 motor: io.clone(),
@@ -4508,4 +5531,462 @@ async fn windows_browser_classes_require_a_browser_title_for_local_shortcuts() {
             );
         }
     }
+}
+
+async fn click_confirm(
+    io: &support::Harness,
+    control: &ControlHandle,
+    id: u64,
+) -> Result<ResultMsg, Arc<deskdive::control::ControlError>> {
+    let mut outcomes = control.review_outcomes();
+    io.confirm(id);
+    let (attempt, result) = tokio::time::timeout(Duration::from_secs(3), outcomes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attempt, id);
+    result
+}
+
+#[tokio::test]
+async fn dry_run_locates_and_returns_the_numbered_hud_preview_without_actuating() {
+    use deskdive::overlay::HudPresentation;
+    let io = Arc::new(Harness::default());
+    io.capture_only.store(true, Ordering::Relaxed);
+    let control = io
+        .start_with_config(ControlConfig {
+            execution_mode: ExecutionMode::DryRun,
+            ..config()
+        })
+        .await;
+    let result = submit(&control, query_click("Send")).await.unwrap();
+    let ResultMsg::Planned {
+        observation_id: 1,
+        preview: Some(preview),
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(preview.step_index.unwrap().get(), 1);
+    assert_eq!(
+        io.preview_surface.presentation(),
+        HudPresentation::DryRun(vec![preview])
+    );
+    assert!(matches!(
+        io.goals.lock().unwrap().as_slice(),
+        [MotorGoal::Locate { .. }]
+    ));
+    let drag = Update::Ready(Action::Drag {
+        from: Target::Query("handle".into()),
+        to: Target::Query("folder".into()),
+    });
+    assert!(matches!(
+        submit(&control, drag).await,
+        Ok(ResultMsg::Planned {
+            preview: Some(_),
+            ..
+        })
+    ));
+    assert_eq!(io.goals.lock().unwrap().len(), 3);
+    for update in [
+        semantic("launch_app", "never-launch"),
+        semantic("clipboard_paste", "hello"),
+        delete(),
+    ] {
+        assert!(matches!(
+            submit(&control, update).await,
+            Ok(ResultMsg::Planned { preview: None, .. })
+        ));
+        assert_eq!(
+            io.preview_surface.presentation(),
+            HudPresentation::DryRun(vec![])
+        );
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(control.status().await.unwrap().review_id.is_none());
+}
+
+#[tokio::test]
+async fn changed_pixels_or_invalid_locations_cannot_authorize_a_query() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let id = review(&control, query_click("Delete")).await;
+    io.pixel.store(200, Ordering::Relaxed);
+    assert_eq!(
+        click_confirm(&io, &control, id).await.unwrap(),
+        ResultMsg::Failed(ERR_DRIFT_CANCELLED.into())
+    );
+    assert_eq!(io.goals.lock().unwrap().len(), 1);
+    control.resume().await.unwrap();
+    *io.motor_events.lock().unwrap() = Some(vec![
+        MotorEvent::Target {
+            observation_id: 3,
+            point: NormPoint { x: 1.1, y: 0.5 },
+            bounds: None,
+        },
+        MotorEvent::Finished {
+            status: MotorStatus::Completed,
+        },
+    ]);
+    assert!(matches!(
+        submit(&control, query_click("Send")).await,
+        Err(ControlError::Model(ModelError::Protocol(_)))
+    ));
+    assert!(control.status().await.unwrap().review_id.is_none());
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn review_listens_for_early_stop_but_spoken_confirmation_has_no_authority() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let control = recorder.start().await;
+    review(&control, delete()).await;
+    recorder.recognition.push(Ok(Partial("confirm".into())));
+    recorder.recognition.push(Ok(Final("confirm".into())));
+    recorder.recognition.push(Ok(Partial("stop".into())));
+    until_state(&control, SessionState::Terminated).await;
+    assert!(recorder.io.applied.lock().unwrap().is_empty());
+    assert!(recorder.io.brains.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wake_filters_pcm_and_background_before_provisional_and_committed_commands() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(true);
+    let io = &recorder.io;
+    let control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["Dive".into()],
+            ..config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    recorder.recognition.push(Ok(Audio(voiced_onset())));
+    recorder
+        .recognition
+        .push(Ok(Final("Diver in the room".into())));
+    recorder.recognition.push(Ok(Partial("Dive, draft".into())));
+    timeout(Duration::from_secs(1), async {
+        while recorder.partials().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(io.brains.lock().unwrap().is_empty());
+    recorder.recognition.push(Ok(Final("Dive, draft".into())));
+    until_inputs(io, 2).await;
+    assert_eq!(recorder.partials(), ["draft", ""]);
+    assert!(matches!(&io.brain_inputs.lock().unwrap()[0],BrainInput::Text(t) if t=="draft"));
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    recorder.recognition.push(Ok(Partial("Dive, stop".into())));
+    until_state(&control, SessionState::Terminated).await;
+}
+
+#[tokio::test]
+async fn dictated_text_is_sliced_only_from_committed_asr() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let control = recorder.start().await;
+    recorder
+        .recognition
+        .push(Ok(Partial("type delete this".into())));
+    recorder
+        .recognition
+        .push(Ok(Final("Type: MiXeD  字！  ".into())));
+    timeout(Duration::from_secs(2), async {
+        while recorder.io.applied.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(recorder.io.applied.lock().unwrap().as_slice(),[(_,Primitive::Text(t))] if t=="MiXeD  字！  ")
+    );
+    assert!(recorder.io.brains.lock().unwrap().is_empty());
+    control.stop().await.unwrap();
+}
+
+#[test]
+fn heard_prefix_requires_matching_playback_evidence() {
+    use deskdive::{
+        audio::{MockAudio, PlaybackPosition, heard_prefix},
+        models::{OutputId, PlaybackKey, PlaybackPrecision::*, brain::history::EpochId},
+    };
+    let audio = MockAudio::new();
+    let key = PlaybackKey {
+        epoch: EpochId(1),
+        output_id: OutputId(2),
+    };
+    let prefix = || heard_prefix(key, 4800, audio.playback_position());
+    assert_eq!(prefix().precision, Unknown);
+    for precision in [Confirmed, Estimated] {
+        audio.set_playback_position(Some(PlaybackPosition {
+            key,
+            samples: 1200,
+            precision,
+        }));
+        assert_eq!(prefix().samples, 1200);
+        assert_eq!(prefix().precision, precision);
+    }
+    audio.set_playback_position(Some(PlaybackPosition {
+        key: PlaybackKey {
+            epoch: EpochId(2),
+            ..key
+        },
+        samples: 1200,
+        precision: Confirmed,
+    }));
+    assert_eq!(prefix().precision, Unknown);
+    assert_eq!(prefix().samples, 0);
+}
+
+#[tokio::test]
+async fn barge_in_samples_the_active_output_before_flushing() {
+    use deskdive::{
+        audio::{MockAudio, PlaybackPosition},
+        models::PlaybackPrecision::*,
+    };
+    let io = duplex_harness();
+    let audio = Arc::new(MockAudio::new());
+    let control = start_control(
+        config(),
+        io.clone(),
+        io.clone(),
+        Some(audio.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    audio.push_capture(voiced_onset()).unwrap();
+    until_inputs(&io, 2).await;
+    let brain = io.brains.lock().unwrap()[0].1.clone();
+    for precision in [Confirmed, Estimated, Unknown] {
+        brain
+            .unbounded_send(BrainEvent::Audio(vec![7; 4800]))
+            .unwrap();
+        let key = timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(key) = audio.playback_key() {
+                    break key;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        audio.set_playback_position((precision != Unknown).then_some(PlaybackPosition {
+            key,
+            samples: 1200,
+            precision,
+        }));
+        brain.unbounded_send(BrainEvent::Interrupted).unwrap();
+        timeout(Duration::from_secs(2), async {
+            while audio.is_playing() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            audio.heard_prefix(),
+            Some(PlaybackPosition {
+                key,
+                samples: if precision == Unknown { 0 } else { 1200 },
+                precision
+            })
+        );
+    }
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn resumed_speech_cancels_a_pending_decision_and_ignore_never_opens_brain() {
+    use deskdive::models::{SpeechEvent::*, decider::*};
+    type Request = (Ctx, String, Vec<String>);
+    struct Decisions(tokio::sync::mpsc::UnboundedSender<Request>);
+    impl Decider for Decisions {
+        fn addressability(&self, _: Ctx, _: String) -> Decision<AddressabilityVerdict> {
+            panic!("missing context")
+        }
+        fn addressability_with_context(
+            &self,
+            ctx: Ctx,
+            text: String,
+            recent: Vec<String>,
+        ) -> Decision<AddressabilityVerdict> {
+            let stalled = text == "stale";
+            let ignore = text == "background";
+            self.0.send((ctx, text, recent)).unwrap();
+            Box::pin(async move {
+                if stalled {
+                    std::future::pending().await
+                } else if ignore {
+                    Ok(AddressabilityVerdict::Ignore)
+                } else {
+                    Ok(AddressabilityVerdict::Command)
+                }
+            })
+        }
+        fn verify_frames(&self, ctx: Ctx, input: VerifyFramesInput) -> Decision<Verdict> {
+            NoopDecider.verify_frames(ctx, input)
+        }
+        fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
+            NoopDecider.risk_escalation(ctx, input)
+        }
+        fn rerank_candidates(&self, ctx: Ctx, input: RerankInput) -> Decision<RerankVerdict> {
+            NoopDecider.rerank_candidates(ctx, input)
+        }
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let recorder = Recorder::listening(false);
+    let io = &recorder.io;
+    let control = start_control(
+        config(),
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(Decisions(tx)),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    recorder.recognition.push(Ok(Partial("stale".into())));
+    let (stale, _, _) = rx.recv().await.unwrap();
+    recorder.recognition.push(Ok(Partial(String::new())));
+    timeout(Duration::from_secs(1), stale.cancellation_token.cancelled())
+        .await
+        .unwrap();
+    recorder.recognition.push(Ok(Partial("first".into())));
+    recorder.recognition.push(Ok(Final("first".into())));
+    until_inputs(io, 2).await;
+    assert_eq!(rx.recv().await.unwrap().1, "first");
+    io.brains.lock().unwrap()[0]
+        .1
+        .unbounded_send(BrainEvent::Finished)
+        .unwrap();
+    until_state(&control, SessionState::Listening).await;
+    recorder.recognition.push(Ok(Final("background".into())));
+    let (_, text, recent) = rx.recv().await.unwrap();
+    assert_eq!(text, "background");
+    assert_eq!(recent, ["user: first"]);
+    recorder.recognition.push(Ok(Partial("next".into())));
+    assert_eq!(rx.recv().await.unwrap().1, "next");
+    assert_eq!(io.brains.lock().unwrap().len(), 1);
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaced_utterance_cannot_commit_after_a_local_command() {
+    use deskdive::models::SpeechEvent::*;
+    let recorder = Recorder::listening(false);
+    let control = recorder.start().await;
+    recorder.recognition.push(Ok(SpeechStarted));
+    recorder.recognition.push(Ok(Partial("type stale".into())));
+    timeout(Duration::from_secs(2), async {
+        while recorder.partials().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    control.command("new turn".into()).await.unwrap();
+    until_inputs(&recorder.io, 2).await;
+    recorder.recognition.push(Ok(Final("type stale".into())));
+    recorder.recognition.push(Ok(SpeechEnded));
+    recorder.recognition.push(Err(ModelError::Cancelled));
+    let token = recorder.microphone.lock().unwrap().clone().unwrap();
+    timeout(Duration::from_secs(2), token.cancelled())
+        .await
+        .unwrap();
+    assert!(recorder.io.applied.lock().unwrap().is_empty());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_words_with_local_decider_do_not_drop_stripped_command() {
+    use deskdive::models::{LocalDecider, SpeechEvent::*};
+    let recorder = Recorder::listening(true);
+    let io = &recorder.io;
+    let control = start_control(
+        ControlConfig {
+            wake_enabled: true,
+            wake_words: vec!["Dive".into()],
+            ..config()
+        },
+        io.clone(),
+        recorder.clone(),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(LocalDecider {
+                wake_words: vec!["Dive".into()],
+            }),
+            speech: recorder.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    recorder
+        .recognition
+        .push(Ok(Partial("Dive, click Save".into())));
+    recorder
+        .recognition
+        .push(Ok(Final("Dive, click Save".into())));
+    until_inputs(io, 2).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[0],
+        BrainInput::Text(text) if text == "click Save"
+    ));
+    recorder.recognition.push(Ok(Final("取消".into())));
+    until_state(&control, SessionState::Paused).await;
+}
+
+#[tokio::test]
+async fn hud_editing_remember_returns_to_active_state() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.hud.push(OverlayEvent::SubmitCommand("remember ".into()));
+    timeout(Duration::from_secs(2), async {
+        while control.status().await.unwrap().state == SessionState::Editing {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    control.stop().await.unwrap();
 }

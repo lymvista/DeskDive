@@ -8,24 +8,33 @@ use tokio::time::{Instant, sleep_until};
 
 use super::{
     Ctx, Input, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Output, ProfileConfig,
-    Target,
+    Target, exchange::usage::Billing,
 };
 use crate::desktop::{NormPoint, Observation, Rect};
 
 mod dexter;
-mod grounding;
+pub mod grounding;
 pub(crate) mod telemetry;
 pub(super) mod vision;
 
 /// A query can also specify absolute desktop pixels as `{"bounds": Rect}`,
 /// or restrict an image request with `{"query": "...", "roi": Rect}`.
 pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Arc<dyn Motor>, ModelError> {
+    bind(profile, api_key, Billing::default())
+}
+
+pub(super) fn bind(
+    profile: &ProfileConfig,
+    api_key: Option<&str>,
+    billing: Billing,
+) -> Result<Arc<dyn Motor>, ModelError> {
     match profile.adapter.as_str() {
         "direct" => Ok(Arc::new(Grounder(None))),
-        "openai-grounding" => Ok(Arc::new(Grounder(Some(vision::Http::chat(
-            profile, api_key,
-        )?)))),
-        "vla-msgpack" => Ok(Arc::new(dexter::Dexter::new(profile, api_key)?)),
+        "openai-grounding" => Ok(Arc::new(Grounder(Some(Arc::new(grounding::Client {
+            http: vision::Http::chat(profile, api_key)?.with_billing(billing),
+            cache: Default::default(),
+        }))))),
+        "vla-msgpack" => Ok(Arc::new(dexter::Dexter::new(profile, api_key, billing)?)),
         other => Err(ModelError::Config(format!(
             "Unknown motor adapter: {other}"
         ))),
@@ -63,7 +72,7 @@ fn valid_point(point: NormPoint) -> bool {
 }
 
 #[derive(Clone)]
-struct Grounder(Option<vision::Http>);
+struct Grounder(Option<Arc<grounding::Client>>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,10 +86,14 @@ fn explicit_bounds(query: &str) -> Option<Rect> {
         .map(|value| value.bounds)
 }
 
+pub(crate) fn is_explicit_query(query: &str) -> bool {
+    explicit_bounds(query).is_some()
+}
+
 pub(crate) fn is_explicit(target: &Target) -> bool {
     match target {
         Target::Point(_) => true,
-        Target::Query(query) => explicit_bounds(query).is_some(),
+        Target::Query(query) => is_explicit_query(query),
     }
 }
 
@@ -119,6 +132,7 @@ pub(crate) fn resolve_explicit(
 impl Grounder {
     async fn locate(
         &self,
+        ctx: &Ctx,
         goal: MotorGoal,
         mut observations: Input<Observation>,
     ) -> Result<Vec<MotorEvent>, ModelError> {
@@ -140,21 +154,21 @@ impl Grounder {
         // Publish a drag only after both endpoints have been resolved on the same frame.
         let mut events = Vec::with_capacity(targets.len() + 1);
         for target in targets {
-            let (point, bounds) = if let Some(location) = resolve_explicit(&target, obs.bounds)? {
-                location
+            let event = if let Some((point, bounds)) = resolve_explicit(&target, obs.bounds)? {
+                MotorEvent::Target {
+                    observation_id: obs.observation_id,
+                    point,
+                    bounds,
+                }
             } else if let (Some(client), Target::Query(query)) = (&self.0, target) {
-                let Some(location) = grounding::locate(client, &obs, &query).await? else {
+                let Some(location) = grounding::locate(ctx, client, &obs, &query).await? else {
                     return Ok(missing());
                 };
                 location
             } else {
                 return Ok(missing());
             };
-            events.push(MotorEvent::Target {
-                observation_id: obs.observation_id,
-                point,
-                bounds,
-            });
+            events.push(event);
         }
         events.push(MotorEvent::Finished {
             status: MotorStatus::Completed,
@@ -176,11 +190,11 @@ impl Motor for Grounder {
             } else {
                 "direct"
             });
-            trace.model = self.0.as_ref().and_then(|client| client.model.clone());
+            trace.model = self.0.as_ref().and_then(|client| client.http.model.clone());
         });
         let grounder = self.clone();
         stream::once(async move {
-            let events = cancellable(&ctx, grounder.locate(goal, observations)).await?;
+            let events = cancellable(&ctx, grounder.locate(&ctx, goal, observations)).await?;
             Ok(stream::try_unfold(
                 (ctx, events.into_iter()),
                 |(ctx, mut events)| async move {

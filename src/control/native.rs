@@ -20,6 +20,15 @@ pub(super) fn focused(observation: &Observation, target: &str) -> bool {
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
+    #[cfg(target_os = "windows")]
+    if intent == "launch_app" {
+        return crate::desktop::win32::launch_app(target)
+            .await
+            .map_err(|err| match err {
+                DesktopError::InvalidInput(msg) => ControlError::InvalidRequest(msg),
+                other => ControlError::from(other),
+            });
+    }
     let mut command = launcher(intent, target)?;
     let status = command
         .stdin(Stdio::null())
@@ -50,9 +59,18 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
             "Expected an HTTP or HTTPS URL".into(),
         ));
     }
+    #[cfg(not(target_os = "windows"))]
     if intent == "launch_app" && target.contains(['/', '\\']) {
         return Err(ControlError::InvalidRequest(
             "Expected an application name".into(),
+        ));
+    }
+    #[cfg(target_os = "windows")]
+    if intent == "launch_app" {
+        crate::desktop::win32_plan::app_target(target)
+            .map_err(|e| ControlError::InvalidRequest(e.to_string()))?;
+        return Err(ControlError::InvalidRequest(
+            "Windows launch_app routes directly through desktop::win32::launch_app".into(),
         ));
     }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -88,31 +106,6 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
                 "-NonInteractive",
                 "-Command",
                 "if (!(New-Object -ComObject WScript.Shell).AppActivate($env:DESKDIVE_FOCUS)) { exit 1 }",
-            ]);
-        } else if intent == "launch_app" {
-            command = Command::new("powershell.exe");
-            command.env("DESKDIVE_APP", target).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$t = $env:DESKDIVE_APP.Trim(); \
-                 $exts = @($env:PATHEXT -split ';' | Where-Object { $_ }); \
-                 $cmd = Get-Command -Name $t -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -and (Test-Path -LiteralPath $_.Source -PathType Leaf) -and ($exts -contains [System.IO.Path]::GetExtension($_.Source)) } | Select-Object -First 1; \
-                 if ($cmd) { try { Start-Process -FilePath $cmd.Source -ErrorAction Stop; exit 0 } catch { exit 1 } }; \
-                 $exe = if ($t -match '\\.exe$') { $t } else { $t + '.exe' }; \
-                 foreach ($root in @('HKCU:', 'HKLM:')) { \
-                     $p = (Get-ItemProperty -LiteralPath ($root + '\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\' + $exe) -ErrorAction SilentlyContinue).'(default)'; \
-                     if ($p) { \
-                         $p = [Environment]::ExpandEnvironmentVariables($p.Trim('\"')); \
-                         if (Test-Path -LiteralPath $p -PathType Leaf) { try { Start-Process -FilePath $p -ErrorAction Stop; exit 0 } catch { exit 1 } } \
-                     } \
-                 }; \
-                 $apps = @(Get-StartApps); \
-                 $app = $apps | Where-Object { $_.AppID -ieq $t } | Select-Object -First 1; \
-                 if (-not $app) { $app = $apps | Where-Object { $_.Name -ieq $t } | Select-Object -First 1 }; \
-                 if (-not $app) { $app = $apps | Where-Object { $_.Name.IndexOf($t, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } | Select-Object -First 1 }; \
-                 if ($app) { $arg = 'shell:AppsFolder\\' + $app.AppID; Start-Process -FilePath explorer.exe -ArgumentList ('\"' + $arg.Replace('\"', '\"\"') + '\"'); exit 0 }; \
-                 exit 1",
             ]);
         } else {
             command = Command::new("explorer.exe");
@@ -160,30 +153,12 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn windows_launch_app_passes_target_via_env_to_powershell() {
-        let chrome = launcher("launch_app", "Google Chrome").unwrap();
-        let firefox = launcher("launch_app", "Mozilla Firefox").unwrap();
-        let chrome_cmd = chrome.as_std();
-        let firefox_cmd = firefox.as_std();
-        assert_eq!(chrome_cmd.get_program(), "powershell.exe");
-        assert_eq!(firefox_cmd.get_program(), "powershell.exe");
-        let chrome_envs: Vec<_> = chrome_cmd.get_envs().collect();
-        let firefox_envs: Vec<_> = firefox_cmd.get_envs().collect();
-        assert!(chrome_envs.contains(&(
-            std::ffi::OsStr::new("DESKDIVE_APP"),
-            Some(std::ffi::OsStr::new("Google Chrome"))
-        )));
-        assert!(firefox_envs.contains(&(
-            std::ffi::OsStr::new("DESKDIVE_APP"),
-            Some(std::ffi::OsStr::new("Mozilla Firefox"))
-        )));
-        assert_eq!(
-            chrome_cmd.get_args().collect::<Vec<_>>(),
-            firefox_cmd.get_args().collect::<Vec<_>>()
-        );
-
+    fn windows_focus_and_url_use_expected_native_commands() {
+        let focus = launcher("focus_window", "Notepad").unwrap();
+        assert_eq!(focus.as_std().get_program(), "powershell.exe");
         let url = launcher("open_url", "https://example.org").unwrap();
         assert_eq!(url.as_std().get_program(), "explorer.exe");
+        assert!(crate::desktop::win32_plan::app_target(r#""C:\Tools\My App.exe""#).is_ok());
     }
 
     #[test]

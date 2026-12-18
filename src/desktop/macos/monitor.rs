@@ -16,9 +16,17 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
     };
     let kind = match kind {
         MouseMoved | LeftMouseDragged | RightMouseDragged | OtherMouseDragged => {
+            let loc = event.location();
+            let wake_hover = HUD.lock().unwrap().visible.is_some_and(|h| {
+                h.pill_surface.is_some_and(|s| s.contains(&loc))
+                    && h.pill_ignoring != !h.pill.is_some_and(|p| p.contains(&loc))
+            });
+            if wake_hover {
+                crate::overlay::NativeOverlay::wake_hover();
+            }
             let scale = screens
                 .iter()
-                .find(|s| s.points.contains(&event.location()))
+                .find(|s| s.points.contains(&loc))
                 .map_or(1., |s| s.scale);
             InputKind::Motion {
                 dx: event.get_integer_value_field(Field::MOUSE_EVENT_DELTA_X) as f64 * scale,
@@ -36,11 +44,12 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
                 Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
             );
             let on_overlay = HUD.lock().unwrap().visible.is_some_and(|h| {
-                if target == 0 {
-                    h.pill.contains(&event.location())
-                } else {
-                    target == i64::from(h.ids[1])
-                }
+                let inside = target == 0
+                    && [h.pill, h.panel]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| p.contains(&event.location()));
+                filter::on_overlay(h.ids, target, inside)
             });
             InputKind::Button {
                 button,
@@ -73,6 +82,7 @@ fn classify(event: &CGEvent, kind: Event, screens: &[Screen]) -> Option<InputEve
         _ => return None,
     };
     Some(InputEvent {
+        server_time_ms: None,
         at: Instant::now(),
         kind,
         source,
@@ -83,6 +93,12 @@ pub(super) fn events(
     screens: Arc<RwLock<Vec<Screen>>>,
 ) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
     use Event::*;
+    if let Err(error) = require_permission(
+        unsafe { CGPreflightListenEventAccess() },
+        "Input Monitoring",
+    ) {
+        return Box::pin(futures::stream::once(async move { Err(error) }));
+    }
     let (tx, rx) = tokio::sync::mpsc::channel(512);
     let (ready, installed) = std::sync::mpsc::channel();
     let result = std::thread::Builder::new()
@@ -150,6 +166,32 @@ pub(super) fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_return_is_only_a_takeover_key_even_without_our_marker() {
+        assert!(!MacDesktop::initial_capabilities().keyboard_confirmation);
+        for code in [KeyCode::RETURN, KeyCode::ANSI_KEYPAD_ENTER] {
+            for (tag, source) in [
+                (0, InputSource::Physical),
+                (marker(), InputSource::Synthetic),
+            ] {
+                // Quartz can retain the first user-data value on a reused event.
+                let device = CGEventSource::new(Source::Private).unwrap();
+                let event = CGEvent::new_keyboard_event(device, code, true).unwrap();
+                event.set_flags(Flags::CGEventFlagControl);
+                event.set_integer_value_field(Field::EVENT_SOURCE_USER_DATA, tag);
+                let press = classify(&event, Event::KeyDown, &[]).unwrap();
+                assert_eq!(press.source, source);
+                assert_eq!(
+                    press.kind,
+                    InputKind::Key {
+                        key: "Key".into(),
+                        pressed: true
+                    }
+                );
+            }
+        }
+    }
 
     #[test]
     fn escape_repeat_and_own_marker_do_not_count_as_two_physical_presses() {

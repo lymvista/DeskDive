@@ -2,18 +2,20 @@
 
 pub(crate) mod gdi;
 mod input;
+mod launcher;
 
 use std::{
     io,
     ptr::{null, null_mut},
+    sync::{Mutex, OnceLock},
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, POINT, RECT},
+        Foundation::{GetLastError, HWND, LPARAM, RECT, SetLastError},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW},
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON, VK_RBUTTON},
             WindowsAndMessaging::*,
         },
     },
@@ -22,7 +24,7 @@ use windows_sys::{
 
 use super::*;
 use gdi::{Dib, PhysicalPixels};
-pub(crate) use input::is_own_input;
+pub(crate) use input::{is_own_input, take_overlay_press};
 
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
 // Back-to-back VK_PACKET bursts drop or repeat characters in Win11 Notepad; 5 ms still fails, 10 ms holds, 15 ms adds margin.
@@ -31,6 +33,9 @@ const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(15);
 #[derive(Clone)]
 pub struct Win32Desktop {
     core: Arc<DesktopCore>,
+    capabilities: Capabilities,
+    keys: Arc<Mutex<input::Keys>>,
+    launcher: Arc<launcher::Launcher>,
 }
 
 fn backend(error: io::Error) -> DesktopError {
@@ -39,8 +44,22 @@ fn backend(error: io::Error) -> DesktopError {
 
 impl Win32Desktop {
     pub fn new() -> Result<Self, DesktopError> {
+        let monitoring = input::Hooks::install().is_ok();
         let desktop = Self {
             core: Arc::default(),
+            capabilities: Capabilities {
+                capture: true,
+                capture_exclusion: probe_exclusion(),
+                input_injection: true,
+                physical_input_monitoring: monitoring,
+                keyboard_confirmation: false,
+                intervention: monitoring.then_some(crate::desktop::InterventionCapability {
+                    source: crate::desktop::InterventionSource::Win32LowLevelHook,
+                    relinquishment_bound: std::time::Duration::from_millis(100),
+                }),
+            },
+            keys: Arc::default(),
+            launcher: Arc::new(launcher::Launcher::discover()),
         };
         desktop.monitors()?;
         // Probe the actual input desktop. A service may have display metrics
@@ -54,6 +73,21 @@ impl Win32Desktop {
         .map_err(|error| DesktopError::Unavailable(error.to_string()))?;
         Ok(desktop)
     }
+
+    /// Start one local application without passing arguments to a shell.
+    pub async fn launch_app(&self, target: &str) -> Result<(), DesktopError> {
+        self.launcher.launch(target).await
+    }
+}
+
+static APP_LAUNCHER: OnceLock<launcher::Launcher> = OnceLock::new();
+
+/// Start one local application on Windows using cached discovery and `ShellExecuteExW`.
+pub async fn launch_app(target: &str) -> Result<(), DesktopError> {
+    APP_LAUNCHER
+        .get_or_init(launcher::Launcher::discover)
+        .launch(target)
+        .await
 }
 
 fn rect(raw: RECT) -> Rect {
@@ -99,6 +133,7 @@ fn monitor_info(monitor: HMONITOR) -> Result<MonitorInfo, DesktopError> {
         bounds: rect(info.monitorInfo.rcMonitor),
         scale_factor: f64::from(dpi) / 96.0,
         primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        work_area: Some(rect(info.monitorInfo.rcWork)),
     })
 }
 
@@ -136,35 +171,85 @@ fn probe_exclusion() -> bool {
     }
 }
 
+fn window_class(hwnd: HWND) -> Option<String> {
+    let mut class = [0; 256];
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    (len > 0).then(|| String::from_utf16_lossy(&class[..len as usize]))
+}
+
+fn focused_editable(hwnd: HWND) -> Option<bool> {
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetGUIThreadInfo(0, &mut gui) == 0 || gui.hwndActive != hwnd || gui.hwndFocus.is_null() {
+            return None;
+        }
+        let focus = gui.hwndFocus;
+        if gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
+            != 0
+            || IsWindowEnabled(focus) == 0
+        {
+            return Some(false);
+        }
+        let class = window_class(focus)?.to_ascii_lowercase();
+        if class == "scintilla" {
+            const SCI_GETREADONLY: u32 = 2140;
+            let mut readonly = 0;
+            let ok = SendMessageTimeoutW(
+                focus,
+                SCI_GETREADONLY,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                50,
+                &mut readonly,
+            );
+            return (ok != 0).then_some(readonly == 0);
+        }
+        if class == "edit" || class.starts_with("richedit") {
+            SetLastError(0);
+            let style = GetWindowLongW(focus, GWL_STYLE);
+            return win32_plan::edit_style_editable(style, GetLastError());
+        }
+        Some(false)
+    }
+}
+
+pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
+    let _pixels = PhysicalPixels::enter().map_err(backend)?;
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect_monitor),
+            (&raw mut handles) as LPARAM,
+        )
+    };
+    if ok == 0 || handles.is_empty() {
+        return Err(DesktopError::Unavailable(format!(
+            "EnumDisplayMonitors: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    let mut monitors = handles
+        .into_iter()
+        .map(monitor_info)
+        .collect::<Result<Vec<_>, _>>()?;
+    // A change in enumeration order alone does not invalidate a frame.
+    monitors.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(monitors)
+}
+
 impl Driver for Win32Desktop {
     fn core(&self) -> &DesktopCore {
         &self.core
     }
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
-        let _pixels = PhysicalPixels::enter().map_err(backend)?;
-        let mut handles: Vec<HMONITOR> = Vec::new();
-        let ok = unsafe {
-            EnumDisplayMonitors(
-                null_mut(),
-                null(),
-                Some(collect_monitor),
-                (&raw mut handles) as LPARAM,
-            )
-        };
-        if ok == 0 || handles.is_empty() {
-            return Err(DesktopError::Unavailable(format!(
-                "EnumDisplayMonitors: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        let mut monitors = handles
-            .into_iter()
-            .map(monitor_info)
-            .collect::<Result<Vec<_>, _>>()?;
-        // A change in enumeration order alone does not invalidate a frame.
-        monitors.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(monitors)
+        enumerate_monitors()
     }
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
@@ -180,25 +265,21 @@ impl Driver for Win32Desktop {
             }
             let mut title = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
             let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            let mut class = [0; 256];
-            let class_len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
             let mut bounds = RECT::default();
             Ok(Some(WindowInfo {
+                editable: focused_editable(hwnd),
                 id: format!("{hwnd:p}"),
                 title: String::from_utf16_lossy(&title[..length as usize]),
-                app: (class_len > 0)
-                    .then(|| String::from_utf16_lossy(&class[..class_len as usize])),
+                app: window_class(hwnd),
                 bounds: (GetWindowRect(hwnd, &mut bounds) != 0).then(|| rect(bounds)),
             }))
         }
     }
 
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-        let mut point = POINT::default();
+        let pixels = PhysicalPixels::enter().map_err(backend)?;
+        let point = pixels.cursor().map_err(backend)?;
         unsafe {
-            if GetPhysicalCursorPos(&mut point) == 0 {
-                return Err(backend(io::Error::last_os_error()));
-            }
             Ok(Some((
                 point.x,
                 point.y,
@@ -221,7 +302,11 @@ impl Driver for Win32Desktop {
     }
 
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
-        input::key(key, pressed)
+        self.keys.lock().unwrap().set(key, pressed)
+    }
+
+    fn key_needs_release(&self, key: &str) -> bool {
+        self.keys.lock().unwrap().held(key)
     }
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
@@ -239,11 +324,6 @@ impl Driver for Win32Desktop {
     }
 
     fn caps(&self) -> Capabilities {
-        Capabilities {
-            capture: true,
-            capture_exclusion: probe_exclusion(),
-            input_injection: true,
-            physical_input_monitoring: input::Hooks::install().is_ok(),
-        }
+        self.capabilities
     }
 }

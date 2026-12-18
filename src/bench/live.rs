@@ -50,6 +50,7 @@ async fn grounder_ui_round_trip() {
             api_key_env: None,
             thinking: None,
             reasoning_effort: None,
+            cache: None,
         },
     );
     let models = build_models(&config).unwrap();
@@ -67,6 +68,7 @@ async fn grounder_ui_round_trip() {
             width: 1280,
             height: 800,
         },
+        work_area: None,
     }])
     .unwrap();
     desktop.set_frame(frame).unwrap();

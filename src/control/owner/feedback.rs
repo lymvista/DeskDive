@@ -15,6 +15,7 @@ use super::*;
 #[derive(Clone)]
 pub(super) struct Feedback {
     generation_id: u64,
+    motion_trail: bool,
     seq: Arc<AtomicU64>,
     token: CancellationToken,
     overlay: Arc<dyn Overlay>,
@@ -24,6 +25,7 @@ impl Owner {
     pub(super) fn feedback(&self) -> Feedback {
         Feedback {
             generation_id: self.status.generation_id,
+            motion_trail: self.config.motion_trail,
             seq: self.hud_seq.clone(),
             token: self.token.clone(),
             overlay: self.overlay.clone(),
@@ -273,14 +275,50 @@ impl DesktopBackend for ActionFeedback {
         primitive: Primitive,
         token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        self.apply_paced(id, primitive, Default::default(), token)
+    }
+
+    fn apply_paced(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        pacing: crate::control::ActionPacing,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         Box::pin(async move {
             let (pointer, impact) = self.begin(id, &primitive);
-            let receipt = self.desktop.apply(id, primitive, token).await?;
+            let sampled =
+                matches!(primitive, Primitive::Move { .. }) && self.state.lock().unwrap().streaming;
+            let glide = !sampled
+                && matches!(
+                    primitive,
+                    Primitive::Move { .. }
+                        | Primitive::Click { .. }
+                        | Primitive::Drag { .. }
+                        | Primitive::Scroll { .. }
+                );
+            let action = self.desktop.apply_paced(id, primitive, pacing, token);
+            let receipt = if !glide || !self.cues.motion_trail {
+                action.await?
+            } else {
+                let cues = self.cues.clone();
+                <dyn DesktopBackend>::with_motion_feedback(
+                    move |at| cues.send(HudCueKind::Pointer { at }),
+                    action,
+                )
+                .await?
+            };
             if receipt.observation_id == id {
                 let mut state = self.state.lock().unwrap();
                 state.acted = true;
                 state.pointer = pointer;
                 drop(state);
+                if sampled
+                    && self.cues.motion_trail
+                    && let Some(at) = pointer.at
+                {
+                    self.cues.send(HudCueKind::Pointer { at });
+                }
                 if let Some(cue) = impact {
                     self.cues.send(cue);
                 }
@@ -299,6 +337,10 @@ impl DesktopBackend for ActionFeedback {
 
     fn capabilities(&self) -> Capabilities {
         self.desktop.capabilities()
+    }
+
+    fn paste_chord(&self) -> Vec<String> {
+        self.desktop.paste_chord()
     }
 
     fn capture_backend(&self) -> Option<&'static str> {

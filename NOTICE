@@ -45,6 +45,42 @@ r-efi 7.2.0
 https://github.com/r-efi/r-efi
 DeskDive selects Apache-2.0 for this target-specific dependency.
 
+crossterm 0.29.0
+Copyright (c) 2019 Timon
+https://github.com/crossterm-rs/crossterm
+Terminal control and events. MIT.
+
+ratatui 0.30.2 (with ratatui-core 0.1.2, ratatui-crossterm 0.1.2, ratatui-widgets 0.3.2)
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers
+https://github.com/ratatui/ratatui
+Interactive terminal UI rendering. MIT.
+
+compact_str 0.9.1
+Copyright (c) 2021 Parker Timmerman
+https://github.com/ParkMyCar/compact_str
+Compact string dependency of ratatui. MIT.
+
+lru 0.18.5
+Copyright (c) 2016 Jerome Froelich
+https://github.com/jeromefroe/lru-rs
+LRU cache dependency of ratatui. MIT.
+
+strum 0.28.0
+Copyright (c) 2019 Peter Glotfelty
+https://github.com/Peternator7/strum
+Enum derive macros dependency of ratatui. MIT.
+
+zbus 6.6.0
+Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
+https://github.com/z-galaxy/zbus
+Linux tray and Wayland D-Bus integration. MIT.
+
+wlr-layer-shell-unstable-v1 (wlr-protocols)
+Copyright (c) 2017 Drew DeVault
+https://gitlab.freedesktop.org/wlroots/wlr-protocols
+Wayland layer-shell protocol definition in protocols/wlr-layer-shell-unstable-v1.xml. MIT.
+
 Bundled web fonts (site/assets/fonts)
 -------------------------------------
 JetBrains Mono
@@ -67,4 +103,11 @@ THIRD_PARTY_LICENSES/OFL-1.1.txt applies to JetBrains Mono, Plus Jakarta Sans,
 and Space Grotesk under site/assets/fonts/.
 THIRD_PARTY_LICENSES/open-skydive-MIT.txt
 THIRD_PARTY_LICENSES/freefall-MIT.txt
+THIRD_PARTY_LICENSES/crossterm-MIT.txt
+THIRD_PARTY_LICENSES/ratatui-MIT.txt
+THIRD_PARTY_LICENSES/compact_str-MIT.txt
+THIRD_PARTY_LICENSES/lru-MIT.txt
+THIRD_PARTY_LICENSES/strum-MIT.txt
 THIRD_PARTY_LICENSES/tiny-skia-BSD-3-Clause.txt
+THIRD_PARTY_LICENSES/wlr-protocols-MIT.txt
+THIRD_PARTY_LICENSES/zbus-MIT.txt

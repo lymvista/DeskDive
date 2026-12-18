@@ -35,13 +35,18 @@ struct Warm {
 
 #[derive(Clone)]
 pub(super) struct Dexter {
+    billing: super::Billing,
     endpoint: Url,
     auth: Option<HeaderValue>,
     warm: Arc<Mutex<Option<Warm>>>,
 }
 
 impl Dexter {
-    pub fn new(profile: &ProfileConfig, key: Option<&str>) -> Result<Self, ModelError> {
+    pub fn new(
+        profile: &ProfileConfig,
+        key: Option<&str>,
+        billing: super::Billing,
+    ) -> Result<Self, ModelError> {
         let url = profile.endpoint_url()?;
         let mut endpoint = Url::parse(url)
             .ok()
@@ -59,6 +64,7 @@ impl Dexter {
             })
             .transpose()?;
         Ok(Self {
+            billing,
             endpoint,
             auth,
             warm: Arc::default(),
@@ -182,6 +188,8 @@ impl Dexter {
             };
             let jpeg = encode(first.frame.clone()).await?;
             let started = Instant::now();
+            ctx.check_budget()?;
+            self.billing.reserve()?;
             let (socket, config) = self.acquire(view, &jpeg, sid).await?;
             telemetry::record(|trace| {
                 trace.model = config.model.clone();

@@ -7,17 +7,109 @@ use cosmic_text::{
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 
 use super::*;
-use crate::ui_copy::*;
+use crate::i18n::{I18nCatalog, MsgKey};
 
 const INK: Color = Color::rgb(244, 241, 234);
-const MUTED: Color = Color::rgb(156, 160, 168);
+const MUTED: Color = Color::rgb(194, 191, 184);
 const ACCENT: Color = Color::rgb(217, 78, 40);
 const GLASS_GLOW: Color = Color::rgb(125, 211, 252);
 const GLASS_LINE: Color = Color::rgb(240, 249, 255);
 const SOFT_SHADOW: Color = Color::rgb(15, 23, 42);
-const DARK: Color = Color::rgba(20, 21, 24, 248);
-const RIM: Color = Color::rgba(47, 50, 56, 220);
-const WHITE: Color = Color::rgb(255, 255, 255);
+const DARK: Color = Color::rgba(20, 21, 24, 250);
+const RIM: Color = Color::rgb(116, 116, 119);
+const COAL: Color = Color::rgb(20, 21, 24);
+const AMBER: Color = Color::rgb(255, 211, 148);
+
+// Font discovery scans the whole system. Share that immutable inventory
+// between offscreen previews and the owner, keeping shaping caches local.
+pub(super) fn font_system() -> FontSystem {
+    static FONTS: std::sync::OnceLock<(String, cosmic_text::fontdb::Database)> =
+        std::sync::OnceLock::new();
+    let (locale, db) = FONTS.get_or_init(|| {
+        let (locale, mut db) = FontSystem::new().into_locale_and_db();
+        let families = if cfg!(target_os = "windows") {
+            ["Segoe UI", "Arial"]
+        } else if cfg!(target_os = "macos") {
+            [".AppleSystemUIFont", "Helvetica Neue"]
+        } else {
+            ["Noto Sans", "DejaVu Sans"]
+        };
+        for name in families {
+            if db
+                .faces()
+                .any(|f| f.families.iter().any(|(family, _)| family == name))
+            {
+                db.set_sans_serif_family(name);
+                break;
+            }
+        }
+        (locale, db)
+    });
+    FontSystem::new_with_locale_and_db(locale.clone(), db.clone())
+}
+
+fn line_path(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
+    let mut p = PathBuilder::new();
+    p.move_to(a.0, a.1);
+    p.line_to(b.0, b.1);
+    p.finish()
+}
+
+pub(super) fn face(pixels: &mut Pixmap, radius_px: u32, s: f32, opacity: u8) {
+    let b = Rect {
+        x: 0,
+        y: 0,
+        width: pixels.width(),
+        height: pixels.height(),
+    };
+    let edge = (0.75 * s).round().max(1.) as u32;
+    let Some(outer) = rounded(b, radius_px as f32) else {
+        return;
+    };
+    let Some(inner) = rounded(inset(b, edge, edge), radius_px.saturating_sub(edge) as f32) else {
+        return;
+    };
+    let mut rim = PathBuilder::new();
+    rim.push_path(&outer);
+    rim.push_path(&inner);
+    pixels.fill_path(
+        &rim.finish().unwrap(),
+        &paint(RIM),
+        FillRule::EvenOdd,
+        Transform::identity(),
+        None,
+    );
+    fill(pixels, &inner, Color::rgba(20, 21, 24, opacity));
+}
+
+pub(super) fn label_size(
+    fonts: &mut FontSystem,
+    text: &str,
+    s: f32,
+    area: Rect,
+    index: bool,
+) -> (u32, u32) {
+    let px = |n: f32| (n * s).round() as u32;
+    let (pad, min, weight) = if index {
+        (px(8.), px(28.), Weight::BOLD)
+    } else {
+        (px(10.), px(32.), Weight::NORMAL)
+    };
+    let natural = if index {
+        measure_text(fonts, text, None, s, weight).0
+    } else {
+        crate::i18n::measure_width(fonts, text, 14. * s).ceil() as u32
+    };
+    let w = (natural + pad * 2).max(min).min(px(320.)).min(area.width);
+    let (_, h) = measure_text(
+        fonts,
+        text,
+        Some(w.saturating_sub(pad * 2).max(1)),
+        s,
+        weight,
+    );
+    (w, (h + px(8.)).max(min).min(area.height))
+}
 
 pub struct RenderedScene {
     pub canvas: Pixmap,
@@ -26,8 +118,9 @@ pub struct RenderedScene {
 }
 
 pub(super) struct Renderer {
-    fonts: FontSystem,
+    pub(super) fonts: FontSystem,
     cache: SwashCache,
+    pub(super) displays: Vec<crate::desktop::MonitorInfo>,
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -36,7 +129,7 @@ fn paint(color: Color) -> Paint<'static> {
     paint
 }
 
-fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32) {
+pub(super) fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32) {
     let stroke = Stroke {
         width,
         line_cap: LineCap::Round,
@@ -47,12 +140,11 @@ fn stroke(pixels: &mut Pixmap, path: &Path, color: Color, width: f32) {
 }
 
 fn outline(canvas: &mut Pixmap, path: &Path) {
-    stroke(canvas, path, alpha(SOFT_SHADOW, 0.28), 3.4);
-    stroke(canvas, path, alpha(GLASS_GLOW, 0.45), 2.4);
-    stroke(canvas, path, alpha(GLASS_LINE, 0.92), 1.5);
+    stroke(canvas, path, alpha(COAL, 0.9), 3.5);
+    stroke(canvas, path, INK, 1.5);
 }
 
-fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
+pub(super) fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
     pixels.fill_path(
         path,
         &paint(color),
@@ -62,22 +154,23 @@ fn fill(pixels: &mut Pixmap, path: &Path, color: Color) {
     );
 }
 
-fn rounded(b: Rect, radius: f32) -> Option<Path> {
+pub(super) fn rounded(b: Rect, radius: f32) -> Option<Path> {
     let (x, y, w, h) = (b.x as f32, b.y as f32, b.width as f32, b.height as f32);
     if w <= 0.0 || h <= 0.0 {
         return None;
     }
     let r = radius.min(w.min(h) * 0.5);
     let mut p = PathBuilder::new();
+    let d = r * 0.44771525;
     p.move_to(x + r, y);
     p.line_to(x + w - r, y);
-    p.quad_to(x + w, y, x + w, y + r);
+    p.cubic_to(x + w - d, y, x + w, y + d, x + w, y + r);
     p.line_to(x + w, y + h - r);
-    p.quad_to(x + w, y + h, x + w - r, y + h);
+    p.cubic_to(x + w, y + h - d, x + w - d, y + h, x + w - r, y + h);
     p.line_to(x + r, y + h);
-    p.quad_to(x, y + h, x, y + h - r);
+    p.cubic_to(x + d, y + h, x, y + h - d, x, y + h - r);
     p.line_to(x, y + r);
-    p.quad_to(x, y, x + r, y);
+    p.cubic_to(x, y + d, x + d, y, x + r, y);
     p.close();
     p.finish()
 }
@@ -96,14 +189,14 @@ fn raster(bounds: Rect) -> Result<Pixmap, OverlayError> {
         .ok_or_else(|| OverlayError::Backend(format!("pixmap {bounds:?}")))
 }
 
-fn arrow(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
+fn arrow(a: (f32, f32), b: (f32, f32), scale: f32) -> Option<Path> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len = dx.hypot(dy);
     if len < 1.0 {
         return PathBuilder::from_circle(a.0, a.1, 2.0);
     }
     let (ux, uy) = (dx / len, dy / len);
-    let head = (0.42 * len).min(18.0);
+    let head = (0.42 * len).min(14.0 * scale);
     let mut p = PathBuilder::new();
     p.move_to(a.0, a.1);
     p.line_to(b.0, b.1);
@@ -114,15 +207,122 @@ fn arrow(a: (f32, f32), b: (f32, f32)) -> Option<Path> {
     p.finish()
 }
 
+/// Source-over compositing into the premultiplied tiny-skia byte buffer.
+pub(super) fn draw_text(
+    (fonts, cache): (&mut FontSystem, &mut SwashCache),
+    pixels: &mut Pixmap,
+    b: Rect,
+    text: &str,
+    color: Color,
+    style: (f32, Weight, Align),
+    editing: bool,
+) -> i32 {
+    if b.width == 0 || b.height == 0 || text.is_empty() {
+        return 0;
+    }
+    let (size, weight, align) = style;
+    let mut buffer = Buffer::new_empty(Metrics::new(size, b.height as f32));
+    buffer.set_size(Some(b.width as f32), Some(b.height as f32));
+    buffer.set_wrap(Wrap::None);
+    let limit = EllipsizeHeightLimit::Lines(1);
+    buffer.set_ellipsize(if editing {
+        Ellipsize::Start(limit)
+    } else {
+        Ellipsize::End(limit)
+    });
+    buffer.set_text(
+        text.lines().next().unwrap_or_default(),
+        &Attrs::new().weight(weight),
+        Shaping::Advanced,
+        Some(align),
+    );
+    buffer.shape_until_scroll(fonts, false);
+    let width = buffer
+        .layout_runs()
+        .next()
+        .map_or(0, |r| r.line_w.ceil() as i32);
+    draw_buffer((fonts, cache), pixels, b, color, &mut buffer);
+    width
+}
+
+fn wrap_text(
+    fonts: &mut FontSystem,
+    text: &str,
+    width: Option<u32>,
+    scale: f32,
+    weight: Weight,
+) -> Buffer {
+    let mut buffer = Buffer::new_empty(Metrics::new(14. * scale, 20. * scale));
+    buffer.set_size(width.map(|value| value as f32), None);
+    buffer.set_wrap(Wrap::WordOrGlyph);
+    buffer.set_text(
+        text,
+        &Attrs::new().weight(weight),
+        Shaping::Advanced,
+        Some(Align::Left),
+    );
+    buffer.shape_until_scroll(fonts, false);
+    buffer
+}
+
+pub(super) fn measure_text(
+    fonts: &mut FontSystem,
+    text: &str,
+    width: Option<u32>,
+    scale: f32,
+    weight: Weight,
+) -> (u32, u32) {
+    wrap_text(fonts, text, width, scale, weight)
+        .layout_runs()
+        .fold((0, 0), |(w, _), r| {
+            (
+                w.max(r.line_w.ceil() as u32),
+                (r.line_top + r.line_height).ceil() as u32,
+            )
+        })
+}
+
+pub(super) fn draw_buffer(
+    (fonts, cache): (&mut FontSystem, &mut SwashCache),
+    pixels: &mut Pixmap,
+    b: Rect,
+    color: Color,
+    buffer: &mut Buffer,
+) {
+    let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
+    let dst = pixels.data_mut();
+    buffer.draw(fonts, cache, color, |x, y, w, h, c| {
+        for py in y..y + h as i32 {
+            for px in x..x + w as i32 {
+                let (dx, dy) = (b.x + px, b.y + py);
+                if px < 0
+                    || py < 0
+                    || px >= b.width as i32
+                    || py >= b.height as i32
+                    || !(0..pw).contains(&dx)
+                    || !(0..ph).contains(&dy)
+                {
+                    continue;
+                }
+                let i = 4 * (dy as usize * pw as usize + dx as usize);
+                let alpha = u32::from(c.a());
+                for (d, s) in dst[i..i + 4].iter_mut().zip([c.r(), c.g(), c.b(), 255]) {
+                    *d = ((u32::from(s) * alpha + u32::from(*d) * (255 - alpha) + 127) / 255) as u8;
+                }
+            }
+        }
+    });
+}
+
 impl Renderer {
     pub(super) fn new() -> Self {
         Self {
-            fonts: FontSystem::new(),
+            fonts: font_system(),
             cache: SwashCache::new(),
+            displays: vec![],
         }
     }
 
-    /// Source-over compositing into the premultiplied tiny-skia byte buffer.
     fn text(
         &mut self,
         pixels: &mut Pixmap,
@@ -132,68 +332,38 @@ impl Renderer {
         style: (f32, Weight, Align),
         editing: bool,
     ) -> i32 {
-        if b.width == 0 || b.height == 0 || text.is_empty() {
-            return 0;
-        }
-        let (size, weight, align) = style;
-        let mut buffer = Buffer::new_empty(Metrics::new(size, b.height as f32));
-        buffer.set_size(Some(b.width as f32), Some(b.height as f32));
-        buffer.set_wrap(Wrap::None);
-        let limit = EllipsizeHeightLimit::Lines(1);
-        buffer.set_ellipsize(if editing {
-            Ellipsize::Start(limit)
-        } else {
-            Ellipsize::End(limit)
-        });
-        buffer.set_text(
-            text.lines().next().unwrap_or_default(),
-            &Attrs::new().weight(weight),
-            Shaping::Advanced,
-            Some(align),
-        );
-        buffer.shape_until_scroll(&mut self.fonts, false);
-        let width = buffer
-            .layout_runs()
-            .next()
-            .map_or(0, |r| r.line_w.ceil() as i32);
-        let (pw, ph) = (pixels.width() as i32, pixels.height() as i32);
-        let dst = pixels.data_mut();
-        buffer.draw(&mut self.fonts, &mut self.cache, color, |x, y, w, h, c| {
-            for py in y..y + h as i32 {
-                for px in x..x + w as i32 {
-                    let (dx, dy) = (b.x + px, b.y + py);
-                    if px < 0
-                        || py < 0
-                        || px >= b.width as i32
-                        || py >= b.height as i32
-                        || !(0..pw).contains(&dx)
-                        || !(0..ph).contains(&dy)
-                    {
-                        continue;
-                    }
-                    let i = 4 * (dy as usize * pw as usize + dx as usize);
-                    let alpha = u32::from(c.a());
-                    for (d, s) in dst[i..i + 4].iter_mut().zip([c.r(), c.g(), c.b(), 255]) {
-                        *d = ((u32::from(s) * alpha + u32::from(*d) * (255 - alpha) + 127) / 255)
-                            as u8;
-                    }
-                }
-            }
-        });
-        width
+        draw_text(
+            (&mut self.fonts, &mut self.cache),
+            pixels,
+            b,
+            text,
+            color,
+            style,
+            editing,
+        )
     }
 
+    #[cfg(test)]
     pub(super) fn render(
         &mut self,
         scene: &Scene,
         workspace: Rect,
         dock: Rect,
-        command: &str,
+        presentation: &HudPresentation,
         top_offset: u32,
     ) -> Result<RenderedScene, OverlayError> {
-        let layout = PillLayout::with_top_offset(scene, dock, top_offset);
-        let canvas = self.annotations(scene, workspace)?;
-        let pill = self.pill(&scene.pill, &layout, command, None)?;
+        let layout = PillLayout::live_with_fonts(
+            scene,
+            dock,
+            HudOptions {
+                top_offset,
+                ..Default::default()
+            },
+            presentation,
+            &mut self.fonts,
+        );
+        let canvas = self.annotations(scene, workspace, presentation, layout.scale)?;
+        let pill = self.pill(&scene.pill, &layout, "", None)?;
         Ok(RenderedScene {
             canvas,
             pill,
@@ -201,12 +371,243 @@ impl Renderer {
         })
     }
 
+    fn scale_at(&self, (x, y): (i32, i32), fallback: f32) -> f32 {
+        self.displays
+            .iter()
+            .find(|m| m.bounds.contains(x, y))
+            .map_or(fallback, |m| (m.scale_factor as f32).clamp(0.5, 3.))
+    }
+
+    // Physical displays need not tile their bounding rectangle. Only clear
+    // scanline spans in gaps that a new path could have crossed.
+    fn clip_outputs(&self, pixels: &mut Pixmap, workspace: Rect, damage: &[Rect]) {
+        if self.displays.len() < 2 {
+            return;
+        }
+        let stride = pixels.width() as usize;
+        for rect in damage {
+            let end = rect.x as usize + rect.width as usize;
+            for row in rect.y as usize..rect.y as usize + rect.height as usize {
+                let y = workspace.y + row as i32;
+                let mut x = rect.x as usize;
+                for m in &self.displays {
+                    if !m.bounds.contains(m.bounds.x, y) {
+                        continue;
+                    }
+                    let left = (m.bounds.x - workspace.x).max(0) as usize;
+                    if left > x {
+                        pixels.pixels_mut()[row * stride + x..row * stride + left.min(end)]
+                            .fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+                    }
+                    x = x.max(left + m.bounds.width as usize);
+                    if x >= end {
+                        break;
+                    }
+                }
+                if x < end {
+                    pixels.pixels_mut()[row * stride + x..row * stride + end]
+                        .fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+                }
+            }
+        }
+    }
+
+    fn area(&self, workspace: Rect, (x, y): (i32, i32)) -> Rect {
+        let b = self
+            .displays
+            .iter()
+            .find(|m| m.bounds.contains(x, y))
+            .map_or(workspace, |m| m.bounds);
+        let b = layout::intersection(b, workspace).unwrap_or(workspace);
+        Rect {
+            x: b.x - workspace.x,
+            y: b.y - workspace.y,
+            ..b
+        }
+    }
+
+    fn marker(
+        &mut self,
+        marks: &mut Marks<'_>,
+        workspace: Rect,
+        point: (i32, i32),
+        text: &str,
+        color: Color,
+        occupied: &mut Vec<Rect>,
+    ) {
+        let s = marks.scale;
+        let area = self.area(workspace, point);
+        let (width, height) = label_size(&mut self.fonts, text, s, area, true);
+        let x = point.0 - workspace.x;
+        let y = point.1 - workspace.y;
+        let (w, h) = (width as i32, height as i32);
+        let gap = (27. * s).round() as i32;
+        let candidates = [
+            (x - w / 2, y - h - gap),
+            (x - w / 2, y + gap),
+            (x + gap, y - h / 2),
+            (x - w - gap, y - h / 2),
+        ];
+        let position = |(x, y): (i32, i32)| Rect {
+            x: x.clamp(area.x, area.x + (area.width - width) as i32),
+            y: y.clamp(area.y, area.y + (area.height - height) as i32),
+            width,
+            height,
+        };
+        let b = candidates
+            .into_iter()
+            .map(position)
+            .find(|b| {
+                !b.contains(x, y)
+                    && !occupied
+                        .iter()
+                        .any(|r| layout::intersection(*b, *r).is_some())
+            })
+            .unwrap_or_else(|| position(candidates[0]));
+        occupied.push(b);
+        if let Some(path) = rounded(b, height as f32 * 0.5) {
+            marks.mark(&path, 2.);
+            fill(marks.pixels, &path, DARK);
+            stroke(marks.pixels, &path, color, 1.5 * s);
+            self.wrapped(
+                marks.pixels,
+                inset(b, (8. * s).round() as u32, 0),
+                text,
+                s,
+                Weight::BOLD,
+                Align::Center,
+            );
+        }
+    }
+
+    fn previews(
+        &mut self,
+        canvas: &mut Pixmap,
+        workspace: Rect,
+        steps: &[ConfirmPreview],
+        scale: f32,
+        numbered: bool,
+    ) {
+        let local = |(x, y): (i32, i32)| {
+            (
+                (x - workspace.x) as f32 + 0.5,
+                (y - workspace.y) as f32 + 0.5,
+            )
+        };
+        let ends = |step: &ConfirmPreview| match step.geometry {
+            PreviewGeometry::Target(t) => (t.point, t.point),
+            PreviewGeometry::Drag { from, to } => (from, to),
+        };
+        for pair in steps.windows(2) {
+            let from = local(ends(&pair[0]).1);
+            let to = local(ends(&pair[1]).0);
+            if let Some(path) = line_path(from, to) {
+                let mut style = Stroke {
+                    dash: tiny_skia::StrokeDash::new(vec![5. * scale, 4. * scale], 0.),
+                    ..Default::default()
+                };
+                for (width, color) in [(3.5, alpha(COAL, 0.9)), (1.5, ACCENT)] {
+                    style.width = width * scale;
+                    canvas.stroke_path(&path, &paint(color), &style, Transform::identity(), None);
+                }
+            }
+        }
+        let mut marks = Marks {
+            pixels: canvas,
+            damage: vec![],
+            scale,
+        };
+        let mut occupied = Vec::new();
+        for step in steps {
+            let scale = self.scale_at(ends(step).1, scale);
+            marks.scale = scale;
+            let mut draw = |path: Option<Path>, width: f32| {
+                if let Some(path) = path {
+                    stroke(marks.pixels, &path, alpha(COAL, 0.9), (width + 2.) * scale);
+                    stroke(marks.pixels, &path, ACCENT, width * scale);
+                }
+            };
+            match step.geometry {
+                PreviewGeometry::Target(HudTarget {
+                    bounds: Some(b), ..
+                }) => {
+                    draw(
+                        rounded(
+                            Rect {
+                                x: b.x - workspace.x,
+                                y: b.y - workspace.y,
+                                ..b
+                            },
+                            4. * scale,
+                        ),
+                        2.,
+                    );
+                }
+                PreviewGeometry::Drag { from, to } => {
+                    let (x, y) = local(from);
+                    let (u, v) = local(to);
+                    let len = (u - x).hypot(v - y);
+                    if len > 5. * scale {
+                        let t = 5. * scale / len;
+                        draw(
+                            arrow((x + t * (u - x), y + t * (v - y)), (u, v), scale),
+                            2.5,
+                        );
+                    }
+                    draw(PathBuilder::from_circle(x, y, 5. * scale), 2.5);
+                }
+                _ => {}
+            }
+            let point = ends(step).1;
+            let (x, y) = local(point);
+            draw(PathBuilder::from_circle(x, y, 21. * scale), 2.5);
+            if numbered && let Some(index) = step.step_index {
+                let label = match step.label.as_deref().filter(|t| !t.trim().is_empty()) {
+                    Some(t) => format!("{index}  {t}"),
+                    None => index.to_string(),
+                };
+                self.marker(&mut marks, workspace, point, &label, ACCENT, &mut occupied);
+            }
+        }
+    }
     pub(super) fn annotations(
         &mut self,
         scene: &Scene,
         workspace: Rect,
+        presentation: &HudPresentation,
+        scale: f32,
     ) -> Result<Pixmap, OverlayError> {
         let mut canvas = raster(workspace)?;
+        if let HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+            preview: Some(preview),
+            ..
+        }) = presentation
+        {
+            self.previews(
+                &mut canvas,
+                workspace,
+                std::slice::from_ref(preview),
+                scale,
+                false,
+            );
+        }
+        if let HudPresentation::DryRun(steps) = presentation {
+            self.previews(&mut canvas, workspace, steps, scale, true);
+        }
+        if !matches!(presentation, HudPresentation::None)
+            || matches!(scene.pill, PillState::Reviewing(_))
+        {
+            self.clip_outputs(
+                &mut canvas,
+                workspace,
+                &[Rect {
+                    x: 0,
+                    y: 0,
+                    ..workspace
+                }],
+            );
+            return Ok(canvas);
+        }
         // Annotation sizes and coordinates are physical desktop pixels.
         let pos = |p: NormPoint| -> Result<_, OverlayError> {
             let (x, y) = p
@@ -234,27 +635,29 @@ impl Renderer {
                     },
                     6.0,
                 ),
-                OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?),
+                OverlayShape::Arrow { from, to } => arrow(pos(*from)?, pos(*to)?, 1.),
                 OverlayShape::Label { at, text } => {
                     let (x, y) = pos(*at)?;
-                    let width =
-                        (text.chars().count().min(40) as u32 * 10 + 24).min(workspace.width);
+                    let anchor = (workspace.x + x as i32, workspace.y + y as i32);
+                    let scale = self.scale_at(anchor, scale);
+                    let area = self.area(workspace, anchor);
+                    let (width, height) = label_size(&mut self.fonts, text, scale, area, false);
                     let b = Rect {
-                        x: (x as i32).min((workspace.width - width) as i32),
-                        y: (y as i32).min(workspace.height.saturating_sub(32) as i32),
+                        x: (x as i32).clamp(area.x, area.x + (area.width - width) as i32),
+                        y: (y as i32).clamp(area.y, area.y + (area.height - height) as i32),
                         width,
-                        height: 32,
+                        height,
                     };
-                    if let Some(bg) = rounded(b, 8.0) {
+                    if let Some(bg) = rounded(b, 9. * scale) {
                         fill(&mut canvas, &bg, DARK);
-                        outline(&mut canvas, &bg);
-                        self.text(
+                        stroke(&mut canvas, &bg, RIM, scale);
+                        self.wrapped(
                             &mut canvas,
-                            inset(b, 8, 0),
+                            inset(b, (10. * scale).round() as u32, 0),
                             text,
-                            INK,
-                            (14.0, Weight::SEMIBOLD, Align::Center),
-                            false,
+                            scale,
+                            Weight::NORMAL,
+                            Align::Center,
                         );
                     }
                     continue;
@@ -273,201 +676,331 @@ impl Renderer {
         command: &str,
         phase: Option<HudPhase>,
     ) -> Result<Pixmap, OverlayError> {
+        use MsgKey::*;
         let s = layout.scale;
         let px = |n: f32| (s * n).round() as u32;
+        let c = I18nCatalog::new(layout.locale);
         let mut p = raster(layout.bounds)?;
-        let b = Rect {
-            x: 0,
-            y: 0,
-            ..layout.bounds
-        };
-        if let Some(bg) = rounded(inset(b, px(1.), px(1.)), 23.0 * s) {
-            fill(&mut p, &bg, DARK);
-            stroke(&mut p, &bg, RIM, 1.25 * s);
-        }
-        let orb = match state {
-            PillState::Running => Color::rgb(34, 197, 94),
-            PillState::Listening | PillState::Editing => ACCENT,
-            PillState::Reviewing(_) | PillState::Paused => Color::rgb(229, 154, 43),
-            PillState::Ready => Color::rgb(214, 211, 203),
-            PillState::Terminated => Color::rgb(113, 117, 126),
-        };
-        let (cx, cy) = (24.0 * s, layout.orb.y as f32 + 18.0 * s);
-        for (radius, color) in [
-            (11.0, Color::rgba(orb.r(), orb.g(), orb.b(), 45)),
-            (6.0, orb),
-        ] {
-            fill(
-                &mut p,
-                &PathBuilder::from_circle(cx, cy, radius * s).unwrap(),
-                color,
-            );
-        }
-        self.status(&mut p, layout, state, phase, orb);
-        self.editor(&mut p, layout, command, *state == PillState::Editing);
-        self.buttons(&mut p, layout);
-        Ok(p)
-    }
-
-    fn status(
-        &mut self,
-        p: &mut Pixmap,
-        layout: &PillLayout,
-        state: &PillState,
-        phase: Option<HudPhase>,
-        orb: Color,
-    ) {
-        let s = layout.scale;
-        let px = |n: f32| (s * n).round() as u32;
-        let status = layout.status;
-        if let PillState::Reviewing(prompt) = state {
-            let row = Rect {
-                y: px(14.) as i32,
-                height: px(22.),
-                ..status
+        let radius = layout.radius();
+        face(
+            &mut p,
+            radius,
+            s,
+            if layout.card.is_some() { 250 } else { 240 },
+        );
+        if let Some(card) = &layout.card {
+            let b = Rect {
+                x: 0,
+                y: 0,
+                ..layout.bounds
             };
-            let compact = layout.bounds.width <= 280 || row.width < px(280.);
-            let timer = state.review_timer(Instant::now(), compact).unwrap();
-            let title_width = px(134.).min(row.width.saturating_sub(px(42.)));
-            self.text(
-                p,
-                Rect {
-                    width: title_width,
-                    ..row
-                },
-                state.status(),
-                INK,
-                (14.0 * s, Weight::BOLD, Align::Left),
-                false,
-            );
-            self.text(
-                p,
-                Rect {
-                    x: row.x + title_width as i32,
-                    width: row.width.saturating_sub(title_width),
-                    ..row
-                },
-                &timer,
-                orb,
-                (13.0 * s, Weight::MEDIUM, Align::Left),
-                false,
-            );
-            self.text(
-                p,
-                Rect {
-                    y: px(39.) as i32,
-                    ..row
-                },
-                &prompt.summary,
-                MUTED,
-                (14.0 * s, Weight::NORMAL, Align::Left),
-                false,
-            );
-        } else {
-            self.text(
-                p,
-                status,
-                phase.map_or_else(|| state.status(), HudPhase::label),
-                INK,
-                (14.0 * s, Weight::SEMIBOLD, Align::Left),
-                false,
-            );
-        }
-    }
-
-    fn editor(&mut self, p: &mut Pixmap, layout: &PillLayout, command: &str, editing: bool) {
-        let s = layout.scale;
-        let px = |n: f32| (s * n).round() as u32;
-        if let Some(input) = layout.editor
-            && let Some(bg) = rounded(input, 12.0 * s)
-        {
-            fill(p, &bg, Color::rgb(30, 32, 37));
-            if editing {
-                stroke(p, &bg, ACCENT, 1.5 * s);
+            let pad = px(2.) + px(0.75).max(1);
+            if let Some(path) = rounded(inset(b, pad, pad), radius.saturating_sub(pad) as f32) {
+                stroke(&mut p, &path, ACCENT, 2. * s);
             }
-            let (text, color) = if command.is_empty() && !editing && input.width < px(228.) {
-                (STATUS_EDITING, MUTED)
-            } else if command.is_empty() && !editing {
-                (PLACEHOLDER_INPUT, MUTED)
-            } else {
-                (command, INK)
+            let bottom =
+                (card.summary.y as u32 + card.summary.height).saturating_sub(card.overflow);
+            let pinned = card.summary.y as u32 + px(20.) <= bottom;
+            let mut write = |b: Rect, text: &str, color, weight, size| {
+                let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), size, weight);
+                let mut viewport = b;
+                if !pinned || b == card.summary {
+                    viewport.y -= card.scroll as i32;
+                }
+                let top = if pinned && b == card.summary {
+                    card.summary.y
+                } else {
+                    px(14.) as i32
+                };
+                let start = viewport.y.max(top);
+                let end = (viewport.y + viewport.height as i32).min(bottom as i32);
+                if end <= start {
+                    return;
+                }
+                let mut scroll = buffer.scroll();
+                scroll.vertical = (start - viewport.y) as f32;
+                viewport.y = start;
+                viewport.height = (end - start) as u32;
+                buffer.set_size(Some(b.width as f32), Some(viewport.height as f32));
+                buffer.set_scroll(scroll);
+                buffer.shape_until_scroll(&mut self.fonts, false);
+                draw_buffer(
+                    (&mut self.fonts, &mut self.cache),
+                    &mut p,
+                    viewport,
+                    color,
+                    &mut buffer,
+                );
             };
-            let area = inset(input, px(11.), 0);
-            let width = self.text(
-                p,
-                area,
-                text,
-                color,
-                (13.0 * s, Weight::NORMAL, Align::Left),
-                editing,
+            write(
+                layout.status,
+                &card.title,
+                INK,
+                Weight::SEMIBOLD,
+                s * 16. / 14.,
             );
-            if editing && area.width > 0 {
-                let x = area.x + width.min(area.width as i32);
-                if let Some(cursor) =
-                    tiny_skia::Rect::from_xywh(x as f32, area.y as f32 + 8.0 * s, 1.5 * s, 20.0 * s)
+            write(card.summary, &card.detail, MUTED, Weight::NORMAL, s);
+            if card.overflow > 0 {
+                let top = px(54.);
+                let height = (card.summary.y as u32 + card.summary.height)
+                    .saturating_sub(card.overflow + top);
+                let thumb = height as f32 * height as f32 / (height + card.overflow) as f32;
+                let y = top as f32
+                    + (height as f32 - thumb) * card.scroll as f32 / card.overflow as f32;
+                if let Some(r) =
+                    tiny_skia::Rect::from_xywh((b.width - px(9.)) as f32, y, 2. * s, thumb)
                 {
-                    p.fill_rect(cursor, &paint(ACCENT), Transform::identity(), None);
+                    p.fill_rect(r, &paint(MUTED), Transform::identity(), None);
                 }
             }
-        }
-    }
-
-    fn buttons(&mut self, p: &mut Pixmap, layout: &PillLayout) {
-        let s = layout.scale;
-        for (rect, label, background, foreground) in [
-            (layout.stop, BTN_STOP, Color::rgb(200, 30, 30), WHITE),
-            (layout.resume, BTN_RESUME, ACCENT, WHITE),
-            (layout.confirm, BTN_CONFIRM, INK, Color::rgb(20, 21, 24)),
-            (layout.cancel, BTN_CANCEL, Color::rgb(39, 42, 48), INK),
-        ] {
-            let Some(rect) = rect else { continue };
-            if let Some(bg) = rounded(rect, 12.0 * s) {
-                fill(p, &bg, background);
+            if let Some(timer) = card.timer
+                && let Some(secs) = state.review_seconds(Instant::now())
+            {
                 self.text(
-                    p,
-                    rect,
-                    label,
-                    foreground,
-                    (14.0 * s, Weight::BOLD, Align::Center),
+                    &mut p,
+                    timer,
+                    &c.format_auto_cancel(secs),
+                    AMBER,
+                    (13. * s, Weight::MEDIUM, Align::Left),
                     false,
                 );
             }
+            for (r, label, bg, fg) in [
+                (layout.cancel, card.decline, Color::rgb(53, 53, 57), INK),
+                (layout.confirm, card.accept, INK, COAL),
+            ] {
+                if let Some(r) = r
+                    && let Some(path) = rounded(r, 10. * s)
+                {
+                    fill(&mut p, &path, bg);
+                    self.text(
+                        &mut p,
+                        r,
+                        label,
+                        fg,
+                        (14. * s, Weight::SEMIBOLD, Align::Center),
+                        false,
+                    );
+                }
+            }
+        } else {
+            let (x, y) = (21. * s, p.height() as f32 / 2.);
+            let segment = |p: &mut Pixmap, a, b, color, width| {
+                if let Some(path) = line_path(a, b) {
+                    stroke(p, &path, color, width * s);
+                }
+            };
+            let pencil = |p: &mut Pixmap, x: f32| {
+                segment(
+                    p,
+                    (x - 5. * s, y + 5. * s),
+                    (x + 4. * s, y - 4. * s),
+                    INK,
+                    3.,
+                );
+                segment(
+                    p,
+                    (x + 6. * s, y - 6. * s),
+                    (x + 6.2 * s, y - 6.2 * s),
+                    INK,
+                    3.,
+                );
+            };
+            if let Some(r) = layout.editor {
+                if *state == PillState::Editing {
+                    pencil(&mut p, x);
+                    let pending = command.is_empty();
+                    let width = self.text(
+                        &mut p,
+                        r,
+                        if pending {
+                            c.text(PlaceholderInput)
+                        } else {
+                            command
+                        },
+                        if pending { MUTED } else { INK },
+                        (14. * s, Weight::NORMAL, Align::Left),
+                        !pending,
+                    );
+                    let caret = r.x
+                        + if pending {
+                            0
+                        } else {
+                            width.min(r.width as i32)
+                        };
+                    if let Some(cursor) =
+                        tiny_skia::Rect::from_xywh(caret as f32, y - 9. * s, 1.5 * s, 18. * s)
+                    {
+                        p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
+                    }
+                } else {
+                    pencil(&mut p, r.x as f32 + r.width as f32 / 2.);
+                }
+            }
+            let key = match state {
+                PillState::Listening if layout.muted => {
+                    segment(&mut p, (x, y - 6. * s), (x, y + 1. * s), MUTED, 4.);
+                    segment(&mut p, (x, y + 4. * s), (x, y + 7. * s), INK, 1.6);
+                    segment(
+                        &mut p,
+                        (x - 6. * s, y - 6. * s),
+                        (x + 6. * s, y + 6. * s),
+                        COAL,
+                        4.,
+                    );
+                    segment(
+                        &mut p,
+                        (x - 6. * s, y - 6. * s),
+                        (x + 6. * s, y + 6. * s),
+                        INK,
+                        1.6,
+                    );
+                    StatusMicMuted
+                }
+                PillState::Listening => {
+                    for dx in [-5., 0., 5.] {
+                        let h = if dx == 0. { 6. } else { 3. };
+                        let color = if dx == 0. && !command.is_empty() {
+                            ACCENT
+                        } else {
+                            INK
+                        };
+                        segment(
+                            &mut p,
+                            (x + dx * s, y - h * s),
+                            (x + dx * s, y + h * s),
+                            color,
+                            2.4,
+                        );
+                    }
+                    StatusListening
+                }
+                PillState::Paused => {
+                    for dx in [-3., 3.] {
+                        segment(
+                            &mut p,
+                            (x + dx * s, y - 5. * s),
+                            (x + dx * s, y + 5. * s),
+                            AMBER,
+                            3.,
+                        );
+                    }
+                    if let Some(r) = layout.resume {
+                        let cx = r.x as f32 + r.width as f32 / 2.;
+                        let mut triangle = PathBuilder::new();
+                        triangle.move_to(cx - 4. * s, y - 6. * s);
+                        triangle.line_to(cx + 6. * s, y);
+                        triangle.line_to(cx - 4. * s, y + 6. * s);
+                        triangle.close();
+                        fill(&mut p, &triangle.finish().unwrap(), INK);
+                    }
+                    StatusPausedShort
+                }
+                PillState::Running => {
+                    fill(
+                        &mut p,
+                        &PathBuilder::from_circle(x, y, 6. * s).unwrap(),
+                        ACCENT,
+                    );
+                    stroke(
+                        &mut p,
+                        &line_path((x - 2. * s, y), (x + 2. * s, y)).unwrap(),
+                        INK,
+                        2. * s,
+                    );
+                    match phase {
+                        Some(HudPhase::Thinking) => PhaseThinking,
+                        Some(HudPhase::Locating) => PhaseLocating,
+                        Some(HudPhase::Moving) => PhaseMoving,
+                        Some(HudPhase::Clicking) => PhaseClicking,
+                        Some(HudPhase::Dragging) => PhaseDragging,
+                        Some(HudPhase::Scrolling) => PhaseScrolling,
+                        Some(HudPhase::Typing) => PhaseTyping,
+                        Some(HudPhase::Checking) => PhaseChecking,
+                        None => StatusRunning,
+                    }
+                }
+                PillState::Ready | PillState::Terminated => {
+                    let path = PathBuilder::from_circle(x, y, 5. * s).unwrap();
+                    if *state == PillState::Terminated {
+                        fill(&mut p, &path, MUTED);
+                        StatusStopped
+                    } else {
+                        stroke(&mut p, &path, INK, 1.8 * s);
+                        StatusReady
+                    }
+                }
+                PillState::Editing | PillState::Reviewing(_) => StatusEditing,
+            };
+            if *state != PillState::Editing {
+                self.wrapped(
+                    &mut p,
+                    layout.status,
+                    c.text(key),
+                    s,
+                    Weight::SEMIBOLD,
+                    Align::Left,
+                );
+            }
         }
-    }
-}
-
-impl HudPhase {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Thinking => PHASE_THINKING,
-            Self::Locating => PHASE_LOCATING,
-            Self::Moving => PHASE_MOVING,
-            Self::Clicking => PHASE_CLICKING,
-            Self::Dragging => PHASE_DRAGGING,
-            Self::Scrolling => PHASE_SCROLLING,
-            Self::Typing => PHASE_TYPING,
-            Self::Checking => PHASE_CHECKING,
+        if let Some(b) = layout.stop {
+            let square = Rect {
+                x: b.x + px(8.) as i32,
+                y: b.y + (b.height.saturating_sub(px(10.)) / 2) as i32,
+                width: px(10.),
+                height: px(10.),
+            };
+            if let Some(path) = rounded(square, 2. * s) {
+                fill(&mut p, &path, ACCENT);
+            }
+            let label = Rect {
+                x: b.x + px(26.) as i32,
+                width: b.width.saturating_sub(px(26.)),
+                ..b
+            };
+            self.text(
+                &mut p,
+                label,
+                c.text(BtnStop),
+                Color::rgb(255, 182, 156),
+                (14. * s, Weight::SEMIBOLD, Align::Left),
+                false,
+            );
         }
+        Ok(p)
     }
-}
 
-pub(super) fn breathe(base: &Pixmap, layout: &PillLayout, listening: bool, elapsed: f32) -> Pixmap {
-    let mut p = base.clone();
-    let s = layout.scale;
-    let amplitude = 0.5 - 0.5 * (elapsed * std::f32::consts::TAU / 2.).cos();
-    let color = if listening {
-        ACCENT
-    } else {
-        Color::rgb(34, 197, 94)
-    };
-    if let Some(circle) = PathBuilder::from_circle(
-        24. * s,
-        layout.orb.y as f32 + 18. * s,
-        (10. + 5. * amplitude) * s,
+    fn wrapped(
+        &mut self,
+        pixels: &mut Pixmap,
+        mut b: Rect,
+        text: &str,
+        s: f32,
+        weight: Weight,
+        align: Align,
     ) {
-        fill(&mut p, &circle, alpha(color, 0.08 + 0.17 * amplitude));
+        let mut buffer = wrap_text(&mut self.fonts, text, Some(b.width), s, weight);
+        if align == Align::Center {
+            for line in &mut buffer.lines {
+                line.set_align(Some(align));
+            }
+            buffer.shape_until_scroll(&mut self.fonts, false);
+        }
+        let h = buffer
+            .layout_runs()
+            .last()
+            .map_or(0, |r| (r.line_top + r.line_height).ceil() as u32);
+        let inset = b.height.saturating_sub(h) / 2;
+        b.y += inset as i32;
+        b.height -= inset;
+        draw_buffer(
+            (&mut self.fonts, &mut self.cache),
+            pixels,
+            b,
+            INK,
+            &mut buffer,
+        );
     }
-    p
 }
 
 fn alpha(c: Color, opacity: f32) -> Color {
@@ -498,49 +1031,12 @@ impl Marks<'_> {
         }
     }
 
-    fn ring(&mut self, (x, y): (f32, f32), radius: f32, opacity: f32, glow: bool) {
+    fn ring(&mut self, (x, y): (f32, f32), radius: f32, opacity: f32) {
         let s = self.scale;
         if let Some(path) = PathBuilder::from_circle(x, y, radius * s) {
-            self.mark(&path, 5.);
-            if glow {
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_GLOW, opacity * 0.16),
-                    7. * s,
-                );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(SOFT_SHADOW, opacity * 0.18),
-                    2.6 * s,
-                );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_LINE, opacity * 0.72),
-                    1.35 * s,
-                );
-            } else {
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_GLOW, opacity * 0.26),
-                    4.5 * s,
-                );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(SOFT_SHADOW, opacity * 0.20),
-                    2.4 * s,
-                );
-                stroke(
-                    self.pixels,
-                    &path,
-                    alpha(GLASS_LINE, opacity * 0.90),
-                    1.5 * s,
-                );
-            }
+            self.mark(&path, 3.);
+            stroke(self.pixels, &path, alpha(COAL, opacity), 3.5 * s);
+            stroke(self.pixels, &path, alpha(INK, opacity), 1.5 * s);
         }
     }
 
@@ -607,6 +1103,63 @@ impl Renderer {
             damage: vec![],
             scale: s,
         };
+        // #7DD3FC. Taper by sample order even for a single burst of equal timestamps.
+        for (i, pair) in cues.trail.windows(2).enumerate() {
+            let (x, y) = point(pair[0].0);
+            let (u, v) = point(pair[1].0);
+            let weight = (i + 1) as f32 / (cues.trail.len() - 1) as f32;
+            let mut line = PathBuilder::new();
+            line.move_to(x, y);
+            line.line_to(u, v);
+            if let Some(path) = line.finish() {
+                marks.mark(&path, 3.);
+                stroke(
+                    marks.pixels,
+                    &path,
+                    alpha(GLASS_GLOW, (0.2 + 0.6 * weight) * pair[0].1),
+                    (1. + 4. * weight) * s,
+                );
+            }
+        }
+        if let Some(&(p, opacity)) = cues.trail.last() {
+            let (x, y) = point(p);
+            if let Some(dot) = PathBuilder::from_circle(x, y, 3. * s) {
+                marks.mark(&dot, 1.);
+                fill(marks.pixels, &dot, alpha(GLASS_GLOW, opacity));
+            }
+        }
+        for &(from, to) in &cues.paths {
+            let s = self.scale_at(to, s);
+            marks.scale = s;
+            if let Some(path) = arrow(point(from), point(to), s) {
+                marks.mark(&path, 3.);
+                stroke(marks.pixels, &path, alpha(COAL, 0.9), 4.5 * s);
+                stroke(marks.pixels, &path, alpha(GLASS_GLOW, 0.9), 2.5 * s);
+            }
+        }
+        if let Some((p, t)) = cues.landing {
+            let s = self.scale_at(p, s);
+            marks.scale = s;
+            let (x, y) = point(p);
+            if let Some(ring) = PathBuilder::from_circle(x, y, (8. + 24. * t) * s) {
+                marks.mark(&ring, 2.);
+                stroke(marks.pixels, &ring, alpha(GLASS_GLOW, 1. - t), 2. * s);
+            }
+        }
+        let mut occupied = Vec::new();
+        for &(p, index) in &cues.badges {
+            marks.scale = self.scale_at(p, s);
+            marks.ring(point(p), 12., 1.);
+            self.marker(
+                &mut marks,
+                workspace,
+                p,
+                &index.to_string(),
+                GLASS_GLOW,
+                &mut occupied,
+            );
+        }
+        marks.scale = s;
         if let Some((target, opacity)) = cues.target {
             let b = target.bounds.map(|r| Rect {
                 x: r.x.saturating_sub(workspace.x),
@@ -626,66 +1179,237 @@ impl Renderer {
                 stroke(marks.pixels, &path, alpha(SOFT_SHADOW, 0.22), 2.4 * s);
                 stroke(marks.pixels, &path, alpha(GLASS_GLOW, 0.85), 1.5 * s);
             }
-            marks.ring((u, v), 8., 1., false);
+            marks.ring((u, v), 8., 1.);
         }
         if let Some((p, t)) = cues.ripple {
-            marks.ring(point(p), 32. - 24. * (1. - t).powi(3), 1. - t, false);
+            marks.ring(point(p), 28. - 20. * (1. - t).powi(3), 1. - t);
         }
         if let Some(text) = &cues.shortcut {
-            let mut badge = layout.badge(text);
+            let mut badge = layout.badge(&mut self.fonts, text);
             badge.x -= workspace.x;
             badge.y -= workspace.y;
             if let Some(path) = rounded(badge, 10. * s) {
                 marks.mark(&path, 2.);
                 fill(marks.pixels, &path, DARK);
                 stroke(marks.pixels, &path, RIM, 1.5 * s);
-                self.text(
+                self.wrapped(
                     marks.pixels,
-                    badge,
+                    inset(badge, (10. * s).round() as u32, 0),
                     text,
-                    INK,
-                    (14. * s, Weight::BOLD, Align::Center),
-                    false,
+                    s,
+                    Weight::NORMAL,
+                    Align::Center,
                 );
             }
+        }
+        if !cues.paths.is_empty() {
+            self.clip_outputs(marks.pixels, workspace, &marks.damage);
         }
         marks.damage
     }
 }
 
-/// Keep the small patch under the cursor, including any stationary target,
-/// vector or badge. Moving the pointer alone does not repaint those layers.
-pub(super) fn halo(
-    pixels: &mut Pixmap,
-    (x, y): (i32, i32),
-    workspace: Rect,
-    scale: f32,
-) -> Option<(Rect, Pixmap)> {
-    use tiny_skia::IntRect;
-    let x = x.checked_sub(workspace.x)?;
-    let y = y.checked_sub(workspace.y)?;
-    let radius = (19. * scale).ceil() as i32 + 1;
-    let area = IntRect::from_ltrb(
-        x.checked_sub(radius)?,
-        y.checked_sub(radius)?,
-        x.checked_add(radius + 1)?,
-        y.checked_add(radius + 1)?,
-    )?
-    .intersect(&IntRect::from_xywh(0, 0, pixels.width(), pixels.height())?)?;
-    let patch = pixels.clone_rect(area)?;
-    let mut marks = Marks {
-        pixels,
-        damage: vec![],
-        scale,
-    };
-    marks.ring((x as f32 + 0.5, y as f32 + 0.5), 12., 1., true);
-    Some((
-        Rect {
-            x: area.x(),
-            y: area.y(),
-            width: area.width(),
-            height: area.height(),
-        },
-        patch,
-    ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{AgentPermissionRequest, JobRef};
+
+    fn cards(summary: &str) -> [(PillState, HudPresentation); 2] {
+        let prompt = ReviewPrompt {
+            review_id: 1,
+            presentation_id: 12,
+            details: ReviewDetails::from_summary(summary),
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        };
+        [
+            (
+                PillState::Reviewing(prompt.clone()),
+                HudPresentation::Trusted(TrustedPresentation::DesktopReview {
+                    prompt,
+                    preview: None,
+                }),
+            ),
+            (
+                PillState::Running,
+                HudPresentation::Trusted(TrustedPresentation::AgentPermission {
+                    presentation_id: 13,
+                    uplink_name: "codex".into(),
+                    request: AgentPermissionRequest {
+                        job_ref: JobRef(uuid::Uuid::nil()),
+                        request_id: "request".into(),
+                        title: summary.into(),
+                        allow_once: Some("once".into()),
+                        reject_once: None,
+                    },
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn trusted_cards_start_with_text_inside_a_perimeter_halo() {
+        let mut renderer = Renderer::new();
+        let host = Rect {
+            x: -800,
+            y: 40,
+            width: 800,
+            height: 600,
+        };
+        for (pill, presentation) in cards("Send report") {
+            let scene = Scene {
+                revision: 1,
+                bounds: host,
+                shapes: vec![],
+                pill,
+            };
+            let frame = renderer
+                .render(&scene, host, host, &presentation, 0)
+                .unwrap();
+            let color = |x, y| frame.pill.pixel(x, y).unwrap();
+            let vermilion = |x, y| {
+                let c = color(x, y);
+                (c.red(), c.green(), c.blue()) == (217, 78, 40)
+            };
+            assert!((0..12).any(|x| vermilion(x, 38)));
+            let (w, h) = (frame.pill.width(), frame.pill.height());
+            assert!((w - 8..w).any(|x| vermilion(x, 38)));
+            assert!((h - 8..h).any(|y| vermilion(40, y)));
+            assert!((14..46).any(|y| (18..60).any(|x| color(x, y).green() > 190)));
+            assert_eq!(frame.layout.status.x, 18);
+        }
+    }
+
+    #[test]
+    fn localized_card_controls_fit_and_stop_stays_put() {
+        use crate::{desktop::InputSource, i18n::Locale};
+        let mut renderer = Renderer::new();
+        for scale in [1., 1.5, 2.] {
+            for logical_width in [280, 640, 800] {
+                let host = Rect {
+                    x: -2048,
+                    y: 10,
+                    width: (logical_width as f32 * scale) as u32,
+                    height: 1080,
+                };
+
+                for locale in Locale::ALL {
+                    for (pill, presentation) in
+                        cards("Enviar informe | 送信前に内容を確認してください")
+                    {
+                        let scene = Scene {
+                            revision: 1,
+                            bounds: host,
+                            shapes: vec![],
+                            pill,
+                        };
+                        let layout = PillLayout::live_with_fonts(
+                            &scene,
+                            host,
+                            HudOptions {
+                                locale,
+                                scale: Some(scale),
+                                ..Default::default()
+                            },
+                            &presentation,
+                            &mut renderer.fonts,
+                        );
+                        let card = layout.card.as_ref().unwrap();
+
+                        let stop = layout.stop.unwrap();
+                        assert_eq!(
+                            stop.x as u32 + stop.width + (18. * scale).round() as u32,
+                            layout.bounds.width
+                        );
+                        let buttons = [
+                            (layout.confirm.unwrap(), card.accept),
+                            (layout.cancel.unwrap(), card.decline),
+                            (stop, I18nCatalog::new(locale).text(MsgKey::BtnStop)),
+                        ];
+                        for (r, label) in buttons {
+                            assert!(r.x >= 0 && r.x as u32 + r.width <= layout.bounds.width);
+                            assert!(r.y >= 0 && r.y as u32 + r.height <= layout.bounds.height);
+                            let mut sample =
+                                Buffer::new_empty(Metrics::new(14. * scale, 36. * scale));
+                            sample.set_text(
+                                label,
+                                &Attrs::new().weight(Weight::BOLD),
+                                Shaping::Advanced,
+                                None,
+                            );
+                            sample.shape_until_scroll(&mut renderer.fonts, false);
+                            assert!(
+                                sample.layout_runs().all(|run| run.line_w <= r.width as f32),
+                                "{label:?} {r:?}"
+                            );
+                            for b in [
+                                Some(layout.status),
+                                card.timer,
+                                Some(card.summary),
+                                layout.confirm,
+                                layout.cancel,
+                                layout.stop,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| *b != r)
+                            {
+                                assert!(
+                                    r.x + r.width as i32 <= b.x
+                                        || b.x + b.width as i32 <= r.x
+                                        || r.y + r.height as i32 <= b.y
+                                        || b.y + b.height as i32 <= r.y,
+                                    "{locale:?} {r:?} overlaps {b:?}"
+                                );
+                            }
+                        }
+                        assert_eq!(
+                            layout.hit_test(
+                                &scene.pill,
+                                stop.x + 5,
+                                stop.y + 5,
+                                Instant::now(),
+                                InputSource::Physical
+                            ),
+                            Some(OverlayEvent::StopClicked)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_cards_display_the_end_of_a_wrapped_summary() {
+        let mut renderer = Renderer::new();
+        let host = Rect {
+            x: -280,
+            y: 50,
+            width: 280,
+            height: 600,
+        };
+        let a = cards("Enviar el informe del proyecto al equipo de revisión A");
+        let b = cards("Enviar el informe del proyecto al equipo de revisión B");
+        for (first, second) in a.into_iter().zip(b) {
+            let mut paint = |(pill, presentation)| {
+                let scene = Scene {
+                    revision: 1,
+                    bounds: host,
+                    shapes: vec![],
+                    pill,
+                };
+                let layout = PillLayout::live_with_fonts(
+                    &scene,
+                    host,
+                    HudOptions {
+                        locale: crate::i18n::Locale::Es,
+                        ..Default::default()
+                    },
+                    &presentation,
+                    &mut renderer.fonts,
+                );
+                renderer.pill(&scene.pill, &layout, "", None).unwrap()
+            };
+            assert!(paint(first).data() != paint(second).data());
+        }
+    }
 }

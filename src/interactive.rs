@@ -1,7 +1,9 @@
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 use deskdive::{
-    control::{ControlError, ControlHandle, SessionEvent, SessionState},
+    control::{CommandOutcome, ControlError, ControlHandle, SessionEvent, SessionState},
+    daemon::IpcRequest,
+    host::{Host, IpcHost},
     ui_copy::*,
 };
 use tokio::sync::mpsc;
@@ -40,12 +42,13 @@ fn show(state: SessionState) {
 
 pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), Error> {
     let mut events = control.events().await?;
+    let interactive = io::stdin().is_terminal();
     let mut lines = console()?;
     let state = control.status().await?.state;
     let mut eof = false;
     let mut writing = false;
     let mut failed = false;
-    let mut pending = prompt.is_some();
+    let mut pending = false;
     eprintln!("Type a command, /resume or quit. {HINT_DOUBLE_ESC}.");
     show(state);
     if state == SessionState::Terminated {
@@ -53,13 +56,16 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     }
     if let Some(text) = prompt {
         control.command(text).await?;
+        pending = matches!(
+            control.status().await?.state,
+            SessionState::Running | SessionState::Reviewing
+        );
     }
     // Drain a command already accepted from stdin or --prompt. Continuous
     // voice input alone must never keep a closed terminal session running.
     while !eof || pending {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => break,
             event = events.recv() => match event? {
                 SessionEvent::State(state) => {
                     if writing {
@@ -80,6 +86,7 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                     stdout.flush()?;
                     writing = true;
                 }
+                SessionEvent::Error(reason) if !interactive => return Err(reason.into()),
                 SessionEvent::Error(reason) => {
                     eprintln!("{reason}");
                     failed = true;
@@ -96,16 +103,40 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
                     continue;
                 }
                 if text.eq_ignore_ascii_case("quit") || matches!(text, "/quit" | "/stop") {
-                    break;
-                }
-                let resume = text == "/resume";
-                let result = if resume { control.resume().await } else { control.command(line).await };
-                match result {
-                    Ok(()) => {
-                        pending |= !resume;
+                    // The operator has already seen any recoverable error.
+                    if interactive {
                         failed = false;
                     }
-                    Err(ControlError::Blocked(_)) => eprintln!("Use /resume after a pause or finish the current review."),
+                    break;
+                }
+                let reconnect = text == "/reconnect";
+                let resume = text == "/resume";
+                let result = if reconnect {
+                    control.reconnect_monitor().await
+                } else if resume {
+                    control.resume().await
+                } else {
+                    control.command(line).await
+                };
+                match result {
+                    Ok(()) => {
+                        if reconnect {
+                            eprintln!("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
+                        } else {
+                            if !resume {
+                                pending = matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
+                            }
+                            failed = false;
+                        }
+                    }
+                    Err(ControlError::Blocked(_)) if interactive => {
+                        failed = true;
+                        eprintln!("Use /reconnect if the monitor disconnected, /resume after a pause, or finish the current review.");
+                    }
+                    Err(ControlError::Desktop(e)) if interactive => {
+                        failed = true;
+                        eprintln!("{e}. Use /reconnect after restoring physical input.");
+                    }
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -114,8 +145,46 @@ pub async fn run(control: &ControlHandle, prompt: Option<String>) -> Result<(), 
     if writing {
         println!();
     }
-    if failed && eof {
+    if failed {
         return Err("The command did not finish.".into());
     }
     Ok(())
+}
+
+/// IPC v2 returns a terminal acknowledgement per prompt. Closing the console
+/// detaches without stopping the resident session.
+pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Error> {
+    let mut lines = console()?;
+    let mut first = prompt;
+    show(host.status().await?.state);
+    loop {
+        let line = match first.take() {
+            Some(prompt) => prompt,
+            None => match lines.recv().await {
+                Some(line) => line?,
+                None => return Ok(()),
+            },
+        };
+        match line.trim() {
+            "" => continue,
+            "/quit" => return Ok(()),
+            text if text.eq_ignore_ascii_case("quit") => return Ok(()),
+            "/stop" => return Ok(host.stop().await?),
+            "/pause" => host.pause().await?,
+            "/resume" => host.resume().await?,
+            "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
+            _ => match host.command(IpcRequest::Prompt { text: line }).await? {
+                Some(CommandOutcome::Failed) => return Err("Command failed".into()),
+                Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
+                    return Err("Command cancelled".into());
+                }
+                Some(CommandOutcome::Planned) => eprintln!("Planned"),
+                Some(CommandOutcome::AppliedUnverified) => {
+                    eprintln!("Applied without verification")
+                }
+                Some(CommandOutcome::Completed) | None => {}
+            },
+        }
+        show(host.status().await?.state);
+    }
 }

@@ -3,7 +3,7 @@
 use super::*;
 use core_graphics::{
     access::ScreenCaptureAccess,
-    display::{CFRelease, CGPoint, CGRect},
+    display::{CGPoint, CGRect},
     event::{
         CGEvent, CGEventFlags as Flags, CGEventTapLocation as Tap, CGEventType as Event,
         CGMouseButton as Button, EventField as Field, KeyCode, ScrollEventUnit,
@@ -13,16 +13,21 @@ use core_graphics::{
 };
 use std::sync::{Mutex, RwLock};
 
+mod filter;
 mod monitor;
 pub(crate) mod objc;
+mod protected;
 mod screen;
-use screen::Screen;
+pub(crate) use screen::Screen;
 pub(crate) use screen::{capture_capabilities, screens};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hud {
-    pub(crate) ids: [u32; 2],
-    pub(crate) pill: CGRect,
+    pub(crate) ids: [u32; 3],
+    pub(crate) pill: Option<CGRect>,
+    pub(crate) pill_surface: Option<CGRect>,
+    pub(crate) pill_ignoring: bool,
+    pub(crate) panel: Option<CGRect>,
 }
 
 #[derive(Default)]
@@ -46,8 +51,22 @@ impl HudState {
         self.changing = false;
     }
 
-    fn snapshot(&self) -> Option<([u32; 2], u64)> {
-        if self.changing || self.visible.is_some_and(|hud| hud.ids.contains(&0)) {
+    pub(super) fn post_capture_covered(&self, before: filter::FilterCacheState) -> bool {
+        self.snapshot().is_some_and(|(ids, generation)| {
+            before.covers(filter::FilterCacheState {
+                generation,
+                display: before.display,
+                ids,
+            })
+        })
+    }
+
+    fn snapshot(&self) -> Option<([u32; 3], u64)> {
+        if self.changing
+            || self.visible.is_some_and(|hud| {
+                !filter::valid_hud(hud.ids, hud.pill_surface.is_some(), hud.panel.is_some())
+            })
+        {
             return None;
         }
         Some((
@@ -86,7 +105,6 @@ struct Input {
     flags: Flags,
     held: Vec<MouseButton>,
     clicks: u8,
-    moved: Option<CGPoint>,
 }
 
 #[derive(Clone)]
@@ -94,11 +112,30 @@ pub struct MacDesktop {
     core: Arc<DesktopCore>,
     screens: Arc<RwLock<Vec<Screen>>>,
     input: Arc<Mutex<Input>>,
+    capabilities: Capabilities,
 }
 
 impl MacDesktop {
+    fn initial_capabilities() -> Capabilities {
+        let (capture, capture_exclusion) = capture_capabilities();
+        let monitoring = unsafe { CGPreflightListenEventAccess() };
+        Capabilities {
+            capture,
+            capture_exclusion,
+            input_injection: unsafe { CGPreflightPostEventAccess() },
+            physical_input_monitoring: monitoring,
+            // A listen-only event tap cannot consume Ctrl+Enter or prove its origin.
+            keyboard_confirmation: false,
+            intervention: monitoring.then_some(crate::desktop::InterventionCapability {
+                source: crate::desktop::InterventionSource::QuartzEventTap,
+                relinquishment_bound: std::time::Duration::from_millis(100),
+            }),
+        }
+    }
+
     pub fn new() -> Result<Self, DesktopError> {
         Ok(Self {
+            capabilities: Self::initial_capabilities(),
             core: Arc::default(),
             screens: Arc::new(RwLock::new(screens()?)),
             input: Arc::default(),
@@ -106,7 +143,7 @@ impl MacDesktop {
     }
 }
 
-fn marker() -> i64 {
+pub(crate) fn marker() -> i64 {
     0x4453_4b44_0000_0000 | i64::from(std::process::id())
 }
 
@@ -114,13 +151,121 @@ fn event_error(_: ()) -> DesktopError {
     DesktopError::Backend("CGEventCreate".into())
 }
 
-fn check_access() -> Result<(), DesktopError> {
-    if !unsafe { CGPreflightPostEventAccess() } {
-        return Err(DesktopError::Unavailable(
-            "CGPreflightPostEventAccess".into(),
-        ));
+fn require_permission(granted: bool, setting: &str) -> Result<(), DesktopError> {
+    if !granted {
+        return Err(DesktopError::Unavailable(format!(
+            "Enable {setting} for the app running DeskDive in System Settings > Privacy & Security, then reopen the app"
+        )));
     }
     Ok(())
+}
+
+fn check_access() -> Result<(), DesktopError> {
+    require_permission(unsafe { CGPreflightPostEventAccess() }, "Accessibility")
+}
+
+use protected::ProtectedEntryReason;
+use protected::ProtectedEntryReason::UnknownFocus;
+use std::ffi::{CStr, c_char, c_void};
+type CFRef = *const c_void;
+#[link(name = "Carbon", kind = "framework")]
+unsafe extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateSystemWide() -> CFRef;
+    fn AXUIElementGetTypeID() -> usize;
+    fn AXUIElementCopyAttributeValue(element: CFRef, key: CFRef, value: *mut CFRef) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: CFRef, timeout: f32) -> i32;
+}
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(value: CFRef);
+    fn CFGetTypeID(value: CFRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFStringCreateWithCString(allocator: CFRef, bytes: *const c_char, encoding: u32) -> CFRef;
+    fn CFStringGetCString(value: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> u8;
+}
+
+struct OwnedCF(CFRef);
+impl Drop for OwnedCF {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+const UTF8: u32 = 0x08000100;
+impl OwnedCF {
+    fn attribute(&self, name: &CStr) -> Result<Option<Self>, ProtectedEntryReason> {
+        unsafe {
+            let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), UTF8);
+            if key.is_null() {
+                return Err(UnknownFocus);
+            }
+            let key = OwnedCF(key);
+            let mut value = std::ptr::null();
+            let status = AXUIElementCopyAttributeValue(self.0, key.0, &mut value);
+            protected::ax_attribute(status, (!value.is_null()).then(|| Self(value)))
+        }
+    }
+    fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
+        let Some(value) = self.attribute(name)? else {
+            return Ok(None);
+        };
+        let mut buf = [0; 256];
+        unsafe {
+            if CFGetTypeID(value.0) != CFStringGetTypeID()
+                || CFStringGetCString(value.0, buf.as_mut_ptr(), buf.len() as isize, UTF8) == 0
+            {
+                return Err(UnknownFocus);
+            }
+            let text = CStr::from_ptr(buf.as_ptr())
+                .to_str()
+                .map_err(|_| UnknownFocus)?;
+            Ok(Some(text.to_owned()))
+        }
+    }
+}
+fn check_protected_entry() -> Result<(), DesktopError> {
+    const AX_TIMEOUT_SECS: f32 = 0.15;
+    let secure = unsafe { IsSecureEventInputEnabled() != 0 };
+    let trusted = unsafe { AXIsProcessTrusted() != 0 };
+    let focused = if !secure && trusted {
+        unsafe {
+            let system = AXUIElementCreateSystemWide();
+            if system.is_null() {
+                None
+            } else {
+                AXUIElementSetMessagingTimeout(system, AX_TIMEOUT_SECS);
+                let element = OwnedCF(system)
+                    .attribute(c"AXFocusedUIElement")
+                    .ok()
+                    .flatten()
+                    .filter(|v| CFGetTypeID(v.0) == AXUIElementGetTypeID());
+                if let Some(el) = &element {
+                    AXUIElementSetMessagingTimeout(el.0, AX_TIMEOUT_SECS);
+                }
+                element
+            }
+        }
+    } else {
+        None
+    };
+    // Missing focus or role always blocks entry. Only AXSubrole is optional.
+    let read = |key: &CStr| focused.as_ref().ok_or(UnknownFocus)?.string(key);
+    let role = read(c"AXRole").ok().flatten();
+    let subrole = read(c"AXSubrole");
+    protected::evaluate_protected_entry(
+        secure,
+        trusted,
+        role.as_deref(),
+        subrole
+            .as_ref()
+            .map(|s| s.as_deref())
+            .map_err(|_| UnknownFocus),
+    )
+    .map_err(|reason| DesktopError::Unavailable(format!("Text entry blocked ({reason:?})")))
 }
 
 fn source() -> Result<CGEventSource, DesktopError> {
@@ -139,6 +284,10 @@ pub(crate) fn hud_pointer() -> Result<Option<(i32, i32)>, DesktopError> {
         .into_iter()
         .find(|s| s.points.contains(&p))
         .map(|s| s.to_pixels(p)))
+}
+
+pub(crate) fn current_pointer() -> Option<CGPoint> {
+    cursor().ok()
 }
 
 fn cursor() -> Result<CGPoint, DesktopError> {
@@ -243,13 +392,7 @@ impl Driver for MacDesktop {
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
         let current = screens()?;
         let monitors: Vec<MonitorInfo> = current.iter().map(Screen::info).collect();
-        let mut guard = self.screens.write().unwrap();
-        let changed = guard.iter().map(Screen::info).ne(monitors.iter().cloned());
-        *guard = current;
-        drop(guard);
-        if changed {
-            self.input.lock().unwrap().moved = None;
-        }
+        *self.screens.write().unwrap() = current;
         Ok(monitors)
     }
 
@@ -287,7 +430,7 @@ impl Driver for MacDesktop {
             .find(|s| s.pixels.contains(x, y))
             .ok_or_else(|| DesktopError::InvalidInput(format!("display gap ({x}, {y})")))?
             .to_point(x, y);
-        let mut state = self.input.lock().unwrap();
+        let state = self.input.lock().unwrap();
         let (button, kind) = match state.held.last() {
             Some(&button) => {
                 let (b, _, _, drag) = button_events(button);
@@ -297,7 +440,6 @@ impl Driver for MacDesktop {
         };
         let event = CGEvent::new_mouse_event(source()?, kind, p, button).map_err(event_error)?;
         post(&event);
-        state.moved = Some(p);
         Ok(())
     }
 
@@ -308,7 +450,7 @@ impl Driver for MacDesktop {
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
         let mut state = self.input.lock().unwrap();
         let (b, down, up, _) = button_events(button);
-        let p = state.moved.map_or_else(cursor, Ok)?;
+        let p = cursor()?;
         let event = CGEvent::new_mouse_event(source()?, if pressed { down } else { up }, p, b)
             .map_err(event_error)?;
         event.set_integer_value_field(Field::MOUSE_EVENT_CLICK_STATE, state.clicks.max(1).into());
@@ -321,7 +463,7 @@ impl Driver for MacDesktop {
     }
 
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
-        let p = self.input.lock().unwrap().moved.map_or_else(cursor, Ok)?;
+        let p = cursor()?;
         check_access()?;
         // The create-rule event is released after posting, just as CGEvent::drop does.
         unsafe {
@@ -344,6 +486,25 @@ impl Driver for MacDesktop {
         Ok(())
     }
 
+    fn paste_chord(&self) -> Vec<String> {
+        vec!["Meta".into(), "v".into()]
+    }
+
+    fn before_key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        if pressed {
+            let cmd_held = self
+                .input
+                .lock()
+                .unwrap()
+                .flags
+                .contains(Flags::CGEventFlagCommand);
+            if protected::is_protected_key_down(key, cmd_held) {
+                check_protected_entry()?;
+            }
+        }
+        Ok(())
+    }
+
     fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
         let code = keycode(key)?;
         let event = CGEvent::new_keyboard_event(source()?, code, pressed).map_err(event_error)?;
@@ -360,6 +521,7 @@ impl Driver for MacDesktop {
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
         driver::type_chars(text, |ch| {
+            check_protected_entry()?;
             let source = source()?;
             let down = CGEvent::new_keyboard_event(source.clone(), 0, true).map_err(event_error)?;
             let up = CGEvent::new_keyboard_event(source, 0, false).map_err(event_error)?;
@@ -379,13 +541,7 @@ impl Driver for MacDesktop {
     }
 
     fn caps(&self) -> Capabilities {
-        let (capture, capture_exclusion) = capture_capabilities();
-        Capabilities {
-            capture,
-            capture_exclusion,
-            input_injection: unsafe { CGPreflightPostEventAccess() },
-            physical_input_monitoring: unsafe { CGPreflightListenEventAccess() },
-        }
+        self.capabilities
     }
 }
 
@@ -394,28 +550,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn denied_permissions_name_the_setting_and_can_be_rechecked() {
+        for setting in ["Accessibility", "Input Monitoring", "Screen Recording"] {
+            assert!(matches!(
+                require_permission(false, setting),
+                Err(DesktopError::Unavailable(message)) if message.contains(setting)
+            ));
+            require_permission(true, setting).unwrap();
+        }
+    }
+
+    #[test]
     fn hud_snapshot_detects_transient_visibility_and_requires_both_ids() {
         let mut state = HudState::default();
-        let hidden = state.snapshot();
+        assert_eq!(state.snapshot(), Some(([0; 3], 0)));
         state.begin_visibility_change();
         assert_eq!(state.snapshot(), None);
         state.publish(Some(Hud {
-            ids: [1, 0],
-            pill: CGRect::default(),
+            ids: [1, 0, 0],
+            panel: None,
+            pill: Some(CGRect::default()),
+            pill_surface: Some(CGRect::default()),
+            pill_ignoring: false,
         }));
         assert_eq!(state.snapshot(), None);
         let hud = Hud {
-            ids: [1, 2],
-            pill: CGRect::default(),
+            ids: [1, 2, 0],
+            panel: None,
+            pill: Some(CGRect::default()),
+            pill_surface: Some(CGRect::default()),
+            pill_ignoring: false,
         };
         state.publish(Some(hud));
         let shown = state.snapshot().unwrap();
+        let before = filter::FilterCacheState {
+            generation: shown.1,
+            display: 1,
+            ids: shown.0,
+        };
+        assert!(state.post_capture_covered(before));
+        state.publish(Some(Hud {
+            ids: [1, 0, 0],
+            panel: None,
+            pill: None,
+            pill_surface: None,
+            pill_ignoring: false,
+        }));
+        assert!(state.post_capture_covered(before));
+        state.publish(Some(Hud {
+            ids: [1, 2, 3],
+            panel: Some(CGRect::default()),
+            pill: Some(CGRect::default()),
+            pill_surface: Some(CGRect::default()),
+            pill_ignoring: false,
+        }));
+        assert!(!state.post_capture_covered(before));
         state.publish(Some(hud));
-        assert_eq!(state.snapshot(), Some(shown));
-        state.begin_visibility_change();
-        state.publish(None);
-        assert_eq!(state.snapshot().unwrap().0, [0, 0]);
-        assert_ne!(state.snapshot(), hidden);
+        assert!(!state.post_capture_covered(before));
     }
 
     #[test]

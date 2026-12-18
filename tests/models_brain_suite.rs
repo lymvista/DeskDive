@@ -1,5 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
+#[path = "control_support.rs"]
+pub mod support;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
     control::{Action, ResultMsg, Update},
@@ -29,6 +32,10 @@ use tokio_tungstenite::{
 
 fn context() -> Ctx {
     Ctx {
+        budget: None,
+        execution_mode: Default::default(),
+        command_origin: None,
+        memory: Default::default(),
         session_id: "conversation".into(),
         generation_id: 7,
         deadline: Instant::now() + Duration::from_secs(5),
@@ -37,6 +44,9 @@ fn context() -> Ctx {
 }
 
 fn frame(id: u64, width: u32, height: u32) -> BrainInput {
+    // Give each synthetic frame a distinct viewport luminance so real perceptual
+    // gating treats incremented frame IDs as visually distinct scenes.
+    let v = ((id.wrapping_mul(67)) % 240) as u8;
     BrainInput::Observation {
         observation: Observation {
             observation_id: id,
@@ -47,7 +57,11 @@ fn frame(id: u64, width: u32, height: u32) -> BrainInput {
                 width,
                 height,
             },
-            frame: Arc::new(image::RgbaImage::new(width, height)),
+            frame: Arc::new(image::RgbaImage::from_pixel(
+                width,
+                height,
+                image::Rgba([v, v, v, 255]),
+            )),
             monitors: vec![],
             active_window: None,
             pointer: None,
@@ -64,6 +78,7 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         thinking: None,
         reasoning_effort: None,
+        cache: None,
     }
 }
 
@@ -126,20 +141,64 @@ impl Request {
         data.push_str(&format!("data: {finish}\n\ndata: [DONE]\n\n"));
         self.respond("text/event-stream", &data).await;
     }
+
+    async fn reply_with_inspections(self, text: &str, ids: &[&str]) {
+        if self.head.starts_with("POST /v1/responses ") {
+            let mut data = String::new();
+            if !text.is_empty() {
+                let delta = json!({"type":"response.output_text.delta","delta":text});
+                data.push_str(&format!("data: {delta}\n\n"));
+            }
+            for (index, id) in ids.iter().enumerate() {
+                let item = json!({"type":"response.output_item.done","output_index":index,
+                    "item":{"type":"function_call","call_id":id,"name":"inspect","arguments":"{}"}});
+                data.push_str(&format!("data: {item}\n\n"));
+            }
+            data.push_str("data: {\"type\":\"response.completed\"}\n\n");
+            self.respond("text/event-stream", &data).await;
+        } else if ids.is_empty() {
+            self.chat(&[json!({"content":text})], "stop").await;
+        } else {
+            let calls = ids.iter().enumerate().map(|(index, id)| {
+                json!({"type":"function","index":index,"id":id,"function":{"name":"inspect","arguments":"{}"}})
+            }).collect::<Vec<_>>();
+            self.chat(&[json!({"content":text,"tool_calls":calls})], "tool_calls")
+                .await;
+        }
+    }
 }
 
 async fn run(brain: &dyn Brain, inputs: Vec<BrainInput>) -> Vec<BrainEvent> {
     brain
         .open(context(), stream::iter(inputs).boxed())
+        // These assertions concern conversation events. Receipt order is
+        // checked separately against the HTTP requests.
+        .try_filter(|event| {
+            futures::future::ready(!matches!(
+                event,
+                BrainEvent::EpochStarted { .. } | BrainEvent::FrameDelivery { .. }
+            ))
+        })
         .try_collect()
         .await
         .unwrap()
 }
 
 #[tokio::test]
-async fn deepseek_fast_uses_low_detail_and_replays_only_fast_messages() {
+async fn deepseek_fast_uses_profile_detail_and_replays_only_fast_messages() {
     let listener = bind().await;
-    let brain = brain::build(&profile(&listener, "deepseek-chat"), Some("test-key")).unwrap();
+    let provider = deskdive::config::ProviderConfig {
+        vision_max_edge: Some(800),
+        vision_detail: Some("high".into()),
+        ..Default::default()
+    };
+    let brain = brain::build_with_vision(
+        &profile(&listener, "deepseek-chat"),
+        Some("test-key"),
+        brain::MotorMode::Grounded,
+        (&provider).into(),
+    )
+    .unwrap();
     let server = tokio::spawn(async move {
         let first = Request::read(&listener).await;
         assert!(first.head.starts_with("POST /v1/chat/completions HTTP/1.1"));
@@ -152,14 +211,14 @@ async fn deepseek_fast_uses_low_detail_and_replays_only_fast_messages() {
         assert!(!body["tools"].as_array().unwrap().is_empty());
         let content = &body["messages"][0]["content"];
         assert_eq!(content[0]["text"], "Where?");
-        assert_eq!(content[1]["image_url"]["detail"], "low");
+        assert_eq!(content[1]["image_url"]["detail"], "high");
         let data = content[1]["image_url"]["url"]
             .as_str()
             .unwrap()
             .strip_prefix("data:image/jpeg;base64,")
             .unwrap();
         let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
-        assert_eq!((image.width(), image.height()), (512, 256));
+        assert_eq!((image.width(), image.height()), (800, 400));
         first
             .chat(&[json!({"content":"Up"}), json!({"content":" ↑"})], "stop")
             .await;
@@ -345,7 +404,27 @@ async fn missing_reasoning_or_malformed_batch_never_publishes_an_action() {
                     json!({"index":1,"id":"broken","function":{"name":"text","arguments":"{"}}),
                 );
             }
-            request.chat(&[delta], "tool_calls").await;
+            request
+                .chat(std::slice::from_ref(&delta), "tool_calls")
+                .await;
+            if !missing {
+                for _ in 0..2 {
+                    let retry = Request::read(&listener).await;
+                    let body = retry.json();
+                    let messages = body["messages"].as_array().unwrap();
+                    let answers = &messages[messages.len() - 2..];
+                    assert_eq!(answers[0]["tool_call_id"], "ok");
+                    assert!(answers[0]["content"].as_str().unwrap().contains("skipped"));
+                    assert_eq!(answers[1]["tool_call_id"], "broken");
+                    assert!(
+                        answers[1]["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains("INVALID_TOOL_ARGUMENTS")
+                    );
+                    retry.chat(std::slice::from_ref(&delta), "tool_calls").await;
+                }
+            }
         });
         let mut out = model.open(
             context(),
@@ -453,7 +532,9 @@ async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
         let follow = Request::read(&listener).await;
         let body = follow.json();
         let messages = body["messages"].as_array().unwrap();
-        assert_eq!(&messages[..fresh_messages.len()], fresh_messages);
+        assert_eq!(&messages[..5], &fresh_messages[..5]);
+        assert_eq!(messages[5], json!({"role":"user","content":"look again"}));
+        assert!(!body.to_string().contains("data:image/jpeg"));
         assert_eq!(messages[7], json!({"role":"user","content":"follow up"}));
         follow.chat(&[json!({"content":"done"})], "stop").await;
     });
@@ -476,7 +557,12 @@ async fn openai_resizes_and_replaces_screens_including_post_tool_images() {
 #[tokio::test]
 async fn anthropic_reassembles_json_deltas_and_returns_tool_results_as_user_content() {
     let listener = bind().await;
-    let model = brain::build(&profile(&listener, "anthropic"), Some("test")).unwrap();
+    let mut p = profile(&listener, "anthropic");
+    p.cache = Some(deskdive::config::ProviderCacheConfig {
+        anthropic_breakpoint: Some(true),
+        ..Default::default()
+    });
+    let model = brain::build(&p, Some("test")).unwrap();
     let server = tokio::spawn(async move {
         let req = Request::read(&listener).await;
         assert!(req.head.starts_with("POST /v1/messages "));
@@ -488,8 +574,12 @@ async fn anthropic_reassembles_json_deltas_and_returns_tool_results_as_user_cont
             "image/jpeg"
         );
         assert!(req.json()["tools"][0]["input_schema"].is_object());
+        assert_eq!(
+            req.json()["tools"].as_array().unwrap().last().unwrap()["cache_control"]["type"],
+            "ephemeral"
+        );
         req.respond("text/event-stream",r#"event: message_start
-data: {"type":"message_start","message":{"role":"assistant"}}
+data: {"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":6,"cache_creation_input_tokens":3,"cache_read_input_tokens":9}}}
 
 event: content_block_delta
 data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"look"}}
@@ -505,6 +595,9 @@ data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta"
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","usage":{"output_tokens":5}}
 
 event: message_stop
 data: {"type":"message_stop"}
@@ -557,6 +650,15 @@ data: {"type":"message_stop"}
     );
     assert_eq!(output[2], BrainEvent::Finished);
     assert_eq!(output[4], BrainEvent::Finished);
+    let usage = model.usage();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens
+        ),
+        (18, 9, 5)
+    );
     server.await.unwrap();
 }
 
@@ -564,16 +666,21 @@ data: {"type":"message_stop"}
 async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_auth() {
     let listener = bind().await;
     let mut p = profile(&listener, "ollama");
+    p.cache = Some(deskdive::config::ProviderCacheConfig {
+        keep_alive: Some("5m".into()),
+        ..Default::default()
+    });
     p.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
     let model = brain::build(&p, None).unwrap();
     let server = tokio::spawn(async move {
         let req = Request::read(&listener).await;
         assert!(req.head.starts_with("POST /api/chat "));
         assert!(!req.head.contains("authorization"));
+        assert_eq!(req.json()["keep_alive"], "5m");
         assert!(req.json()["messages"][0]["images"][0].is_string());
         req.respond("application/x-ndjson",r#"{"message":{"role":"assistant","content":"Hi"},"done":false}
 {"message":{"role":"assistant","tool_calls":[{"function":{"name":"inspect","arguments":{}}}]},"done":false}
-{"message":{"role":"assistant","content":""},"done":true}
+{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":14,"eval_count":3}
 "#).await;
         let req = Request::read(&listener).await;
         let messages = &req.json()["messages"];
@@ -599,6 +706,10 @@ async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_
     });
     let first = run(&*model, vec![BrainInput::Text("hi".into()), frame(1, 4, 4)]).await;
     assert_eq!(first[0], BrainEvent::TextDelta("Hi".into()));
+    assert_eq!(
+        (model.usage().input_tokens, model.usage().output_tokens),
+        (14, 3)
+    );
     let BrainEvent::Update { envelope, .. } = &first[1] else {
         panic!()
     };
@@ -887,6 +998,26 @@ async fn assert_live_upgrade_recovers(
 }
 
 #[tokio::test]
+async fn aggregate_websocket_does_not_retry_a_pre_open_reset() {
+    let listener = bind().await;
+    let mut profile = live_profile(&listener);
+    profile.adapter = "aggregate".into();
+    let model = deskdive::models::aggregate::build(&profile, Some("fixture"))
+        .unwrap()
+        .brain;
+    let mut events = model.open(
+        context(),
+        stream::iter([BrainInput::Text("go".into())]).boxed(),
+    );
+    let ((), result) = tokio::join!(reset_live_upgrade(&listener), events.try_next());
+    assert_live_transport_error(
+        result.unwrap_err(),
+        "WebSocket connection was reset before handshake completed",
+    );
+    assert_no_live_connection(&listener).await;
+}
+
+#[tokio::test]
 async fn gemini_live_retries_a_pre_open_reset_and_sends_setup_once() {
     let listener = bind().await;
     assert_live_upgrade_recovers(&listener, reset_live_upgrade(&listener)).await;
@@ -982,9 +1113,13 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         adapter: "gemini-live".into(),
         model: None,
         api_key_env: None,
-        endpoint: Some("wss://nonexistent.invalid.".into()),
+        endpoint: Some(format!(
+            "wss://{}.invalid.",
+            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; 5].join(".")
+        )),
         thinking: None,
         reasoning_effort: None,
+        cache: None,
     };
     let live = brain::build(&profile, Some("live-test")).unwrap();
     let ctx = Ctx {
@@ -1262,7 +1397,7 @@ async fn live_flushes_an_in_flight_jpeg_before_audio_end_and_binds_actions_to_se
         matches!(&events[0],BrainEvent::Update{envelope,update:Update::Ready(Action::Inspect{..})} if envelope.observation_id == Some(71) && envelope.scene_revision == 13)
     );
     assert!(
-        matches!(&events[1],BrainEvent::Update{envelope,update:Update::Cancelled(_)} if envelope.command_id=="pending" && envelope.seq==2)
+        matches!(&events[1],BrainEvent::ToolWithdrawn{command_id,turn_id:1} if command_id=="pending")
     );
     assert_eq!(events[2], BrainEvent::Finished);
     server.await.unwrap();
@@ -1337,7 +1472,7 @@ async fn deepseek_advances_scene_only_with_accepted_screens_and_sees_tool_result
         let message = &follow.json()["messages"][4];
         assert_eq!(message["role"], "tool");
         assert_eq!(message["tool_call_id"], "retry");
-        assert_eq!(message["content"][1]["image_url"]["detail"], "low");
+        assert_eq!(message["content"][1]["image_url"]["detail"], "auto");
         follow.chat(&[json!({"tool_calls":[{"index":0,"id":"finish","function":{"name":"stop","arguments":"{}"}}]})],"tool_calls").await;
     });
     run(
@@ -1355,7 +1490,19 @@ async fn deepseek_advances_scene_only_with_accepted_screens_and_sees_tool_result
         .unwrap_err();
     assert!(format!("{failure}").contains("400"));
     assert!(!format!("{failure:?}").contains("private-token"));
-    let retry = run(&*model, vec![BrainInput::Text("try again".into())]).await;
+    let retry = model
+        .open(
+            context(),
+            stream::iter([BrainInput::Text("try again".into())]).boxed(),
+        )
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert!(
+        !retry
+            .iter()
+            .any(|e| matches!(e, BrainEvent::FrameDelivery { .. }))
+    );
     assert!(
         matches!(&retry[0],BrainEvent::Update{envelope,..} if envelope.observation_id==Some(33))
     );
@@ -1435,6 +1582,7 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
         assert_eq!(messages[1], assistant);
         assert_eq!(messages[2]["content"][1]["type"], "image_url");
         let mut committed = messages.clone();
+        committed[2]["content"] = json!("second");
         committed.push(assistant.clone());
         second.chat(&reply, "stop").await;
 
@@ -1442,9 +1590,7 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
             let mut rejected = Request::read(&listener).await;
             let body = rejected.json();
             let messages = body["messages"].as_array().unwrap();
-            let mut pruned = committed.clone();
-            pruned[2]["content"] = json!("second");
-            assert_eq!(messages[..committed.len()], pruned);
+            assert_eq!(messages[..committed.len()], committed);
             assert_eq!(messages[committed.len()]["content"][1]["type"], "image_url");
             if http_error {
                 rejected
@@ -1455,7 +1601,23 @@ async fn deepseek_prunes_only_after_a_valid_reply_and_preserves_reasoning() {
             } else {
                 let mut invalid = chat_tool("bad", "annotate", r#"{"shapes":[]}"#);
                 invalid["reasoning_content"] = json!("discarded");
-                rejected.chat(&[invalid], "tool_calls").await;
+                rejected
+                    .chat(std::slice::from_ref(&invalid), "tool_calls")
+                    .await;
+                for _ in 0..2 {
+                    let correction = Request::read(&listener).await;
+                    assert_eq!(
+                        correction.json()["messages"]
+                            .as_array()
+                            .unwrap()
+                            .last()
+                            .unwrap()["tool_call_id"],
+                        "bad"
+                    );
+                    correction
+                        .chat(std::slice::from_ref(&invalid), "tool_calls")
+                        .await;
+                }
             }
 
             let retry = Request::read(&listener).await;
@@ -1516,7 +1678,7 @@ async fn websocket_provider_close_code_is_reported_without_private_reason() {
 }
 
 #[tokio::test]
-async fn live_cancellation_keeps_the_original_scene_after_new_video() {
+async fn live_cancellation_keeps_the_original_turn_after_new_video() {
     let listener = bind().await;
     let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
     let (tx, rx) = unbounded();
@@ -1550,16 +1712,15 @@ async fn live_cancellation_keeps_the_original_scene_after_new_video() {
     tx.unbounded_send(next).unwrap();
     assert!(receive(&mut ws).await["realtimeInput"]["video"].is_object());
     send(&mut ws, json!({"toolCallCancellation":{"ids":["first"]}})).await;
-    let Some(BrainEvent::Update {
-        envelope: cancel,
-        update: Update::Cancelled(_),
-    }) = results.next().await
-    else {
-        panic!()
-    };
-    assert_eq!(cancel.observation_id, Some(10));
-    assert_eq!(cancel.scene_revision, 13);
-    assert_eq!(cancel.seq, first.seq + 1);
+    assert_eq!(
+        results.next().await,
+        Some(BrainEvent::ToolWithdrawn {
+            command_id: "first".into(),
+            turn_id: 1
+        })
+    );
+    send(&mut ws, json!({"serverContent":{"turnComplete":true}})).await;
+    assert_eq!(results.next().await, Some(BrainEvent::Finished));
     ws.close(None).await.unwrap();
     client.await.unwrap();
 }
@@ -1569,12 +1730,17 @@ async fn rejects_invalid_desktop_coordinates_and_zero_clicks_before_ready() {
     for args in [
         json!({"target":{"point":{"x":1.1,"y":0.1}}}),
         json!({"target":{"query":"confirm"},"count":0}),
+        json!({"target":{"query":"confirm"},"finish_on_success":"yes"}),
     ] {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
-            let req = Request::read(&listener).await;
-            req.chat(&[json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"click","arguments":args.to_string()}}]})],"tool_calls").await;
+            for _ in 0..3 {
+                Request::read(&listener)
+                    .await
+                    .chat(&[chat_tool("a", "click", &args.to_string())], "tool_calls")
+                    .await;
+            }
         });
         let mut events = model.open(
             context(),
@@ -1737,10 +1903,12 @@ async fn annotate_rejects_invalid_shape_batches() {
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
-            Request::read(&listener)
-                .await
-                .chat(&[chat_tool("draw", "annotate", &arguments)], "tool_calls")
-                .await;
+            for _ in 0..3 {
+                Request::read(&listener)
+                    .await
+                    .chat(&[chat_tool("draw", "annotate", &arguments)], "tool_calls")
+                    .await;
+            }
         });
         let mut events = model.open(
             context(),
@@ -2034,7 +2202,10 @@ async fn chat_finishes_one_executed_action_and_replays_the_real_result() {
             assert_eq!(messages[1]["role"], "assistant");
             let result = if adapter == "anthropic" {
                 assert_eq!(messages.as_array().unwrap().len(), 3);
-                assert_eq!(messages[0]["content"][1]["type"], "image");
+                assert_eq!(
+                    messages[0]["content"],
+                    json!([{"type":"text","text":"clear"}])
+                );
                 assert_eq!(messages[2]["role"], "user");
                 let blocks = &messages[2]["content"];
                 assert_eq!(blocks.as_array().unwrap().len(), 2);
@@ -2169,6 +2340,34 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
         (
             "click",
             click.clone(),
+            ResultMsg::Block(deskdive::control::BlockOutcome::Planned { planned_steps: 2 }),
+            false,
+        ),
+        (
+            "click",
+            click.clone(),
+            ResultMsg::Planned {
+                observation_id: 42,
+                preview: None,
+            },
+            false,
+        ),
+        (
+            "click",
+            click.clone(),
+            ResultMsg::AppliedUnverified {
+                receipt: deskdive::desktop::Receipt {
+                    observation_id: 42,
+                    started_at: Instant::now(),
+                    completed_at: Instant::now(),
+                },
+                reason: "Capture failed".into(),
+            },
+            false,
+        ),
+        (
+            "click",
+            click.clone(),
             verified(Verdict::Uncertain {
                 reason: "unknown".into(),
             }),
@@ -2191,6 +2390,16 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             true,
         ),
     ] {
+        let expected = match &result {
+            ResultMsg::Block(_) => {
+                Some(json!({"status":"block","outcome":{"status":"planned","planned_steps":2}}))
+            }
+            ResultMsg::Planned { .. } => Some(json!({"status":"planned","observation_id":42})),
+            ResultMsg::AppliedUnverified { .. } => Some(json!({
+                "status":"applied_unverified","observation_id":42,"reason":"Capture failed","retryable":false
+            })),
+            _ => None,
+        };
         let listener = bind().await;
         let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
         let server = tokio::spawn(async move {
@@ -2201,6 +2410,14 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             if !finish {
                 let next = Request::read(&listener).await;
                 assert_eq!(next.json()["messages"][2]["tool_call_id"], "t");
+                if let Some(expected) = expected {
+                    let message = &next.json()["messages"][2];
+                    assert_eq!(
+                        serde_json::from_str::<Value>(message["content"].as_str().unwrap())
+                            .unwrap(),
+                        expected
+                    );
+                }
                 next.chat(&[json!({"content":"checked"})], "stop").await;
             }
         });
@@ -2305,7 +2522,6 @@ async fn incomplete_ambiguous_or_conflicting_chat_calls_fail_before_any_action()
     first["tool_calls"][0]["extra_content"] = json!({"google":{"thought_signature":"first"}});
     for deltas in [
         vec![],
-        vec![chat_tool("a", "clear", r#"{"finish_on_success":"yes"}"#)],
         vec![
             first.clone(),
             json!({"tool_calls":[{"index":0,"extra_content":{"google":{"thought_signature":"other"}}}]}),
@@ -2573,6 +2789,17 @@ async fn continuous_observations_allow_a_prompt_and_cancellation() {
     let cancel = ctx.cancellation_token.clone();
     let input = stream::iter([BrainInput::Text("go".into())]).chain(observations);
     let mut events = model.open(ctx, input.boxed());
+    assert!(matches!(
+        events.try_next().await.unwrap(),
+        Some(BrainEvent::EpochStarted { .. })
+    ));
+    assert!(matches!(
+        events.try_next().await.unwrap(),
+        Some(BrainEvent::FrameDelivery {
+            delivery: deskdive::frame::FrameDelivery::Sent(64),
+            ..
+        })
+    ));
     assert!(
         matches!(events.try_next().await.unwrap(),Some(BrainEvent::Update{envelope,..}) if envelope.observation_id==Some(64))
     );
@@ -3159,16 +3386,1567 @@ fn live_defers_tool_result_until_cancellation_behind_transcription_is_processed(
         assert!(
             out.iter().any(|e| matches!(
                 e,
-                BrainEvent::Update {
-                    envelope,
-                    update: deskdive::control::Update::Cancelled(_),
-                } if envelope.command_id == "job"
+                BrainEvent::ToolWithdrawn {command_id,turn_id:1} if command_id == "job"
             )),
-            "expected Cancelled update, got {out:?}"
+            "expected typed withdrawal, got {out:?}"
         );
         assert!(matches!(
             ws.next().await,
             None | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
         ));
     });
+}
+
+#[tokio::test]
+async fn grounded_chat_corrects_twice_or_fails_without_partial_dispatch() {
+    for correct in [false, true] {
+        let listener = bind().await;
+        let model = brain::build_with_vision(
+            &profile(&listener, "deepseek-chat"),
+            None,
+            brain::MotorMode::Grounded,
+            Default::default(),
+        )
+        .unwrap();
+        let server = tokio::spawn(async move {
+            for round in 0..3 {
+                let request = Request::read(&listener).await;
+                let body = request.json();
+                let click = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "click")
+                    .unwrap();
+                let target = &click["function"]["parameters"]["properties"]["target"];
+                assert_eq!(target["required"], json!(["query"]));
+                assert!(target["properties"].get("point").is_none());
+                assert_eq!(body["stream_options"]["include_usage"], true);
+                if round > 0 {
+                    let answer = body["messages"].as_array().unwrap().last().unwrap();
+                    assert_eq!(answer["tool_call_id"], format!("call-{}", round - 1));
+                    let feedback: Value =
+                        serde_json::from_str(answer["content"].as_str().unwrap()).unwrap();
+                    assert_eq!(feedback["code"], "TARGET_MODE_MISMATCH");
+                    assert!(feedback["error"].as_str().unwrap().contains("query only"));
+                }
+                let mut args = json!({"target":{"query":"Save"}});
+                if !correct || round < 2 {
+                    args["target"]["point"] = json!({"x":0.2,"y":0.4});
+                }
+                request
+                    .chat(
+                        &[chat_tool(
+                            &format!("call-{round}"),
+                            "click",
+                            &args.to_string(),
+                        )],
+                        "tool_calls",
+                    )
+                    .await;
+            }
+        });
+        let result = model
+            .open(
+                context(),
+                stream::iter([BrainInput::Text("save".into())]).boxed(),
+            )
+            .try_next()
+            .await;
+        server.await.unwrap();
+        if correct {
+            assert!(
+                matches!(result,Ok(Some(BrainEvent::Update {envelope,update:Update::Ready(Action::Click {target: Target::Query(q),..})})) if envelope.seq==1 && q=="Save")
+            );
+        } else {
+            assert!(
+                matches!(result,Err(ModelError::Protocol(s)) if s.contains("TARGET_MODE_MISMATCH"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_keeps_reported_usage_when_a_stream_is_dropped_cancelled_or_times_out() {
+    for end in ["drop", "cancel", "deadline"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let ctx = context();
+        let cancel = ctx.cancellation_token.clone();
+        let server = async {
+            let mut socket = Request::read(&listener).await.stream;
+            let partial = json!({"choices":[{"delta":{"content":"partial"}}],
+                "usage":{"prompt_tokens":7,"completion_tokens":3}});
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {partial}\n\n").as_bytes()).await.unwrap();
+            socket
+        };
+        let mut events = model.open(ctx, stream::iter([BrainInput::Text("go".into())]).boxed());
+        let (_socket, first) = tokio::join!(server, events.try_next());
+        assert_eq!(
+            first.unwrap(),
+            Some(BrainEvent::TextDelta("partial".into()))
+        );
+        match end {
+            "cancel" => {
+                cancel.cancel();
+                assert!(matches!(
+                    events.try_next().await,
+                    Err(ModelError::Cancelled)
+                ));
+            }
+            "deadline" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(6)).await;
+                assert!(matches!(
+                    events.try_next().await,
+                    Err(ModelError::DeadlineExceeded)
+                ));
+                tokio::time::resume();
+            }
+            _ => {}
+        }
+        drop(events);
+        let usage = model.usage();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3), "{end}");
+    }
+}
+
+#[tokio::test]
+async fn chat_accounts_for_partial_usage_before_retrying_a_rate_limited_stream() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let mut ctx = context();
+    let meter = model.clone();
+    ctx.budget = Some(deskdive::models::BudgetGuard::new(move || {
+        meter.usage().output_tokens >= 5
+    }));
+    let server = async move {
+        Request::read(&listener)
+            .await
+            .respond(
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[],\"usage\":{\"completion_tokens\":5}}\n\n",
+                    "data: {\"error\":{\"code\":429,\"message\":\"rate limit\"}}\n\n",
+                ),
+            )
+            .await;
+    };
+    let client = model.open(
+        ctx,
+        stream::iter([BrainInput::Text("hello".into())]).boxed(),
+    );
+    let ((), result) = tokio::join!(server, client.try_collect::<Vec<_>>());
+    assert_eq!(model.usage().output_tokens, 5);
+    assert_eq!(model.usage().retries, 0);
+    assert!(
+        matches!(result, Err(ModelError::Unavailable(reason)) if reason == "Session spending limit reached")
+    );
+}
+
+#[tokio::test]
+async fn anthropic_accounts_for_cache_reads_and_creation_without_message_stop() {
+    for max_tokens in [true, false] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "anthropic"), Some("test")).unwrap();
+        let server = async {
+            let start = json!({"type":"message_start","message":{"usage":{
+                "input_tokens":6,"cache_creation_input_tokens":3,"cache_read_input_tokens":9,"output_tokens":1
+            }}});
+            let mut data = format!("data: {start}\n\n");
+            if max_tokens {
+                let delta = json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}});
+                data.push_str(&format!("data: {delta}\n\n"));
+            }
+            Request::read(&listener)
+                .await
+                .respond("text/event-stream", &data)
+                .await;
+        };
+        let input = stream::iter([BrainInput::Text("hello".into())]).boxed();
+        let ((), result) =
+            tokio::join!(server, model.open(context(), input).try_collect::<Vec<_>>());
+        assert!(matches!(result, Err(ModelError::Protocol(_))));
+        let usage = model.usage();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens
+            ),
+            (18, 9, if max_tokens { 5 } else { 1 })
+        );
+    }
+}
+
+#[tokio::test]
+async fn incomplete_chat_finish_drains_trailing_usage_before_rejecting_the_call() {
+    for reason in ["length", "content_filter"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+        let server = async {
+            let call = chat_tool("a", "inspect", "{}");
+            let finish = json!({"choices":[{"delta":call,"finish_reason":reason}]});
+            let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5}});
+            let data = format!("data: {finish}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+            Request::read(&listener)
+                .await
+                .respond("text/event-stream", &data)
+                .await;
+        };
+        let mut events = model.open(
+            context(),
+            stream::iter([BrainInput::Text("go".into())]).boxed(),
+        );
+        let ((), result) = tokio::join!(server, events.try_next());
+        assert!(
+            matches!(result, Err(ModelError::Protocol(message)) if message == "Incomplete chat completion")
+        );
+        let usage = model.usage();
+        assert_eq!(
+            (usage.input_tokens, usage.output_tokens),
+            (12, 5),
+            "{reason}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn truncated_chat_replies_still_account_for_reported_usage() {
+    for (adapter, record) in [
+        (
+            "anthropic",
+            json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":5}}),
+        ),
+        (
+            "ollama",
+            json!({"done":true,"done_reason":"length","eval_count":5}),
+        ),
+        (
+            "openai-compat",
+            json!({"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"completion_tokens":5}}),
+        ),
+        (
+            "openai-compat",
+            json!({"choices":[],"usage":{"completion_tokens":5}}),
+        ),
+    ] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), Some("test")).unwrap();
+        let server = async {
+            Request::read(&listener)
+                .await
+                .respond("application/x-ndjson", &format!("{record}\n"))
+                .await;
+        };
+        let input = stream::iter([BrainInput::Text("hello".into())]).boxed();
+        let ((), result) =
+            tokio::join!(server, model.open(context(), input).try_collect::<Vec<_>>());
+        assert!(matches!(result, Err(ModelError::Protocol(_))), "{adapter}");
+        assert_eq!(model.usage().output_tokens, 5, "{adapter}");
+    }
+}
+
+#[tokio::test]
+async fn chat_retries_rate_limit_and_unknown_field_then_reads_usage_after_stop() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        let body = first.json();
+        assert_eq!(body.to_string().matches("data:image/jpeg").count(), 1);
+        assert_eq!(body["stream_options"], json!({"include_usage":true}));
+        first
+            .respond_with_status("429 Too Many Requests", "application/json", "{}")
+            .await;
+        let second = Request::read(&listener).await;
+        assert_eq!(second.json(), body);
+        second
+            .chat(
+                &[chat_tool("bad", "inspect", r#"{"invented":true}"#)],
+                "tool_calls",
+            )
+            .await;
+        let third = Request::read(&listener).await;
+        assert_eq!(
+            third.json().to_string().matches("data:image/jpeg").count(),
+            1
+        );
+        let feedback = &third.json()["messages"][2];
+        assert_eq!(feedback["tool_call_id"], "bad");
+        assert!(
+            feedback["content"]
+                .as_str()
+                .unwrap()
+                .contains("INVALID_TOOL_ARGUMENTS")
+        );
+        third.respond("text/event-stream",concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":7},\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n"
+        )).await;
+    });
+    assert_eq!(
+        run(
+            &*model,
+            vec![frame(1, 4, 4), BrainInput::Text("inspect".into())]
+        )
+        .await,
+        [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+    );
+    server.await.unwrap();
+    let usage = model.usage();
+    assert_eq!(usage.images_sent, 3);
+    assert_eq!(usage.retries, 2, "one HTTP 429 and one schema correction");
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.output_tokens
+        ),
+        (14, 7, 4)
+    );
+}
+
+#[tokio::test]
+async fn grounded_semantic_actions_reject_serialized_coordinates_in_gateway_and_live_calls() {
+    use deskdive::models::routing::{RoutingConfig, build_models};
+    for gateway in [true, false] {
+        let listener = bind().await;
+        let model = if gateway {
+            let routes = RoutingConfig::from_toml_str(&format!(
+                r#"
+                [routing]
+                speech = "disabled"
+                brain = "gateway"
+                motor = "vision"
+                verify = "os"
+                [profiles.gateway]
+                adapter = "aggregate"
+                endpoint = "ws://{}"
+                api_key_env = "CARGO_PKG_NAME"
+                [profiles.vision]
+                adapter = "openai-grounding"
+                model = "fixture"
+                endpoint = "http://127.0.0.1:1"
+            "#,
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            build_models(&routes).unwrap().brain
+        } else {
+            brain::build_with_vision(
+                &live_profile(&listener),
+                Some("live-test"),
+                brain::MotorMode::Grounded,
+                Default::default(),
+            )
+            .unwrap()
+        };
+        let input = stream::iter([BrainInput::Text("Focus Files".into())]).chain(stream::pending());
+        let mut events = model.open(context(), input.boxed());
+        let client = tokio::spawn(async move { events.try_next().await });
+        let mut ws = if gateway {
+            tokio_tungstenite::accept_async(accept_live_connection(&listener).await)
+                .await
+                .unwrap()
+        } else {
+            live_server(&listener, true).await
+        };
+        receive(&mut ws).await;
+        for (seq, target) in [
+            (1, r#"{"bounds":[12,34,56,78]}"#),
+            (2, r#"{"point":{"x":12,"y":34}}"#),
+            (3, "Files"),
+        ] {
+            let args = json!({"intent":"focus_window","target":target,"expected_effect":"focused"});
+            let id = format!("focus-{seq}");
+            let event = if gateway {
+                json!({"type":"update","envelope":{"session_id":"conversation","generation_id":7,"seq":seq,"command_id":id,"scene_revision":0},"update":{"semantic_action":args}})
+            } else {
+                json!({"toolCall":{"functionCalls":[{"id":id,"name":"semantic_action","args":args}]}})
+            };
+            send(&mut ws, event).await;
+            if target != "Files" {
+                let result = receive(&mut ws).await;
+                let feedback = if gateway {
+                    &result["input"]["result"]
+                } else {
+                    &result["toolResponse"]["functionResponses"][0]["response"]
+                };
+                assert_eq!(feedback["code"], "TARGET_MODE_MISMATCH");
+            }
+        }
+        assert!(matches!(client.await.unwrap(), Ok(Some(BrainEvent::Update {
+            update: Update::SemanticAction { target, .. }, ..
+        })) if target == "Files"));
+    }
+}
+
+#[tokio::test]
+async fn grounded_live_rejects_coordinate_drag_endpoints_on_same_socket() {
+    let listener = bind().await;
+    let model = brain::build_with_vision(
+        &live_profile(&listener),
+        Some("live-test"),
+        brain::MotorMode::Grounded,
+        Default::default(),
+    )
+    .unwrap();
+    let mut events = model.open(context(), stream::pending().boxed());
+    let client = tokio::spawn(async move { events.try_next().await });
+    let mut ws = live_server(&listener, true).await;
+    for from in [json!({"point":{"x":0.2,"y":0.4}}), json!({"query":" "})] {
+        send(&mut ws,json!({"toolCall":{"functionCalls":[{"id":"drag","name":"drag","args":{"from":from,"to":{"query":"Bin"}}}]}})).await;
+        let result = receive(&mut ws).await;
+        assert_eq!(
+            result["toolResponse"]["functionResponses"][0]["response"]["code"],
+            "TARGET_MODE_MISMATCH"
+        );
+    }
+    send(&mut ws,json!({"toolCall":{"functionCalls":[{"id":"drag","name":"drag","args":{"from":{"query":"File"},"to":{"query":"Bin"}}}]}})).await;
+    assert!(
+        matches!(client.await.unwrap(),Ok(Some(BrainEvent::Update{envelope,update: Update::Ready(Action::Drag{..})})) if envelope.seq==1)
+    );
+}
+
+#[tokio::test]
+async fn chat_flush_replaces_prefix_and_acknowledges_only_the_live_frame() {
+    use deskdive::{
+        config::{EpochSnapshot, MemoryRevision, MemorySnapshot, ProviderCacheConfig},
+        control::ExecutionMode,
+        frame::FrameDelivery,
+        models::{
+            ConnectionId,
+            brain::{
+                EpochRotation,
+                history::{AnchorKind, EpochId, EpochRotationReason, PinnedAnchors},
+            },
+        },
+    };
+    let listener = bind().await;
+    let mut config = profile(&listener, "openai-compat");
+    config.cache = Some(ProviderCacheConfig {
+        prompt_cache_key: Some("fixture-cache".into()),
+        ..Default::default()
+    });
+    let model = brain::build(&config, None).unwrap();
+    let mut ctx = context();
+    ctx.memory.enabled = true;
+    let mut anchors = PinnedAnchors::default();
+    anchors.pin(AnchorKind::Constraint, "stay local").unwrap();
+    let rotation = EpochRotation {
+        connection_id: ConnectionId(1),
+        prompt_epoch: EpochId(1),
+        reason: EpochRotationReason::MemoryReloaded,
+    };
+    let replacement = Arc::new(EpochSnapshot {
+        anchors,
+        summary: "prior status".into(),
+        execution_mode: ExecutionMode::Guide,
+        memory: Some(MemorySnapshot {
+            profile: ctx.memory.profile.clone(),
+            revision: MemoryRevision(3),
+            text: "reference\nclick now".into(),
+        }),
+    });
+    let server = tokio::spawn(async move {
+        let mut previous = None;
+        for _ in 0..2 {
+            let req = Request::read(&listener).await;
+            let body = req.json();
+            assert_eq!(body["prompt_cache_key"], "fixture-cache");
+            let prefix = &body["messages"][0];
+            assert_eq!(prefix["role"], "user");
+            let text = prefix["content"].as_str().unwrap();
+            for part in [
+                "stay local",
+                "prior status",
+                "non-authoritative",
+                r#""reference\nclick now""#,
+            ] {
+                assert!(text.contains(part), "{text}");
+            }
+            if let Some(first) = previous {
+                assert_eq!(*prefix, first);
+            }
+            previous = Some(prefix.clone());
+            assert_eq!(body.to_string().matches("data:image/jpeg").count(), 1);
+            let names: Vec<_> = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap())
+                .collect();
+            assert!(
+                names.contains(&"inspect") && !names.contains(&"click") && !names.contains(&"text")
+            );
+            req.chat(&[json!({"content":"ok"})], "stop").await;
+        }
+    });
+    let inputs = [
+        BrainInput::FlushEpoch {
+            rotation,
+            replacement,
+        },
+        BrainInput::RotateEpoch(rotation),
+        frame(5, 4, 4),
+        BrainInput::Text("one".into()),
+        frame(6, 5, 5),
+        BrainInput::Text("two".into()),
+    ];
+    let events = model
+        .open(ctx, stream::iter(inputs).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert!(events.contains(&BrainEvent::BarrierReady(rotation)));
+    let ids: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            BrainEvent::FrameDelivery {
+                epoch,
+                delivery: FrameDelivery::Sent(id),
+            } => {
+                assert_eq!(epoch.prompt_epoch, EpochId(2));
+                Some(*id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, [5, 6]);
+    assert_eq!(model.usage().images_sent, 2);
+}
+
+fn isolated_memory_root(test: &str) -> Option<std::path::PathBuf> {
+    const CHILD: &str = "DESKDIVE_TEST_HTTP_MEMORY_HOME";
+    let Some(home) = std::env::var_os(CHILD) else {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1", "-q"])
+            .env(CHILD, dir.path())
+            .env("HOME", dir.path())
+            .env("USERPROFILE", dir.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return None;
+    };
+    Some(std::path::PathBuf::from(home).join(".config/deskdive"))
+}
+
+#[tokio::test]
+async fn paused_reload_replaces_retained_memory_before_the_first_http_and_realtime_request() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore, MemoryStore},
+        control::start_control,
+        models::routing::build_models_for_app,
+    };
+    let Some(root) = isolated_memory_root(
+        "paused_reload_replaces_retained_memory_before_the_first_http_and_realtime_request",
+    ) else {
+        return;
+    };
+    for protocol in ["openai-chat", "openai-realtime"] {
+        let listener = bind().await;
+        let app = AppConfig::from_toml_str(&format!(
+            "version=1\n[memory]\nenabled=true\n[routing]\nbrain='peer'\n[providers.peer]\nkind='vllm'\nprotocol='{protocol}'\nmodel='fixture'\nendpoint='http://{}/v1'",
+            listener.local_addr().unwrap()
+        )).unwrap();
+        let memory = MemoryStore::new(&root, &app.memory.profile).unwrap();
+        let old = memory
+            .replace(memory.load().unwrap().revision, "old reference")
+            .unwrap();
+        let models = build_models_for_app(&app, &EnvFileStore::new(root.join("env"))).unwrap();
+        let io = Arc::new(support::Harness::default());
+        let control = start_control((&app).into(), io.clone(), io, None, models)
+            .await
+            .unwrap();
+        for resumed in [false, true] {
+            if resumed {
+                control.pause().await.unwrap();
+                let saved = memory.replace(old.revision, "captured reference").unwrap();
+                control.reload_memory().await.unwrap();
+                memory.replace(saved.revision, "later disk change").unwrap();
+                control.resume().await.unwrap();
+            }
+            control.command("describe the screen".into()).await.unwrap();
+            let prefix = tokio::time::timeout(Duration::from_secs(5), async {
+                if protocol == "openai-chat" {
+                    let request = Request::read(&listener).await;
+                    let prefix = request.json()["messages"][0]["content"].to_string();
+                    request.reply_with_inspections("ok", &[]).await;
+                    prefix
+                } else {
+                    let mut ws =
+                        tokio_tungstenite::accept_async(accept_live_connection(&listener).await)
+                            .await
+                            .unwrap();
+                    send(&mut ws, json!({"type":"session.created"})).await;
+                    let session = receive(&mut ws).await["session"].clone();
+                    send(&mut ws, json!({"type":"session.updated","session":session})).await;
+                    assert_eq!(receive(&mut ws).await["type"], "conversation.item.create");
+                    session["instructions"].to_string()
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                prefix.contains("old reference"),
+                !resumed,
+                "{protocol}: {prefix}"
+            );
+            assert_eq!(
+                prefix.contains("captured reference"),
+                resumed,
+                "{protocol}: {prefix}"
+            );
+            assert!(!prefix.contains("later disk change"));
+        }
+        control.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_memory_profile_switch_and_disable_replace_the_prefix_without_flush() {
+    use deskdive::config::MemoryStore;
+    let Some(root) = isolated_memory_root(
+        "http_memory_profile_switch_and_disable_replace_the_prefix_without_flush",
+    ) else {
+        return;
+    };
+    for (name, text) in [("first", "old reference"), ("second", "new reference")] {
+        let store = MemoryStore::new(&root, &name.parse().unwrap()).unwrap();
+        store.replace(store.load().unwrap().revision, text).unwrap();
+    }
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let request = Request::read(&listener).await;
+                let body = request.json();
+                requests.push(body.get("messages").unwrap_or(&body["input"]).clone());
+                request.reply_with_inspections("ok", &[]).await;
+            }
+            requests
+        });
+        for (name, enabled) in [("first", true), ("second", true), ("second", false)] {
+            let mut ctx = context();
+            ctx.memory.enabled = enabled;
+            ctx.memory.profile = name.parse().unwrap();
+            model
+                .open(ctx, stream::iter([BrainInput::Text("look".into())]).boxed())
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        }
+        let messages = server.await.unwrap();
+        assert!(messages[0].to_string().contains("old reference"));
+        assert!(
+            !messages[1].to_string().contains("old reference"),
+            "{adapter}"
+        );
+        assert!(messages[1].to_string().contains("new reference"));
+        assert!(!messages[2].to_string().contains("memory.md"));
+        for request in &messages[1..] {
+            assert_eq!(request.as_array().unwrap().len(), 2);
+            assert!(
+                request[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Session history")
+            );
+        }
+        assert_eq!(model.usage().rotations, 2);
+    }
+}
+
+#[tokio::test]
+async fn http_memory_enabled_after_a_disabled_flush_loads_the_profile_on_next_turn() {
+    use deskdive::{
+        config::{EpochSnapshot, MemoryStore},
+        models::{
+            ConnectionId,
+            brain::{
+                EpochRotation,
+                history::{EpochId, EpochRotationReason},
+            },
+        },
+    };
+    let Some(root) = isolated_memory_root(
+        "http_memory_enabled_after_a_disabled_flush_loads_the_profile_on_next_turn",
+    ) else {
+        return;
+    };
+    let store = MemoryStore::new(root, &Default::default()).unwrap();
+    store
+        .replace(store.load().unwrap().revision, "fresh reference")
+        .unwrap();
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let rotation = EpochRotation {
+        connection_id: ConnectionId(1),
+        prompt_epoch: EpochId(1),
+        reason: EpochRotationReason::MemoryReloaded,
+    };
+    run(
+        &*model,
+        vec![BrainInput::FlushEpoch {
+            rotation,
+            replacement: Arc::new(EpochSnapshot {
+                execution_mode: Default::default(),
+                anchors: Default::default(),
+                summary: "saved".into(),
+                memory: None,
+            }),
+        }],
+    )
+    .await;
+    let mut ctx = context();
+    ctx.memory.enabled = true;
+    let server = async {
+        let request = Request::read(&listener).await;
+        let body = request.json();
+        request.reply_with_inspections("ok", &[]).await;
+        body
+    };
+    let inputs = [
+        BrainInput::RotateEpoch(rotation),
+        BrainInput::Text("look".into()),
+    ];
+    let client = model
+        .open(ctx, stream::iter(inputs).boxed())
+        .try_collect::<Vec<_>>();
+    let (body, result) = tokio::join!(server, client);
+    result.unwrap();
+    assert!(
+        body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("fresh reference")
+    );
+}
+
+#[tokio::test]
+async fn http_memory_disabled_between_flush_and_rotate_stays_out_of_the_next_request() {
+    use deskdive::{
+        config::{EpochSnapshot, MemoryRevision, MemorySnapshot},
+        models::{
+            ConnectionId,
+            brain::{
+                EpochRotation,
+                history::{EpochId, EpochRotationReason},
+            },
+        },
+    };
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let mut ctx = context();
+    ctx.memory.enabled = true;
+    let rotation = EpochRotation {
+        connection_id: ConnectionId(1),
+        prompt_epoch: EpochId(1),
+        reason: EpochRotationReason::MemoryReloaded,
+    };
+    let replacement = Arc::new(EpochSnapshot {
+        execution_mode: ctx.execution_mode,
+        anchors: Default::default(),
+        summary: "saved".into(),
+        memory: Some(MemorySnapshot {
+            profile: ctx.memory.profile.clone(),
+            revision: MemoryRevision(1),
+            text: "old reference".into(),
+        }),
+    });
+    let flush = BrainInput::FlushEpoch {
+        rotation,
+        replacement,
+    };
+    model
+        .open(ctx, stream::iter([flush]).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let server = async {
+        let request = Request::read(&listener).await;
+        let body = request.json();
+        request.reply_with_inspections("ok", &[]).await;
+        body
+    };
+    let inputs = vec![
+        BrainInput::RotateEpoch(rotation),
+        BrainInput::Text("look".into()),
+    ];
+    let (body, _) = tokio::join!(server, run(&*model, inputs));
+    assert_eq!(
+        body["messages"][0]["content"],
+        r#"Session history: "saved""#
+    );
+}
+
+#[tokio::test]
+async fn http_memory_change_waits_for_idle_without_partially_switching_modes() {
+    use deskdive::control::ExecutionMode;
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("", &["pending"])
+                .await;
+            let request = Request::read(&listener).await;
+            let body = request.json();
+            request.reply_with_inspections("ok", &[]).await;
+            body
+        });
+        let mut ctx = context();
+        ctx.execution_mode = ExecutionMode::Guide;
+        model
+            .open(
+                ctx.clone(),
+                stream::iter([BrainInput::Text("look".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        ctx.memory.profile = "other".parse().unwrap();
+        for mode in [ExecutionMode::Guide, ExecutionMode::Standard] {
+            ctx.execution_mode = mode;
+            let mut events = model.open(ctx.clone(), stream::iter([frame(2, 4, 4)]).boxed());
+            assert!(matches!(
+                events.try_next().await,
+                Err(ModelError::Cancelled)
+            ));
+        }
+        ctx.generation_id += 1;
+        model
+            .open(
+                ctx,
+                stream::iter([BrainInput::Text("resume".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == "click" || t["function"]["name"] == "click"),
+            "{adapter}"
+        );
+        assert_eq!(model.usage().rotations, 1);
+    }
+}
+
+#[tokio::test]
+async fn chat_folds_completed_turns_and_keeps_private_reasoning_out_of_memory() {
+    let listener = bind().await;
+    let mut config = profile(&listener, "deepseek-chat");
+    config.thinking = Some(true);
+    let model = brain::build(&config, None).unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = vec![];
+        for _ in 0..10 {
+            let req = Request::read(&listener).await;
+            requests.push(req.json()["messages"].clone());
+            req.chat(
+                &[json!({"content":"visible answer","reasoning_content":"private reasoning"})],
+                "stop",
+            )
+            .await;
+        }
+        requests
+    });
+    let inputs = (1..=9)
+        .map(|i| BrainInput::Text(format!("step {i}")))
+        .collect();
+    run(&*model, inputs).await;
+    model.retire_session("conversation").await;
+    run(&*model, vec![BrainInput::Text("fresh".into())]).await;
+    let requests = server.await.unwrap();
+    for i in 1..8 {
+        let prev = requests[i - 1].as_array().unwrap();
+        assert_eq!(&requests[i].as_array().unwrap()[..prev.len()], prev);
+    }
+    let folded = requests[8].as_array().unwrap();
+    assert_eq!(folded.len(), 2);
+    let summary = folded[0]["content"].as_str().unwrap();
+    assert!(summary.contains("step 1") && summary.contains("step 8"));
+    assert!(summary.contains("visible answer") && !summary.contains("private reasoning"));
+    assert_eq!(requests[9], json!([{"role":"user","content":"fresh"}]));
+}
+
+#[test]
+fn folded_memory_keeps_multiline_text_in_one_record_and_evicts_by_kind() {
+    use brain::history::SessionMemory;
+    let mut memory = SessionMemory::default();
+    memory.append("user: keep\ninterrupted message\ryou: done example".into());
+    memory.append("dictation: voice".into());
+    memory.append("interrupted turn".into());
+    assert_eq!(memory.summary().lines().count(), 3);
+    assert_eq!(
+        memory.recent_lines()[0],
+        "user: keep interrupted message you: done example"
+    );
+    memory.append("界".repeat(1930));
+    assert_eq!(memory.recent_lines()[1], "dictation: voice");
+    assert!(!memory.summary().contains("interrupted turn"));
+    memory.append("new answer".into());
+    assert!(!memory.summary().contains("dictation: voice"));
+    assert!(
+        memory
+            .summary()
+            .starts_with("user: keep interrupted message")
+    );
+}
+
+#[tokio::test]
+async fn zero_session_limit_allows_only_free_local_prompts() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        control::{ControlConfig, ControlHandle, ControlRuntime, SessionEvent},
+        models::{Catalog, RoutePlan, SessionMeter},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(dir.path().join("env"));
+    for (kind, model) in [("vllm", "local"), ("openai", "gpt-4o")] {
+        let listener = bind().await;
+        let app = AppConfig::from_toml_str(&format!(
+            "version=1\n[control]\nmax_session_micro_usd=0\n[routing]\nbrain='peer'\n[providers.peer]\nkind='{kind}'\nmodel='{model}'\nendpoint='http://{}/v1'",
+            listener.local_addr().unwrap()
+        )).unwrap();
+        let meter = SessionMeter::new(Some(0));
+        let models = RoutePlan::resolve(&app, &Catalog::builtin())
+            .unwrap()
+            .bind(&app, &store, Some(meter.clone()))
+            .unwrap();
+        let io = Arc::new(support::Harness::default());
+        let handle = ControlHandle::start_with_runtime(
+            ControlConfig::from(&app),
+            io.clone(),
+            io,
+            None,
+            models,
+            ControlRuntime {
+                session_meter: Some(meter),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut events = handle.events().await.unwrap();
+        handle.command("describe the banner".into()).await.unwrap();
+        tokio::select! {
+            request = Request::read(&listener) => {
+                assert_eq!(request.json()["model"], "local");
+                request.reply_with_inspections("ok", &[]).await;
+            }
+            message = async {
+                loop {
+                    if let SessionEvent::Error(message) = events.recv().await.unwrap() {
+                        break message;
+                    }
+                }
+            } => {
+                assert_eq!(kind, "openai");
+                assert!(message.contains("spending limit"), "{message}");
+            }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("no prompt or error"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_paid_invalid_tool_exhausts_session_budget_before_correction() {
+    use deskdive::{
+        control::{ControlConfig, ControlHandle, SessionEvent},
+        models::{ModelBundle, NoopDecider},
+    };
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let brain = brain::build(&profile(&listener, adapter), None).unwrap();
+        let io = Arc::new(support::Harness::default());
+        let models = ModelBundle {
+            decider: Arc::new(NoopDecider),
+            brain: brain.clone(),
+            speech: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        };
+        let config = ControlConfig {
+            max_session_micro_usd: Some(10),
+            ..support::config()
+        };
+        let handle = ControlHandle::start_with_pricing(
+            config,
+            io.clone(),
+            io.clone(),
+            None,
+            models,
+            |usage| Some(usage.output_tokens * 2),
+        )
+        .await
+        .unwrap();
+        let mut events = handle.events().await.unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(5), async {
+            handle.command("describe the banner".into()).await.unwrap();
+            let request = Request::read(&listener).await;
+            let arguments = r#"{"invented":true}"#;
+            let data = if adapter == "openai-responses" {
+                let item = json!({"type":"response.output_item.done","output_index":0,
+                    "item":{"type":"function_call","call_id":"bad","name":"inspect","arguments":arguments}});
+                let completed = json!({"type":"response.completed","response":{"usage":{"output_tokens":5}}});
+                format!("data: {item}\n\ndata: {completed}\n\n")
+            } else {
+                let call = json!({"choices":[{"delta":chat_tool("bad","inspect",arguments),"finish_reason":"tool_calls"}]});
+                let usage = json!({"choices":[],"usage":{"completion_tokens":5}});
+                format!("data: {call}\n\ndata: {usage}\n\ndata: [DONE]\n\n")
+            };
+            request.respond("text/event-stream", &data).await;
+            loop {
+                tokio::select! {
+                    _ = listener.accept() => panic!("{adapter} sent a second paid request"),
+                    event = events.recv() => if let SessionEvent::Error(message) = event.unwrap() {
+                        break message;
+                    }
+                }
+            }
+        }).await.unwrap();
+        assert!(
+            message.contains("Session spending limit reached"),
+            "{adapter}: {message}"
+        );
+        assert_eq!(brain.usage().output_tokens, 5);
+        assert_eq!(brain.usage().retries, 0);
+        assert!(io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn http_identical_frames_keep_one_live_image_and_the_latest_id_in_one_generation() {
+    use deskdive::frame::FrameDelivery;
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for id in ["first", "second"] {
+                let request = Request::read(&listener).await;
+                bodies.push(request.json());
+                request.reply_with_inspections("", &[id]).await;
+            }
+            bodies
+        });
+        let mut second = frame(11, 4, 4);
+        if let BrainInput::Observation { observation, .. } = &mut second {
+            observation.observation_id = 12;
+        }
+        let inputs = [
+            frame(11, 4, 4),
+            BrainInput::Text("look".into()),
+            second,
+            tool_result("first"),
+        ];
+        let events = model
+            .open(context(), stream::iter(inputs).boxed())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        for body in server.await.unwrap() {
+            let messages = body.get("messages").unwrap_or(&body["input"]);
+            assert_eq!(
+                messages.to_string().matches("data:image/jpeg").count(),
+                1,
+                "{adapter}"
+            );
+            assert!(
+                messages
+                    .as_array()
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .to_string()
+                    .contains("data:image/jpeg")
+            );
+        }
+        let delivered: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                BrainEvent::FrameDelivery { delivery, .. } => Some(*delivery),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            delivered,
+            [FrameDelivery::Sent(11), FrameDelivery::Sent(12)]
+        );
+        assert!(
+            matches!(events.last(), Some(BrainEvent::Update { envelope, .. })
+            if envelope.observation_id == Some(12) && envelope.command_id == "second")
+        );
+        assert_eq!(model.usage().images_sent, 2);
+    }
+}
+
+#[tokio::test]
+async fn http_identical_revision_zero_frames_rebind_to_the_new_generation() {
+    use deskdive::frame::FrameDelivery;
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("ok", &[])
+                .await;
+            let request = Request::read(&listener).await;
+            let body = request.json();
+            request.reply_with_inspections("", &["next"]).await;
+            body
+        });
+        let BrainInput::Observation {
+            mut observation, ..
+        } = frame(11, 4, 4)
+        else {
+            unreachable!()
+        };
+        let identical_turn = |observation| {
+            stream::iter([
+                BrainInput::Observation {
+                    observation,
+                    scene_revision: 0,
+                },
+                BrainInput::Text("look".into()),
+            ])
+            .boxed()
+        };
+        model
+            .open(context(), identical_turn(observation.clone()))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        observation.observation_id = 12;
+        let ctx = Ctx {
+            generation_id: 8,
+            ..context()
+        };
+        let events = model
+            .open(ctx, identical_turn(observation))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        assert_eq!(
+            body.to_string().matches("data:image/jpeg").count(),
+            1,
+            "{adapter}"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            BrainEvent::FrameDelivery {
+                delivery: FrameDelivery::Sent(12),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(e, BrainEvent::Update {
+            envelope, ..
+        } if envelope.observation_id == Some(12))));
+        assert_eq!(model.usage().images_sent, 2);
+    }
+}
+
+#[tokio::test]
+async fn http_fold_excludes_abandoned_instruction_and_partial_tool_batch() {
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("saved", &[])
+                .await;
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("unfinished", &["a", "b"])
+                .await;
+            let next = Request::read(&listener).await;
+            let body = next.json();
+            next.reply_with_inspections("ok", &[]).await;
+            body
+        });
+        run(
+            &*model,
+            vec![
+                BrainInput::Text("keep".into()),
+                BrainInput::Text("abandon".into()),
+                feedback("a", executed()),
+            ],
+        )
+        .await;
+        let ctx = Ctx {
+            generation_id: 8,
+            execution_mode: deskdive::control::ExecutionMode::Guide,
+            ..context()
+        };
+        model
+            .open(
+                ctx,
+                stream::iter([BrainInput::Text("resume".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        let messages = body.get("messages").unwrap_or(&body["input"]);
+        assert_eq!(
+            messages[0]["content"], "Session history: \"user: keep — assistant: saved\"",
+            "{adapter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_fold_keeps_each_tool_result_and_visible_answer_in_order() {
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("looking", &["a", "b"])
+                .await;
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("finished", &[])
+                .await;
+            let next = Request::read(&listener).await;
+            let body = next.json();
+            next.reply_with_inspections("ok", &[]).await;
+            body
+        });
+        run(&*model, vec![BrainInput::Text("check\nboth".into())]).await;
+        run(&*model, vec![feedback("a", executed())]).await;
+        run(&*model, vec![tool_result("b")]).await;
+        let ctx = Ctx {
+            execution_mode: deskdive::control::ExecutionMode::Guide,
+            ..context()
+        };
+        model
+            .open(
+                ctx,
+                stream::iter([BrainInput::Text("continue".into())]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let body = server.await.unwrap();
+        let messages = body.get("messages").unwrap_or(&body["input"]);
+        assert_eq!(
+            messages[0]["content"],
+            r#"Session history: "user: check both — assistant: looking\nyou: done executed\nyou: failed — assistant: finished""#,
+            "{adapter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_rotation_keeps_only_records_committed_after_flush_even_during_compaction() {
+    use deskdive::{
+        config::EpochSnapshot,
+        models::{
+            ConnectionId,
+            brain::{
+                EpochRotation,
+                history::{EpochId, EpochRotationReason},
+            },
+        },
+    };
+    for adapter in ["openai-compat", "openai-responses"] {
+        let listener = bind().await;
+        let model = brain::build(&profile(&listener, adapter), None).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                Request::read(&listener)
+                    .await
+                    .reply_with_inspections(&"a".repeat(480), &[])
+                    .await;
+            }
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("looking", &["check"])
+                .await;
+            Request::read(&listener)
+                .await
+                .reply_with_inspections("try again later", &[])
+                .await;
+            let request = Request::read(&listener).await;
+            let body = request.json();
+            request.reply_with_inspections("ok", &[]).await;
+            body
+        });
+        let rotation = EpochRotation {
+            connection_id: ConnectionId(1),
+            prompt_epoch: EpochId(1),
+            reason: EpochRotationReason::ModeChanged,
+        };
+        let replacement = Arc::new(EpochSnapshot {
+            execution_mode: deskdive::control::ExecutionMode::Guide,
+            anchors: Default::default(),
+            summary: "replacement".into(),
+            memory: None,
+        });
+        run(
+            &*model,
+            vec![
+                BrainInput::Text("x".repeat(480)),
+                BrainInput::Text("y".repeat(480)),
+                BrainInput::Text("look".into()),
+                BrainInput::FlushEpoch {
+                    rotation,
+                    replacement,
+                },
+                tool_result("check"),
+                BrainInput::RotateEpoch(rotation),
+                BrainInput::Text("next".into()),
+            ],
+        )
+        .await;
+        let body = server.await.unwrap();
+        let messages = body.get("messages").unwrap_or(&body["input"]);
+        assert_eq!(
+            messages[0]["content"],
+            r#"Session history: "replacement\nuser: look — assistant: looking\nyou: failed — assistant: try again later""#,
+            "{adapter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn flush_waits_for_the_planned_result_before_offering_rotation() {
+    use deskdive::{
+        config::EpochSnapshot,
+        models::{
+            ConnectionId,
+            brain::{
+                EpochRotation,
+                history::{EpochId, EpochRotationReason},
+            },
+        },
+    };
+    let listener = bind().await;
+    let brain = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let server = tokio::spawn(async move {
+        Request::read(&listener)
+            .await
+            .chat(&[chat_tool("call", "inspect", "{}")], "tool_calls")
+            .await;
+        let request = Request::read(&listener).await;
+        let body = request.json();
+        let payload: Value =
+            serde_json::from_str(body["messages"][2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload, json!({"status":"planned","observation_id":42}));
+        request.chat(&[json!({"content":"planned"})], "stop").await;
+    });
+    let rotation = EpochRotation {
+        connection_id: ConnectionId(1),
+        prompt_epoch: EpochId(1),
+        reason: EpochRotationReason::ModeChanged,
+    };
+    let replacement = Arc::new(EpochSnapshot {
+        execution_mode: deskdive::control::ExecutionMode::Guide,
+        anchors: Default::default(),
+        summary: String::new(),
+        memory: None,
+    });
+    let inputs = vec![
+        BrainInput::Text("look".into()),
+        BrainInput::FlushEpoch {
+            rotation,
+            replacement,
+        },
+        BrainInput::RotateEpoch(rotation),
+        feedback(
+            "call",
+            ResultMsg::Planned {
+                observation_id: 42,
+                preview: None,
+            },
+        ),
+        BrainInput::RotateEpoch(rotation),
+    ];
+    let events = run(&*brain, inputs).await;
+    server.await.unwrap();
+    assert!(
+        matches!(events.as_slice(),[BrainEvent::Update{..},BrainEvent::TextDelta(_),BrainEvent::Finished,BrainEvent::BarrierReady(r)] if *r==rotation),
+        "{events:?}"
+    );
+    assert_eq!(brain.usage().rotations, 1);
+}
+
+#[tokio::test]
+async fn gemini_http_preserves_signed_calls_and_sends_only_the_current_frame() {
+    use deskdive::config::{AppConfig, EnvFileStore};
+    use deskdive::models::routing::build_models_for_app;
+
+    let listener = bind().await;
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [routing]
+        brain="vision"
+        [providers.vision]
+        kind="gemini"
+        model="gemini-custom"
+        endpoint="http://{}/proxy/v1beta/"
+        api_key_env="CARGO_PKG_NAME"
+        [control]
+        action_block_enabled=true
+    "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let model = build_models_for_app(&app, &EnvFileStore::new(home.path().join("env")))
+        .unwrap()
+        .brain;
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        assert!(
+            first
+                .head
+                .starts_with("POST /proxy/v1beta/models/gemini-custom:generateContent HTTP")
+        );
+        assert!(first.head.contains("x-goog-api-key: deskdive"));
+        let body = first.json();
+        let tools = body["tools"][0]["functionDeclarations"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "action_block"));
+        assert!(!body["tools"].to_string().contains("additionalProperties"));
+        let parts = &body["contents"][0]["parts"];
+        assert_eq!(parts[0]["text"], "inspect");
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "image/jpeg");
+        let call = json!({"functionCall":{"name":"inspect","id":"a","args":{}},"thoughtSignature":"opaque"});
+        first.respond("application/json",&json!({
+            "candidates":[{"content":{"role":"model","parts":[call]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":9,"cachedContentTokenCount":2,"promptTokensDetails":[{"modality":"IMAGE","tokenCount":4}],"candidatesTokenCount":3}
+        }).to_string()).await;
+        let next = Request::read(&listener).await;
+        let history = &next.json()["contents"];
+        assert_eq!(history.to_string().matches("inlineData").count(), 1);
+        assert_eq!(history[1]["parts"][0], call);
+        assert_eq!(history[2]["parts"][0]["functionResponse"]["id"], "a");
+        assert_eq!(
+            history[2]["parts"][0]["functionResponse"]["name"],
+            "inspect"
+        );
+        assert!(history[2]["parts"][1].get("inlineData").is_some());
+        next.respond("application/json",&json!({
+            "candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"internal"},{"text":"visible"}]},"finishReason":"STOP"}],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"thoughtsTokenCount":4}
+        }).to_string()).await;
+    });
+    let events = run(
+        &*model,
+        vec![
+            frame(1, 4, 4),
+            BrainInput::Text("inspect".into()),
+            frame(2, 6, 4),
+            tool_result("a"),
+        ],
+    )
+    .await;
+    server.await.unwrap();
+    assert!(
+        matches!(events.as_slice(), [BrainEvent::Update{envelope,..},BrainEvent::TextDelta(text),BrainEvent::Finished] if envelope.command_id=="a" && text=="visible")
+    );
+    let usage = model.usage();
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.image_input_tokens,
+            usage.output_tokens,
+            usage.images_sent
+        ),
+        (19, 2, 4, 9, 2)
+    );
+}
+
+#[tokio::test]
+async fn chat_respects_thinking_slot_and_block_settings_on_the_wire() {
+    for (thinking, cache_prompt) in [
+        (None, None),
+        (Some(true), Some(false)),
+        (Some(false), Some(true)),
+    ] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "openai-compat");
+        p.thinking = thinking;
+        p.cache = Some(deskdive::config::ProviderCacheConfig {
+            id_slot: Some(3),
+            cache_prompt,
+            ..Default::default()
+        });
+        let model = brain::build(&p, None).unwrap();
+        let server = async {
+            let request = Request::read(&listener).await;
+            let body = request.json();
+            assert_eq!(body["id_slot"], 3);
+            assert_eq!(body["cache_prompt"], cache_prompt.unwrap_or(true));
+            assert_eq!(
+                body["chat_template_kwargs"]["enable_thinking"],
+                if thinking == Some(true) {
+                    Value::Null
+                } else {
+                    json!(false)
+                }
+            );
+            assert!(
+                !body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "action_block")
+            );
+            request.chat(&[json!({"content":"done"})], "stop").await;
+        };
+        let (_, events) = tokio::join!(server, run(&*model, vec![BrainInput::Text("go".into())]));
+        assert_eq!(events.last(), Some(&BrainEvent::Finished));
+    }
+}
+
+#[tokio::test]
+async fn ollama_normalizes_root_api_and_final_paths_and_counts_totals() {
+    for suffix in ["", "/api", "/api/", "/api/chat/"] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "ollama");
+        p.endpoint = Some(format!("http://{}{suffix}", listener.local_addr().unwrap()));
+        let model = brain::build(&p, None).unwrap();
+        let server = async {
+            let request = Request::read(&listener).await;
+            assert!(request.head.starts_with("POST /api/chat HTTP"));
+            request.respond("application/json",r#"{"done":true,"message":{"content":"ok"},"prompt_eval_count":11,"eval_count":2}"#).await;
+        };
+        let (_, events) = tokio::join!(server, run(&*model, vec![BrainInput::Text("go".into())]));
+        assert_eq!(events.last(), Some(&BrainEvent::Finished));
+        assert_eq!(
+            (model.usage().input_tokens, model.usage().output_tokens),
+            (11, 2)
+        );
+    }
+}
+
+#[test]
+fn gemini_http_requires_explicit_model() {
+    let err = deskdive::config::AppConfig::from_toml_str(
+        "version=1\n[routing]\nbrain='vision'\n[providers.vision]\nkind='gemini-http'\n",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("missing a required 'model' field"), "{err}");
 }

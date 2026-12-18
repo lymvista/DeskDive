@@ -1,8 +1,18 @@
 //! A Brain stream stays open across tool calls. Both the initiating Brain and
 //! a local confirmer can receive the final outcome of a reviewed action.
 use futures::{FutureExt, stream};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    task::Poll,
+};
+use tokio::sync::Notify;
 
 use super::*;
+use crate::frame::TransmittedObservations;
+use crate::models::{
+    AddressabilityVerdict, OutputId, PlaybackKey, TurnAuthority,
+    brain::{PromptEpoch, history::SessionMemory},
+};
 
 const DEFERRED_LIMIT: usize = 256;
 const MAX_QUEUED_UPDATES: usize = 8;
@@ -10,59 +20,201 @@ const MAX_TOTAL_QUEUED: usize = 32;
 const MAX_PENDING_FEEDBACK: usize = 64;
 const MAX_PENDING_AUDIO: usize = 64;
 
-#[derive(Default)]
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct ToolCall {
+    pub command_id: String,
+    pub origin: ProposalOrigin,
+}
+
 pub(super) struct Destination {
+    pub origin: ProposalOrigin,
     pub caller: Option<Reply<ResultMsg>>,
-    pub command_id: Option<String>,
+    pub tool: Option<String>,
+    pub grant: Option<GrantLease>,
     pub command_reply: Option<Reply<()>>,
     pub queued: Duration,
 }
 
-impl From<Reply<ResultMsg>> for Destination {
-    fn from(caller: Reply<ResultMsg>) -> Self {
+impl Destination {
+    pub(super) fn new(origin: ProposalOrigin) -> Self {
         Self {
-            caller: Some(caller),
-            ..Self::default()
+            origin,
+            caller: None,
+            tool: None,
+            grant: None,
+            command_reply: None,
+            queued: Duration::ZERO,
+        }
+    }
+
+    pub(super) fn active_tool(&self) -> Option<ToolCall> {
+        self.tool.as_ref().map(|id| ToolCall {
+            command_id: id.clone(),
+            origin: self.origin.clone(),
+        })
+    }
+}
+
+pub(super) enum VoiceInput {
+    Raw(Option<Result<SpeechEvent, ModelError>>),
+    Decided {
+        origin: ProposalOrigin,
+        text: String,
+        accepted: bool,
+    },
+}
+
+pub(super) enum TurnWork {
+    Dialogue(Result<BrainStep, String>),
+    Playback(Result<(), AudioError>),
+    Job(Box<Work>, Completion),
+    Speech(VoiceInput),
+}
+
+pub(super) async fn next_work(
+    dialogue: &mut Option<Dialogue>,
+    playback: &mut Option<BoxFuture<'static, Result<(), AudioError>>>,
+    job: &mut Option<Job>,
+    speech: &mut Option<Microphone>,
+    has_pending: bool,
+    state: SessionState,
+) -> TurnWork {
+    let has_job = job.is_some();
+    let busy = has_job || playback.is_some() || has_pending;
+    let has_dialogue = dialogue.is_some();
+    let (speech_ready, audio_sink) = {
+        let active = dialogue.as_ref().filter(|brain| !brain.dormant);
+        // Allow onset during a client capture, but keep PCM queued while
+        // the waking prompt captures its own first frame.
+        let ready = speech.is_some()
+            && (has_pending
+                || !has_job
+                || active.is_some()
+                || (has_dialogue && state == Listening));
+        (
+            ready,
+            active
+                .filter(|_| playback.is_some() && ready && !has_pending)
+                .map(|brain| brain.input.clone()),
+        )
+    };
+    let poll_dialogue = async {
+        dialogue
+            .as_mut()
+            .unwrap()
+            .next_event(has_job, has_pending, busy)
+            .await
+    };
+    let poll_speech = async {
+        let mic = speech.as_mut().unwrap();
+        if has_pending {
+            // A pending addressability request must never delay a local stop.
+            mic.check = None;
+        }
+        mic.next_event(audio_sink).await
+    };
+    if busy {
+        tokio::select! {
+            biased;
+            // Urgent withdrawals and errors must preempt busy work.
+            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
+            result = async { playback.as_mut().unwrap().await }, if playback.is_some() => {
+                TurnWork::Playback(result)
+            }
+            (work, completion) = async { job.as_mut().unwrap().await }, if job.is_some() => {
+                TurnWork::Job(Box::new(work), completion)
+            }
+            event = poll_speech, if speech_ready => TurnWork::Speech(event),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            // While idle, queued user speech wins over an ordinary Brain completion.
+            event = poll_speech, if speech_ready => TurnWork::Speech(event),
+            event = poll_dialogue, if has_dialogue => TurnWork::Dialogue(event),
         }
     }
 }
 
 pub(super) enum BrainStep {
-    Event(BrainEvent),
+    Cancelled,
+    Event(BrainEvent, ProposalOrigin),
     // Reserve the rejected call's place in the ordered response stream.
-    Reject(Envelope),
+    Reject(Envelope, ProposalOrigin),
 }
 
 impl BrainStep {
-    fn envelope(&self) -> Option<&Envelope> {
+    fn envelope(&self) -> Option<(&Envelope, u64)> {
         match self {
-            Self::Event(BrainEvent::Update { envelope, .. }) | Self::Reject(envelope) => {
-                Some(envelope)
-            }
+            Self::Event(BrainEvent::Update { envelope, .. }, origin)
+            | Self::Reject(envelope, origin) => Some((envelope, origin.turn_id)),
             _ => None,
         }
     }
 }
 
+struct Playing {
+    turn: u64,
+    key: PlaybackKey,
+    submitted: usize,
+}
+
 pub(super) struct Dialogue {
+    playing: Option<Playing>,
+    pub(super) frames: TransmittedObservations,
+    epoch: Option<PromptEpoch>,
+    memory_reload: Option<Arc<crate::config::EpochSnapshot>>,
     events: stream::Peekable<stream::Fuse<Output<BrainEvent>>>,
     deferred: VecDeque<BrainStep>,
     pending_feedback: VecDeque<BrainInput>,
+    unread_feedback: Arc<AtomicUsize>,
+    feedback_drained: Arc<Notify>,
     pending_audio: VecDeque<Vec<i16>>,
-    finishing: bool,
+    finishing: u64,
     eof: bool,
+    stream_generation: u64,
     opening_generation: u64,
-    pub deadline: Instant,
+    authority: TurnAuthority,
+    execution_epoch: ExecutionEpoch,
+    pub deadline: Option<Instant>,
+    pub dormant: bool,
     pub input: mpsc::Sender<BrainInput>,
     _cancel: tokio_util::sync::DropGuard,
 }
 
 impl Dialogue {
+    fn flush_memory(&mut self) {
+        if let Some(epoch) = self.epoch
+            && let Some(replacement) = self.memory_reload.take()
+        {
+            let rotation = crate::models::brain::EpochRotation {
+                connection_id: epoch.connection_id,
+                prompt_epoch: epoch.prompt_epoch,
+                reason: crate::models::brain::history::EpochRotationReason::MemoryReloaded,
+            };
+            self.pending_feedback.push_back(BrainInput::FlushEpoch {
+                rotation,
+                replacement,
+            });
+            self.flush_input();
+        }
+    }
+
+    fn origin(&self) -> ProposalOrigin {
+        ProposalOrigin {
+            epoch: self.execution_epoch,
+            session_id: self.authority.session_id.clone(),
+            generation_id: self.authority.generation_id,
+            turn_id: self.authority.turn_id,
+        }
+    }
+
     fn bind_turn(&self, envelope: &mut Envelope, status: &ControlStatus) {
         // The stream keeps its opening Ctx across interruptions. Rebind only
         // that stream's updates, retaining any explicit frame/scene checks.
-        if envelope.generation_id == self.opening_generation
-            && self.opening_generation != status.generation_id
+        if (envelope.generation_id == self.stream_generation
+            || envelope.generation_id == self.opening_generation)
+            && envelope.generation_id != status.generation_id
         {
             envelope.generation_id = status.generation_id;
             if envelope.observation_id.is_none() && envelope.scene_revision == 0 {
@@ -88,35 +240,48 @@ impl Dialogue {
                 return Err("Too many queued updates".into());
             }
             if waiting
-                .filter(|entry| matches!(entry, BrainStep::Event(_)))
+                .filter(|entry| matches!(entry, BrainStep::Event(..)))
                 .count()
                 >= MAX_QUEUED_UPDATES
             {
                 if !matches!(update, Update::Begin(_) | Update::Delta(_)) {
-                    self.deferred.push_back(BrainStep::Reject(envelope.clone()));
+                    self.deferred
+                        .push_back(BrainStep::Reject(envelope.clone(), self.origin()));
                 }
                 return Ok(());
             }
         }
-        self.deferred.push_back(BrainStep::Event(event));
+        self.deferred
+            .push_back(BrainStep::Event(event, self.origin()));
         Ok(())
     }
 
-    fn prune(&mut self, envelope: &Envelope, live: bool) -> bool {
+    fn prune(&mut self, envelope: &Envelope) -> bool {
         let before = self.deferred.len();
         self.deferred.retain(|entry| {
-            !entry.envelope().is_some_and(|queued| {
+            !entry.envelope().is_some_and(|(queued, _)| {
                 queued.command_id == envelope.command_id
-                    && (live
-                        || (queued.session_id == envelope.session_id
-                            && queued.generation_id == envelope.generation_id
-                            && queued.scene_revision == envelope.scene_revision
-                            && (queued.observation_id.is_none()
-                                || envelope.observation_id.is_none()
-                                || queued.observation_id == envelope.observation_id)))
+                    && (queued.session_id == envelope.session_id
+                        && queued.generation_id == envelope.generation_id
+                        && queued.scene_revision == envelope.scene_revision
+                        && (queued.observation_id.is_none()
+                            || envelope.observation_id.is_none()
+                            || queued.observation_id == envelope.observation_id))
             })
         });
         self.deferred.len() < before
+    }
+
+    fn advance_finished_turns(&mut self) {
+        for _ in 0..std::mem::take(&mut self.finishing) {
+            self.authority.advance();
+        }
+    }
+
+    fn end_stream(&mut self) -> BrainStep {
+        self.eof = true;
+        self.pending_audio.clear();
+        BrainStep::Event(BrainEvent::Finished, self.origin())
     }
 
     pub async fn next_event(
@@ -129,12 +294,12 @@ impl Dialogue {
             let has_deferred_audio = self
                 .deferred
                 .iter()
-                .any(|step| matches!(step, BrainStep::Event(BrainEvent::Audio(_))));
+                .any(|step| matches!(step, BrainStep::Event(BrainEvent::Audio(_), _)));
             let can_drain = !reviewing
                 && ((!has_job && !self.deferred.is_empty())
                     || matches!(
                         self.deferred.front(),
-                        Some(BrainStep::Event(BrainEvent::Audio(_)))
+                        Some(BrainStep::Event(BrainEvent::Audio(_), _))
                     ));
             // Give a self-waking transport another poll before dispatching a
             // queued action. A withdrawal may be waiting behind a cooperative yield.
@@ -150,31 +315,46 @@ impl Dialogue {
                 else => return std::future::pending().await,
             };
             let Some(event) = incoming else {
-                self.eof = true;
-                self.pending_audio.clear();
-                return Ok(BrainStep::Event(BrainEvent::Finished));
+                return Ok(self.end_stream());
             };
-            let event = event.map_err(|error| error.to_string())?;
-            match &event {
-                BrainEvent::Interrupted => {}
-                BrainEvent::Update {
-                    envelope,
-                    update: Update::Cancelled(reason),
-                } => {
-                    // A withdrawal for a queued call must not reach barge_in:
-                    // the active job, playback, review and siblings are unrelated.
-                    if self.prune(envelope, reason == Update::LIVE_TOOL_CANCELLED) {
-                        // Finished can precede the last job's result. Once that job
-                        // drains, this withdrawal can be the last event of the turn.
-                        if !busy && self.finishing && self.idle() {
-                            return Ok(BrainStep::Event(BrainEvent::Finished));
-                        }
+            let event = match event {
+                Ok(event) => event,
+                Err(ModelError::Cancelled) => return Ok(BrainStep::Cancelled),
+                Err(error) => return Err(error.to_string()),
+            };
+            if self.dormant {
+                match event {
+                    BrainEvent::BarrierReady(_)
+                    | BrainEvent::EpochStarted { .. }
+                    | BrainEvent::FrameDelivery { .. }
+                    | BrainEvent::Update {
+                        update: Update::Ready(Action::Stop),
+                        ..
+                    } => {}
+                    // No turn owns this call. Retire the adapter with its pending ID.
+                    BrainEvent::Update { .. } => return Ok(self.end_stream()),
+                    BrainEvent::Finished | BrainEvent::Interrupted => {
+                        self.authority.advance();
                         continue;
                     }
+                    _ => continue,
                 }
-                BrainEvent::Finished => {}
+            }
+            match &event {
+                BrainEvent::Interrupted
+                | BrainEvent::EpochStarted { .. }
+                | BrainEvent::BarrierReady(_)
+                | BrainEvent::FrameDelivery { .. }
+                | BrainEvent::Update {
+                    update: Update::Cancelled(_),
+                    ..
+                }
+                | BrainEvent::Finished
+                | BrainEvent::ToolWithdrawn { .. } => {}
                 _ => {
-                    self.finishing = false;
+                    // Count empty turns too, keeping the old authority until
+                    // the next turn starts so late withdrawals still match.
+                    self.advance_finished_turns();
                     let defer = match event {
                         BrainEvent::Update {
                             update: Update::Ready(Action::Stop),
@@ -184,7 +364,12 @@ impl Dialogue {
                             busy || !self.deferred.is_empty()
                         }
                         BrainEvent::Audio(_) => reviewing || has_deferred_audio,
-                        BrainEvent::Finished | BrainEvent::Interrupted => false,
+                        BrainEvent::Finished
+                        | BrainEvent::EpochStarted { .. }
+                        | BrainEvent::BarrierReady(_)
+                        | BrainEvent::FrameDelivery { .. }
+                        | BrainEvent::Interrupted
+                        | BrainEvent::ToolWithdrawn { .. } => false,
                     };
                     if defer {
                         self.defer(event)?;
@@ -192,25 +377,41 @@ impl Dialogue {
                     }
                 }
             }
-            return Ok(BrainStep::Event(event));
+            return Ok(BrainStep::Event(event, self.origin()));
         }
     }
 
     pub fn backlogged(&self) -> Option<mpsc::Sender<BrainInput>> {
-        (!self.pending_feedback.is_empty() || !self.pending_audio.is_empty())
+        (!self.eof && (!self.pending_feedback.is_empty() || !self.pending_audio.is_empty()))
             .then(|| self.input.clone())
+    }
+
+    pub fn feedback_wakeup(&self) -> Option<impl Future<Output = ()> + use<>> {
+        if self.finishing == 0 || self.feedback_consumed() {
+            return None;
+        }
+        let drained = self.feedback_drained.clone();
+        let input = self.input.clone();
+        Some(async move {
+            tokio::select! {
+                _ = drained.notified() => {}
+                _ = input.closed() => {}
+            }
+        })
     }
 
     pub fn flush_input(&mut self) {
         while let Ok(slot) = self.input.try_reserve() {
-            let Some(item) = self
-                .pending_feedback
-                .pop_front()
-                .or_else(|| self.pending_audio.pop_front().map(BrainInput::Audio))
-            else {
+            if let Some(item) = self.pending_feedback.pop_front() {
+                if feedback(&item) {
+                    self.unread_feedback.fetch_add(1, Ordering::Release);
+                }
+                slot.send(item);
+            } else if let Some(pcm) = self.pending_audio.pop_front() {
+                slot.send(BrainInput::Audio(pcm));
+            } else {
                 break;
-            };
-            slot.send(item);
+            }
         }
         if self.input.is_closed() {
             self.pending_feedback.clear();
@@ -226,39 +427,265 @@ impl Dialogue {
         self.flush_input();
     }
 
+    fn bind_generation(&mut self, generation: u64) {
+        self.authority.generation_id = generation;
+        self.opening_generation = generation;
+    }
+
+    fn connected(&self) -> bool {
+        !self.eof && !self.input.is_closed()
+    }
+
+    fn enqueue(&mut self, input: BrainInput, latest: Option<&Observation>, revision: u64) {
+        self.pending_feedback.push_back(input);
+        if let Some(observation) = latest {
+            self.frames.offer(observation, revision);
+            self.pending_feedback.push_back(BrainInput::Observation {
+                observation: observation.clone(),
+                scene_revision: revision,
+            });
+        }
+        self.flush_input();
+    }
+
+    fn feedback_consumed(&self) -> bool {
+        !self.connected() || self.unread_feedback.load(Ordering::Acquire) == 0
+    }
+
     fn idle(&self) -> bool {
-        self.deferred.is_empty() && self.pending_feedback.is_empty()
+        self.deferred.is_empty()
+            && (!self.connected() || self.pending_feedback.is_empty())
+            && self.feedback_consumed()
     }
 
     // Idle speech has priority. If the previous stream is already finished,
     // apply the onset gate to this PCM instead of sending it to a retiring turn.
     fn finished_now(&mut self) -> bool {
-        self.idle()
-            && (self.finishing
-                || matches!(
-                    std::pin::Pin::new(&mut self.events).peek().now_or_never(),
-                    Some(None | Some(Ok(BrainEvent::Finished)))
-                ))
+        if self.dormant || !self.idle() {
+            return false;
+        }
+        if self.finishing > 0 {
+            return true;
+        }
+        match std::pin::Pin::new(&mut self.events).peek().now_or_never() {
+            Some(None) => self.eof = true,
+            Some(Some(Ok(BrainEvent::Finished))) => {
+                let _ = self.events.next().now_or_never();
+            }
+            _ => return false,
+        }
+        true
     }
 }
 
-/// A barge-in cancels the reply, but the recognizer still owns the new utterance.
+fn feedback(item: &BrainInput) -> bool {
+    matches!(
+        item,
+        BrainInput::ToolResult { .. } | BrainInput::Observation { .. }
+    )
+}
+
+// Strip only the command and its separator. The payload is an original ASR
+// slice, including repeated spaces, case, punctuation and trailing whitespace.
+fn dictation(text: &str) -> Option<&str> {
+    let text = text.trim_start();
+    let (verb, rest) = text.split_once(|c: char| c.is_whitespace() || matches!(c, ':' | '：'))?;
+    if !["type", "dictate", "输入", "听写"]
+        .iter()
+        .any(|v| verb.eq_ignore_ascii_case(v))
+    {
+        return None;
+    }
+    let rest = if text[verb.len()..].starts_with([':', '：']) {
+        rest.strip_prefix(' ').unwrap_or(rest)
+    } else {
+        rest
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+struct RememberIntent<'a>(&'a str);
+
+impl<'a> RememberIntent<'a> {
+    fn parse(text: &'a str) -> Option<Self> {
+        let mut parts = text
+            .trim_start()
+            .splitn(2, |c: char| c.is_whitespace() || c == ':');
+        parts
+            .next()?
+            .trim_start_matches('/')
+            .eq_ignore_ascii_case("remember")
+            .then(|| Self(parts.next().unwrap_or_default().trim()))
+    }
+
+    async fn persist(
+        &self,
+        origin: CommandOrigin,
+        config: &crate::config::MemoryConfig,
+    ) -> Result<crate::config::MemorySnapshot, ControlError> {
+        if !origin.can_remember() || !config.enabled || self.0.is_empty() {
+            return Err(ControlError::InvalidRequest(
+                "Remember requires enabled memory and explicit local text".into(),
+            ));
+        }
+        let profile = config.profile.clone();
+        let note = self.0.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let root = crate::config::default_config_dir().ok_or(std::io::ErrorKind::NotFound)?;
+            let store = crate::config::MemoryStore::new(root, &profile)?;
+            let mut snapshot = store.load()?;
+            if !snapshot.text.is_empty() && !snapshot.text.ends_with('\n') {
+                snapshot.text.push('\n');
+            }
+            snapshot.text.push_str(&note);
+            store.replace(snapshot.revision, &snapshot.text)
+        })
+        .await
+        .map_err(|_| ControlError::InvalidRequest("Memory writer unavailable".into()))?
+        .map_err(|e| ControlError::InvalidRequest(e.to_string()))
+    }
+}
+
+fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
+    if !config.wake_enabled {
+        return Some(text);
+    }
+    let text = text.trim_start();
+    let separator = |c: char| c.is_whitespace() || ",:，：!！".contains(c);
+    config
+        .wake_words
+        .iter()
+        .map(|w| w.trim())
+        .filter(|w| !w.is_empty())
+        .filter_map(|word| {
+            let prefix = text.get(..word.len())?;
+            let rest = &text[word.len()..];
+            (prefix.eq_ignore_ascii_case(word)
+                && (!word.is_ascii() || rest.starts_with(separator) || rest.is_empty()))
+            .then(|| rest.trim_start_matches(separator))
+        })
+        .min_by_key(|s| s.len())
+}
+
+// A microphone owns at most one revision. A retraction, a different
+// transcript or the next onset drops both the decision and its token.
+struct AddressCheck {
+    origin: ProposalOrigin,
+    text: String,
+    decision: BoxFuture<'static, bool>,
+    accepted: Option<bool>,
+    committed: bool,
+    _cancel: tokio_util::sync::DropGuard,
+}
+
 pub(super) struct Microphone {
+    // One recognizer may outlive a turn. Never rebind a late ASR final to
+    // the generation that replaced its onset.
+    started_in: Option<u64>,
+    check: Option<AddressCheck>,
+    recent: SessionMemory,
     pub events: Output<SpeechEvent>,
     onset: SpeechOnset,
     _cancel: tokio_util::sync::DropGuard,
 }
 
+impl Microphone {
+    pub(super) async fn next_event(
+        &mut self,
+        audio_sink: Option<mpsc::Sender<BrainInput>>,
+    ) -> VoiceInput {
+        if let Some(input) = audio_sink {
+            // We are the only producer. Wait for space for this PCM
+            // chunk plus the outstanding tool result and its frame, but do not
+            // let a closed brain channel impersonate microphone EOF.
+            let _ = input.reserve_many(3).await;
+        }
+        if let Some(check) = &mut self.check {
+            if check.accepted.is_none() {
+                tokio::select! {
+                    biased;
+                    accepted = &mut check.decision => check.accepted = Some(accepted),
+                    event = self.events.next(), if !check.committed => return VoiceInput::Raw(event),
+                }
+            }
+            if check.committed {
+                let check = self.check.take().unwrap();
+                return VoiceInput::Decided {
+                    origin: check.origin,
+                    text: check.text,
+                    accepted: check.accepted == Some(true),
+                };
+            }
+        }
+        VoiceInput::Raw(self.events.next().await)
+    }
+}
+
 impl Owner {
-    pub(super) async fn command(&mut self, text: String, reply: Option<Reply<()>>) {
-        let instant = self
-            .desktop
-            .capabilities()
-            .capture
-            .then(|| instant::parse(&text))
-            .flatten();
-        let error = if matches!(self.status.state, Terminated | Paused | Reviewing) {
+    pub(super) fn has_work(&self) -> bool {
+        self.dialogue.is_some()
+            || self.job.is_some()
+            || self.playback.is_some()
+            || self.speech.is_some()
+    }
+
+    fn deferred_withdrawn(&mut self) {
+        if !self.command_acted {
+            self.record_outcome(CommandOutcome::Cancelled);
+        }
+    }
+
+    pub(super) fn apply_memory_snapshot(&mut self, snapshot: crate::config::MemorySnapshot) {
+        if let Some(brain) = &mut self.dialogue {
+            brain.memory_reload = Some(Arc::new(crate::config::EpochSnapshot {
+                execution_mode: self.config.execution_mode,
+                anchors: Default::default(),
+                summary: self
+                    .speech
+                    .as_ref()
+                    .map(|mic| mic.recent.summary())
+                    .unwrap_or_default(),
+                memory: Some(snapshot),
+            }));
+            brain.flush_memory();
+        } else {
+            self.pending_memory = Some(snapshot);
+        }
+    }
+
+    pub(super) async fn command(
+        &mut self,
+        origin: CommandOrigin,
+        text: String,
+        reply: Option<CommandReply>,
+    ) {
+        let instant = if origin == CommandOrigin::CommittedSpeech
+            && let Some(literal) = dictation(&text)
+        {
+            Some(Update::Ready(Action::Text(literal.into())))
+        } else {
+            self.desktop
+                .capabilities()
+                .capture
+                .then(|| instant::parse(&text))
+                .flatten()
+        };
+        let external_voice_grant = origin == CommandOrigin::CommittedSpeech
+            && reply.is_some()
+            && self.voice_grant.is_none()
+            && self.authority.current_owner() == Some(GrantOwner::Voice);
+        let error = if blocked(self.status.state) || !self.authority.is_active() {
             Some(ControlError::Blocked(self.status.state))
+        } else if origin == CommandOrigin::CommittedSpeech
+            && self.voice_grant.is_none()
+            && !external_voice_grant
+            && let Some(holder) = self.authority.current_owner()
+        {
+            Some(ControlError::Busy(holder))
+        } else if !origin.can_remember() && gate::local_command(&text) {
+            Some(ControlError::InvalidRequest(
+                "Local command requires trusted input".into(),
+            ))
         } else if text.trim().is_empty() {
             Some(ControlError::InvalidRequest("Empty command".into()))
         } else {
@@ -266,20 +693,88 @@ impl Owner {
         };
         if let Some(error) = error {
             if let Some(reply) = reply {
-                let _ = reply.send(Err(error));
+                reply.reject(error);
+            }
+            return;
+        }
+        if let Some(intent) = RememberIntent::parse(&text) {
+            let temporary = origin == CommandOrigin::CommittedSpeech
+                && self.voice_grant.is_none()
+                && !external_voice_grant;
+            if temporary && let Err(error) = self.acquire_voice_grant() {
+                if let Some(reply) = reply {
+                    reply.reject(error);
+                }
+                return;
+            }
+            let result = intent.persist(origin, &self.config.memory).await;
+            if temporary {
+                self.release_voice_grant();
+            }
+            match result {
+                Ok(snapshot) => {
+                    self.apply_memory_snapshot(snapshot);
+                    self.overlay
+                        .set_companion_outcome(CommandOutcome::Completed);
+                    match reply {
+                        Some(CommandReply::Accepted(tx)) => {
+                            let _ = tx.send(Ok(()));
+                        }
+                        Some(CommandReply::Terminal(tx)) => {
+                            let _ = tx.send(Ok(CommandOutcome::Completed));
+                        }
+                        None => {}
+                    }
+                }
+                Err(error) => {
+                    if let Some(reply) = reply {
+                        reply.reject(error)
+                    } else {
+                        self.report_error(error)
+                    }
+                }
             }
             return;
         }
         let mut mic = self.speech.take();
         if let Some(microphone) = &mut mic {
             microphone.onset = SpeechOnset::default();
+            microphone.check = None;
         }
-        if let Err(error) = self.interrupt(Running).await {
+        if matches!(self.status.state, Ready | Listening)
+            && self.job.is_none()
+            && self.dialogue.as_ref().is_some_and(|brain| brain.dormant)
+        {
+            self.partial(String::new());
+            self.repeats.reset();
+            self.progress = gate::ProgressGuard::default();
+            self.status.state = Running;
+        } else if let Err(error) = self.interrupt(Running).await {
             if let Some(reply) = reply {
-                let _ = reply.send(Err(error));
+                reply.reject(error);
             }
             return;
         }
+        if origin == CommandOrigin::CommittedSpeech
+            && !external_voice_grant
+            && let Err(error) = self.acquire_voice_grant()
+        {
+            if let Some(reply) = reply {
+                reply.reject(error);
+            }
+            return;
+        }
+        self.begin_turn();
+        self.command_origin = Some(origin);
+        self.command_acted = false;
+        let reply = match reply {
+            Some(CommandReply::Accepted(tx)) => Some(tx),
+            Some(CommandReply::Terminal(tx)) => {
+                self.terminal = Some((tx, CommandOutcome::Completed));
+                None
+            }
+            None => None,
+        };
         self.speech = mic;
         if self.speech.is_none() {
             self.listen();
@@ -300,13 +795,13 @@ impl Owner {
                 generation_id: self.status.generation_id,
                 seq: self.status.next_seq,
                 command_id: format!("instant-{}", self.status.next_seq),
-                observation_id: self.status.observation_id,
+                observation_id: self.local_observation_id(),
                 scene_revision: self.status.scene_revision,
             },
             update,
             Destination {
                 command_reply: reply,
-                ..Destination::default()
+                ..Destination::new(self.proposal_origin())
             },
         )
         .await;
@@ -323,6 +818,7 @@ impl Owner {
         let context = self.hud_context();
         let cues = self.feedback();
         self.active_command = None;
+        let origin = self.proposal_origin();
         self.job = Some(Box::pin(async move {
             let result = async {
                 work.wait(work.overlay.present_hud(scene, context)).await?;
@@ -333,14 +829,14 @@ impl Owner {
                 Ok(input)
             }
             .await;
-            (work, Completion::Prompt(reply, result))
+            (work, Completion::Prompt(origin, reply, result))
         }));
     }
 
     fn stream_context(&self) -> Ctx {
         let mut ctx = self.context(CancellationToken::new());
-        if self.models.capabilities.brain_audio_input {
-            // The transport takes a fixed Instant. For duplex streams only the
+        if self.models.capabilities.brain_audio_input || self.config.memory.enabled {
+            // The transport takes a fixed Instant. For retained streams only the
             // owner can enforce the renewable turn deadline, so park that timer
             // beyond the session lifetime. Dropping either stream cancels it.
             ctx.deadline = Instant::now() + Duration::from_secs(u32::MAX.into());
@@ -348,39 +844,73 @@ impl Owner {
         ctx
     }
 
-    pub(super) fn open_brain(&mut self, prompt: BrainInput) {
-        let (input, mut rx) = mpsc::channel(128);
-        let _ = input.try_send(prompt);
-        if let Some(observation) = self.last.clone() {
-            let _ = input.try_send(BrainInput::Observation {
-                observation,
-                scene_revision: self.status.scene_revision,
-            });
+    pub(super) fn start_turn(&mut self, prompt: BrainInput) {
+        if let Some(brain) = &mut self.dialogue
+            && brain.dormant
+            && brain.connected()
+        {
+            brain.dormant = false;
+            brain.deadline = Some(Instant::now() + self.config.model_timeout);
+            brain.bind_generation(self.status.generation_id);
+        } else {
+            self.dialogue = Some(self.open_brain());
         }
-        let ctx = self.stream_context();
+        self.dialogue.as_mut().unwrap().enqueue(
+            prompt,
+            self.last.as_ref(),
+            self.status.scene_revision,
+        );
+    }
+
+    fn open_brain(&mut self) -> Dialogue {
+        let (input, mut rx) = mpsc::channel(128);
+        let unread_feedback = Arc::new(AtomicUsize::new(0));
+        let feedback_drained = Arc::new(Notify::new());
+        let mut ctx = self.stream_context();
+        ctx.memory.snapshot = self.pending_memory.take();
+        ctx.command_origin = self.command_origin;
+        let authority = TurnAuthority::first(&ctx);
         let cancel = ctx.cancellation_token.clone().drop_guard();
         let deadline = Instant::now() + self.config.model_timeout;
-        let events = self
-            .models
-            .brain
-            .open(ctx, stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed());
-        self.dialogue = Some(Dialogue {
+        let unread = unread_feedback.clone();
+        let drained = feedback_drained.clone();
+        let inputs = stream::poll_fn(move |cx| {
+            let item = rx.poll_recv(cx);
+            if matches!(&item, Poll::Ready(Some(input)) if feedback(input))
+                && unread.fetch_sub(1, Ordering::AcqRel) == 1
+            {
+                drained.notify_one();
+            }
+            item
+        });
+        let events = self.models.brain.open(ctx, inputs.boxed());
+        Dialogue {
+            playing: None,
+            epoch: None,
+            memory_reload: None,
+            frames: TransmittedObservations::default(),
             input,
             events: events.fuse().peekable(),
             pending_feedback: VecDeque::new(),
+            unread_feedback,
+            feedback_drained,
             pending_audio: VecDeque::new(),
-            finishing: false,
+            finishing: 0,
             eof: false,
             deferred: VecDeque::new(),
+            stream_generation: self.status.generation_id,
             opening_generation: self.status.generation_id,
+            authority,
+            execution_epoch: self.authority.epoch(),
             _cancel: cancel,
-            deadline,
-        });
+            deadline: Some(deadline),
+            dormant: false,
+        }
     }
 
     async fn stop_playback(&mut self) {
         self.audio_queue.clear();
-        self.playback = None;
+        self.clear_playback();
         if let Some(audio) = &self.audio
             && let Err(error) = audio.flush_playback().await
         {
@@ -388,9 +918,27 @@ impl Owner {
         }
     }
 
+    fn record_heard_prefix(&mut self) {
+        if let Some(playing) = self
+            .dialogue
+            .as_mut()
+            .and_then(|brain| brain.playing.take())
+            && let Some(audio) = &self.audio
+        {
+            audio.interrupted(crate::audio::heard_prefix(
+                playing.key,
+                playing.submitted,
+                audio.playback_position(),
+            ));
+        }
+    }
+
     async fn barge_in(&mut self) {
+        self.record_heard_prefix();
         if let Some(pending) = &mut self.pending {
-            pending.withdraw(None);
+            if pending.withdraw(None) {
+                self.record_outcome(CommandOutcome::Cancelled);
+            }
             if let Some(brain) = &mut self.dialogue {
                 brain.deferred.clear();
             }
@@ -405,9 +953,22 @@ impl Owner {
             let microphone = self.speech.take();
             brain.deferred.clear();
             brain.pending_feedback.clear();
-            brain.finishing = false;
+            brain.frames = TransmittedObservations::default();
+            // The old turn's frame is gone, but the retained connection still
+            // requires delivery receipts. Legacy streams never start an epoch.
+            if brain.epoch.is_some() {
+                brain.frames.begin_epoch(None, self.status.scene_revision);
+            }
+            brain.finishing = 0;
+            let voice = self.voice_grant.is_some();
             if self.interrupt(Running).await.is_ok() {
-                brain.deadline = Instant::now() + self.config.model_timeout;
+                if voice && let Err(error) = self.acquire_voice_grant() {
+                    self.pause_with_error(error).await;
+                    return;
+                }
+                self.begin_turn();
+                brain.deadline = Some(Instant::now() + self.config.model_timeout);
+                brain.authority.generation_id = self.status.generation_id;
                 self.dialogue = Some(brain);
                 self.speech = microphone;
                 if let Err(error) = self.present().await {
@@ -420,6 +981,7 @@ impl Owner {
     }
 
     async fn interrupt_speech(&mut self) {
+        self.record_heard_prefix();
         // Local STT owns the start of the next utterance, even after closing
         // the previous HTTP brain.
         let microphone = self.speech.take();
@@ -435,36 +997,66 @@ impl Owner {
 
     pub(super) fn respond(
         &mut self,
-        reply: Destination,
+        mut reply: Destination,
         mut result: Result<ResultMsg, ControlError>,
     ) {
+        if let Some(lease) = reply.grant.take() {
+            self.authority.release(lease.id);
+        }
+        if reply.caller.is_none() && (self.instant_turn || reply.tool.is_some()) {
+            match &result {
+                Err(ControlError::Model(ModelError::Cancelled)) => {
+                    self.record_outcome(CommandOutcome::Cancelled)
+                }
+                Ok(
+                    ResultMsg::AppliedUnverified { .. }
+                    | ResultMsg::Verified(Evidence {
+                        verdict: Verdict::Uncertain { .. },
+                        ..
+                    }),
+                ) => self.record_outcome(CommandOutcome::AppliedUnverified),
+                Ok(ResultMsg::Planned { .. } | ResultMsg::Block(BlockOutcome::Planned { .. })) => {
+                    self.record_outcome(CommandOutcome::Planned)
+                }
+                Ok(ResultMsg::Nack { .. }) if self.pending.is_some() => {}
+                Ok(
+                    ResultMsg::Verified(Evidence {
+                        verdict: Verdict::Confirmed { .. },
+                        ..
+                    })
+                    | ResultMsg::Executed { .. }
+                    | ResultMsg::Block(BlockOutcome::Completed {
+                        completed_steps: 1..,
+                    }),
+                ) => self.command_acted = true,
+                _ => self.record_outcome(CommandOutcome::Failed),
+            }
+        }
         if let Ok(ResultMsg::Executed { timings, .. }) = &mut result {
             timings.queued = reply.queued;
         }
-        if let (Some(command_id), Some(brain)) = (reply.command_id, &mut self.dialogue)
-            && !brain.eof
-            && !brain.input.is_closed()
+        if let (Some(command_id), Some(brain)) = (reply.tool, &mut self.dialogue)
+            && brain.connected()
         {
             let result = match &result {
                 Ok(msg) => msg.clone(),
                 Err(error) => ResultMsg::Failed(error.to_string()),
             };
-            brain
-                .pending_feedback
-                .push_back(BrainInput::ToolResult { command_id, result });
-            if let Some(observation) = self.last.clone() {
-                brain.pending_feedback.push_back(BrainInput::Observation {
-                    observation,
-                    scene_revision: self.status.scene_revision,
-                });
-            }
-            brain.flush_input();
+            brain.enqueue(
+                BrainInput::ToolResult { command_id, result },
+                self.last.as_ref(),
+                self.status.scene_revision,
+            );
         }
         if let Some(caller) = reply.caller {
             let _ = caller.send(result);
         } else if reply.command_reply.is_some() || (self.instant_turn && self.pending.is_none()) {
             let outcome = result.and_then(|msg| match msg {
-                ResultMsg::Failed(reason) => Err(ControlError::InvalidRequest(reason)),
+                ResultMsg::Failed(reason)
+                | ResultMsg::AppliedUnverified { reason, .. }
+                | ResultMsg::Block(BlockOutcome::Aborted { reason, .. }) => {
+                    Err(ControlError::InvalidRequest(reason))
+                }
                 ResultMsg::Nack { reason, .. } if self.pending.is_none() => {
                     Err(ControlError::InvalidRequest(reason))
                 }
@@ -481,6 +1073,7 @@ impl Owner {
     async fn brain_error(&mut self, error: impl std::fmt::Display) {
         if let Some(pending) = &mut self.pending {
             pending.withdraw(None);
+            self.record_outcome(CommandOutcome::Failed);
             self.dialogue = None;
             self.stop_playback().await;
             self.report_error(error);
@@ -490,13 +1083,26 @@ impl Owner {
     }
 
     pub(super) async fn brain_event(&mut self, step: Result<BrainStep, String>) {
-        let event = match step {
-            Ok(BrainStep::Event(event)) => event,
-            Ok(BrainStep::Reject(envelope)) => {
+        let (event, origin) = match step {
+            Ok(BrainStep::Cancelled) => {
+                self.record_outcome(CommandOutcome::Cancelled);
+                if let Some(pending) = &mut self.pending {
+                    pending.withdraw(None);
+                    self.dialogue = None;
+                    self.stop_playback().await;
+                } else {
+                    let _ = self
+                        .interrupt_with(Paused, ModelError::Cancelled.into())
+                        .await;
+                }
+                return;
+            }
+            Ok(BrainStep::Event(event, origin)) => (event, origin),
+            Ok(BrainStep::Reject(envelope, origin)) => {
                 self.respond(
                     Destination {
-                        command_id: Some(envelope.command_id),
-                        ..Destination::default()
+                        tool: Some(envelope.command_id),
+                        ..Destination::new(origin)
                     },
                     Ok(self.nack("Too many queued updates")),
                 );
@@ -507,32 +1113,97 @@ impl Owner {
                 return;
             }
         };
+        if matches!(event, BrainEvent::Update { ref update, .. }
+            if !matches!(update, Update::Cancelled(_) | Update::Ready(Action::Stop)))
+            && self.spending_limit_reached()
+        {
+            self.pause_with_error("Session spending limit reached")
+                .await;
+            return;
+        }
         match event {
+            BrainEvent::FrameDelivery { epoch, delivery } => {
+                let brain = self.dialogue.as_mut().unwrap();
+                if brain.epoch == Some(epoch) {
+                    let revision = self.status.scene_revision;
+                    let skipped = self.last.as_ref().filter(|frame| {
+                        matches!(delivery, crate::frame::FrameDelivery::Unchanged { observation_id, .. }
+                            if observation_id == frame.observation_id && brain.frames.visible_id(observation_id, revision).is_none())
+                    });
+                    brain.frames.acknowledge(delivery);
+                    if let Some(frame) = skipped
+                        && brain
+                            .frames
+                            .visible_id(frame.observation_id, revision)
+                            .is_some()
+                    {
+                        // Count the actual RGBA payload suppressed before encoding.
+                        self.bytes_avoided += frame.frame.as_raw().len() as u64;
+                    }
+                }
+            }
+            BrainEvent::EpochStarted {
+                connection_id,
+                prompt_epoch,
+            } => {
+                let brain = self.dialogue.as_mut().unwrap();
+                let started = PromptEpoch {
+                    connection_id,
+                    prompt_epoch,
+                };
+                if brain.epoch != Some(started) {
+                    brain
+                        .frames
+                        .begin_epoch(self.last.as_ref(), self.status.scene_revision);
+                    brain.epoch = Some(started);
+                    brain.flush_memory();
+                }
+            }
+            BrainEvent::BarrierReady(rotation) => {
+                // The socket can revoke a grant without emitting a turn event.
+                // Recheck each offer. An empty input queue excludes a queued grant.
+                let brain = self.dialogue.as_mut().unwrap();
+                if brain.epoch == Some(rotation.epoch())
+                    && brain.idle()
+                    && brain.pending_audio.is_empty()
+                    && brain.input.capacity() == brain.input.max_capacity()
+                    && self.job.is_none()
+                    && self.pending.is_none()
+                    && self.active_command.is_none()
+                    && !self.has_partial
+                    && self.playback.is_none()
+                    && self.audio_queue.is_empty()
+                    && !self.audio.as_ref().is_some_and(|audio| audio.is_playing())
+                {
+                    let _ = brain.input.try_send(BrainInput::RotateEpoch(rotation));
+                }
+            }
             BrainEvent::Update {
                 mut envelope,
                 update,
             } => {
+                // Match the queued stream envelope before rebinding its generation.
+                if matches!(update, Update::Cancelled(_))
+                    && self
+                        .dialogue
+                        .as_mut()
+                        .is_some_and(|brain| brain.prune(&envelope))
+                {
+                    self.deferred_withdrawn();
+                    return;
+                }
                 if let Some(brain) = &self.dialogue {
                     brain.bind_turn(&mut envelope, &self.status);
                 }
-                if let Update::Cancelled(reason) = &update {
-                    if let Some(pending) = &mut self.pending {
-                        pending.withdraw(Some(&envelope.command_id));
-                        return;
+                if matches!(update, Update::Cancelled(_))
+                    && let Some(pending) = &mut self.pending
+                {
+                    if pending.withdraw(Some(&envelope.command_id)) {
+                        self.record_outcome(CommandOutcome::Cancelled);
                     }
-                    if reason == Update::LIVE_TOOL_CANCELLED
-                        && self.models.capabilities.brain_audio_input
-                    {
-                        self.status.next_seq += 1;
-                        if self.job.is_none()
-                            || self.active_command.as_ref() == Some(&envelope.command_id)
-                        {
-                            self.barge_in().await;
-                        }
-                        return;
-                    }
+                    return;
                 }
-                let command_id = (!matches!(
+                let tool = (!matches!(
                     update,
                     Update::Begin(_) | Update::Delta(_) | Update::Cancelled(_)
                 ))
@@ -541,8 +1212,8 @@ impl Owner {
                     envelope,
                     update,
                     Destination {
-                        command_id,
-                        ..Destination::default()
+                        tool,
+                        ..Destination::new(origin)
                     },
                 )
                 .await;
@@ -551,20 +1222,96 @@ impl Owner {
                 if self.audio.is_none() {
                     return;
                 }
-                let queued_samples: usize = self.audio_queue.iter().map(Vec::len).sum();
+                let queued_samples: usize = self.audio_queue.iter().map(|(_, pcm)| pcm.len()).sum();
                 if self.audio_queue.len() >= MAX_AUDIO_CHUNKS
                     || queued_samples.saturating_add(pcm.len()) > MAX_AUDIO_SAMPLES
                 {
                     self.brain_error("Too many queued audio chunks").await;
                     return;
                 }
-                self.audio_queue.push_back(pcm);
-                if self.playback.is_none() {
-                    self.start_playback();
+                self.audio_queue.push_back((origin.turn_id, pcm));
+                self.start_playback();
+            }
+            BrainEvent::Finished => {
+                let brain = self.dialogue.as_mut().unwrap();
+                if brain.dormant && brain.eof {
+                    self.dialogue = None;
+                } else {
+                    brain.finishing += 1;
                 }
             }
-            BrainEvent::Finished => self.dialogue.as_mut().unwrap().finishing = true,
-            BrainEvent::Interrupted => self.barge_in().await,
+            BrainEvent::Interrupted => {
+                let brain = self.dialogue.as_mut().unwrap();
+                brain.advance_finished_turns();
+                brain.authority.advance();
+                self.barge_in().await;
+            }
+            BrainEvent::ToolWithdrawn {
+                command_id,
+                turn_id,
+            } => {
+                let Some(brain) = &mut self.dialogue else {
+                    return;
+                };
+                let authority = &brain.authority;
+                if authority.session_id != self.status.session_id
+                    || authority.generation_id != self.status.generation_id
+                {
+                    return;
+                }
+                let tool = ToolCall {
+                    command_id,
+                    origin: ProposalOrigin { turn_id, ..origin },
+                };
+                if let Some(pending) = &mut self.pending
+                    && pending.matches_withdrawal(&tool)
+                {
+                    pending.withdraw(None);
+                    self.record_outcome(CommandOutcome::Cancelled);
+                    return;
+                }
+                if self.active_command.as_ref() == Some(&tool) {
+                    // Sibling calls in the same turn still need their own results.
+                    brain.deferred.retain(|step| {
+                        !step.envelope().is_some_and(|(e, queued_turn)| {
+                            queued_turn == turn_id && e.command_id == tool.command_id
+                        })
+                    });
+                    brain.deadline = Some(Instant::now() + self.config.model_timeout);
+                    self.cancel_work();
+                    self.audio_queue
+                        .retain(|(chunk_turn, _)| *chunk_turn != turn_id);
+                    let stop_audio = self.playing_turn == Some(turn_id);
+                    if stop_audio {
+                        self.clear_playback();
+                    }
+                    if self
+                        .drain_cancelled(stop_audio, ModelError::Cancelled.into())
+                        .await
+                        .is_err()
+                    {
+                        let _ = self.interrupt(Paused).await;
+                    } else {
+                        self.start_playback();
+                        self.feedback().send(HudCueKind::ActionFinished);
+                    }
+                    return;
+                }
+                let queued = brain.deferred.len();
+                brain.deferred.retain(|step| {
+                    !step.envelope().is_some_and(|(e, queued_turn)| {
+                        queued_turn == turn_id
+                            && e.command_id == tool.command_id
+                            && e.session_id == authority.session_id
+                            && (e.generation_id == authority.generation_id
+                                || e.generation_id == brain.opening_generation
+                                || e.generation_id == brain.stream_generation)
+                    })
+                });
+                if brain.deferred.len() != queued {
+                    self.deferred_withdrawn();
+                }
+            }
             BrainEvent::TextDelta(text) => {
                 let _ = self.events.send(SessionEvent::Text(text));
             }
@@ -572,32 +1319,59 @@ impl Owner {
     }
 
     pub(super) fn start_playback(&mut self) {
-        if let (Some(pcm), Some(audio)) = (self.audio_queue.pop_front(), self.audio.clone()) {
-            self.playback = Some(Box::pin(async move { audio.play_24k(pcm).await }));
+        if self.playback.is_none()
+            && let Some((turn_id, pcm)) = self.audio_queue.pop_front()
+            && let Some(audio) = self.audio.clone()
+        {
+            self.playing_turn = Some(turn_id);
+            let brain = self.dialogue.as_mut().expect("queued brain audio");
+            let epoch = brain.epoch.map(|e| e.prompt_epoch).unwrap_or_default();
+            if brain
+                .playing
+                .as_ref()
+                .is_none_or(|p| p.turn != turn_id || p.key.epoch != epoch)
+            {
+                static NEXT_OUTPUT: AtomicU64 = AtomicU64::new(1);
+                brain.playing = Some(Playing {
+                    turn: turn_id,
+                    key: PlaybackKey {
+                        epoch,
+                        output_id: OutputId(NEXT_OUTPUT.fetch_add(1, Ordering::Relaxed)),
+                    },
+                    submitted: 0,
+                });
+            }
+            let playing = brain.playing.as_mut().unwrap();
+            playing.submitted += pcm.len();
+            let key = playing.key;
+            self.playback = Some(Box::pin(
+                async move { audio.play_keyed_24k(key, pcm).await },
+            ));
         }
     }
 
     pub(super) fn draining_audio(&self) -> bool {
         self.dialogue
             .as_ref()
-            .is_some_and(|brain| brain.finishing && brain.idle())
+            .is_some_and(|brain| brain.finishing > 0 && brain.idle())
             && self.job.is_none()
             && self.pending.is_none()
             && self.playback.is_none()
-            && self.speech.is_some()
             && self.audio.as_ref().is_some_and(|audio| audio.is_playing())
     }
 
     pub(super) async fn finish_if_idle(&mut self) -> bool {
-        if let Some(brain) = &self.dialogue {
+        if let Some(brain) = &self.dialogue
+            && !brain.dormant
+        {
             if brain.pending_feedback.len() > MAX_PENDING_FEEDBACK {
                 self.brain_error("Too many pending responses").await;
                 return false;
             }
-            if !brain.finishing || !brain.idle() {
+            if brain.finishing == 0 || !brain.idle() {
                 return false;
             }
-        } else if !self.instant_turn {
+        } else if self.turn.is_none() {
             return false;
         }
         if self.job.is_some() || self.pending.is_some() || self.playback.is_some() {
@@ -606,7 +1380,29 @@ impl Owner {
         if self.draining_audio() {
             return true;
         }
-        if self.dialogue.is_some() {
+        // Standalone submissions keep the client's observation, work generation
+        // and progress guard across calls, including a series of queued steps.
+        if !self.instant_turn && self.dialogue.as_ref().is_none_or(|brain| brain.dormant) {
+            self.settle_turn().await;
+            return false;
+        }
+        // Keep the epoch channel available for local memory reloads between turns.
+        if (self.models.capabilities.brain_audio_input || self.config.memory.enabled)
+            && self
+                .dialogue
+                .as_ref()
+                .is_some_and(|brain| brain.epoch.is_some() && brain.connected())
+        {
+            self.clear_turn();
+            let brain = self.dialogue.as_mut().unwrap();
+            brain.advance_finished_turns();
+            brain.playing = None;
+            brain.pending_audio.clear();
+            brain.dormant = true;
+            brain.deadline = None;
+            brain.bind_generation(self.status.generation_id);
+            self.progress = gate::ProgressGuard::default();
+        } else if self.dialogue.is_some() {
             // The recognizer owns the next utterance, even as the old turn ends.
             let microphone = self.speech.take();
             self.retire_generation();
@@ -614,25 +1410,20 @@ impl Owner {
         } else if self.instant_turn {
             self.status.generation_id += 1;
             self.repeats.reset();
+            self.progress = gate::ProgressGuard::default();
             self.hud_command = None;
         }
         self.instant_turn = false;
-        if self.speech.is_some() {
-            self.status.state = Listening;
-        } else {
-            self.status.state = Ready;
-            self.listen();
-        }
-        let _ = self
-            .overlay
-            .finish_hud(self.scene(), self.hud_context())
-            .await;
+        self.settle_turn().await;
         false
     }
 }
 
 impl Owner {
     pub(in crate::control) fn listen(&mut self) {
+        if self.muted {
+            return;
+        }
         let Some(audio) = self.audio.clone() else {
             return;
         };
@@ -658,8 +1449,16 @@ impl Owner {
         let ctx = self.context(CancellationToken::new());
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
+            started_in: None,
+            check: None,
+            recent: SessionMemory::default(),
             onset: SpeechOnset::default(),
-            events: self.models.speech.open(ctx, pcm),
+            events: crate::models::speech::open_controlled(
+                self.models.speech.as_ref(),
+                ctx,
+                pcm,
+                &self.config,
+            ),
         });
         if self.status.state == Ready {
             self.status.state = Listening;
@@ -674,26 +1473,178 @@ impl Owner {
         self.feedback().send(HudCueKind::Partial(text));
     }
 
-    pub(super) async fn speech_event(&mut self, event: Option<Result<SpeechEvent, ModelError>>) {
+    fn check_address(&mut self, check_text: &str, command_text: String, committed: bool) {
+        let token = CancellationToken::new();
+        let mut ctx = self.context(token.clone());
+        ctx.command_origin = Some(if committed {
+            CommandOrigin::CommittedSpeech
+        } else {
+            CommandOrigin::ProvisionalSpeech
+        });
+        let origin = self.proposal_origin();
+        let mic = self.speech.as_mut().unwrap();
+        if command_text.trim().is_empty()
+            || RememberIntent::parse(&command_text).is_some()
+            || dictation(&command_text).is_some()
+        {
+            mic.check = None;
+            return;
+        }
+        if let Some(check) = &mut mic.check
+            && check.origin == origin
+            && check.text == command_text
+        {
+            if committed && !check.committed {
+                self.decider_calls_saved += 1;
+            }
+            check.committed = committed;
+            return;
+        }
+        let deadline = ctx.deadline;
+        let decision = self.models.decider.addressability_with_context(
+            ctx,
+            check_text.into(),
+            mic.recent.recent_lines().to_vec(),
+        );
+        mic.check = Some(AddressCheck {
+            origin,
+            text: command_text,
+            committed,
+            accepted: None,
+            _cancel: token.drop_guard(),
+            decision: Box::pin(async move {
+                matches!(
+                    tokio::time::timeout_at(deadline, decision).await,
+                    Ok(Ok(
+                        AddressabilityVerdict::Command | AddressabilityVerdict::Uncertain
+                    ))
+                )
+            }),
+        });
+    }
+
+    pub(super) async fn speech_event(&mut self, input: VoiceInput) {
+        let event = match input {
+            VoiceInput::Raw(event) => event,
+            VoiceInput::Decided {
+                origin,
+                text,
+                accepted,
+            } => {
+                if !accepted
+                    || !self.permits(&origin)
+                    || self.status.state == Reviewing
+                    || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
+                {
+                    return;
+                }
+                self.speech
+                    .as_mut()
+                    .unwrap()
+                    .recent
+                    .append(format!("user: {text}"));
+                if self.status.state == Running
+                    || self.job.is_some()
+                    || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
+                {
+                    self.command(CommandOrigin::CommittedSpeech, text, None)
+                        .await;
+                } else {
+                    if self.acquire_voice_grant().is_err() {
+                        return;
+                    }
+                    self.begin_turn();
+                    self.command_acted = false;
+                    self.command_origin = Some(CommandOrigin::CommittedSpeech);
+                    self.status.state = Running;
+                    self.prepare_brain(BrainInput::Text(text), None);
+                }
+                return;
+            }
+        };
+        if matches!(self.status.state, Running | Reviewing)
+            && let Some(Ok(speech)) = &event
+        {
+            if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
+                match addressed(&self.config, text)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(text)
+                    .trim()
+                    .trim_end_matches(['.', '!', '。', '！'])
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "stop" | "emergency stop" | "停止" | "停" => {
+                        let _ = self.interrupt(Terminated).await;
+                        return;
+                    }
+                    "cancel" | "取消" => {
+                        let _ = self.interrupt(Paused).await;
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if self.status.state == Reviewing {
+                self.speech.as_mut().unwrap().check = None;
+                return;
+            }
+        }
         let prompt = match event {
             Some(Ok(SpeechEvent::Partial(text))) => {
-                self.partial(text);
+                let generation = self.status.generation_id;
+                let mic = self.speech.as_mut().unwrap();
+                if *mic.started_in.get_or_insert(generation) != generation {
+                    return;
+                }
+                let command = addressed(&self.config, &text)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.check_address(&text, command.clone(), false);
+                self.partial(command);
                 return;
             }
             Some(Ok(SpeechEvent::Final(text))) => {
                 self.partial(String::new());
-                if text.trim().is_empty() {
-                    return;
-                }
-                if self.status.state == Running
-                    || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
+                let mic = self.speech.as_mut().unwrap();
+                if mic
+                    .started_in
+                    .take()
+                    .is_some_and(|generation| generation != self.status.generation_id)
                 {
-                    self.command(text, None).await;
+                    mic.check = None;
                     return;
                 }
-                BrainInput::Text(text)
+                let command = addressed(&self.config, &text)
+                    .unwrap_or_default()
+                    .to_owned();
+                if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
+                    mic.check = None;
+                    self.record_heard_prefix();
+                    self.command(CommandOrigin::CommittedSpeech, command, None)
+                        .await;
+                } else {
+                    self.check_address(&text, command, true);
+                }
+                return;
             }
-            Some(Ok(SpeechEvent::Audio(pcm))) if self.models.capabilities.brain_audio_input => {
+            Some(Ok(SpeechEvent::SpeechEnded)) => {
+                let mic = self.speech.as_mut().unwrap();
+                mic.started_in = None;
+                mic.check = None;
+                self.partial(String::new());
+                return;
+            }
+            Some(Ok(SpeechEvent::Audio(pcm)))
+                if self.models.capabilities.brain_audio_input && !self.config.wake_enabled =>
+            {
+                if self.dialogue.as_ref().is_some_and(|brain| !brain.dormant)
+                    && self.spending_limit_reached()
+                {
+                    self.pause_with_error("Session spending limit reached")
+                        .await;
+                    return;
+                }
                 let audio_playing = self.audio.as_ref().is_some_and(|audio| audio.is_playing());
                 if self.job.is_none()
                     && self.playback.is_none()
@@ -701,11 +1652,16 @@ impl Owner {
                     && let Some(brain) = &mut self.dialogue
                     && brain.finished_now()
                 {
-                    brain.finishing = true;
+                    brain.finishing = brain.finishing.max(1);
                     let _ = self.finish_if_idle().await;
                 }
                 if let Some(brain) = &mut self.dialogue
+                    && !brain.dormant
                     && !brain.eof
+                    && matches!(
+                        self.authority.current_owner(),
+                        None | Some(crate::control::GrantOwner::Voice)
+                    )
                 {
                     brain.send_audio(pcm);
                     return;
@@ -718,20 +1674,32 @@ impl Owner {
                 let Some(onset) = gate.push(pcm) else {
                     return;
                 };
+                if self.voice_grant.is_none() && self.authority.current_owner().is_some() {
+                    return;
+                }
                 self.partial(String::new());
-                if self.dialogue.is_some() {
+                if self.job.is_some() || self.dialogue.as_ref().is_some_and(|brain| !brain.dormant)
+                {
                     let microphone = self.speech.take();
                     if self.interrupt(Running).await.is_err() {
                         return;
                     }
                     self.speech = microphone;
                 }
+                if self.acquire_voice_grant().is_err() {
+                    return;
+                }
+                self.begin_turn();
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
                 self.partial(String::new());
-                if self.status.state == Running {
+                self.speech.as_mut().unwrap().check = None;
+                if self.status.state == Running && !self.config.wake_enabled {
                     self.interrupt_speech().await;
+                }
+                if let Some(mic) = &mut self.speech {
+                    mic.started_in = Some(self.status.generation_id);
                 }
                 return;
             }
@@ -755,6 +1723,8 @@ impl Owner {
             }
             _ => return,
         };
+        self.command_acted = false;
+        self.command_origin = None;
         self.status.state = Running;
         self.prepare_brain(prompt, None);
     }

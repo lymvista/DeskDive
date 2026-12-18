@@ -9,7 +9,7 @@ const SILENCE_POWER: f64 = 64.0 * 64.0;
 const MAX_CHUNKS: usize = 1024;
 
 #[derive(Default)]
-pub(super) struct EchoGate {
+pub(in crate::models) struct EchoGate {
     playback: VecDeque<Chunk>,
     tail_end: Option<Instant>,
     voice_until: Option<Instant>,

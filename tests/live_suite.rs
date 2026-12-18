@@ -17,6 +17,10 @@ use tokio::time::Instant;
 
 fn context() -> Ctx {
     Ctx {
+        budget: None,
+        execution_mode: Default::default(),
+        command_origin: None,
+        memory: Default::default(),
         session_id: uuid::Uuid::new_v4().to_string(),
         generation_id: 1,
         deadline: Instant::now() + Duration::from_secs(60),

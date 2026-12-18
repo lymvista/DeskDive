@@ -189,8 +189,23 @@ fn doctor_probes_endpoint_and_credentials_even_without_a_display() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".config/deskdive");
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("env"), "export CUSTOM_TEST_KEY='file-sentinel'\n").unwrap();
+    let env_file = dir.join("env");
+    std::fs::write(&env_file, "export CUSTOM_TEST_KEY='file-sentinel'\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let probe_addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0_u8; 512];
+        let _ = stream.read(&mut buf);
+        let _ =
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
     let config = dir.join("models.toml");
     std::fs::write(
         &config,
@@ -203,16 +218,17 @@ motor = "direct"
 verify = "os"
 [profiles.local]
 adapter = "openai-compat"
+model = "test-model"
 api_key_env = "CUSTOM_TEST_KEY"
 endpoint = "http://{}/v1/private-path"
 "#,
-            listener.local_addr().unwrap()
+            probe_addr
         ),
     )
     .unwrap();
     let output = Command::new(BIN)
         .args(["doctor", "--config"])
-        .arg(config)
+        .arg(&config)
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
         .env_remove("DISPLAY")
@@ -237,25 +253,57 @@ endpoint = "http://{}/v1/private-path"
             );
         }
     }
-    for name in [
-        "DISPLAY",
+    for name in ["DISPLAY", "CUSTOM_TEST_KEY present", "connected"] {
+        assert!(report.contains(name), "Missing {name}");
+    }
+    for inactive in [
         "arecord",
         "aplay",
         "engine/dexter/.venv",
         "engine/vlx/.venv",
         "nvidia-smi",
-        "DEEPSEEK_API_KEY present",
-        "CUSTOM_TEST_KEY present",
         "GEMINI_API_KEY missing",
-        "TCP reachable",
     ] {
-        assert!(report.contains(name), "Missing {name}");
+        assert!(
+            !report.contains(inactive),
+            "Default active-route doctor should suppress inactive check {inactive}: {report}"
+        );
     }
     for value in ["file-sentinel", "shell-sentinel", "private-path"] {
         assert!(!report.contains(value) && !stderr.contains(value));
     }
-    listener.set_nonblocking(true).unwrap();
-    assert!(listener.accept().is_ok());
+    server.join().unwrap();
+
+    let all_output = Command::new(BIN)
+        .args(["doctor", "--all-routes", "--config"])
+        .arg(&config)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("CUSTOM_TEST_KEY")
+        .env("DEEPSEEK_API_KEY", "shell-sentinel")
+        .env_remove("GEMINI_API_KEY")
+        .output()
+        .unwrap();
+    assert!(all_output.status.success());
+    let all_report = String::from_utf8(all_output.stdout).unwrap();
+    for name in [
+        "arecord",
+        "aplay",
+        "engine/dexter/.venv",
+        "engine/vlx/.venv",
+        "nvidia-smi",
+    ] {
+        assert!(
+            all_report.contains(name),
+            "Missing --all-routes check {name}"
+        );
+    }
+    for value in ["file-sentinel", "shell-sentinel", "private-path"] {
+        assert!(!all_report.contains(value));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -295,9 +343,8 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
             .any(|c| c["name"] == "DISPLAY" && c["ok"] == false)
     );
     assert!(
-        checks
-            .iter()
-            .any(|c| c["name"] == "DEEPSEEK_API_KEY" && c["ok"] == true)
+        !checks.iter().any(|c| c["name"] == "DEEPSEEK_API_KEY"),
+        "Default active-route doctor must not report unbound DEEPSEEK_API_KEY: {checks:?}"
     );
     let suggestions = result["next_steps"].as_array().unwrap();
     for check in checks {
@@ -310,6 +357,32 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
             assert!(suggestions.contains(&check["fix"]));
         }
     }
+}
+
+#[test]
+fn json_self_check_failure_emits_structured_error_json_and_unavailable_status() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(BIN)
+        .args(["--json", "self-check"])
+        .env("HOME", home.path())
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "error: unavailable"
+    );
+    assert!(!output.stdout.contains(&0x1b));
+    assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "unavailable");
+    let detail = body["detail"].as_str().unwrap();
+    assert!(!detail.is_empty());
 }
 
 /// A doctor run in a throwaway home with the given display environment.
@@ -359,6 +432,37 @@ fn check<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value
         .iter()
         .find(|c| c["name"] == name)
         .unwrap_or_else(|| panic!("no {name} check in {report}"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_reports_the_configured_missing_monitor() {
+    let Some((_display, mut command)) = isolated_display() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("monitor.toml");
+    std::fs::write(
+        &path,
+        "version=1\n[routing]\n[control]\nmonitor_id='missing-screen'\n",
+    )
+    .unwrap();
+    let output = command
+        .args(["doctor", "--json", "--config"])
+        .arg(path)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let desktop = check(&report, "Desktop");
+    assert_eq!(desktop["ok"], false);
+    assert!(
+        desktop["detail"]
+            .as_str()
+            .unwrap()
+            .contains("monitor missing-screen")
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -493,6 +597,10 @@ fn a_wayland_desktop_with_xwayland_is_reported_as_wayland_but_still_driven_throu
     let control = check(&report, "Display control");
     assert_eq!(control["ok"], true);
     assert!(control["detail"].as_str().unwrap().contains("XWayland"));
+    assert_eq!(
+        check(&report, "Input injection")["detail"],
+        "available for XWayland windows only"
+    );
     assert_eq!(check(&report, "DISPLAY")["ok"], true);
     assert!(
         report["checks"]
@@ -1159,14 +1267,16 @@ fn isolated_display() -> Option<(Display, Command)> {
                 return Some((display, command));
             }
             if let Some(status) = display.server.try_wait().unwrap() {
-                // Another process claimed the number between our check and the
-                // spawn, and the server refused to start. Try the next one.
-                if lock_owner(number).is_some_and(|pid| pid != display.server.id()) {
-                    break;
-                }
                 let mut why = String::new();
                 if let Some(mut stderr) = display.server.stderr.take() {
                     let _ = stderr.read_to_string(&mut why);
+                }
+                // Another process (or a brief child holding the abstract X11 socket)
+                // claimed the number between our check and the spawn. Try the next one.
+                if lock_owner(number).is_some_and(|pid| pid != display.server.id())
+                    || why.contains("server already running")
+                {
+                    break;
                 }
                 panic!("Xvfb :{number} exited with {status} before it was ready: {why}");
             }
@@ -1338,7 +1448,14 @@ fn bench_writes_real_capture_reports_and_only_runs_gui_when_requested() {
         };
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("reports");
-        command.args(["bench", "--json", "--output"]).arg(&out);
+        let _competing_owner = (!gui).then(|| {
+            deskdive::control::DesktopClaim::try_acquire(&dir.path().join(".config/deskdive/run"))
+                .unwrap()
+        });
+        command
+            .env("HOME", dir.path())
+            .args(["bench", "--json", "--output"])
+            .arg(&out);
         if gui {
             command.arg("--gui");
         }
@@ -1391,6 +1508,56 @@ fn bench_writes_real_capture_reports_and_only_runs_gui_when_requested() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn standalone_remember_persists_and_exits_at_eof() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    for piped in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(&path, "version=1\n[routing]\n[memory]\nenabled=true\n").unwrap();
+        let mut command = tokio::process::Command::new(BIN);
+        command
+            .args(["run", "--headless", "--text-only", "--config"])
+            .arg(path)
+            .env("HOME", home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !piped {
+            command.args(["--prompt", "remember use dark mode"]);
+        }
+        let mut child = command.spawn().unwrap();
+        if piped {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"remember use dark mode\n")
+                .await
+                .unwrap();
+        }
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let saved = std::fs::read_to_string(home.path().join(".config/deskdive/memory/default.md"))
+            .unwrap();
+        assert_eq!(saved.trim(), "use dark mode");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn run_text_prompt_without_a_display_waits_for_the_reply_at_eof() {
     use std::{process::Stdio, time::Duration};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1408,9 +1575,11 @@ motor = "direct"
 verify = "os"
 [profiles.mic]
 adapter = "openai-stt"
+model = "whisper-1"
 api_key_env = "MISSING_MIC_KEY"
 [profiles.chat]
 adapter = "openai-compat"
+model = "test-model"
 endpoint = "http://{}/v1"
 "#,
             listener.local_addr().unwrap()
@@ -1530,6 +1699,81 @@ fn mcp_without_a_display_allows_discovery_and_refuses_desktop_actions() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn interactive_quit_is_clean_after_a_reported_command_failure() {
+    let Some((display, _)) = isolated_display() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("monitor.toml");
+    std::fs::write(
+        &path,
+        "version=1\n[routing]\n[control]\nmonitor_id='missing-screen'\n",
+    )
+    .unwrap();
+    let args = format!("run --headless --text-only --config '{}'", path.display());
+    let number = format!(":{}", display.number);
+    let env = [
+        ("DISPLAY", number.as_str()),
+        ("DESKDIVE_SESSION", "x11"),
+        ("HOME", home.path().to_str().unwrap()),
+    ];
+    let Some((status, output)) =
+        on_a_terminal_answering(&args, &env, "describe the screen\n/quit\n")
+    else {
+        return;
+    };
+    assert!(output.contains("monitor missing-screen"), "{output}");
+    assert_eq!(status, Some(0), "{output}");
+    assert!(!output.contains("The command did not finish."), "{output}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn configured_monitor_is_used_and_piped_failures_survive_eof_and_quit() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let Some((_display, mut command)) = isolated_display() else {
+        return;
+    };
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("monitor.toml");
+    std::fs::write(
+        &path,
+        "version=1\n[routing]\n[control]\nmonitor_id='missing-screen'\n",
+    )
+    .unwrap();
+    command
+        .args(["run", "--text-only", "--headless", "--config"])
+        .arg(path)
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    for tail in ["", "quit\n", "/resume\nquit\n"] {
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("describe the screen\n{tail}").as_bytes())
+            .await
+            .unwrap();
+        let result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains("monitor missing-screen"), "{stderr}");
+        assert_eq!(result.status.code(), Some(1), "{tail:?}: {stderr}");
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn quit_exits_while_the_input_pipe_is_still_open() {
     use std::process::Stdio;
@@ -1614,4 +1858,532 @@ fn printed_hud_options_preserve_session_and_config_without_a_display() {
             "1.25"
         ])
     );
+}
+
+mod terminal_contracts {
+    use clap::{CommandFactory, Parser};
+    use deskdive::{
+        cli::*,
+        config::{AppConfig, MemoryStore},
+        connect::{ConnectOutcome::*, HostKind},
+        daemon::{DaemonIpc, IpcRequest, IpcResponse},
+        i18n::Locale,
+        telemetry::JsonlLedger,
+    };
+    use std::{fs, io, path::Path, sync::Mutex};
+    #[test]
+    fn grammar_and_machine_contracts() {
+        Cli::command().debug_assert();
+        for args in [
+            "memory",
+            "memory add example",
+            "memory forget 0",
+            "memory reload",
+            "memory edit",
+            "session reset",
+            "session pause",
+            "session resume",
+            "session stop",
+            "uplink",
+            "uplink prompt codex hello",
+            "uplink cancel 00000000-0000-0000-0000-000000000000",
+            "usage",
+            "history",
+            "self-check",
+            "doctor --auth",
+            "daemon run",
+            "daemon start",
+            "daemon stop",
+            "daemon logs",
+            "daemon status",
+            "connect codex",
+            "disconnect cursor",
+            "bench --output local",
+        ] {
+            let cli = Cli::try_parse_from(
+                ["deskdive"]
+                    .into_iter()
+                    .chain(args.split_whitespace())
+                    .chain(["--json", "--locale", "ja"]),
+            )
+            .unwrap();
+            assert!(cli.json && cli.command.is_some());
+            assert_eq!(cli.locale, Some(Locale::Ja));
+        }
+        for args in [
+            "ui",
+            "run --headless --prompt hi --text-only",
+            "mcp --print-config",
+            "doctor --all-routes",
+        ] {
+            assert!(
+                Cli::try_parse_from(["deskdive"].into_iter().chain(args.split_whitespace()))
+                    .is_ok()
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "deskdive",
+            "--hud-anchor",
+            "top-left",
+            "--hud-style",
+            "pill",
+            "--skin",
+            "diver",
+            "--hud-scale",
+            "1.5",
+            "--hud-top-offset",
+            "21",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        let hud = cli.hud_options(&AppConfig::default());
+        assert_eq!(hud.scale, Some(1.5));
+        assert_eq!(hud.top_offset, 21);
+        assert!(Cli::try_parse_from(["deskdive", "--hud-scale", "NaN"]).is_err());
+        for (i, o) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(decide_bare_launch(i, o), BareLaunchAction::Usage);
+        }
+        assert_eq!(decide_bare_launch(true, true), BareLaunchAction::Ui);
+        use ExitStatusCode::*;
+        assert_eq!(
+            [
+                Ok,
+                Runtime,
+                Usage,
+                Config,
+                Unavailable,
+                Blocked,
+                SigInt,
+                SigTerm
+            ]
+            .map(|c| c as u8),
+            [0, 1, 2, 3, 4, 5, 130, 143]
+        );
+        assert_eq!(machine_error(Unavailable), "error: unavailable");
+        let mut bytes = vec![];
+        write_json(&mut bytes, &serde_json::json!({"state":"你好"})).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "{\"state\":\"你好\"}\n");
+    }
+    #[test]
+    fn registration_round_trip() {
+        for host in [
+            HostKind::ClaudeCode,
+            HostKind::Codex,
+            HostKind::Cursor,
+            HostKind::OpenCode,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config");
+            let section = if host == HostKind::OpenCode {
+                "mcp"
+            } else {
+                "mcpServers"
+            };
+            let raw = if host == HostKind::Codex {
+                "# keep\n[env]\nANTHROPIC_BASE_URL = 'private'\n[mcp_servers.other]\ncommand = 'keep'\n".to_owned()
+            } else if host == HostKind::OpenCode {
+                serde_json::json!({"env":{"ANTHROPIC_BASE_URL":"private","OPENAI_BASE_URL":"user","GEMINI_API_KEY":"untouched"},"mcp":{"servers":{"other":{"type":"local","command":["keep"]}}}}).to_string()
+            } else {
+                serde_json::json!({"env":{"ANTHROPIC_BASE_URL":"private","OPENAI_BASE_URL":"user","GEMINI_API_KEY":"untouched"},section:{"other":{"command":"keep"}}}).to_string()
+            };
+            let exe = std::env::current_exe().unwrap();
+            let program = exe.to_str().unwrap();
+            let change = |add: bool| {
+                dispatch_connect(host, add.then_some(exe.as_path()), Some(&path)).unwrap()
+            };
+            assert_eq!(change(false), AlreadyDisconnected);
+            assert!(!path.exists());
+            fs::write(&path, &raw).unwrap();
+            assert_eq!(change(true), Added);
+            let registered = fs::read_to_string(&path).unwrap();
+            if host == HostKind::Codex {
+                let cfg = toml::from_str::<toml::Value>(&registered).unwrap();
+                let d = &cfg["mcp_servers"]["deskdive"];
+                assert_eq!(d["args"][0].as_str(), Some("mcp"));
+                assert_eq!(d["command"].as_str(), Some(program));
+            } else if host == HostKind::OpenCode {
+                let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
+                assert_eq!(
+                    cfg["mcp"]["servers"]["deskdive"],
+                    serde_json::json!({"type":"local","command":[program,"mcp"]})
+                );
+                assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
+            } else {
+                let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
+                assert_eq!(
+                    cfg[section]["deskdive"],
+                    serde_json::json!({"command":program,"args":["mcp"]})
+                );
+                assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
+            }
+            assert_eq!(change(true), AlreadyConnected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), registered);
+            assert_eq!(change(false), Removed);
+            assert_eq!(change(false), AlreadyDisconnected);
+            let restored = fs::read_to_string(&path).unwrap();
+            if host == HostKind::Codex {
+                assert_eq!(restored, raw);
+            } else {
+                let parse = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+                assert_eq!(parse(&restored), parse(&raw));
+            }
+            fs::write(&path, "[").unwrap();
+            assert!(dispatch_connect(host, Some(Path::new("bin")), Some(&path)).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), "[");
+
+            let custom = if host == HostKind::Codex {
+                "[mcp_servers.deskdive]\ncommand = \"custom\"\nargs = [\"mcp\"]\n".to_owned()
+            } else if host == HostKind::OpenCode {
+                serde_json::json!({"mcp":{"servers":{"deskdive":{"type":"local","command":["custom","mcp"]}}}}).to_string()
+            } else {
+                serde_json::json!({section:{"deskdive":{"command":"custom","args":["mcp"]}}})
+                    .to_string()
+            };
+            fs::write(&path, &custom).unwrap();
+            assert_eq!(
+                dispatch_connect(host, Some(Path::new("Desk Dive")), Some(&path)).unwrap(),
+                AlreadyConnected
+            );
+            assert_eq!(
+                dispatch_connect(host, None, Some(&path)).unwrap(),
+                AlreadyDisconnected
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+        }
+    }
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<IpcRequest>>);
+    impl DaemonIpc for Recorder {
+        fn request(
+            &self,
+            r: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, io::Result<IpcResponse>> {
+            self.0.lock().unwrap().push(r);
+            Box::pin(async { Ok(IpcResponse::Accepted) })
+        }
+    }
+    #[tokio::test]
+    async fn injected_dispatch() {
+        let ipc = Recorder::default();
+        let temp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(temp.path(), &Default::default()).unwrap();
+        let ledger = JsonlLedger::new(temp.path().to_owned()).unwrap();
+        for action in [
+            MemoryCommand::List,
+            MemoryCommand::Add {
+                entry: "readme".into(),
+            },
+            MemoryCommand::Forget { index: 0 },
+            MemoryCommand::Reload,
+        ] {
+            dispatch_memory(&ipc, &store, action).await.unwrap();
+        }
+        dispatch_session(&ipc, SessionCommand::Reset).await.unwrap();
+        dispatch_uplink(&ipc, UplinkCommand::List).await.unwrap();
+        dispatch_uplink(
+            &ipc,
+            UplinkCommand::Prompt {
+                name: "a".into(),
+                text: "b".into(),
+            },
+        )
+        .await
+        .unwrap();
+        dispatch_uplink(
+            &ipc,
+            UplinkCommand::Cancel {
+                job_ref: uuid::Uuid::nil(),
+            },
+        )
+        .await
+        .unwrap();
+        use IpcRequest::*;
+        assert!(matches!(
+            ipc.0.lock().unwrap().as_slice(),
+            [
+                MemoryRead { .. },
+                MemoryAppend { .. },
+                MemoryForget { .. },
+                MemoryReload,
+                ResetSession,
+                UplinkList,
+                UplinkPrompt { .. },
+                UplinkCancel { .. }
+            ]
+        ));
+        assert_eq!(dispatch_usage(&ledger, 1).unwrap().records, 0);
+        assert!(dispatch_history(&ledger, 1).unwrap().is_empty());
+    }
+    impl DaemonProcess for Recorder {
+        fn run(&self) -> futures::future::BoxFuture<'_, io::Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn start(&self) -> io::Result<u32> {
+            Ok(42)
+        }
+        fn logs(&self) -> io::Result<Vec<String>> {
+            Ok(vec!["ready".to_owned()])
+        }
+    }
+    #[tokio::test]
+    async fn management_json_end_to_end() {
+        let ipc = Recorder::default();
+        let temp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(temp.path(), &Default::default()).unwrap();
+        let ledger = JsonlLedger::new(temp.path().to_owned()).unwrap();
+        for args in [
+            "memory",
+            "session reset",
+            "uplink list",
+            "usage",
+            "history",
+            "daemon status",
+            "daemon stop",
+            "daemon run",
+            "daemon start",
+            "daemon logs",
+        ] {
+            let mut cli = Cli::try_parse_from(
+                ["deskdive", "--locale", "zh-CN"]
+                    .into_iter()
+                    .chain(args.split_whitespace())
+                    .chain(["--json"]),
+            )
+            .unwrap();
+            let response =
+                dispatch_management(&mut cli, &AppConfig::default(), &ipc, &ipc, &ledger, &store)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut out = Vec::new();
+            write_json(&mut out, &response).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+                response
+            );
+            assert!(!out.contains(&27));
+            assert_eq!(out.iter().filter(|v| **v == b'\n').count(), 1);
+            match args {
+                "usage" => assert_eq!(response["records"], 0),
+                "history" => assert_eq!(response, serde_json::json!([])),
+                "daemon start" => assert_eq!(response["pid"], 42),
+                "daemon logs" => assert_eq!(response["logs"][0], "ready"),
+                "daemon run" => assert_eq!(response["state"], "stopped"),
+                _ => assert_eq!(response, "accepted"),
+            }
+        }
+        assert!(
+            ipc.0
+                .lock()
+                .unwrap()
+                .ends_with(&[IpcRequest::Status, IpcRequest::Shutdown])
+        );
+    }
+}
+
+fn management(home: &std::path::Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.env("HOME", home)
+        .env("USERPROFILE", home)
+        .args(args)
+        .arg("--json");
+    cmd
+}
+
+fn json_result(mut cmd: Command, code: i32) -> serde_json::Value {
+    let output = cmd.output().unwrap();
+    assert_eq!(output.status.code(), Some(code), "{cmd:?} {output:?}");
+    assert_eq!(
+        output.stdout.iter().filter(|b| **b == b'\n').count(),
+        1,
+        "{output:?}"
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("custom.toml");
+    let legacy =
+        "# keep\n[routing]\nspeech='disabled'\nbrain='disabled'\nmotor='direct'\nverify='os'\n";
+    std::fs::write(&file, legacy).unwrap();
+    let run = |args: &[&str], code| {
+        let mut cmd = management(dir.path(), args);
+        cmd.arg("--config").arg(&file);
+        json_result(cmd, code)
+    };
+    let diff = run(&["config", "migrate", "--preview"], 0);
+    assert!(diff["diff"].as_str().unwrap().contains("+version = 1"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), legacy);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let result = run(&["config", "migrate", "--apply"], 0);
+    assert_eq!(
+        std::fs::read_to_string(result["backup"].as_str().unwrap()).unwrap(),
+        legacy
+    );
+    run(
+        &[
+            "provider", "add", "lab", "--kind", "ollama", "--model", "alpha",
+        ],
+        0,
+    );
+    run(&["provider", "route", "brain", "lab", "--model", "beta"], 0);
+    run(
+        &[
+            "provider",
+            "edit",
+            "lab",
+            "--rename",
+            "desktop",
+            "--endpoint",
+            "http://127.0.0.1:11434",
+        ],
+        0,
+    );
+    let current = run(&["config", "show"], 0);
+    assert_eq!(
+        current["routing"]["brain"],
+        serde_json::json!({"provider":"desktop","model":"beta"})
+    );
+    assert_eq!(current["providers"]["desktop"]["model"], "alpha");
+    assert_eq!(
+        run(&["provider", "list"], 0)["providers"],
+        current["providers"]
+    );
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert!(before.contains("# keep"));
+    assert_eq!(
+        run(&["provider", "remove", "desktop"], 3)["error"],
+        "config"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    run(&["provider", "route", "brain", "disabled"], 0);
+    run(&["provider", "remove", "desktop"], 0);
+    assert_eq!(
+        run(&["provider", "list"], 0)["providers"],
+        serde_json::json!({})
+    );
+}
+
+#[test]
+fn credentials_are_read_from_stdin_and_never_echoed_in_management_output() {
+    use std::{io::Write, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    let mut set = management(dir.path(), &["credential", "set", "work", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    set.stdin
+        .take()
+        .unwrap()
+        .write_all(b"private-value\n")
+        .unwrap();
+    let output = set.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["stored"],
+        true
+    );
+    for stream in [output.stdout, output.stderr] {
+        assert!(!String::from_utf8_lossy(&stream).contains("private-value"));
+    }
+    let run = |args: &[&str]| json_result(management(dir.path(), args), 0);
+    assert_eq!(
+        run(&["credential", "list"]),
+        serde_json::json!({"credentials":["work"]})
+    );
+    run(&["credential", "remove", "work"]);
+    assert_eq!(
+        run(&["credential", "list"])["credentials"],
+        serde_json::json!([])
+    );
+    assert!(!dir.path().join(".config/deskdive/deskdive.toml").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_memory_editor_keeps_json_clean_and_rejects_token_assignments() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let editor = dir.path().join("test editor");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\necho editor-output\necho hello > \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str], code| json_result(management(dir.path(), args), code);
+    let result = run(&["memory", "edit", "--editor", editor.to_str().unwrap()], 0);
+    assert_eq!(result["memory"]["entries"], serde_json::json!(["hello"]));
+    run(&["memory", "add", "Token: sample"], 3);
+    run(&["memory", "add", "theme"], 0);
+    let next = run(&["memory", "forget", "0"], 0);
+    assert_eq!(next["memory"]["entries"], serde_json::json!(["theme"]));
+    assert_eq!(run(&["memory", "list"], 0), next);
+}
+
+#[test]
+fn malformed_configuration_has_one_machine_result_and_exit_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bad.toml");
+    std::fs::write(&path, "version = 1\n[routing]\nbrain = [private-sentinel").unwrap();
+    for args in [
+        &["config", "show"][..],
+        &["provider", "list"],
+        &["doctor", "--auth"],
+        &["run", "--headless"],
+        &["mcp"],
+        &["daemon", "run"],
+        &["memory", "list"],
+    ] {
+        let mut cmd = management(dir.path(), args);
+        cmd.arg("--config").arg(&path);
+        let json = json_result(cmd, 3);
+        assert!(!json.to_string().contains("private-sentinel"));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_mcp_discovers_tools_without_model_keys_and_sigint_exits_130() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("remote.toml");
+    std::fs::write(&path,"version=1\n[routing]\nbrain='cloud'\nspeech='voice'\ndecide='cloud'\n[providers.cloud]\nkind='openai'\nmodel='test-model'\napi_key_env='TEST_ABSENT'\n[providers.voice]\nkind='openai-transcribe'\nmodel='whisper-1'\napi_key_env='TEST_ABSENT'\n").unwrap();
+    let mut child = Command::new(BIN)
+        .args(["mcp", "--headless", "--config"])
+        .arg(&path)
+        .env("HOME", dir.path())
+        .env_remove("TEST_ABSENT")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}\n")
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(reply["result"]["tools"].as_array().unwrap().len() >= 6);
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    drop(stdin);
 }

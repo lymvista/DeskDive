@@ -1,8 +1,20 @@
-use image::imageops;
+use cache::{CachedGrounding, GroundingCache, GroundingCacheKey};
+use image::{RgbaImage, imageops};
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 
-use super::{ModelError, NormPoint, Observation, Rect, center, valid_point, vision};
+use super::{
+    Ctx, ModelError, MotorEvent, NormPoint, Observation, Rect, center, valid_point, vision,
+};
+use crate::models::GroundingCandidate;
+
+pub mod cache;
+
+pub(super) struct Client {
+    pub http: vision::Http,
+    pub cache: Mutex<GroundingCache>,
+}
 
 const MAX_EDGE: u32 = 1280;
 type Location = (NormPoint, Option<Rect>);
@@ -22,10 +34,11 @@ struct ScopedQuery {
 }
 
 pub(super) async fn locate(
-    client: &vision::Http,
+    ctx: &Ctx,
+    client: &Client,
     obs: &Observation,
     query: &str,
-) -> Result<Option<Location>, ModelError> {
+) -> Result<Option<MotorEvent>, ModelError> {
     let scoped = query
         .trim_start()
         .starts_with('{')
@@ -35,20 +48,88 @@ pub(super) async fn locate(
     let (query, roi) = scoped
         .as_ref()
         .map_or((query, obs.bounds), |q| (q.query.as_str(), q.roi));
-    let (x, y, w, h) = vision::frame_roi(obs, roi)
+    let (x, y, w, h) = crate::frame::frame_roi(obs, roi)
         .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
     if query.trim().is_empty() {
         return Err(ModelError::Config("Empty grounding query".into()));
     }
-    let frame = obs.frame.clone();
-    let (url, size) = tokio::task::spawn_blocking(move || {
-        let cropped;
-        let frame = if (w, h) == frame.dimensions() {
-            &*frame
-        } else {
-            cropped = imageops::crop_imm(&*frame, x, y, w, h).to_image();
-            &cropped
+    let viewport = if (w, h) == obs.frame.dimensions() {
+        obs.frame.clone()
+    } else {
+        Arc::new(imageops::crop_imm(&*obs.frame, x, y, w, h).to_image())
+    };
+    let query = query.trim();
+    // Include raster shape: equal byte sequences can represent different images.
+    let key = GroundingCacheKey::new(viewport.as_raw(), &format!("{w}x{h}:{query}"), roi);
+    let cached = client.cache.lock().unwrap().lookup(&key, viewport.as_raw());
+    // Keep cached points ROI-relative, including when the enclosing capture moves.
+    let absolute = |mut point: NormPoint| {
+        if roi != obs.bounds {
+            point.x = (f64::from(roi.x - obs.bounds.x) + point.x * f64::from(roi.width - 1))
+                / f64::from((obs.bounds.width - 1).max(1));
+            point.y = (f64::from(roi.y - obs.bounds.y) + point.y * f64::from(roi.height - 1))
+                / f64::from((obs.bounds.height - 1).max(1));
+        }
+        point
+    };
+    let observation_id = obs.observation_id;
+    let CachedGrounding { point, bounds } = if let Some(hit) = cached {
+        hit
+    } else {
+        let (reply, size) = request(ctx, &client.http, viewport.clone(), query).await?;
+        if let Some(options) = reply.get("candidates") {
+            let options = options.as_array().ok_or_else(invalid)?;
+            if options.is_empty() {
+                return Ok(None);
+            }
+            if options.len() > 64 {
+                return Err(invalid());
+            }
+            let mut candidates = Vec::with_capacity(options.len());
+            for candidate in options {
+                let label = candidate["label"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(invalid)?;
+                let (point, bounds) =
+                    parse(candidate, size, roi, reply.get("space"))?.ok_or_else(invalid)?;
+                candidates.push(GroundingCandidate {
+                    label: label.into(),
+                    point: absolute(point),
+                    bounds,
+                });
+            }
+            return Ok(Some(MotorEvent::Candidates {
+                observation_id,
+                candidates,
+            }));
+        }
+        let Some((point, bounds)) = parse(&reply, size, roi, None)? else {
+            return Ok(None);
         };
+        let value = CachedGrounding { point, bounds };
+        client
+            .cache
+            .lock()
+            .unwrap()
+            .insert(key, viewport.as_raw(), value);
+        value
+    };
+    Ok(Some(MotorEvent::Target {
+        observation_id,
+        point: absolute(point),
+        bounds,
+    }))
+}
+
+async fn request(
+    ctx: &Ctx,
+    client: &vision::Http,
+    frame: Arc<RgbaImage>,
+    query: &str,
+) -> Result<(Value, (u32, u32)), ModelError> {
+    let (url, size) = tokio::task::spawn_blocking(move || {
+        let frame = &*frame;
         let edge = frame.width().max(frame.height());
         let resized;
         let image = if edge > MAX_EDGE {
@@ -72,26 +153,24 @@ pub(super) async fn locate(
          Only when no matching element is visible, set found to false and omit coordinates.\n\
          Return only JSON. For a visible match, choose a point inside the control and return \
          {{\"x\":<int 0-1000>,\"y\":<int 0-1000>,\"space\":\"norm1000\"}}.\n\
+         For multiple plausible matches return a candidates array of labeled points with x and y, and space norm1000. \
          Coordinates are relative to this image, from top left to bottom right."
     );
+    ctx.check_budget()?;
     let result = client.structured(prompt, vec![url]).await?;
-    let Some((mut point, bounds)) = parse(&result, size, roi)? else {
-        return Ok(None);
-    };
-    if roi != obs.bounds {
-        point.x = (f64::from(roi.x - obs.bounds.x) + point.x * f64::from(roi.width - 1))
-            / f64::from((obs.bounds.width - 1).max(1));
-        point.y = (f64::from(roi.y - obs.bounds.y) + point.y * f64::from(roi.height - 1))
-            / f64::from((obs.bounds.height - 1).max(1));
-    }
-    Ok(Some((point, bounds)))
+    Ok((result, size))
 }
 
 fn invalid() -> ModelError {
     ModelError::Protocol("Invalid grounding coordinates".into())
 }
 
-fn parse(reply: &Value, size: (u32, u32), screen: Rect) -> Result<Option<Location>, ModelError> {
+fn parse(
+    reply: &Value,
+    size: (u32, u32),
+    screen: Rect,
+    default_space: Option<&Value>,
+) -> Result<Option<Location>, ModelError> {
     if reply.get("found") == Some(&Value::Bool(false)) {
         return Ok(None);
     }
@@ -128,7 +207,11 @@ fn parse(reply: &Value, size: (u32, u32), screen: Rect) -> Result<Option<Locatio
             }
         })
         .transpose()?;
-    let space = match reply.get("space").or_else(|| reply.get("coordinate_space")) {
+    let space = match reply
+        .get("space")
+        .or_else(|| reply.get("coordinate_space"))
+        .or(default_space)
+    {
         Some(Value::String(s)) => match s.as_str() {
             "pixel" | "pixels" => Space::Pixel,
             "normalized" => Space::Normalized,

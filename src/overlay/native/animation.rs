@@ -126,8 +126,13 @@ impl VisualReplay {
         }
         *cues = Cues::default();
         let phase = elapsed % PERIOD;
-        for i in index.saturating_sub(2)..=index {
-            let Leg { ordinal, from, to } = self.legs[i];
+        for (i, &Leg { ordinal, from, to }) in self
+            .legs
+            .iter()
+            .enumerate()
+            .take(index + 1)
+            .skip(index.saturating_sub(2))
+        {
             let arrival = if from == to { 0 } else { TRAVEL };
             let landed = i < index || phase >= arrival;
             let end = if landed {

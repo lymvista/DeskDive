@@ -205,9 +205,27 @@ pub(super) fn chat_declarations(motor: super::MotorMode) -> Vec<Value> {
     tools
 }
 
+/// Chat models sometimes flatten a target to `{"x":0.5,"y":0.5}`. Unlike Live,
+/// a rejected chat call ends the turn, so restore the declared `point` wrapper.
+/// Only an object holding exactly two numbers qualifies. Range checks still apply.
+fn wrap_flat_points(args: &mut Value) {
+    for field in ["target", "from", "to"] {
+        if let Some(target) = args.get_mut(field)
+            && target.as_object().is_some_and(|fields| {
+                fields.len() == 2
+                    && ["x", "y"]
+                        .iter()
+                        .all(|axis| fields.get(*axis).is_some_and(Value::is_number))
+            })
+        {
+            *target = json!({"point": target.take()});
+        }
+    }
+}
+
 pub(super) fn chat_update(
     name: &str,
-    args: Value,
+    mut args: Value,
 ) -> Result<(Update, FinishOnSuccess), ModelError> {
     let finish = match args.get("finish_on_success") {
         None | Some(Value::Null | Value::Bool(false)) => FinishOnSuccess::Never,
@@ -218,6 +236,7 @@ pub(super) fn chat_update(
             return Err(err);
         }
     };
+    wrap_flat_points(&mut args);
     Ok((update(name, args)?, finish))
 }
 
@@ -676,6 +695,42 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_accepts_flat_points_without_relaxing_other_targets() {
+        let flat = json!({"x":0.25,"y":0.75});
+        let nested = json!({"point":flat});
+        for (name, flat_args, nested_args) in [
+            ("click", json!({"target":flat}), json!({"target":nested})),
+            ("inspect", json!({"target":flat}), json!({"target":nested})),
+            (
+                "drag",
+                json!({"from":flat,"to":flat}),
+                json!({"from":nested,"to":nested}),
+            ),
+        ] {
+            assert_eq!(
+                chat_update(name, flat_args.clone()).unwrap().0,
+                update(name, nested_args).unwrap(),
+                "{name}"
+            );
+            // Live reports the error to the model and keeps the strict contract.
+            assert!(update(name, flat_args).is_err(), "{name}");
+        }
+        for target in [
+            json!({"x":640,"y":360}),
+            json!({"x":0.5,"y":-0.1}),
+            json!({"x":0.5}),
+            json!({"x":"0.5","y":"0.5"}),
+            json!({"x":0.5,"y":0.5,"query":"Delete"}),
+            json!({"query":"Delete","point":{"x":0.5,"y":0.5}}),
+        ] {
+            assert!(
+                chat_update("click", json!({"target":target})).is_err(),
+                "{target}"
+            );
+        }
+    }
 
     #[test]
     fn scene_delta_allows_clear_and_checks_every_shape() {

@@ -165,7 +165,15 @@ fn narrow_pill_preserves_status_and_review_controls() {
         .flatten()
         {
             assert!(item.x >= 0 && item.x + item.width as i32 <= layout.bounds.width as i32);
-            assert!(item.y >= layout.status.height as i32);
+            // A control either sits below the status row or to its right; the
+            // Terminated Resume button is placed beside the (full-height)
+            // status label rather than under it.
+            let status_right = layout.status.x + layout.status.width as i32;
+            assert!(
+                item.y >= layout.status.height as i32 || item.x >= status_right,
+                "{item:?} overlaps status {:?}",
+                layout.status,
+            );
         }
     }
 }

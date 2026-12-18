@@ -75,6 +75,29 @@ impl RoutingConfig {
         Self::from_toml_str(&source)
     }
 
+    /// The per-user configuration at `~/.config/deskdive/config.toml`, used
+    /// when no `--config` is given and the command is not interactive (e.g.
+    /// `deskdive mcp`). A malformed file falls back to the built-in default.
+    pub fn user_default() -> Self {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Self::default();
+        };
+        let path = std::path::Path::new(&home)
+            .join(".config")
+            .join("deskdive")
+            .join("config.toml");
+        if !path.is_file() {
+            return Self::default();
+        }
+        match Self::from_file(&path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("deskdive: ignoring {} ({error})", path.display());
+                Self::default()
+            }
+        }
+    }
+
     fn profile(&self, name: &str) -> Result<ProfileConfig, ModelError> {
         match name {
             "disabled" | "passthrough" | "direct" | "os" => Ok(ProfileConfig::new(name)),

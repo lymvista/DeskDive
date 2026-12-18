@@ -135,7 +135,7 @@ impl PillLayout {
         let width = match &scene.pill {
             PillState::Reviewing(_) => 656,
             PillState::Paused => 672,
-            PillState::Terminated => 148,
+            PillState::Terminated => 240,
             _ => 512,
         }
         .min(available);
@@ -260,7 +260,7 @@ impl PillLayout {
         let stop = (!stopped).then(|| control(76));
         let cancel = review.then(|| control(74));
         let confirm = review.then(|| control(88));
-        let resume = paused.then(|| control(84));
+        let resume = (paused || stopped).then(|| control(84));
         let orb = Rect {
             x: 8,
             y: if stacked {
@@ -422,7 +422,9 @@ impl PillLayout {
             }
             return None;
         }
-        if hit(self.resume) || (self.orb.contains(x, y) && *state == PillState::Paused) {
+        if hit(self.resume)
+            || (self.orb.contains(x, y) && matches!(state, PillState::Paused | PillState::Terminated))
+        {
             return Some(ResumeClicked);
         }
         if *state != PillState::Terminated && (hit(self.editor) || self.orb.contains(x, y)) {
@@ -555,7 +557,7 @@ mod tests {
             (PillState::Ready, 512, 56),
             (PillState::Editing, 512, 56),
             (PillState::Paused, 672, 56),
-            (PillState::Terminated, 148, 56),
+            (PillState::Terminated, 240, 56),
             (
                 PillState::Reviewing(ReviewPrompt {
                     review_id: 1,

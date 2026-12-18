@@ -16,7 +16,8 @@
   <a href="./README.ja.md">日本語</a> |
   한국어 |
   <a href="./README.es.md">Español</a> |
-  <a href="./README.pt-BR.md">Português</a>
+  <a href="./README.pt-BR.md">Português</a> |
+  <a href="./README.ru.md">Русский</a>
 </p>
 
 <p>

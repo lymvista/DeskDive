@@ -1,4 +1,6 @@
+mod gate;
 mod openai;
+mod whisper;
 
 use std::sync::Arc;
 
@@ -55,6 +57,9 @@ pub fn build(
         )?)),
         "openai-transcription" | "openai-transcribe" | "openai-stt" => {
             Ok(Arc::new(openai::Transcriber::new(profile, api_key)?))
+        }
+        "local-whisper" | "faster-whisper" | "whisper-local" => {
+            Ok(Arc::new(whisper::LocalWhisper::new(profile)?))
         }
         _ => Err(ModelError::Config("Unknown speech adapter".into())),
     }

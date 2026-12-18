@@ -600,6 +600,13 @@ impl Windows {
                                 inputs.push(UiInput::Text(ch.to_string()));
                             }
                         }
+                        // Legacy Cyrillic keysyms carry no Unicode value; the
+                        // table decodes them so the Russian group types too.
+                        0x06a1..=0x06ff => {
+                            if let Some(ch) = keyboard::cyrillic_char(sym) {
+                                inputs.push(UiInput::Text(ch.to_string()));
+                            }
+                        }
                         _ => {}
                     }
                 }

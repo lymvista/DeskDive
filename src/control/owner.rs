@@ -331,7 +331,7 @@ impl Owner {
                 }
             }
             OverlayEvent::ResumeClicked => {
-                if matches!(self.status.state, Paused | Editing) {
+                if matches!(self.status.state, Paused | Editing | Terminated) {
                     let _ = self.resume().await;
                 }
             }

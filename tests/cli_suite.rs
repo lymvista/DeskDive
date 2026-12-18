@@ -243,7 +243,7 @@ endpoint = "http://{}/v1/private-path"
         "aplay",
         "engine/dexter/.venv",
         "engine/vlx/.venv",
-        "nvidia-smi",
+        "GPU",
         "DEEPSEEK_API_KEY present",
         "CUSTOM_TEST_KEY present",
         "GEMINI_API_KEY missing",

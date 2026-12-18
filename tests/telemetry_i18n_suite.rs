@@ -65,10 +65,17 @@ fn os_tags_and_catalog_cover_all_locales() {
 fn shaped_prompts_resize_and_wrap_without_losing_text() {
     use cosmic_text::{FontSystem, fontdb};
     use deskdive::i18n::{measure_button_size, measure_width, wrap_text};
-    for mut fonts in [
+    let mut font_sets = vec![
         FontSystem::new(),
         FontSystem::new_with_locale_and_db("en".into(), fontdb::Database::new()),
-    ] {
+    ];
+    let latin_only = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+    if std::path::Path::new(latin_only).exists() {
+        let mut db = fontdb::Database::new();
+        db.load_font_file(latin_only).unwrap();
+        font_sets.push(FontSystem::new_with_locale_and_db("en".into(), db));
+    }
+    for mut fonts in font_sets {
         let ascii = measure_width(&mut fonts, "Allow", 16.);
         let english = I18nCatalog::default().text(MsgKey::ModeGuide);
         let ascii_estimate = english.len() as f32 * 8.;

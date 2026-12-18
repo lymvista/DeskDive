@@ -362,8 +362,16 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
 #[test]
 fn json_self_check_failure_emits_structured_error_json_and_unavailable_status() {
     let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("missing-monitor.toml");
+    std::fs::write(
+        &cfg,
+        "version = 1\n[routing]\n[control]\nmonitor_id = \"deskdive-missing-monitor\"\n",
+    )
+    .unwrap();
     let output = Command::new(BIN)
-        .args(["--json", "self-check"])
+        .args(["--json", "--config"])
+        .arg(&cfg)
+        .arg("self-check")
         .env("HOME", home.path())
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")

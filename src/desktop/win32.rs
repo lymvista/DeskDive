@@ -212,6 +212,10 @@ impl Driver for Win32Desktop {
         input::move_to(x, y)
     }
 
+    fn move_by(&self, dx: i32, dy: i32) -> Result<(), DesktopError> {
+        input::move_by(dx, dy)
+    }
+
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
         input::button(button, pressed)
     }

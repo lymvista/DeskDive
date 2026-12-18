@@ -138,6 +138,14 @@ async fn cancellation_between_clicks_or_ticks_has_no_tail() {
         let mut events = d.events();
         let mut action = d.apply(id, primitive.clone(), token.clone());
         assert!(poll!(&mut action).is_pending());
+        if matches!(primitive, Primitive::Click { .. }) {
+            // Clicks settle on the target, then hold the button briefly so
+            // games that poll input see it; step past both to land between
+            // the first and second click.
+            tokio::time::advance(std::time::Duration::from_millis(20)).await;
+            assert!(poll!(&mut action).is_pending());
+            tokio::time::advance(std::time::Duration::from_millis(40)).await;
+        }
         assert!(poll!(&mut action).is_pending());
         token.cancel();
         assert!(matches!(action.await, Err(DesktopError::Cancelled)));

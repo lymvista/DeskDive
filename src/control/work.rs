@@ -274,6 +274,12 @@ impl Work {
             Update::Ready(Action::Key { chord }) => {
                 self.apply(id, Primitive::Key { chord }).await?
             }
+            Update::Ready(Action::Hold { chord, ms }) => {
+                self.apply(id, Primitive::Hold { chord, ms }).await?
+            }
+            Update::Ready(Action::Look { dx, dy }) => {
+                self.apply(id, Primitive::Look { dx, dy }).await?
+            }
             Update::Ready(Action::Text(text)) => self.apply(id, Primitive::Text(text)).await?,
             Update::Ready(action) => {
                 effect = match &action {

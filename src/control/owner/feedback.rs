@@ -149,7 +149,8 @@ impl ActionFeedback {
             }
             Primitive::Drag { .. } => HudPhase::Dragging,
             Primitive::Scroll { .. } => HudPhase::Scrolling,
-            Primitive::Key { .. } | Primitive::Text(_) => HudPhase::Typing,
+            Primitive::Key { .. } | Primitive::Hold { .. } | Primitive::Text(_) => HudPhase::Typing,
+            Primitive::Look { .. } => HudPhase::Moving,
         };
         self.cues.send(HudCueKind::Phase(phase));
         let mut impact = None;
@@ -198,7 +199,10 @@ impl ActionFeedback {
                 }
             }
             Primitive::Key { chord } => impact = shortcut(chord).map(HudCueKind::Shortcut),
-            Primitive::Text(_) | Primitive::Scroll { .. } => {}
+            Primitive::Hold { .. }
+            | Primitive::Look { .. }
+            | Primitive::Text(_)
+            | Primitive::Scroll { .. } => {}
         }
         (pointer, impact)
     }

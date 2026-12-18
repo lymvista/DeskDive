@@ -214,6 +214,16 @@ pub enum Primitive {
     Key {
         chord: Vec<String>,
     },
+    /// Hold every key or mouse button in `chord` down for `ms` milliseconds.
+    Hold {
+        chord: Vec<String>,
+        ms: u32,
+    },
+    /// Relative pointer motion in pixels (camera look in games).
+    Look {
+        dx: i32,
+        dy: i32,
+    },
     Text(String),
 }
 

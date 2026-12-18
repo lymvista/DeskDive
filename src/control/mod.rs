@@ -87,6 +87,17 @@ pub enum Action {
     Key {
         chord: Vec<String>,
     },
+    /// Hold keys and/or mouse buttons (`mouse_left`, `mouse_right`,
+    /// `mouse_middle`) down for `ms` milliseconds, then release them.
+    Hold {
+        chord: Vec<String>,
+        ms: u32,
+    },
+    /// Move the pointer by a relative pixel offset.
+    Look {
+        dx: i32,
+        dy: i32,
+    },
     Text(String),
     Inspect {
         target: Option<Target>,

@@ -79,6 +79,10 @@ pub(super) fn move_to(x: i32, y: i32) -> Result<(), DesktopError> {
     )
 }
 
+pub(super) fn move_by(dx: i32, dy: i32) -> Result<(), DesktopError> {
+    mouse(dx, dy, 0, MOUSEEVENTF_MOVE)
+}
+
 pub(super) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
     let flags = match (button, pressed) {
         (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,

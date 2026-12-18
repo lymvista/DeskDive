@@ -196,6 +196,8 @@ fn tools() -> Value {
         "properties":{
             "text":{"type":"string","description":"Type literal text via Unicode injection; this is not a physical key press, so pages may see an empty KeyboardEvent.code. For a real key press (games, shortcut handlers), use key with a single-character chord instead."},
             "key":{"type":"object","description":"Press a real key chord, e.g. {\"chord\":[\"Down\"]} or {\"chord\":[\"s\"]} for a single printable character as a virtual-key press.","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
+            "hold":{"type":"object","description":"Hold keys and/or mouse buttons down for ms milliseconds, then release. Use for games: {\"chord\":[\"w\"],\"ms\":2000} walks forward 2s; {\"chord\":[\"mouse_left\"],\"ms\":1500} holds left click to mine; combine, e.g. [\"w\",\"ctrl\"] to sprint. Mouse buttons: mouse_left, mouse_right, mouse_middle. Max 30000 ms.","required":["chord","ms"],"properties":{"chord":{"type":"array","items":text,"minItems":1},"ms":{"type":"integer","minimum":1,"maximum":30000}}},
+            "look":{"type":"object","description":"Move the pointer by a relative pixel offset (dx right, dy down). Use to turn the camera when a game has captured the cursor.","required":["dx","dy"],"properties":{"dx":{"type":"integer"},"dy":{"type":"integer"}}},
             "click":{"type":"object","required":["target","button","count"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
@@ -467,8 +469,8 @@ mod tests {
         assert_eq!(action["type"], "object");
         let props = action["properties"].as_object().unwrap();
         for key in [
-            "text", "key", "click", "move", "drag", "scroll", "inspect", "wait", "circle", "box",
-            "arrow", "label",
+            "text", "key", "hold", "look", "click", "move", "drag", "scroll", "inspect", "wait",
+            "circle", "box", "arrow", "label",
         ] {
             assert!(props.contains_key(key), "missing action schema key {key}");
         }

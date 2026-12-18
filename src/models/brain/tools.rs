@@ -614,6 +614,17 @@ pub fn validated(update: Update) -> Result<Update, ModelError> {
                 ));
             }
         }
+        Action::Hold { chord, ms } => {
+            if chord.is_empty() || chord.iter().any(|k| k.trim().is_empty()) {
+                return Err(invalid(
+                    "chord must be a nonempty array of nonblank key names",
+                ));
+            }
+            if !(1..=30_000).contains(ms) {
+                return Err(invalid("ms must be an integer in [1,30000]"));
+            }
+        }
+        Action::Look { .. } => {}
         Action::Circle { center, radius_px } => {
             check_point("center", *center)?;
             if !valid_circle(*center, *radius_px) {

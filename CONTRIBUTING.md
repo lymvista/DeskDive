@@ -27,6 +27,46 @@ Unsolicited badge-only edits, drive-by repo-wide formatting sweeps, speculative 
 
 Use [GitHub Discussions](https://github.com/lymvista/DeskDive/discussions) for installation questions, routing configs, and local model setups instead of opening an issue.
 
+Community expectations are in the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Your first pull request
+
+DeskDive uses the fork-and-pull-request workflow: submit changes from your own fork, then open a pull request against `main`. Work on one issue at a time — one branch and one pull request per issue.
+
+### 1. Fork, clone, and add upstream
+
+Fork [DeskDive](https://github.com/lymvista/DeskDive) and clone your fork, then track the original repository as `upstream`:
+
+```sh
+git clone https://github.com/<your-username>/DeskDive.git
+cd DeskDive
+git remote add upstream https://github.com/lymvista/DeskDive.git
+git fetch upstream
+```
+
+### 2. Branch, verify, and push
+
+Branch from the latest `upstream/main`, run the relevant checks from [Verification](#verification), then push:
+
+```sh
+git switch -c fix-123-hud-scale upstream/main
+git push -u origin fix-123-hud-scale
+```
+
+If `upstream/main` moves while you work, `git fetch upstream` and `git rebase upstream/main` before pushing again.
+
+### 3. Open the pull request, then resync
+
+Open a pull request from your fork's branch to `lymvista/DeskDive` on `main`, completing the [pull request template](.github/PULL_REQUEST_TEMPLATE.md). After it merges, refresh `main` before starting the next issue:
+
+```sh
+git switch main
+git pull upstream main --ff-only
+git push origin main
+```
+
+**Windows:** These commands work in PowerShell. Use `scripts/install.ps1` when installing.
+
 ## AI-assisted contributions
 
 **AI-assisted and AI-written code is welcome.** DeskDive evaluates contributions by correctness, scope, and verification, not by which editor or model helped write the patch.

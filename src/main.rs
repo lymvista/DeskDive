@@ -166,7 +166,7 @@ impl Cli {
             None if matches!(self.command, Command::Run { .. } | Command::Doctor { .. }) => {
                 RoutingConfig::interactive(text_only)
             }
-            None => RoutingConfig::default(),
+            None => RoutingConfig::user_default(),
         };
         if text_only {
             config.routing.speech = "disabled".into();
@@ -436,7 +436,11 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Mcp { headless, .. } => {
             let headless = headless || !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false, hud).await?;
+            // The microphone and speaker open lazily, so enable audio only
+            // when a route needs it: local speech recognition or a duplex
+            // live brain. Without this MCP mode could never listen.
+            let sound = models.capabilities.speech_input || models.capabilities.brain_audio_output;
+            let control = session(desktop, models, headless, sound, hud).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;

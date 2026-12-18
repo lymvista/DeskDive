@@ -59,8 +59,18 @@ adapter = "os_then_vlx"
 model = "omlab/VLX-Decide-1.0-2B"
 endpoint = "http://127.0.0.1:8000/v1/systemone"
 
-# Replace the example URL with your gateway before selecting "router".
+# DeskDive's aggregate protocol (/speech, /brain, /motor, /verify).
+# Replace the example URL with an aggregate gateway before selecting "router".
 [profiles.router]
 adapter = "aggregate"
 endpoint = "https://router.example.com/v1"
 api_key_env = "DESKDIVE_ROUTER_KEY"
+
+# Standard OpenAI-compatible /chat/completions endpoints (vision + tool calls):
+# Set brain = "openai_compat" after uncommenting.
+# Custom endpoints do not read OPENAI_API_KEY automatically; set api_key_env if your endpoint needs a key.
+# [profiles.openai_compat]
+# adapter = "openai-compat"
+# endpoint = "https://api.example.com/v1"
+# model = "your-vision-model"
+# api_key_env = "YOUR_API_KEY_ENV"

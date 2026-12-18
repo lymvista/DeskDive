@@ -618,7 +618,7 @@ fn checksum_file(dist: &Path, archive: &Path, asset: &str) -> PathBuf {
     let (hash, tool) = hash_archive(archive);
     let sums = dist.join("SHA256SUMS");
     let mut file = File::create(&sums).expect("create SHA256SUMS");
-    write!(file, "{hash}  {asset}\n").expect("write SHA256SUMS");
+    writeln!(file, "{hash}  {asset}").expect("write SHA256SUMS");
     file.sync_all().expect("sync SHA256SUMS");
     let status = match tool {
         "sha256sum" => Command::new("sha256sum")
@@ -648,10 +648,9 @@ fn hash_archive(archive: &Path) -> (String, &'static str) {
         .arg(archive)
         .stdin(Stdio::null())
         .output()
+        && output.status.success()
     {
-        if output.status.success() {
-            return (parse_hash(&output.stdout), "sha256sum");
-        }
+        return (parse_hash(&output.stdout), "sha256sum");
     }
     let output = Command::new("shasum")
         .args(["-a", "256"])

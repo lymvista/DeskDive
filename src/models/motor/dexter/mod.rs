@@ -21,7 +21,7 @@ use super::{
     Ctx, Input, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Observation, Output,
     ProfileConfig, Target, cancellable, telemetry, valid_point,
 };
-use crate::desktop::{NormPoint, PointerState};
+use crate::desktop::{MouseButton, NormPoint, PointerState};
 use crate::models::TimedPointerState;
 use wire::{Actions, Config, Reply, Request, Socket, Status, VERSION, View};
 
@@ -168,7 +168,10 @@ impl Dexter {
         {
             return Err(ModelError::Config("Invalid v106 session ID".into()));
         }
-        let locate = matches!(goal, MotorGoal::Locate { .. });
+        let finish = Finish {
+            locate: matches!(goal, MotorGoal::Locate { .. }),
+            click: click_goal(&goal)?,
+        };
         let text = instruction(goal)?;
         let start = async {
             let Some(first) = observations.next().await else {
@@ -212,7 +215,7 @@ impl Dexter {
                 (first, jpeg),
                 observations,
                 tx,
-                locate,
+                finish,
             )
             .await
         };
@@ -375,6 +378,52 @@ fn state(obs: &Observation) -> Result<[f64; 5], ModelError> {
     ])
 }
 
+/// Conditions that let a played burst finish the goal early.
+#[derive(Clone, Copy)]
+struct Finish {
+    locate: bool,
+    click: Option<(MouseButton, u32)>,
+}
+
+fn click_goal(goal: &MotorGoal) -> Result<Option<(MouseButton, u32)>, ModelError> {
+    match goal {
+        // The worker has no middle-button channel. Counting left or right
+        // activity for a middle click would report success without the press.
+        MotorGoal::Click {
+            button: MouseButton::Middle,
+            ..
+        } => Err(ModelError::Config(
+            "Middle click is not supported by the v106 motor".into(),
+        )),
+        MotorGoal::Click { button, count, .. } => Ok(Some((*button, u32::from(*count)))),
+        _ => Ok(None),
+    }
+}
+
+fn take_presses(
+    button: MouseButton,
+    states: &[TimedPointerState],
+    held: &mut bool,
+    presses: &mut u32,
+) -> Result<(), ModelError> {
+    for sample in states {
+        let down = match button {
+            MouseButton::Left => sample.state.left,
+            MouseButton::Right => sample.state.right,
+            MouseButton::Middle => {
+                return Err(ModelError::Config(
+                    "Middle click is not supported by the v106 motor".into(),
+                ));
+            }
+        };
+        if down && !*held {
+            *presses = presses.saturating_add(1);
+        }
+        *held = down;
+    }
+    Ok(())
+}
+
 async fn play(
     socket: &mut Socket,
     config: &Config,
@@ -382,8 +431,9 @@ async fn play(
     (first, jpeg): (Observation, Vec<u8>),
     observations: Input<Observation>,
     tx: &Sender,
-    locate: bool,
+    finish: Finish,
 ) -> Result<MotorStatus, ModelError> {
+    let Finish { locate, click } = finish;
     let origin = first.captured_at;
     let mut last_capture = origin;
     let bounds = first.bounds;
@@ -406,6 +456,11 @@ async fn play(
     let mut awaiting_ack = None;
     let mut pending = None;
     let mut eof = false;
+    // The worker's task-status head reports none on ordinary desktop steps, so a
+    // click would otherwise run to the model deadline. Count the presses the
+    // bursts actually play and finish once the goal's count is satisfied.
+    let mut presses = 0u32;
+    let mut held = false;
     // Send the intermediate captures while the worker is computing a burst.
     // Bound the queue to one outstanding ack and one inference request.
     while !eof || awaiting_ack.is_some() || pending.is_some() {
@@ -431,6 +486,9 @@ async fn play(
                             return Err(ModelError::Protocol("Mismatched VLA actions".into()));
                         }
                         let states = pointer.burst(&action, config)?;
+                        if let Some((button, _)) = click {
+                            take_presses(button, &states, &mut held, &mut presses)?;
+                        }
                         telemetry::record(|trace| trace.steps.push(telemetry::Step {
                             observation_id: oid, frame_id: id, elapsed: Instant::now() - started,
                             old_frame_id: action.old_frame_id, first_frame_id: action.first_frame_id,
@@ -456,7 +514,9 @@ async fn play(
                         };
                         tx.send(Ok(event))
                             .await.map_err(|_| ModelError::Cancelled)?;
-                        if matches!(action.step_status, Some(Status::Complete)) {
+                        if click.is_some_and(|(_, count)| presses >= count)
+                            || matches!(action.step_status, Some(Status::Complete))
+                        {
                             return Ok(MotorStatus::Completed);
                         }
                     }
@@ -552,5 +612,125 @@ impl Pointer {
             });
         }
         Ok(states)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn goal(button: MouseButton, count: u8) -> MotorGoal {
+        MotorGoal::Click {
+            query: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button,
+            count,
+        }
+    }
+
+    fn state(left: bool, right: bool) -> TimedPointerState {
+        TimedPointerState {
+            offset: Duration::ZERO,
+            state: PointerState {
+                point: NormPoint { x: 0.5, y: 0.5 },
+                left,
+                right,
+                scroll: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn middle_click_is_rejected_before_inference() {
+        assert!(matches!(
+            click_goal(&goal(MouseButton::Middle, 1)),
+            Err(ModelError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn click_goal_preserves_the_requested_count() {
+        assert_eq!(
+            click_goal(&goal(MouseButton::Left, 2)).unwrap(),
+            Some((MouseButton::Left, 2))
+        );
+    }
+
+    #[test]
+    fn left_click_ignores_right_button_edges() {
+        let mut held = false;
+        let mut presses = 0;
+        take_presses(
+            MouseButton::Left,
+            &[
+                state(false, true),
+                state(true, true),
+                state(true, false),
+                state(false, false),
+            ],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        assert_eq!(presses, 1);
+    }
+
+    #[test]
+    fn right_click_ignores_left_button_edges() {
+        let mut held = false;
+        let mut presses = 0;
+        take_presses(
+            MouseButton::Right,
+            &[
+                state(true, false),
+                state(true, true),
+                state(false, true),
+                state(false, false),
+            ],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        assert_eq!(presses, 1);
+    }
+
+    #[test]
+    fn multi_click_counts_each_press_edge_across_bursts() {
+        let mut held = false;
+        let mut presses = 0;
+        take_presses(
+            MouseButton::Left,
+            &[state(true, false), state(true, false)],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        take_presses(
+            MouseButton::Left,
+            &[
+                state(true, false),
+                state(false, false),
+                state(true, false),
+                state(false, false),
+            ],
+            &mut held,
+            &mut presses,
+        )
+        .unwrap();
+        assert_eq!(presses, 2);
+    }
+
+    #[test]
+    fn middle_click_presses_are_rejected() {
+        let mut held = false;
+        let mut presses = 0;
+        assert!(matches!(
+            take_presses(
+                MouseButton::Middle,
+                &[state(true, true)],
+                &mut held,
+                &mut presses
+            ),
+            Err(ModelError::Config(_))
+        ));
     }
 }

@@ -201,6 +201,10 @@ pub struct RoutingConfig {
     pub profiles: BTreeMap<String, ProfileConfig>,
     /// Optional local pixel-change check in virtual desktop coordinates.
     pub verify_roi: Option<Rect>,
+    /// Budget for one model turn and for the exchange that drives it. Omitted
+    /// keeps the 60 s default that cloud planners already meet. Accepted range
+    /// is 1 to 86400 seconds so adding it to `Instant` cannot overflow.
+    pub model_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -275,5 +279,55 @@ mod tests {
     fn profiles_reject_literal_keys() {
         let profile = "adapter = 'aggregate'\napi_key = 'literal'";
         assert!(toml::from_str::<ProfileConfig>(profile).is_err());
+    }
+
+    #[test]
+    fn model_timeout_defaults_to_a_minute_and_accepts_a_larger_budget() {
+        let routes = r#"
+            [routing]
+            speech = "disabled"
+            brain = "fast"
+            motor = "direct"
+            verify = "os"
+        "#;
+        let default = RoutingConfig::from_toml_str(routes).unwrap();
+        assert_eq!(default.model_timeout(), std::time::Duration::from_secs(60));
+
+        let slow =
+            RoutingConfig::from_toml_str(&format!("model_timeout_secs = 300\n{routes}")).unwrap();
+        assert_eq!(slow.model_timeout(), std::time::Duration::from_secs(300));
+
+        let error = RoutingConfig::from_toml_str(&format!("model_timeout_secs = 0\n{routes}"))
+            .expect_err("a zero budget is rejected");
+        assert!(error.to_string().contains("between 1 and"));
+    }
+
+    #[test]
+    fn model_timeout_is_bounded_before_it_can_overflow_an_instant() {
+        let routes = r#"
+            [routing]
+            speech = "disabled"
+            brain = "fast"
+            motor = "direct"
+            verify = "os"
+        "#;
+        let max = crate::models::routing::MAX_MODEL_TIMEOUT_SECS;
+        let at_max =
+            RoutingConfig::from_toml_str(&format!("model_timeout_secs = {max}\n{routes}")).unwrap();
+        assert_eq!(at_max.model_timeout(), std::time::Duration::from_secs(max));
+
+        for secs in [max + 1, i64::MAX as u64] {
+            let error =
+                RoutingConfig::from_toml_str(&format!("model_timeout_secs = {secs}\n{routes}"))
+                    .expect_err("an oversized budget is rejected");
+            assert!(error.to_string().contains("between 1 and"));
+        }
+
+        // A caller that builds the struct directly still cannot overflow.
+        let direct = RoutingConfig {
+            model_timeout_secs: Some(u64::MAX),
+            ..Default::default()
+        };
+        assert_eq!(direct.model_timeout(), std::time::Duration::from_secs(max));
     }
 }

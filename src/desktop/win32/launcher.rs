@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use super::{
     DesktopError, backend,
-    win32_plan::{AppTarget, StartApp, app_target, executable, start_app, start_path},
+    win32_plan::{AppTarget, StartApp, app_target, executable, resolve_start_app, start_path},
 };
 
 pub(super) struct Launcher {
@@ -67,7 +67,7 @@ impl Launcher {
                 } else {
                     let helper = self.powershell.as_deref().ok_or_else(missing)?;
                     let apps = self.apps.get_or_try_init(|| start_apps(helper)).await?;
-                    let id = start_app(name, apps).ok_or_else(missing)?;
+                    let id = resolve_start_app(name, apps).map_err(DesktopError::Unavailable)?;
                     Destination::Start(start_path(id))
                 }
             }

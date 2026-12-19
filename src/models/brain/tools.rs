@@ -193,7 +193,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
                         "count":{"type":"integer","minimum":1,"maximum":255}},
                         "required":["target"]},
                     "type_text":{"type":"object","properties":{"text":string},"required":["text"]},
-                    "press_key":{"type":"object","properties":{"chord":{"type":"array","items":string,"minItems":1}},"required":["chord"]},
+                    "press_key":{"type":"object","description":"Press a key chord. Never use Ctrl+A then Ctrl+C to copy a single chat response; click its Copy button or drag-select/triple-click the specific paragraph before pressing Ctrl+C.","properties":{"chord":{"type":"array","items":string,"minItems":1}},"required":["chord"]},
                     "scroll":{"type":"object","properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20}},"required":["target","delta"]},
                     "wait":{"type":"object","properties":{"ms":{"type":"integer","minimum":0}},"required":["ms"]}
                 }}
@@ -203,7 +203,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
         function("clear", &drawing("Clear the annotations."), json!({}), &[]),
         function(
             "semantic_action",
-            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. Use click or key to minimize or close a window.",
+            "Request a native action such as focus_window, launch_app, open_url or clipboard_paste. To minimize a window, prefer press_key with Win+Down (or Alt+Space then N) rather than guessing a titlebar button; execute the action directly without repeating the user's instruction.",
             json!({
                 "intent":string,
                 "target":{"type":"string","description":"Plain text such as a window title, application name, URL or paste content."},

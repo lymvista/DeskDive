@@ -289,38 +289,86 @@ pub fn start_path(id: &str) -> String {
 /// Prefer an exact registered ID, then an exact display name. Ambiguous
 /// substring matches must not start an arbitrary application.
 pub fn start_app<'a>(target: &str, apps: &'a [StartApp]) -> Option<&'a str> {
+    resolve_start_app(target, apps).ok()
+}
+
+/// Resolve a Start application ID, returning a descriptive error when a generic
+/// browser request or ambiguous app name matches multiple installed apps.
+pub fn resolve_start_app<'a>(target: &str, apps: &'a [StartApp]) -> Result<&'a str, String> {
     let needle = target.trim().to_lowercase();
     if needle.is_empty() {
-        return None;
+        return Err(format!("Cannot resolve application {target:?}"));
     }
-    let mut best = None;
-    let mut rank = 0;
+
+    const BROWSER_KEYWORDS: &[&str] = &[
+        "firefox",
+        "google chrome",
+        "microsoft edge",
+        "brave",
+        "opera",
+        "vivaldi",
+        "arc",
+    ];
+    if matches!(needle.as_str(), "browser" | "web browser") {
+        let browsers: Vec<&StartApp> = apps
+            .iter()
+            .filter(|app| {
+                !app.id.is_empty()
+                    && !app.id.contains(char::is_control)
+                    && BROWSER_KEYWORDS
+                        .iter()
+                        .any(|kw| app.name.to_lowercase().contains(kw))
+            })
+            .collect();
+        return match browsers.as_slice() {
+            [only] => Ok(only.id.as_str()),
+            many if !many.is_empty() => {
+                let names: Vec<&str> = many.iter().map(|a| a.name.as_str()).collect();
+                Err(format!(
+                    "Multiple browsers found: {}. Please specify which one to open.",
+                    names.join(", ")
+                ))
+            }
+            _ => Err(format!("No supported browser found for {target:?}")),
+        };
+    }
+
+    let mut exact = Vec::new();
+    let mut partial = Vec::new();
     for app in apps {
         if app.id.is_empty() || app.id.contains(char::is_control) {
             continue;
         }
         if app.id.to_lowercase() == needle {
-            return Some(&app.id);
+            return Ok(&app.id);
         }
         if needle.contains('\\') {
             continue;
         }
         let name = app.name.to_lowercase();
-        let score = if name == needle {
-            2
+        if name == needle {
+            exact.push(app);
         } else if name.contains(&needle) {
-            1
-        } else {
-            continue;
-        };
-        if score > rank {
-            best = Some(app.id.as_str());
-            rank = score;
-        } else if score == rank && best != Some(&app.id) {
-            best = None;
+            partial.push(app);
         }
     }
-    best
+
+    if exact.len() == 1 && partial.is_empty() {
+        return Ok(exact[0].id.as_str());
+    }
+    let mut all: Vec<&StartApp> = exact;
+    all.extend(partial);
+    match all.as_slice() {
+        [only] => Ok(only.id.as_str()),
+        many if !many.is_empty() => {
+            let names: Vec<&str> = many.iter().map(|a| a.name.as_str()).collect();
+            Err(format!(
+                "Multiple applications match {target:?}: {}. Please specify which one to open.",
+                names.join(", ")
+            ))
+        }
+        _ => Err(format!("Cannot resolve application {target:?}")),
+    }
 }
 
 #[cfg(test)]

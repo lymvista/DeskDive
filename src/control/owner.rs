@@ -741,7 +741,7 @@ impl Owner {
                 on_overlay,
                 ..
             } => pressed && !on_overlay,
-            InputKind::Scroll { delta } => delta != 0,
+            InputKind::Scroll { delta } => delta != 0 && self.status.state != Reviewing,
         };
         if takeover && (running || self.status.state == Reviewing) {
             let _ = self.interrupt(Paused).await;

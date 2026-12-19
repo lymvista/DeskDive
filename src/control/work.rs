@@ -519,8 +519,21 @@ impl Work {
                                         .wait(self.desktop.focus_window_by_id(&chosen.id))
                                         .await?;
                                     if !activated {
-                                        self.wait(native::launch("focus_window", &chosen.title))
-                                            .await?;
+                                        // The exact-ID check below reports the real
+                                        // outcome, so a fallback that exits non-zero
+                                        // (AppActivate sometimes does after it has
+                                        // focused the window) must not end the step.
+                                        // Cancellation and deadline errors still do.
+                                        match self
+                                            .wait(native::launch("focus_window", &chosen.title))
+                                            .await
+                                        {
+                                            Ok(())
+                                            | Err(ControlError::Desktop(DesktopError::Backend(
+                                                _,
+                                            ))) => {}
+                                            Err(error) => return Err(error),
+                                        }
                                     }
                                     resolved_window_id = Some(chosen.id.clone());
                                 }

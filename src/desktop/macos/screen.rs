@@ -573,6 +573,9 @@ mod tests {
         AtDeadline,
         SingleDisplay,
         PartialSubmissionTimeout,
+        LookupError,
+        MissingContent,
+        ImageWithError,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
@@ -644,6 +647,7 @@ mod tests {
             (Scenario::Concurrent, 0, 2),
             (Scenario::LateImage, 60, 2),
             (Scenario::DisplayError, 42, 2),
+            (Scenario::ImageWithError, 42, 2),
             (Scenario::LateSignal, 0, 2),
         ] {
             // CGDataProvider releases its Arc when the last image reference is dropped.
@@ -772,14 +776,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lookup_timeout_preserves_unused_cached_filters() {
-        let (status, stats, requests) = fixture_capture([1, 2, 0], Scenario::PartialLookupTimeout);
-        assert_eq!(status, 60);
-        assert_eq!(
-            (stats.lookups, stats.starts, stats.cached_displays),
-            (2, 2, 0b01)
-        );
-        assert!(requests.iter().all(|request| request.image.is_none()));
+    fn a_lookup_failure_preserves_unused_cached_filters() {
+        for (scenario, expected) in [
+            (Scenario::PartialLookupTimeout, 60),
+            (Scenario::LookupError, 43),
+            (Scenario::MissingContent, 5),
+        ] {
+            let (status, stats, requests) = fixture_capture([1, 2, 0], scenario);
+            assert_eq!((status, stats.failure), (expected, 0), "{scenario:?}");
+            assert_eq!(
+                (stats.lookups, stats.starts, stats.cached_displays),
+                (2, 2, 0b01),
+                "{scenario:?}"
+            );
+            assert!(requests.iter().all(|request| request.image.is_none()));
+        }
     }
 
     #[test]

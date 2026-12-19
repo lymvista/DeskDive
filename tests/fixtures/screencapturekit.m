@@ -33,6 +33,9 @@ enum {
     CaptureAtDeadline,
     CaptureSingleDisplay,
     CapturePartialSubmissionTimeout,
+    CaptureLookupError,
+    CaptureMissingContent,
+    CaptureImageWithError,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
@@ -102,6 +105,10 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
     if (fixture->scenario == CaptureLateContent ||
         (fixture->scenario == CapturePartialLookupTimeout && fixture->delivered)) {
         fixture->afterWait = ^{ handler(content, nil); };
+    } else if (fixture->delivered && fixture->scenario == CaptureLookupError) {
+        handler(content, [NSError errorWithDomain:@"fixture" code:43 userInfo:nil]);
+    } else if (fixture->delivered && fixture->scenario == CaptureMissingContent) {
+        handler(nil, nil);
     } else {
         handler(content, nil);
     }
@@ -155,8 +162,10 @@ static void deliver(size_t index) {
     if (!callback) return;
     fixture->callbacks[index] = nil;
     ++fixture->delivered;
-    if (fixture->scenario == CaptureDisplayError && index == 1) {
-        callback(NULL, [NSError errorWithDomain:@"fixture" code:42 userInfo:nil]);
+    if (index == 1 && (fixture->scenario == CaptureDisplayError ||
+        fixture->scenario == CaptureImageWithError)) {
+        CGImageRef image = fixture->scenario == CaptureImageWithError ? fixture->images[index] : NULL;
+        callback(image, [NSError errorWithDomain:@"fixture" code:42 userInfo:nil]);
     } else if (fixture->scenario == CaptureWarmDisplayTimeout && index == 1 && fixture->delivered > 2) {
         callback(NULL, [NSError errorWithDomain:NSPOSIXErrorDomain code:ETIMEDOUT userInfo:nil]);
     } else {
@@ -229,7 +238,8 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
                 if (fixture->scenario == CaptureWarmReverseTimeout) lateIndex = 0;
             }
             bool atDeadline = fixture->scenario == CaptureAtDeadline;
-            bool forward = lateIndex == 1 || fixture->scenario == CaptureDisplayError || atDeadline;
+            bool forward = lateIndex == 1 || fixture->scenario == CaptureDisplayError ||
+                fixture->scenario == CaptureImageWithError || atDeadline;
             for (size_t order = 0; order < displays; ++order) {
                 size_t index = forward ? order : displays - 1 - order;
                 dispatch_time_t ready = atDeadline && index == 1
@@ -385,8 +395,10 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             uint64_t generation = scenario == CaptureStaleCacheLookup ? 1 : 0;
             size_t displays = scenario == CaptureSingleDisplay ? 1 : 2;
             int64_t status = dd_fixture_screenshots(screens, displays, ids, count, generation, &stats->failure);
-            if (scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout ||
-                scenario == CaptureMissingDisplay) {
+            bool partialCache = scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout ||
+                scenario == CaptureMissingDisplay || scenario == CaptureLookupError ||
+                scenario == CaptureMissingContent;
+            if (partialCache) {
                 [filters removeObjectForKey:@2];
             }
             if (!status && tests_restore(scenario)) {
@@ -396,9 +408,8 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
                 }
                 state.now = start;
                 status = run_eviction_then_success(screens, ids, count);
-            } else if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel ||
-                scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup ||
-                scenario == CapturePartialLookupTimeout || scenario == CaptureMissingDisplay ||
+            } else if (partialCache || scenario == CaptureHidePanel ||
+                scenario == CaptureMissingPanel || scenario == CaptureStaleCacheLookup ||
                 scenario == CaptureWarmTimeout || scenario == CaptureWarmReverseTimeout ||
                 scenario == CaptureWarmDisplayTimeout || scenario == CapturePartialSubmissionTimeout ||
                 scenario == CaptureOlderTimeoutAfterReuse ||

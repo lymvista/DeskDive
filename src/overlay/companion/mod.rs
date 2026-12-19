@@ -157,16 +157,24 @@ impl CompanionGeometry {
     /// while the sprite stays centered in its local backing store.
     pub fn docked(host: Rect, anchor: HudAnchor, scale: f32, tucked: f32) -> Self {
         use HudAnchor::*;
-        let s = scale
-            .clamp(0.5, 3.)
-            .min(host.width.min(host.height) as f32 / 96.);
+        let scale = if scale.is_finite() {
+            scale.clamp(0.5, 3.)
+        } else {
+            1.
+        };
+        let s = scale.min(host.width.min(host.height) as f32 / 96.);
         let px = |n: f32| (n * s).round() as u32;
         let size = px(96.);
         let side = px(56.);
         let pad = (size - side) / 2;
         let left = matches!(anchor, TopLeft | MiddleLeft | BottomLeft);
         let margin = if left { pad } else { size - side - pad };
-        let shift = (((margin + side - px(18.)) as f32) * tucked.clamp(0., 1.)).round() as u32;
+        let tucked = if tucked.is_finite() {
+            tucked.clamp(0., 1.)
+        } else {
+            0.
+        };
+        let shift = (((margin + side - px(18.)) as f32) * tucked).round() as u32;
         let x = if left {
             host.x.saturating_sub_unsigned(shift)
         } else {
@@ -353,27 +361,30 @@ impl CompanionSurface {
             g.local(g.sprite_bounds),
         );
         // The host may border a second physical monitor. Never spill onto it.
-        let x = g.surface_bounds.x - host.x;
-        let width = host.width as i32;
+        let x = i64::from(g.surface_bounds.x) - i64::from(host.x);
+        let width = i64::from(host.width);
         let stride = pixels.width() as usize;
-        if x < 0 || x + stride as i32 > width {
+        if x < 0 || x + stride as i64 > width {
+            let clear_left = (-x).clamp(0, stride as i64) as usize;
+            let clear_right = (width - x).clamp(0, stride as i64) as usize;
             for row in pixels.pixels_mut().chunks_mut(stride) {
-                row[..(-x).max(0) as usize].fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
-                row[((width - x) as usize).min(stride)..]
-                    .fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+                row[..clear_left].fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+                row[clear_right..].fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
             }
         }
         pixels
     }
 }
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::symlink;
 
+    #[cfg(unix)]
     #[test]
     fn symlinked_skins_root_cannot_discover_or_select_an_external_pack() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
         let config = tempfile::tempdir().unwrap();
         let external = tempfile::tempdir().unwrap();
         let pack = external.path().join("reef");
@@ -387,5 +398,55 @@ mod tests {
             SkinLoadOutcome::Fallback
         );
         assert_eq!(catalog.active(), &SkinId::default());
+    }
+
+    #[test]
+    fn docked_treats_non_finite_scale_and_tuck_as_defaults() {
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let baseline = CompanionGeometry::docked(host, HudAnchor::TopRight, 1.0, 0.0);
+        let nan_scale = CompanionGeometry::docked(host, HudAnchor::TopRight, f32::NAN, f32::NAN);
+        assert_eq!(nan_scale, baseline);
+        let inf_scale = CompanionGeometry::docked(host, HudAnchor::TopRight, f32::INFINITY, 0.0);
+        assert_eq!(inf_scale, baseline);
+    }
+
+    #[test]
+    fn render_clips_surfaces_fully_outside_left_and_right_of_host() {
+        let host = Rect {
+            x: 200,
+            y: 0,
+            width: 400,
+            height: 300,
+        };
+        let mut helmet = Helmet::default();
+
+        // Surface completely past the left edge of host (x < -stride).
+        let left_host = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 300,
+        };
+        let left_geom = CompanionGeometry::docked(left_host, HudAnchor::TopLeft, 1.0, 0.0);
+        let left_surface = CompanionSurface::new(left_geom, SkinId::default()).unwrap();
+        let left_pixels = left_surface.render(&mut helmet, host, None, 0.0, (0.0, 0.0), false);
+        assert!(left_pixels.pixels().iter().all(|p| p.alpha() == 0));
+
+        // Surface completely past the right edge of host (x > host.width).
+        let right_host = Rect {
+            x: 800,
+            y: 0,
+            width: 200,
+            height: 300,
+        };
+        let right_geom = CompanionGeometry::docked(right_host, HudAnchor::TopRight, 1.0, 0.0);
+        let right_surface = CompanionSurface::new(right_geom, SkinId::default()).unwrap();
+        let right_pixels = right_surface.render(&mut helmet, host, None, 0.0, (0.0, 0.0), false);
+        assert!(right_pixels.pixels().iter().all(|p| p.alpha() == 0));
     }
 }

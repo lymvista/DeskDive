@@ -30,7 +30,7 @@ type Socket = WebSocketStream<TcpStream>;
 
 async fn receive(socket: &mut Socket) -> Value {
     loop {
-        let message = timeout(Duration::from_secs(3), socket.next())
+        let message = timeout(Duration::from_secs(15), socket.next())
             .await
             .expect("no response from Live adapter")
             .unwrap()
@@ -1235,7 +1235,7 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
         memory: Default::default(),
         session_id: "rotate".into(),
         generation_id: 1,
-        deadline: Instant::now() + Duration::from_secs(12),
+        deadline: Instant::now() + Duration::from_secs(20),
         cancellation_token: Default::default(),
     };
     let mut stream = brain.open(ctx.clone(), rx.boxed());

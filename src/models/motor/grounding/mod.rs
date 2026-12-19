@@ -1,7 +1,7 @@
 use cache::{CachedGrounding, GroundingCache, GroundingCacheKey};
 use image::{RgbaImage, imageops};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 use super::{
@@ -45,9 +45,47 @@ pub(super) async fn locate(
         .then(|| serde_json::from_str::<ScopedQuery>(query))
         .transpose()
         .map_err(|_| ModelError::Config("Invalid scoped query".into()))?;
-    let (query, roi) = scoped
-        .as_ref()
-        .map_or((query, obs.bounds), |q| (q.query.as_str(), q.roi));
+    if let Some(q) = scoped {
+        return locate_in(ctx, client, obs, &q.query, q.roi).await;
+    }
+    // A small control is easier to find in the active window than on the whole
+    // desktop. Menus, the taskbar and other windows need the full frame.
+    if let Some(window) = window_roi(obs)
+        && let Some(event) = locate_in(ctx, client, obs, query, window).await?
+    {
+        return Ok(Some(event));
+    }
+    locate_in(ctx, client, obs, query, obs.bounds).await
+}
+
+/// The visible part of the active window, when cropping to it removes anything.
+fn window_roi(obs: &Observation) -> Option<Rect> {
+    const MIN_EDGE: i64 = 64;
+    let window = obs.active_window.as_ref()?.bounds?;
+    let clip = |a: i32, a_len: u32, b: i32, b_len: u32| {
+        let start = a.max(b);
+        let end = (i64::from(a) + i64::from(a_len)).min(i64::from(b) + i64::from(b_len));
+        let length = end - i64::from(start);
+        (length >= MIN_EDGE).then_some((start, length as u32))
+    };
+    let (x, width) = clip(window.x, window.width, obs.bounds.x, obs.bounds.width)?;
+    let (y, height) = clip(window.y, window.height, obs.bounds.y, obs.bounds.height)?;
+    let roi = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    (roi != obs.bounds).then_some(roi)
+}
+
+async fn locate_in(
+    ctx: &Ctx,
+    client: &Client,
+    obs: &Observation,
+    query: &str,
+    roi: Rect,
+) -> Result<Option<MotorEvent>, ModelError> {
     let (x, y, w, h) = crate::frame::frame_roi(obs, roi)
         .ok_or_else(|| ModelError::Config("Invalid grounding region".into()))?;
     if query.trim().is_empty() {
@@ -79,18 +117,24 @@ pub(super) async fn locate(
         hit
     } else {
         let (reply, size) = request(ctx, &client.http, viewport.clone(), query).await?;
-        if let Some(options) = reply.get("candidates") {
-            let options = options.as_array().ok_or_else(invalid)?;
-            if options.is_empty() {
-                return Ok(None);
-            }
+        let default_space = reply
+            .get("space")
+            .filter(|v| !v.is_null())
+            .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()));
+        let options = match reply.get("candidates") {
+            Some(options) => Some(options.as_array().ok_or_else(invalid)?.as_slice()),
+            None => None,
+        };
+        // A sole candidate is an ordinary target, so it is cached like one.
+        let (answer, space) = match options {
+            Some([]) => return Ok(None),
+            Some([only]) => (only, default_space),
+            _ => (&reply, None),
+        };
+        if let Some(options @ [_, _, ..]) = options {
             if options.len() > 64 {
                 return Err(invalid());
             }
-            let default_space = reply
-                .get("space")
-                .filter(|v| !v.is_null())
-                .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()));
             let mut candidates = Vec::with_capacity(options.len());
             for candidate in options {
                 let label = candidate["label"]
@@ -110,7 +154,7 @@ pub(super) async fn locate(
                 candidates,
             }));
         }
-        let Some((point, bounds)) = parse(&reply, size, roi, None)? else {
+        let Some((point, bounds)) = parse(answer, size, roi, space)? else {
             return Ok(None);
         };
         let value = CachedGrounding { point, bounds };
@@ -155,16 +199,47 @@ async fn request(
     .await
     .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
     let prompt = format!(
-        "Localize the UI element {query:?}.\n\
-         Only when no matching element is visible, set found to false and omit coordinates.\n\
-         Return only JSON. For a visible match, choose a point inside the control and return \
-         {{\"x\":<int 0-1000>,\"y\":<int 0-1000>,\"space\":\"norm1000\"}}.\n\
-         For multiple plausible matches return a candidates array of labeled points with x and y, and space norm1000. \
-         Coordinates are relative to this image, from top left to bottom right."
+        "Localize the UI element {query:?}: the clickable control that best matches it.\n\
+         Choose a button, key, tab, link, icon or input field. \
+         Prefer a control whose whole label equals the request over a longer label that merely contains it. \
+         If no label equals it, choose the control whose symbol, icon or abbreviation has that meaning. \
+         A typed character can stand for a symbol: \"x\" or \"*\" means the multiplication key ×, \
+         even in \"x button\"; \"/\" means ÷ and \"-\" means −. \
+         Do not choose static text, or results and values shown in a display. \
+         Do not choose the window title bar buttons (minimize, maximize, close) unless the request names them.\n\
+         Return only JSON with a candidates array and \"space\":\"norm1000\". \
+         Each candidate has a label, which is the text or symbol you see on that control, not the request, \
+         and x and y: the centre of the control as integers 0-1000 \
+         relative to this image, from top left to bottom right.\n\
+         Normally return exactly one candidate. Return several only when identical controls match equally well \
+         and the request does not say which one; then list every one of them, and make each label distinct \
+         by adding its panel, row or position, for example \"OK, Save panel, left\". \
+         If the request names a panel, row or position, return only that control. \
+         Return an empty array when no matching control is visible."
     );
     ctx.check_budget()?;
-    let result = client.structured(prompt, vec![url]).await?;
+    let result = client
+        .structured_as(prompt, vec![url], candidates_format())
+        .await?;
     Ok((result, size))
+}
+
+fn candidates_format() -> Value {
+    let axis = json!({"type":"integer","minimum":0,"maximum":1000});
+    json!({"type":"json_schema","json_schema":{"name":"candidates","strict":true,"schema":{
+        "type":"object",
+        "properties":{
+            "space":{"type":"string","enum":["norm1000"]},
+            "candidates":{"type":"array","maxItems":8,"items":{
+                "type":"object",
+                "properties":{"label":{"type":"string","maxLength":80},"x":axis,"y":axis},
+                "required":["label","x","y"],
+                "additionalProperties":false
+            }}
+        },
+        "required":["space","candidates"],
+        "additionalProperties":false
+    }}})
 }
 
 fn invalid() -> ModelError {
@@ -386,7 +461,10 @@ mod tests {
             }
             let body = json!({
                 "coordinate_space": "norm1000",
-                "candidates": [{"label": "Save", "x": 500, "y": 800}]
+                "candidates": [
+                    {"label": "Save", "x": 500, "y": 800},
+                    {"label": "Save as", "x": 0, "y": 0}
+                ]
             })
             .to_string();
             let response = format!(
@@ -440,7 +518,7 @@ mod tests {
                 candidates,
             } => {
                 assert_eq!(observation_id, 7);
-                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates.len(), 2);
                 assert_eq!(candidates[0].label, "Save");
                 assert_eq!(candidates[0].point, NormPoint { x: 0.5, y: 0.8 });
             }

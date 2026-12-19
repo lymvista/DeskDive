@@ -218,6 +218,64 @@ async fn grounding_limits_the_image_to_an_explicit_roi_and_maps_back_to_source_p
     );
 }
 
+fn with_window(id: u64, bounds: Rect) -> Observation {
+    let mut obs = observation(id);
+    obs.active_window = Some(deskdive::desktop::WindowInfo {
+        id: "w".into(),
+        title: "Calculator".into(),
+        app: None,
+        editable: None,
+        bounds: Some(bounds),
+    });
+    obs
+}
+
+#[tokio::test]
+async fn grounding_searches_the_active_window_then_the_whole_frame() {
+    let window = Rect {
+        x: -150,
+        y: 70,
+        width: 101,
+        height: 70,
+    };
+    for found_in_window in [true, false] {
+        let mut replies = vec![json!({"space":"norm1000","candidates":[]})];
+        if found_in_window {
+            replies.clear();
+        }
+        let space = if found_in_window {
+            "space"
+        } else {
+            "coordinate_space"
+        };
+        replies.push(json!({space:"norm1000","candidates":[
+            {"label":"equals","x":1000,"y":0}
+        ]}));
+        let sent = replies.len();
+        let (url, requests) = fixture::http(replies).await;
+        let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+        let mut events = motor.run(
+            ctx(),
+            locate("equals"),
+            stream::iter([with_window(31, window)]).boxed(),
+        );
+        let point = if found_in_window {
+            NormPoint { x: 0.75, y: 0.2 }
+        } else {
+            NormPoint { x: 1., y: 0. }
+        };
+        assert_eq!(
+            events.try_next().await.unwrap(),
+            Some(MotorEvent::Target {
+                observation_id: 31,
+                point,
+                bounds: None,
+            })
+        );
+        assert_eq!(requests.await.unwrap().len(), sent);
+    }
+}
+
 #[tokio::test]
 async fn oversized_frame_is_reduced_and_missing_or_invalid_targets_do_not_move() {
     let (url, requests) = fixture::http(vec![

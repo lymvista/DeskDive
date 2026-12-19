@@ -117,6 +117,16 @@ impl Http {
         prompt: String,
         images: Vec<String>,
     ) -> Result<Value, ModelError> {
+        self.structured_as(prompt, images, json!({"type":"json_object"}))
+            .await
+    }
+
+    pub async fn structured_as(
+        &self,
+        prompt: String,
+        images: Vec<String>,
+        format: Value,
+    ) -> Result<Value, ModelError> {
         let mut content = vec![json!({"type": "text", "text": prompt})];
         content.extend(
             images
@@ -125,7 +135,7 @@ impl Http {
         );
         let mut body = self.chat_options.clone();
         body["messages"] = json!([{"role":"user","content":content}]);
-        body["response_format"] = json!({"type":"json_object"});
+        body["response_format"] = format;
         body["temperature"] = json!(0);
         if let Some(model) = &self.model {
             body["model"] = json!(model);

@@ -75,7 +75,7 @@ fn has_missing_glyphs(buffer: &Buffer, text: &str) -> bool {
 }
 
 pub fn measure_width(fonts: &mut FontSystem, text: &str, font_size: f32) -> f32 {
-    if text.is_empty() || font_size <= 0.0 {
+    if text.is_empty() || !(font_size * 1.3).is_finite() || font_size <= 0.0 {
         return 0.0;
     }
     // Advanced shaping requires at least one face, even for missing glyphs.
@@ -114,15 +114,16 @@ pub fn wrap_text(
     font_size: f32,
     max_width: f32,
 ) -> (Vec<String>, f32) {
-    if text.is_empty() || font_size <= 0.0 {
+    if text.is_empty() || !(font_size * 1.3).is_finite() || font_size <= 0.0 {
         return (Vec::new(), 0.);
     }
+    let limit = max_width.max(1.);
     if fonts.db().is_empty() {
-        return wrap_fallback(text, font_size, max_width);
+        return wrap_fallback(text, font_size, limit);
     }
-    let buffer = shape(fonts, text, font_size, Some(max_width.max(1.)));
+    let buffer = shape(fonts, text, font_size, limit.is_finite().then_some(limit));
     if has_missing_glyphs(&buffer, text) {
-        return wrap_fallback(text, font_size, max_width);
+        return wrap_fallback(text, font_size, limit);
     }
     let mut lines = Vec::new();
     let mut height = 0.;
@@ -140,4 +141,51 @@ pub fn wrap_text(
         height += run.line_height;
     }
     (lines, height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_fonts() -> FontSystem {
+        FontSystem::new_with_locale_and_db("en-US".into(), cosmic_text::fontdb::Database::new())
+    }
+
+    #[test]
+    fn non_finite_font_size_returns_empty_without_panicking() {
+        let mut empty = empty_fonts();
+        let mut system = FontSystem::new();
+        for fonts in [&mut empty, &mut system] {
+            for size in [
+                f32::NAN,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::MAX,
+                0.0,
+                -12.0,
+            ] {
+                assert_eq!(measure_width(fonts, "hello", size), 0.0);
+                assert_eq!(
+                    wrap_text(fonts, "hello world", size, 80.0),
+                    (Vec::new(), 0.0)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wrap_text_handles_nan_and_infinite_max_width() {
+        let mut empty = empty_fonts();
+        let (lines, height) = wrap_text(&mut empty, "hello", 14.0, f32::NAN);
+        assert_eq!(lines.len(), 5);
+        assert!(height > 0.0 && height.is_finite());
+
+        let (lines, _) = wrap_text(&mut empty, "hello world", 14.0, f32::INFINITY);
+        assert_eq!(lines, vec!["hello world"]);
+
+        let mut system = FontSystem::new();
+        let (lines, height) = wrap_text(&mut system, "hello world", 14.0, f32::INFINITY);
+        assert_eq!(lines, vec!["hello world"]);
+        assert!(height > 0.0 && height.is_finite());
+    }
 }

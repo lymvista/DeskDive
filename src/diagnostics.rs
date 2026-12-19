@@ -262,18 +262,39 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     // Holo and VLX expose POST-only inference routes. Check liveness
     // without submitting a synthetic inference or resending credentials.
     if matches!(status.as_u16(), 404 | 405) {
+        let sibling = url
+            .path_segments()
+            .and_then(|segments| {
+                let mut segments: Vec<_> = segments.filter(|s| !s.is_empty()).collect();
+                segments.pop()?;
+                if segments.last().copied() == Some("chat") {
+                    segments.pop();
+                }
+                segments.push("models");
+                Some(format!("/{}", segments.join("/")))
+            })
+            .map(|path| {
+                let mut candidate = url.clone();
+                candidate.set_path(&path);
+                candidate
+            });
         let mut health = url.clone();
         health.set_path("/healthz");
-        if health != *url
-            && client
-                .get(health)
+        for candidate in sibling
+            .into_iter()
+            .chain((health != *url).then_some(health))
+            .filter(|candidate| candidate != url)
+        {
+            if client
+                .get(candidate)
                 .send()
                 .await
                 .map_err(|_| Http)?
                 .status()
                 .is_success()
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
     }
     Err(Status(status.as_u16()))

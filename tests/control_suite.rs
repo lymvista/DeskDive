@@ -510,6 +510,62 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
     until_state(&control, SessionState::Terminated).await;
 }
 
+fn foreign(io: &Harness, kind: InputKind) {
+    io.input.push(InputEvent {
+        server_time_ms: None,
+        source: InputSource::Foreign,
+        at: Instant::now(),
+        kind,
+    });
+}
+
+#[tokio::test]
+async fn foreign_motion_over_the_deadband_takes_over_like_physical_input() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let active = control.clone();
+    let pending =
+        tokio::spawn(
+            async move { submit(&active, Update::Ready(Action::Text("slow".into()))).await },
+        );
+    until_logged(&io, "holding").await;
+    foreign(&io, InputKind::Motion { dx: 6., dy: 0. });
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    foreign(&io, InputKind::Motion { dx: 300., dy: 0. });
+    until_state(&control, SessionState::Paused).await;
+    assert!(io.tokens.lock().unwrap()[0].is_cancelled());
+    assert!(io.trace.lock().unwrap().contains(&"release"));
+    assert!(pending.await.unwrap().is_err());
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_double_escape_terminates_the_session() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    foreign(&io, key("Escape"));
+    until_state(&control, SessionState::Paused).await;
+    foreign(&io, key("Escape"));
+    until_state(&control, SessionState::Terminated).await;
+    assert!(matches!(
+        submit(&control, Update::Ready(Action::Text("blocked".into()))).await,
+        Err(ControlError::Blocked(SessionState::Terminated))
+    ));
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn foreign_ctrl_enter_cannot_confirm_a_review() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    review(&control, delete()).await;
+    foreign(&io, key("ctrl"));
+    foreign(&io, key("enter"));
+    foreign(&io, key("ctrl+enter"));
+    until_state(&control, SessionState::Paused).await;
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
     let io = Arc::new(Harness::default());

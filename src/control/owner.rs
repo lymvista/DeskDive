@@ -680,6 +680,8 @@ impl Owner {
         if event.source == InputSource::Synthetic {
             return;
         }
+        // Foreign input takes over, but only a person at the keyboard may confirm.
+        let physical = event.source == InputSource::Physical;
         // Physical events can queue while a local speech interruption drains.
         let running = self.status.state == Running
             || (matches!(self.status.state, Ready | Listening)
@@ -708,7 +710,7 @@ impl Owner {
                 }
                 return;
             }
-            InputKind::Key { key, pressed } if self.status.state == Reviewing => {
+            InputKind::Key { key, pressed } if physical && self.status.state == Reviewing => {
                 match key.to_ascii_lowercase().as_str() {
                     "ctrl" | "control" | "control_l" | "control_r" => {
                         self.review_ctrl = pressed && self.job.is_none();

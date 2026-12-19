@@ -86,7 +86,7 @@ impl DaemonServer {
                         biased;
                         _ = &mut follow => return,
                         input = events.next() => match input {
-                            Some(Ok(event)) if event.source == InputSource::Physical
+                            Some(Ok(event)) if event.source != InputSource::Synthetic
                                 && matches!(&event.kind, InputKind::Key { key, pressed: true } if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc")) => break,
                             Some(Ok(_)) => continue,
                             Some(Err(e)) => {

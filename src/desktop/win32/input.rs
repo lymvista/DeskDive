@@ -289,7 +289,8 @@ fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
 struct Watch {
     tx: broadcast::Sender<Result<InputEvent, String>>,
     cursor: Cell<POINT>,
-    escape_down: Cell<bool>,
+    // Held Escape per source: [physical, foreign]. Neither may release the other.
+    escape_down: [Cell<bool>; 2],
 }
 
 // Both low-level hooks execute on the thread which installed them. Keep
@@ -298,9 +299,13 @@ thread_local! {
     static WATCH: OnceCell<Watch> = const { OnceCell::new() };
 }
 
+// Only DeskDive's own marker identifies its input. Remote-control tools and the
+// On-Screen Keyboard inject input on a person's behalf, so it must still take over.
 fn source(flags: u32, injected: u32, marker: usize) -> InputSource {
-    if flags & injected != 0 || marker == MARKER {
+    if marker == MARKER {
         InputSource::Synthetic
+    } else if flags & injected != 0 {
+        InputSource::Foreign
     } else {
         InputSource::Physical
     }
@@ -378,7 +383,12 @@ impl Watch {
         let pressed = event.flags & LLKHF_UP == 0;
         let escape = event.vkCode == u32::from(VK_ESCAPE);
         // Auto-repeat from one held Escape must not count as a second tap.
-        if escape && src == InputSource::Physical && self.escape_down.replace(pressed) && pressed {
+        let held = match src {
+            InputSource::Physical => Some(&self.escape_down[0]),
+            InputSource::Foreign => Some(&self.escape_down[1]),
+            InputSource::Synthetic => None,
+        };
+        if escape && held.is_some_and(|held| held.replace(pressed)) && pressed {
             return;
         }
         // Only Escape carries meaning for takeover. Don't collect typed text.
@@ -455,7 +465,7 @@ fn watch(
         let _ = state.set(Watch {
             tx: tx.clone(),
             cursor: Cell::new(cursor),
-            escape_down: Cell::new(false),
+            escape_down: Default::default(),
         });
     });
     let _hooks = Hooks::install()?;
@@ -511,15 +521,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn injected_flags_and_own_marker_each_identify_synthetic_events() {
+    fn only_own_marker_identifies_synthetic_events() {
         assert_eq!(source(0, LLMHF_INJECTED, MARKER), InputSource::Synthetic);
         assert_eq!(
-            source(LLMHF_INJECTED, LLMHF_INJECTED, 0),
+            source(LLMHF_INJECTED, LLMHF_INJECTED, MARKER),
             InputSource::Synthetic
         );
         assert_eq!(
+            source(LLMHF_INJECTED, LLMHF_INJECTED, 0),
+            InputSource::Foreign
+        );
+        assert_eq!(
+            source(
+                LLMHF_LOWER_IL_INJECTED,
+                LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
+                0
+            ),
+            InputSource::Foreign
+        );
+        assert_eq!(
             source(LLKHF_INJECTED, LLKHF_INJECTED, 0),
-            InputSource::Synthetic
+            InputSource::Foreign
         );
         assert_eq!(source(LLKHF_UP, LLKHF_INJECTED, 0), InputSource::Physical);
     }
@@ -585,7 +607,7 @@ mod tests {
         let watch = Watch {
             tx,
             cursor: Cell::default(),
-            escape_down: Cell::new(false),
+            escape_down: Default::default(),
         };
         let mut event = KBDLLHOOKSTRUCT {
             vkCode: u32::from(VK_ESCAPE),
@@ -599,6 +621,39 @@ mod tests {
             .filter(|event| {
                 matches!(event, Ok(InputEvent {
                 source: InputSource::Physical, kind: InputKind::Key { key, pressed: true }, ..
+            }) if key == "Escape")
+            })
+            .count();
+        assert_eq!(taps, 2);
+    }
+
+    #[test]
+    fn held_foreign_escape_is_one_tap_until_foreign_release() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let watch = Watch {
+            tx,
+            cursor: Cell::default(),
+            escape_down: Default::default(),
+        };
+        let mut event = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(VK_ESCAPE),
+            ..Default::default()
+        };
+        for flags in [
+            LLKHF_INJECTED,
+            LLKHF_INJECTED,
+            LLKHF_UP,
+            LLKHF_INJECTED,
+            LLKHF_UP | LLKHF_INJECTED,
+            LLKHF_INJECTED,
+        ] {
+            event.flags = flags;
+            watch.on_key(&event);
+        }
+        let taps = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| {
+                matches!(event, Ok(InputEvent {
+                source: InputSource::Foreign, kind: InputKind::Key { key, pressed: true }, ..
             }) if key == "Escape")
             })
             .count();

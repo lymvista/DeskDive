@@ -300,7 +300,12 @@ pub enum Primitive {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputSource {
     Physical,
+    /// DeskDive's own injected input.
     Synthetic,
+    /// Input another program injected, for example a remote-control tool or an
+    /// on-screen keyboard. It takes over like physical input, but it can never
+    /// confirm a review or prove that physical input monitoring works.
+    Foreign,
 }
 
 #[derive(Clone, Debug, PartialEq)]

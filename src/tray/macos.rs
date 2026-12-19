@@ -323,7 +323,11 @@ mod native {
                 msg!(button, c"setTag:", (), isize => 0);
                 msg!(button, c"setTarget:", (), Id => item.target);
                 msg!(button, c"setAction:", (), Id => sel_registerName(c"performAction:".as_ptr()));
-                msg!(button, c"sendActionOn:", isize, usize => (1usize << 2) | (1usize << 3));
+                // Opening the menu on right mouse down can consume the release
+                // inside performClick: and leave AppKit tracking the button after Quit.
+                const LEFT_MOUSE_UP: usize = 1 << 2;
+                const RIGHT_MOUSE_UP: usize = 1 << 4;
+                msg!(button, c"sendActionOn:", isize, usize => LEFT_MOUSE_UP | RIGHT_MOUSE_UP);
                 item.menu(
                     Locale::default(),
                     false,

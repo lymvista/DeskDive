@@ -31,6 +31,7 @@ use std::{
 pub enum Session {
     X11,
     Wayland,
+    Hybrid,
 }
 
 impl Session {
@@ -39,6 +40,7 @@ impl Session {
         match self {
             Self::X11 => "x11",
             Self::Wayland => "wayland",
+            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -48,6 +50,7 @@ impl fmt::Display for Session {
         f.write_str(match self {
             Self::X11 => "X11",
             Self::Wayland => "Wayland",
+            Self::Hybrid => "Hybrid",
         })
     }
 }
@@ -59,7 +62,11 @@ impl FromStr for Session {
         match s.trim().to_ascii_lowercase().as_str() {
             "x11" | "x" | "xorg" => Ok(Self::X11),
             "wayland" | "wl" => Ok(Self::Wayland),
-            _ => Err(format!("'{}' is not 'wayland' or 'x11'", s.trim())),
+            "hybrid" => Ok(Self::Hybrid),
+            _ => Err(format!(
+                "'{}' is not 'wayland', 'x11', or 'hybrid'",
+                s.trim()
+            )),
         }
     }
 }
@@ -256,6 +263,9 @@ pub struct Control {
 const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. Native Wayland \
     control is capture-only for now. Try it with --session wayland.";
 
+const HYBRID_NOTE: &str = "Hybrid mode: native Wayland screen capture paired with XWayland \
+    input injection (Wayland HUD, fail-closed Confirm, no native Wayland takeover).";
+
 pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Rebuild with \
     --features wayland, or use --session x11 to drive XWayland windows only";
 
@@ -294,7 +304,34 @@ pub fn control_with(
                 Err(NO_WAYLAND_BUILD.into())
             }
         }
+        Session::Hybrid => {
+            if !wayland_built {
+                return Err(NO_WAYLAND_BUILD.into());
+            }
+            Ok(Control {
+                backend: Session::Hybrid,
+                note: Some(HYBRID_NOTE),
+            })
+        }
     }
+}
+
+fn hybrid_sockets_error(probe: &impl Probe) -> Option<String> {
+    let wayland_ok = probe
+        .var("WAYLAND_DISPLAY")
+        .is_some_and(|d| probe.wayland_reachable(&d));
+    let display = probe.var("DISPLAY");
+    let local_x11_ok = display
+        .as_deref()
+        .is_some_and(|d| x11_number(d).is_some() && probe.x11_reachable(d));
+    if !wayland_ok || !local_x11_ok {
+        return Some(
+            "--session hybrid requires both a reachable Wayland compositor \
+             (WAYLAND_DISPLAY) and a local XWayland display (DISPLAY)"
+                .into(),
+        );
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,6 +361,12 @@ pub enum Outcome {
 }
 
 fn ready(probe: &impl Probe, session: Session, how: How, wayland_built: bool) -> Outcome {
+    if session == Session::Hybrid
+        && wayland_built
+        && let Some(reason) = hybrid_sockets_error(probe)
+    {
+        return Outcome::Unreachable { reason };
+    }
     match control_with(probe, session, &how, wayland_built) {
         Ok(control) => Outcome::Ready {
             session,
@@ -925,7 +968,68 @@ mod tests {
     fn session_names_parse_loosely_and_reject_typos() {
         assert_eq!("  WAYLAND ".parse(), Ok(Session::Wayland));
         assert_eq!("Xorg".parse(), Ok(Session::X11));
+        assert_eq!("hybrid".parse(), Ok(Session::Hybrid));
+        assert_eq!(" HYBRID ".parse(), Ok(Session::Hybrid));
         assert!("mir".parse::<Session>().is_err());
+    }
+
+    #[test]
+    fn hybrid_requires_wayland_build_and_both_sockets() {
+        let both = Fake::new(
+            &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")],
+            true,
+            true,
+        );
+        let Outcome::Ready {
+            session, control, ..
+        } = resolve_with(&both, Some(Session::Hybrid), None, true)
+        else {
+            panic!("expected hybrid to resolve ready when both sockets are reachable");
+        };
+        assert_eq!(session, Session::Hybrid);
+        assert_eq!(control.backend, Session::Hybrid);
+        assert!(control.note.is_some());
+
+        // Without --features wayland -> Unsupported (advises rebuild).
+        assert!(matches!(
+            resolve_with(&both, Some(Session::Hybrid), None, false),
+            Outcome::Unsupported {
+                session: Session::Hybrid,
+                ..
+            }
+        ));
+
+        // Missing/unreachable X11 -> Unreachable (not Unsupported).
+        let no_x11 = Fake::new(&[("WAYLAND_DISPLAY", "wayland-0")], true, false);
+        assert!(matches!(
+            resolve_with(&no_x11, Some(Session::Hybrid), None, true),
+            Outcome::Unreachable { .. }
+        ));
+
+        // Unreachable Wayland socket -> Unreachable (not Unsupported).
+        let dead_wayland = Fake::new(
+            &[("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")],
+            false,
+            true,
+        );
+        assert!(matches!(
+            resolve_with(&dead_wayland, Some(Session::Hybrid), None, true),
+            Outcome::Unreachable { .. }
+        ));
+
+        // Remote / SSH-forwarded DISPLAY must not pair with a local Wayland socket.
+        let ssh_display = Fake::new(
+            &[
+                ("WAYLAND_DISPLAY", "wayland-0"),
+                ("DISPLAY", "localhost:10.0"),
+            ],
+            true,
+            true,
+        );
+        assert!(matches!(
+            resolve_with(&ssh_display, Some(Session::Hybrid), None, true),
+            Outcome::Unreachable { .. }
+        ));
     }
 
     #[test]

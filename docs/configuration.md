@@ -92,6 +92,10 @@ Under `[ui]`:
 
 These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
 
+## Network proxies
+
+Model HTTP requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, including `http://`, `https://` and `socks5://` / `socks5h://` proxies. WebSocket model connections connect directly without env proxies. Connectivity probes used by `doctor` and `provider test` stay direct.
+
 ## Upgrading from v0.3
 
 Existing `v0.3` configs (`[profiles.*]` + string `[routing]`) continue to load automatically in `v0.4.0`. To convert your file to `version = 1` cleanly:

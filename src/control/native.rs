@@ -101,6 +101,7 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     {
         if intent == "focus_window" {
             command = Command::new("powershell.exe");
+            command.env_remove("PSModulePath");
             command.env("DESKDIVE_FOCUS", target).args([
                 "-NoProfile",
                 "-NonInteractive",

@@ -99,6 +99,7 @@ async fn start_apps(powershell: &Path) -> Result<Vec<StartApp>, DesktopError> {
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 ConvertTo-Json -Compress -InputObject @(Get-StartApps | Select-Object Name,AppID)"#;
     let output = Command::new(powershell)
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-NonInteractive", "-Command", LIST])
         .stdin(Stdio::null())
         .stderr(Stdio::null())

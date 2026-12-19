@@ -2312,8 +2312,9 @@ mod tests {
 }
 
 /// Keep the requesting bus connection, portal session and PipeWire consumer
-/// together. All desktop clones share this owner. No restore token is saved.
+/// together. All desktop clones share this owner. Persistence requires explicit opt-in.
 mod portal {
+    mod token;
     use std::os::fd::OwnedFd;
     use std::process::Stdio;
     use std::sync::Condvar;
@@ -2523,14 +2524,32 @@ mod portal {
             .ok_or_else(|| failed("missing session handle"))?;
         let path =
             OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
-        let options = HashMap::from([
+        let restore = token::path(&bus).await;
+        let mut options = HashMap::from([
             ("handle_token", token()),
             ("types", Variant::from(1u32)),
             ("multiple", Variant::from(false)),
         ]);
+        if let Some(file) = &restore {
+            options.insert("persist_mode", Variant::from(2u32));
+            if let Ok(saved) = std::fs::read_to_string(file)
+                && !saved.is_empty()
+                && !saved.contains('\0')
+            {
+                options.insert("restore_token", Variant::from(saved));
+            }
+        }
         request(&bus, &mut responses, "SelectSources", &(&path, options)).await?;
         let options = HashMap::from([("handle_token", token())]);
-        let result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
+        let mut result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
+        if let Some(file) = restore
+            && let Some(next) = result
+                .remove("restore_token")
+                .and_then(|v| String::try_from(v).ok())
+            && let Err(err) = token::save(&file, &next)
+        {
+            tracing::warn!("Could not save ScreenCast restore token: {err}");
+        }
         let source = Source::from_reply(result)?;
         let reply = bus
             .call_method(
@@ -2971,29 +2990,39 @@ esac"#,
                 </busconfig>"#,
                 )
                 .unwrap();
-                let status = std::process::Command::new("dbus-run-session")
-                    .arg(format!("--config-file={}", config.display()))
-                    .arg("--")
-                    .arg(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "desktop::wayland::portal::tests::portal_roundtrip",
-                        "--test-threads=1",
-                        "-q",
-                    ])
-                    .env(CHILD, "1")
-                    .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-                    .env("XDG_CURRENT_DESKTOP", "GNOME")
-                    .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
-                    .env_remove("SWAYSOCK")
-                    .status();
-                if status
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                {
-                    return;
+                let file = dir.path().join("deskdive/portal-token");
+                token::save(&file, "old").unwrap();
+                for mode in ["0", "1"] {
+                    let status = std::process::Command::new("dbus-run-session")
+                        .arg(format!("--config-file={}", config.display()))
+                        .arg("--")
+                        .arg(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "desktop::wayland::portal::tests::portal_roundtrip",
+                            "--test-threads=1",
+                            "-q",
+                        ])
+                        .env(CHILD, "1")
+                        .env("DESKDIVE_WAYLAND_RESTORE", mode)
+                        .env("XDG_STATE_HOME", dir.path())
+                        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+                        .env("XDG_CURRENT_DESKTOP", "GNOME")
+                        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+                        .env_remove("SWAYSOCK")
+                        .status();
+                    if status
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        return;
+                    }
+                    assert!(status.unwrap().success());
+                    assert_eq!(
+                        std::fs::read_to_string(&file).unwrap(),
+                        if mode == "1" { "next" } else { "old" }
+                    );
                 }
-                assert!(status.unwrap().success());
                 return;
             }
 
@@ -3005,14 +3034,19 @@ esac"#,
             let mut pipe = tokio::net::UnixStream::from_std(pipe).unwrap();
             let client = tokio::task::spawn_blocking(WaylandDesktop::new);
             let session = "/org/freedesktop/portal/desktop/session/test";
+            let restore = std::env::var("DESKDIVE_WAYLAND_RESTORE").unwrap() == "1";
             let server = async {
                 for method in [
                     "CreateSession",
+                    "Get",
                     "SelectSources",
                     "Start",
                     "OpenPipeWireRemote",
                     "Close",
                 ] {
+                    if method == "Get" && !restore {
+                        continue;
+                    }
                     let request = loop {
                         let msg = messages.next().await.unwrap().unwrap();
                         if msg.header().message_type() == zbus::message::Type::MethodCall {
@@ -3028,12 +3062,28 @@ esac"#,
                             assert!(options.contains_key("session_handle_token"));
                             response.insert("session_handle", Variant::from(session));
                         }
+                        "Get" => {
+                            let args: (String, String) = request.body().deserialize().unwrap();
+                            assert_eq!(args, (CAST.into(), "version".into()));
+                            bus.reply(&header, &Variant::from(4u32)).await.unwrap();
+                            continue;
+                        }
                         "SelectSources" => {
                             let (path, options): (OwnedObjectPath, Properties) =
                                 request.body().deserialize().unwrap();
                             assert_eq!(path.as_str(), session);
                             assert_eq!(u32::try_from(&options["types"]).unwrap(), 1);
                             assert!(!bool::try_from(&options["multiple"]).unwrap());
+                            if restore {
+                                assert_eq!(u32::try_from(&options["persist_mode"]).unwrap(), 2);
+                                assert_eq!(
+                                    <&str>::try_from(&options["restore_token"]).unwrap(),
+                                    "old"
+                                );
+                            } else {
+                                assert!(!options.contains_key("persist_mode"));
+                                assert!(!options.contains_key("restore_token"));
+                            }
                         }
                         "Start" => {
                             let (_, _, _): (OwnedObjectPath, String, Properties) =
@@ -3044,6 +3094,7 @@ esac"#,
                                 ("source_type", Variant::from(1u32)),
                             ]);
                             response.insert("streams", Variant::from(vec![(42u32, properties)]));
+                            response.insert("restore_token", Variant::from("next"));
                         }
                         "OpenPipeWireRemote" => {
                             let (_, _): (OwnedObjectPath, Properties) =

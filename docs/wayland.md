@@ -39,3 +39,9 @@ Run `deskdive register` once (or `deskdive register --overwrite` to update an ex
 Because current Wayland pointer backends do not expose physical input origin, `Confirm` and ACP permission cards return `Unavailable` on native Wayland (fail-closed). On Wayland desktops that provide XWayland, `--session x11` remains available for full interactive confirmation.
 
 Wayland compositors vary across distributions and GPU drivers. Issues and PRs with `deskdive doctor --json` output are welcome in the issue tracker or the Wayland thread in GitHub Discussions.
+
+## Remember a shared monitor
+
+By default ScreenCast requests a fresh selection. Set `DESKDIVE_WAYLAND_RESTORE=1` only for trusted DeskDive processes that should reuse a selection. On ScreenCast v4 or newer this requests persistent sharing. The portal may still prompt or decline to persist. This never grants keyboard or pointer control.
+
+The portal can rotate the single-use token on each start. DeskDive replaces `$XDG_STATE_HOME/deskdive/portal-token` (default `~/.local/state/deskdive/portal-token`) with mode `0600`. Use a separate state directory for each client. Remove this file to select again, and revoke sharing in the desktop's permissions settings to withdraw the grant.

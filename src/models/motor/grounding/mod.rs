@@ -65,9 +65,11 @@ pub(super) async fn locate(
     // Keep cached points ROI-relative, including when the enclosing capture moves.
     let absolute = |mut point: NormPoint| {
         if roi != obs.bounds {
-            point.x = (f64::from(roi.x - obs.bounds.x) + point.x * f64::from(roi.width - 1))
+            point.x = (f64::from(roi.x) - f64::from(obs.bounds.x)
+                + point.x * f64::from(roi.width - 1))
                 / f64::from((obs.bounds.width - 1).max(1));
-            point.y = (f64::from(roi.y - obs.bounds.y) + point.y * f64::from(roi.height - 1))
+            point.y = (f64::from(roi.y) - f64::from(obs.bounds.y)
+                + point.y * f64::from(roi.height - 1))
                 / f64::from((obs.bounds.height - 1).max(1));
         }
         point
@@ -85,6 +87,10 @@ pub(super) async fn locate(
             if options.len() > 64 {
                 return Err(invalid());
             }
+            let default_space = reply
+                .get("space")
+                .filter(|v| !v.is_null())
+                .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()));
             let mut candidates = Vec::with_capacity(options.len());
             for candidate in options {
                 let label = candidate["label"]
@@ -92,7 +98,7 @@ pub(super) async fn locate(
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(invalid)?;
                 let (point, bounds) =
-                    parse(candidate, size, roi, reply.get("space"))?.ok_or_else(invalid)?;
+                    parse(candidate, size, roi, default_space)?.ok_or_else(invalid)?;
                 candidates.push(GroundingCandidate {
                     label: label.into(),
                     point: absolute(point),
@@ -209,7 +215,8 @@ fn parse(
         .transpose()?;
     let space = match reply
         .get("space")
-        .or_else(|| reply.get("coordinate_space"))
+        .filter(|v| !v.is_null())
+        .or_else(|| reply.get("coordinate_space").filter(|v| !v.is_null()))
         .or(default_space)
     {
         Some(Value::String(s)) => match s.as_str() {
@@ -237,6 +244,9 @@ fn parse(
     let normalize = |x: f64, y: f64| {
         let point = match space {
             Space::Pixel => {
+                if size.0 == 0 || size.1 == 0 {
+                    return Err(invalid());
+                }
                 if x > f64::from(size.0 - 1) || y > f64::from(size.1 - 1) {
                     return Err(invalid());
                 }
@@ -282,6 +292,9 @@ fn parse(
             let a = normalize(x0, y0)?;
             let b = normalize(x1, y1)?;
             let axis = |start: f64, end: f64, origin: i32, length: u32| {
+                if length == 0 {
+                    return Err(invalid());
+                }
                 let scale = f64::from(length - 1);
                 let start = (start * scale).round() as u32;
                 let end = (end * scale).round() as u32;
@@ -305,4 +318,133 @@ fn parse(
         None => center(rect.ok_or_else(invalid)?, screen)?,
     };
     Ok(Some((point, rect)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn parse_rejects_zero_raster_and_screen_dimensions_without_panicking() {
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        };
+        assert!(matches!(
+            parse(
+                &json!({"x": 0, "y": 0, "space": "pixel"}),
+                (0, 100),
+                screen,
+                None
+            ),
+            Err(ModelError::Protocol(_))
+        ));
+        assert!(matches!(
+            parse(
+                &json!({"x": 0.5, "y": 0.5, "bounds": [0.1, 0.1, 0.5, 0.5], "space": "normalized"}),
+                (100, 100),
+                Rect { width: 0, ..screen },
+                None,
+            ),
+            Err(ModelError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn locate_candidates_inherits_top_level_coordinate_space() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&req[..pos]);
+                    let content_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if req.len() >= pos + 4 + content_len {
+                        break;
+                    }
+                }
+            }
+            let body = json!({
+                "coordinate_space": "norm1000",
+                "candidates": [{"label": "Save", "x": 500, "y": 800}]
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let profile = crate::config::ProviderConfig {
+            kind: "openai-grounding".into(),
+            endpoint: Some(format!("http://{addr}/ground")),
+            model: Some("grounder".into()),
+            ..Default::default()
+        }
+        .profile();
+        let client = Client {
+            http: vision::Http::chat(&profile, None).unwrap(),
+            cache: Mutex::new(GroundingCache::default()),
+        };
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 10,
+        };
+        let obs = Observation {
+            observation_id: 7,
+            captured_at: tokio::time::Instant::now(),
+            bounds,
+            frame: Arc::new(RgbaImage::new(20, 10)),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        };
+        let ctx = Ctx {
+            budget: None,
+            execution_mode: Default::default(),
+            command_origin: None,
+            memory: Default::default(),
+            session_id: "grounding".into(),
+            generation_id: 1,
+            deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            cancellation_token: Default::default(),
+        };
+
+        let event = locate(&ctx, &client, &obs, "Save").await.unwrap().unwrap();
+        match event {
+            MotorEvent::Candidates {
+                observation_id,
+                candidates,
+            } => {
+                assert_eq!(observation_id, 7);
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].label, "Save");
+                assert_eq!(candidates[0].point, NormPoint { x: 0.5, y: 0.8 });
+            }
+            other => panic!("expected candidates, got {other:?}"),
+        }
+    }
 }

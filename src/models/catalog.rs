@@ -318,11 +318,10 @@ impl Tariff {
                 fresh_in_nano,
                 cached_in_nano,
                 out_nano,
-            } => {
-                (input - cached) * u128::from(fresh_in_nano)
-                    + cached * u128::from(cached_in_nano)
-                    + output * u128::from(out_nano)
-            }
+            } => (input - cached)
+                .saturating_mul(u128::from(fresh_in_nano))
+                .saturating_add(cached.saturating_mul(u128::from(cached_in_nano)))
+                .saturating_add(output.saturating_mul(u128::from(out_nano))),
             Self::Modality {
                 text_in_nano,
                 image_in_nano,
@@ -332,11 +331,12 @@ impl Tariff {
             } => {
                 let text_in = input.saturating_sub(image + audio_in);
                 let text_out = output.saturating_sub(audio_out);
-                text_in * u128::from(text_in_nano)
-                    + image * u128::from(image_in_nano)
-                    + audio_in * u128::from(audio_in_nano)
-                    + text_out * u128::from(text_out_nano)
-                    + audio_out * u128::from(audio_out_nano)
+                text_in
+                    .saturating_mul(u128::from(text_in_nano))
+                    .saturating_add(image.saturating_mul(u128::from(image_in_nano)))
+                    .saturating_add(audio_in.saturating_mul(u128::from(audio_in_nano)))
+                    .saturating_add(text_out.saturating_mul(u128::from(text_out_nano)))
+                    .saturating_add(audio_out.saturating_mul(u128::from(audio_out_nano)))
             }
         };
         nanos.div_ceil(1000).min(u128::from(u64::MAX)) as u64
@@ -831,21 +831,24 @@ pub(crate) fn resolve_endpoint(
         .ok_or_else(|| ModelError::Config("A model endpoint is required".into()))
 }
 
+fn is_local_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
+}
+
 pub(super) fn is_local_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => {
             host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".local")
         }
-        Some(url::Host::Ipv4(ip)) => {
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || (ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1]))
-        }
+        Some(url::Host::Ipv4(ip)) => is_local_ipv4(ip),
         Some(url::Host::Ipv6(ip)) => {
             ip.is_loopback()
                 || ((ip.segments()[0] & 0xfe00) == 0xfc00)
                 || ip.is_unicast_link_local()
+                || ip.to_ipv4_mapped().is_some_and(is_local_ipv4)
         }
         None => false,
     }
@@ -1300,5 +1303,70 @@ impl SessionMeter {
     pub fn budget_guard(&self) -> BudgetGuard {
         let meter = self.clone();
         BudgetGuard::new(move || meter.exceeded())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tariff_quote_saturates_without_overflow_for_flat_and_modality() {
+        let usage = Usage {
+            text_input_tokens: u64::MAX,
+            image_input_tokens: u64::MAX,
+            audio_input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            audio_output_tokens: u64::MAX,
+            ..Default::default()
+        };
+        let flat = Tariff::Flat {
+            fresh_in_nano: u64::MAX,
+            cached_in_nano: u64::MAX,
+            out_nano: u64::MAX,
+        };
+        assert_eq!(flat.quote_micro_usd(&usage), u64::MAX);
+
+        let modality = Tariff::Modality {
+            text_in_nano: u64::MAX,
+            image_in_nano: u64::MAX,
+            audio_in_nano: u64::MAX,
+            text_out_nano: u64::MAX,
+            audio_out_nano: u64::MAX,
+        };
+        assert_eq!(modality.quote_micro_usd(&usage), u64::MAX);
+    }
+
+    #[test]
+    fn is_local_host_recognizes_ipv4_mapped_ipv6_local_addresses_only() {
+        for local_url in [
+            "http://[::ffff:127.0.0.1]:11434",
+            "http://[::ffff:192.168.1.5]:8000",
+            "http://[::ffff:100.64.0.1]:8000",
+        ] {
+            let provider = ProviderConfig {
+                kind: "ollama".into(),
+                endpoint: Some(local_url.into()),
+                model: Some("llama3".into()),
+                ..Default::default()
+            };
+            let route = Catalog::builtin()
+                .resolve_provider("local_ollama", &provider, CapabilityRole::Brain)
+                .unwrap();
+            assert_eq!(route.disclosure, DisclosureTier::Local, "{local_url}");
+            assert_eq!(route.tariff, Some(Tariff::FreeLocal), "{local_url}");
+        }
+
+        let public_mapped = ProviderConfig {
+            kind: "ollama".into(),
+            endpoint: Some("http://[::ffff:8.8.8.8]:11434".into()),
+            model: Some("llama3".into()),
+            ..Default::default()
+        };
+        let route = Catalog::builtin()
+            .resolve_provider("remote_ollama", &public_mapped, CapabilityRole::Brain)
+            .unwrap();
+        assert_eq!(route.disclosure, DisclosureTier::Cloud);
+        assert_eq!(route.tariff, None);
     }
 }

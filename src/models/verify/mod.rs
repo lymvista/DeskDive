@@ -215,4 +215,65 @@ mod tests {
             Verdict::Contradicted { .. }
         ));
     }
+
+    #[test]
+    fn a_dot_edit_confirms_but_a_caret_blink_does_not() {
+        // Pixel verification trusts compare_roi for both an explicit region
+        // and the implicit target region: a 4x4 dot appearing confirms the
+        // change either way, while a caret blink contradicts an explicit
+        // region and stays uncertain for a mere target hint.
+        use crate::desktop::Observation;
+        use image::{Rgba, RgbaImage};
+        let roi = Rect {
+            x: 10,
+            y: 10,
+            width: 160,
+            height: 120,
+        };
+        let check_with = |blocks: &[(u32, u32, u32, u32)]| {
+            let before = Observation {
+                observation_id: 1,
+                captured_at: tokio::time::Instant::now(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 200,
+                    height: 200,
+                },
+                frame: Arc::new(RgbaImage::new(200, 200)),
+                monitors: vec![],
+                active_window: None,
+                pointer: None,
+            };
+            let mut after = before.clone();
+            after.observation_id = 2;
+            for &(x, y, w, h) in blocks {
+                for row in y..y + h {
+                    for col in x..x + w {
+                        Arc::make_mut(&mut after.frame).put_pixel(col, row, Rgba([255; 4]));
+                    }
+                }
+            }
+            Check {
+                before,
+                after,
+                target_roi: Some(roi),
+                expected_effect: "Status dot appears".into(),
+                stop_condition: None,
+                predicate: None,
+            }
+        };
+        let dot = check_with(&[(50, 40, 4, 4)]);
+        assert!(matches!(
+            evaluate(&dot, Some(roi)),
+            Verdict::Confirmed { .. }
+        ));
+        assert!(matches!(evaluate(&dot, None), Verdict::Confirmed { .. }));
+        let caret = check_with(&[(50, 40, 2, 16)]);
+        assert!(matches!(
+            evaluate(&caret, Some(roi)),
+            Verdict::Contradicted { .. }
+        ));
+        assert!(matches!(evaluate(&caret, None), Verdict::Uncertain { .. }));
+    }
 }

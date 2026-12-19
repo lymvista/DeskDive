@@ -593,6 +593,32 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn progress_counts_a_dot_edit_but_not_a_caret_blink() {
+        // The progress guard trusts compare_roi: a 4x4 dot appearing is real
+        // progress, a blinking caret is not, and a disconnected glyph edit
+        // (dot over stem, like a typed i) is progress too.
+        let base = image::RgbaImage::from_pixel(200, 200, image::Rgba([10, 10, 10, 255]));
+        let before = obs_with(base.clone());
+        let paint = |blocks: &[(u32, u32, u32, u32)]| {
+            let mut frame = base.clone();
+            for &(x, y, w, h) in blocks {
+                for row in y..y + h {
+                    for col in x..x + w {
+                        frame.put_pixel(col, row, image::Rgba([240, 240, 240, 255]));
+                    }
+                }
+            }
+            obs_with(frame)
+        };
+        assert!(progressed(&before, &paint(&[(50, 40, 4, 4)])));
+        assert!(progressed(
+            &before,
+            &paint(&[(50, 40, 2, 2), (50, 44, 2, 10)])
+        ));
+        assert!(!progressed(&before, &paint(&[(50, 40, 2, 16)])));
+    }
+
     fn click(x: f64, y: f64, button: MouseButton, count: u8) -> Update {
         Update::Ready(Action::Click {
             target: Target::Point(NormPoint { x, y }),

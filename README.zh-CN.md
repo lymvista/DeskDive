@@ -64,6 +64,8 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
 ```
 
+官方预编译包与 `SHA256SUMS` 仅发布在 [GitHub Releases](https://github.com/lymvista/DeskDive/releases)，并通过 [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/zh/) 提供索引。第三方下载站及社区维护的软件源均与本项目无隶属关系，版本可能滞后；安装前请对照官方 `SHA256SUMS` 校验。
+
 <details>
 <summary>v0.4.0 预编译包下载与各平台首次运行说明</summary>
 
@@ -127,11 +129,11 @@ DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原�
 | --- | --- | --- |
 | **开源协议** | `MIT OR Apache-2.0` | 闭源 |
 | **模型支持** | 任意模型，五个角色可独立配置 | 仅限 OpenAI 模型 |
-| **支持平台** | Linux（X11 和 Wayland）、macOS、Windows | 仅限 macOS ChatGPT 桌面端 |
-| **分发与成本** | 单个 ~14–18 MB 可执行文件；本地零费用或自带 Key | ChatGPT Pro（`$100–$500/月`）或 Business Premium（`$125/月`） |
+| **支持平台** | Linux（X11 和 Wayland）、macOS、Windows | macOS 与 Windows ChatGPT 桌面端（无 Linux） |
+| **分发与成本** | 单个 ~14–18 MB 可执行文件；本地零费用或自带 Key | ChatGPT Pro（`$100–$500/月`）或 Business Premium（`$125/月`）；Plus / Business Standard 限时每周 1 小时试用到 2027 年 1 月 2 日 |
 | **接入形态** | TUI、18 个 CLI（`--json`）、MCP、本地 ACP | 消费级桌面界面 |
 
-*对比信息核对截至 2026 年 12 月。*
+*对比信息核对截至 2026 年 12 月 19 日。*
 
 ---
 
@@ -152,4 +154,4 @@ DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原�
 
 - **专题文档**：[架构与扩展](docs/architecture.md) · [配置指南（`v1` 与 `v0.3` 迁移）](docs/configuration.md) · [CLI、TUI 与 ACP](docs/cli-and-tui.md) · [基准与说明](docs/benchmarks.md) · [macOS](docs/macos.md) · [Wayland 与 X11](docs/wayland.md)
 - **站点与 AI 索引**：[官网](https://lymvista.github.io/DeskDive/zh/) · [v0.4.0 架构说明（6 语种）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](skills/deskdive/SKILL.md)
-- **社区与治理**：[Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)
+- **社区与治理**：[Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [代码签名策略](SECURITY.md#code-signing-policy) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

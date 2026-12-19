@@ -764,6 +764,151 @@ async fn ollama_streams_ndjson_and_round_trips_named_tool_results_without_cloud_
 }
 
 #[tokio::test]
+async fn ollama_sends_think_only_when_a_profile_requests_thinking_or_an_effort() {
+    for (thinking, effort, expected) in [
+        (Some(false), None, Some(json!(false))),
+        (Some(false), Some("high"), Some(json!(false))),
+        (Some(false), Some("minimal"), Some(json!(false))),
+        (Some(true), Some("medium"), Some(json!("medium"))),
+        (Some(true), Some(" MeDiUm "), Some(json!("medium"))),
+        (Some(true), Some(" high "), Some(json!("high"))),
+        (Some(true), Some("none"), Some(json!(false))),
+        (Some(true), None, Some(json!(true))),
+        (None, Some("low"), Some(json!("low"))),
+        (None, Some("none"), Some(json!(false))),
+        (None, None, None),
+    ] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "ollama");
+        p.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+        p.thinking = thinking;
+        p.reasoning_effort = effort.map(str::to_owned);
+        let model = brain::build(&p, None).unwrap();
+        let server = tokio::spawn(async move {
+            let req = Request::read(&listener).await;
+            assert!(req.head.starts_with("POST /api/chat "));
+            assert_eq!(req.json().get("think").cloned(), expected);
+            req.respond(
+                "application/x-ndjson",
+                r#"{"message":{"role":"assistant","content":"ok"},"done":true}"#,
+            )
+            .await;
+        });
+        let out = run(&*model, vec![BrainInput::Text("hi".into())]).await;
+        assert_eq!(
+            out,
+            [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ollama_rejects_unsupported_reasoning_effort_values() {
+    for effort in ["minimal", "xhigh", "max", "turbo"] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "ollama");
+        p.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+        p.thinking = Some(true);
+        p.reasoning_effort = Some(effort.into());
+        assert!(
+            matches!(brain::build(&p, None), Err(ModelError::Config(_))),
+            "{effort}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ollama_routed_v1_config_maps_thinking_levels_and_rejects_unknown_efforts() {
+    use deskdive::config::{AppConfig, EnvFileStore};
+    use deskdive::models::routing::build_models_for_app;
+
+    for (thinking, effort, expected) in [
+        (
+            "thinking = true",
+            "reasoning_effort = \"high\"",
+            Some(json!("high")),
+        ),
+        (
+            "thinking = false",
+            "reasoning_effort = \"high\"",
+            Some(json!(false)),
+        ),
+        ("thinking = false", "", Some(json!(false))),
+        (
+            "thinking = true",
+            "reasoning_effort = \" MeDiUm \"",
+            Some(json!("medium")),
+        ),
+        ("", "reasoning_effort = \"none\"", Some(json!(false))),
+        ("thinking = true", "", Some(json!(true))),
+        ("", "", None),
+    ] {
+        let listener = bind().await;
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            [routing]
+            speech="disabled"
+            brain="local_ollama"
+            [providers.local_ollama]
+            kind="ollama"
+            endpoint="http://{}"
+            model="qwen3:0.6b"
+            {thinking}
+            {effort}
+        "#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let model = build_models_for_app(&app, &EnvFileStore::new(home.path().join("env")))
+            .unwrap()
+            .brain;
+        let server = tokio::spawn(async move {
+            let req = Request::read(&listener).await;
+            assert!(req.head.starts_with("POST /api/chat "));
+            assert_eq!(req.json().get("think").cloned(), expected);
+            req.respond(
+                "application/x-ndjson",
+                r#"{"message":{"role":"assistant","content":"ok"},"done":true}"#,
+            )
+            .await;
+        });
+        let out = run(&*model, vec![BrainInput::Text("hi".into())]).await;
+        assert_eq!(
+            out,
+            [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+        );
+        server.await.unwrap();
+    }
+
+    let app = AppConfig::from_toml_str(
+        r#"
+        version=1
+        [routing]
+        speech="disabled"
+        brain="local_ollama"
+        [providers.local_ollama]
+        kind="ollama"
+        endpoint="http://127.0.0.1:9"
+        model="qwen3:0.6b"
+        reasoning_effort="minimal"
+    "#,
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let error = match build_models_for_app(&app, &EnvFileStore::new(home.path().join("env"))) {
+        Err(error) => error,
+        Ok(_) => panic!("unsupported Ollama reasoning_effort was accepted"),
+    };
+    assert!(
+        matches!(&error, ModelError::Config(message) if message.contains("reasoning_effort")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn transcription_uploads_mono_wav_and_does_not_duplicate_streamed_final_text() {
     let listener = bind().await;
     let stt = speech::build(&profile(&listener, "openai-transcription"), Some("test")).unwrap();
@@ -4982,4 +5127,479 @@ fn gemini_http_requires_explicit_model() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("missing a required 'model' field"), "{err}");
+}
+
+#[tokio::test]
+async fn anthropic_thinking_preserves_signed_and_redacted_blocks_across_tool_results() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "anthropic");
+    p.thinking = Some(true);
+    p.reasoning_effort = Some("medium".into());
+    let model = brain::build(&p, Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        assert!(first.head.starts_with("POST /v1/messages HTTP/1.1"));
+        assert!(
+            first
+                .head
+                .contains("anthropic-beta: interleaved-thinking-2025-05-14\r\n")
+        );
+        let body = first.json();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        assert_eq!(body["max_tokens"], json!(6144));
+        assert_eq!(body["stream"], json!(true));
+        assert!(body.get("reasoning_effort").is_none());
+        first
+            .respond(
+                "text/event-stream",
+                concat!(
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"inspect \"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"the screen\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-data\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"look\"}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"clear\",\"input\":{\"finish_on_success\":false}}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                ),
+            )
+            .await;
+
+        let second = Request::read(&listener).await;
+        let body = second.json();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(
+            messages[1]["content"],
+            json!([
+                {"type": "thinking", "thinking": "inspect the screen", "signature": "sig-part"},
+                {"type": "redacted_thinking", "data": "opaque-data"},
+                {"type": "text", "text": "look"},
+                {"type": "tool_use", "id": "t1", "name": "clear", "input": {"finish_on_success": false}}
+            ])
+        );
+        assert_eq!(messages[2]["role"], "user");
+        assert_eq!(messages[2]["content"][0]["type"], "tool_result");
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "t1");
+        second
+            .respond("application/json", r#"{"type":"message_stop"}"#)
+            .await;
+    });
+    let events = run(
+        &*model,
+        vec![BrainInput::Text("go".into()), tool_result("t1")],
+    )
+    .await;
+    assert!(matches!(
+        events.as_slice(),
+        [BrainEvent::TextDelta(text), BrainEvent::Update { .. }, BrainEvent::Finished]
+            if text == "look"
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_thinking_effort_maps_budgets_and_rejects_unknown_values() {
+    let cases: [(Option<&str>, u32, u32); 5] = [
+        (None, 1024, 5120),
+        (Some(" minimal "), 1024, 5120),
+        (Some("medium"), 2048, 6144),
+        (Some("HIGH"), 4096, 8192),
+        (Some("max"), 8192, 12288),
+    ];
+    for (effort, budget, max_tokens) in cases {
+        let listener = bind().await;
+        let mut p = profile(&listener, "anthropic");
+        p.thinking = Some(true);
+        p.reasoning_effort = effort.map(str::to_owned);
+        let model = brain::build(&p, Some("test")).unwrap();
+        let server = tokio::spawn(async move {
+            let req = Request::read(&listener).await;
+            let body = req.json();
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "enabled", "budget_tokens": budget})
+            );
+            assert_eq!(body["max_tokens"], json!(max_tokens));
+            assert!(
+                req.head
+                    .contains("anthropic-beta: interleaved-thinking-2025-05-14\r\n")
+            );
+            req.respond(
+                "text/event-stream",
+                concat!(
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                ),
+            )
+            .await;
+        });
+        assert_eq!(
+            run(&*model, vec![BrainInput::Text("hi".into())]).await,
+            [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+        );
+        server.await.unwrap();
+    }
+
+    let listener = bind().await;
+    let mut p = profile(&listener, "anthropic");
+    p.thinking = Some(true);
+    p.reasoning_effort = Some("turbo".into());
+    assert!(matches!(
+        brain::build(&p, Some("test")),
+        Err(ModelError::Config(_))
+    ));
+
+    let listener = bind().await;
+    let mut p = profile(&listener, "anthropic");
+    p.thinking = Some(false);
+    p.reasoning_effort = Some("high".into());
+    let model = brain::build(&p, Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        assert!(!req.head.contains("anthropic-beta"));
+        let body = req.json();
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], json!(4096));
+        req.respond(
+            "text/event-stream",
+            "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+        )
+        .await;
+    });
+    assert_eq!(
+        run(&*model, vec![BrainInput::Text("hi".into())]).await,
+        [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_thinking_rejects_an_unsigned_block() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "anthropic");
+    p.thinking = Some(true);
+    let model = brain::build(&p, Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        req.respond(
+            "text/event-stream",
+            r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"no signature"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"leak"}}
+
+data: {"type":"message_delta","usage":{"output_tokens":17}}
+
+data: {"type":"message_stop"}
+
+"#,
+        )
+        .await;
+    });
+    let input = stream::iter([BrainInput::Text("hi".into())]).boxed();
+    let events = model.open(context(), input).collect::<Vec<_>>().await;
+    assert!(matches!(events.as_slice(), [Err(ModelError::Protocol(_))]));
+    assert_eq!(model.usage().output_tokens, 17);
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_thinking_recovers_from_malformed_tool_arguments_and_replays_signed_thinking() {
+    for thinking in [Some(true), Some(false), None] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "anthropic");
+        p.thinking = thinking;
+        let model = brain::build(&p, Some("test")).unwrap();
+        let server = tokio::spawn(async move {
+            let first = Request::read(&listener).await;
+            if thinking == Some(true) {
+                assert!(
+                    first
+                        .head
+                        .contains("anthropic-beta: interleaved-thinking-2025-05-14\r\n")
+                );
+            } else {
+                assert!(!first.head.contains("anthropic-beta"));
+            }
+            let stream = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"check"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"bad","name":"clear","input":{}}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"text\":"}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_stop"}
+
+"#;
+            first.respond("text/event-stream", stream).await;
+
+            let second = Request::read(&listener).await;
+            let body = second.json();
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 3);
+            let assistant = messages[1]["content"].as_array().unwrap();
+            assert_eq!(
+                assistant[0],
+                json!({"type":"thinking","thinking":"check","signature":"sig"})
+            );
+            assert_eq!(
+                assistant[1],
+                json!({"type":"tool_use","id":"bad","name":"clear","input":{}})
+            );
+            assert_eq!(assistant.len(), 2);
+            let feedback = &messages[2]["content"][0];
+            assert_eq!(feedback["type"], "tool_result");
+            assert_eq!(feedback["tool_use_id"], "bad");
+            assert!(
+                feedback["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("INVALID_TOOL_ARGUMENTS")
+            );
+            second
+                .respond(
+                    "text/event-stream",
+                    r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered"}}
+
+data: {"type":"message_stop"}
+
+"#,
+                )
+                .await;
+        });
+        let out = run(&*model, vec![BrainInput::Text("hi".into())]).await;
+        assert_eq!(
+            out,
+            [
+                BrainEvent::TextDelta("recovered".into()),
+                BrainEvent::Finished
+            ]
+        );
+        assert_eq!(model.usage().retries, 1);
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn anthropic_thinking_routed_v1_config_builds_extended_thinking_requests() {
+    use deskdive::config::{AppConfig, EnvFileStore};
+    use deskdive::models::routing::build_models_for_app;
+
+    let listener = bind().await;
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version=1
+        [routing]
+        speech="disabled"
+        brain="claude"
+        [providers.claude]
+        kind="anthropic"
+        model="claude-sonnet-4-5"
+        endpoint="http://{}/v1"
+        api_key_env="CARGO_PKG_NAME"
+        thinking=true
+        reasoning_effort="medium"
+    "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let model = build_models_for_app(&app, &EnvFileStore::new(home.path().join("env")))
+        .unwrap()
+        .brain;
+    let server = tokio::spawn(async move {
+        let req = Request::read(&listener).await;
+        assert!(req.head.starts_with("POST /v1/messages HTTP/1.1"));
+        assert!(req.head.contains("x-api-key: deskdive\r\n"));
+        assert!(
+            req.head
+                .contains("anthropic-beta: interleaved-thinking-2025-05-14\r\n")
+        );
+        let body = req.json();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        assert_eq!(body["max_tokens"], json!(6144));
+        req.respond(
+            "text/event-stream",
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+data: {"type":"message_stop"}
+
+"#,
+        )
+        .await;
+    });
+    let out = run(&*model, vec![BrainInput::Text("hi".into())]).await;
+    assert_eq!(
+        out,
+        [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_thinking_survives_multiple_tool_rounds() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "anthropic");
+    p.thinking = Some(true);
+    p.reasoning_effort = Some("medium".into());
+    let model = brain::build(&p, Some("test")).unwrap();
+    let server = tokio::spawn(async move {
+        let first = Request::read(&listener).await;
+        let body = first.json();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        first
+            .respond(
+                "text/event-stream",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"first step"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-one"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"text","input":{"text":"one"}}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_stop"}
+
+"#,
+            )
+            .await;
+
+        let second = Request::read(&listener).await;
+        let body = second.json();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(
+            messages[1]["content"][0],
+            json!({"type":"thinking","thinking":"first step","signature":"sig-one"})
+        );
+        assert_eq!(
+            messages[1]["content"][1],
+            json!({"type":"tool_use","id":"t1","name":"text","input":{"text":"one"}})
+        );
+        second
+            .respond(
+                "text/event-stream",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"second step"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-two"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t2","name":"text","input":{"text":"two"}}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_stop"}
+
+"#,
+            )
+            .await;
+
+        let third = Request::read(&listener).await;
+        let body = third.json();
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages[1]["content"][0],
+            json!({"type":"thinking","thinking":"first step","signature":"sig-one"})
+        );
+        assert_eq!(
+            messages[3]["content"][0],
+            json!({"type":"thinking","thinking":"second step","signature":"sig-two"})
+        );
+        assert_eq!(
+            messages[3]["content"][1],
+            json!({"type":"tool_use","id":"t2","name":"text","input":{"text":"two"}})
+        );
+        assert_eq!(messages[4]["content"][0]["tool_use_id"], "t2");
+        third
+            .respond(
+                "text/event-stream",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}
+
+data: {"type":"message_stop"}
+
+"#,
+            )
+            .await;
+    });
+    let out = run(
+        &*model,
+        vec![
+            BrainInput::Text("hi".into()),
+            tool_result("t1"),
+            tool_result("t2"),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(
+            out.as_slice(),
+            [
+                BrainEvent::Update { .. },
+                BrainEvent::Update { .. },
+                BrainEvent::TextDelta(text),
+                BrainEvent::Finished
+            ] if text == "done"
+        ),
+        "{out:?}"
+    );
+    server.await.unwrap();
 }

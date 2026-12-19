@@ -83,7 +83,10 @@ fn owner_acl(path: &Path, create: bool) -> io::Result<()> {
         if ($rule.IdentityReference -ne $sid) {exit 1}
     }
     "#;
+    // Windows PowerShell 5.1 must not inherit a PowerShell 7 PSModulePath, or it
+    // autoloads the 7.x Microsoft.PowerShell.Security module and Get-Acl fails.
     let status = std::process::Command::new("powershell.exe")
+        .env_remove("PSModulePath")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("DESKDIVE_ACL_PATH", path)
         .env("DESKDIVE_ACL_CREATE", create.to_string())

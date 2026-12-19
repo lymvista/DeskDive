@@ -64,6 +64,8 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
 ```
 
+公式のビルド済みバイナリと `SHA256SUMS` は [GitHub Releases](https://github.com/lymvista/DeskDive/releases) のみで公開され、[lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/) に掲載されています。サードパーティのダウンロードサイトやコミュニティ管理のパッケージは非公式であり、古いリリースを指している場合があります。実行前に公式リリースの `SHA256SUMS` と照合してください。
+
 <details>
 <summary>v0.4.0 バイナリ直リンクと各プラットフォームの初回設定</summary>
 
@@ -120,11 +122,11 @@ DeskDive は、入口層（`ui` / `cli` / `mcp` / `uplink` / ネイティブ HUD
 | --- | --- | --- |
 | **ライセンス** | `MIT OR Apache-2.0` | プロプライエタリ |
 | **モデル** | 5 ロール構成で任意モデル | OpenAI モデルのみ |
-| **対応 OS** | Linux（X11 / Wayland）・macOS・Windows | macOS の ChatGPT アプリのみ |
-| **配布・費用** | ~14–18 MB 単一バイナリ、ローカル $0 または BYO キー | ChatGPT Pro（`$100–$500/月`）または Business Premium（`$125/月`） |
+| **対応 OS** | Linux（X11 / Wayland）・macOS・Windows | macOS / Windows の ChatGPT アプリ（Linux 非対応） |
+| **配布・費用** | ~14–18 MB 単一バイナリ、ローカル $0 または BYO キー | ChatGPT Pro（`$100–$500/月`）または Business Premium（`$125/月`）。Plus / Business Standard は 2027 年 1 月 2 日まで週 1 時間限定 |
 | **連携形態** | TUI、18 コマンド CLI（`--json`）、MCP、ローカル ACP | コンシューマ向けデスクトップ UI |
 
-*2026 年 12 月時点の比較です。*
+*2026 年 12 月 19 日時点の比較です。*
 
 ---
 
@@ -145,4 +147,4 @@ DeskDive は、入口層（`ui` / `cli` / `mcp` / `uplink` / ネイティブ HUD
 
 - **ガイド**: [アーキテクチャ](../architecture.md) · [設定（`v1`・`v0.3` 移行）](../configuration.md) · [CLI・TUI・ACP](../cli-and-tui.md) · [ベンチマークと制限](../benchmarks.md) · [macOS](../macos.md) · [Wayland / X11](../wayland.md)
 - **Web・AI インデックス**: [Website](https://lymvista.github.io/DeskDive/) · [v0.4.0 設計ノート（6 言語）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
-- **コミュニティ**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+- **コミュニティ**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [コード署名ポリシー](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

@@ -375,10 +375,14 @@ impl Work {
         }
         if let Update::Ready(Action::Wait(delay)) = update {
             let started_at = Instant::now();
-            tokio::select! {
-                _ = self.ctx.cancellation_token.cancelled() => return Err(ModelError::Cancelled.into()),
-                _ = tokio::time::sleep(delay) => {}
-            }
+            let until = started_at
+                .checked_add(delay)
+                .ok_or_else(|| ControlError::InvalidRequest("Invalid wait".into()))?;
+            self.wait(async {
+                tokio::time::sleep_until(until).await;
+                Ok::<_, ModelError>(())
+            })
+            .await?;
             let observation_id = self
                 .last
                 .as_ref()

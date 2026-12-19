@@ -798,14 +798,9 @@ mod tests {
 
     // Never claim a compositor selection or redirect windows on the user's display.
     fn run_xvfb(test: &str, mode: &str, options: &str) -> XResult<()> {
-        let status = std::process::Command::new("xvfb-run")
-            .args([
-                "-a",
-                "-n",
-                "152",
-                "-s",
-                &format!("-screen 0 640x240x24 {options}"),
-            ])
+        let (_display_lock, mut xvfb) = crate::xvfb::command("152")?;
+        let status = xvfb
+            .args(["-s", &format!("-screen 0 640x240x24 {options}")])
             .arg(std::env::current_exe()?)
             .args([
                 "--exact",

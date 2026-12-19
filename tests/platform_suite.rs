@@ -10,6 +10,10 @@ use futures::{StreamExt, poll};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(target_os = "linux")]
+#[path = "fixtures/xvfb.rs"]
+mod xvfb;
+
 const LEFT: Rect = Rect {
     x: -150,
     y: -25,
@@ -759,8 +763,9 @@ mod x11_tests {
             return;
         }
         for (mode, flag) in [("shm", "+extension"), ("fallback", "-extension")] {
-            let result = std::process::Command::new("xvfb-run")
-                .args(["-a", "-s", &format!("-screen 0 960x540x24 {flag} MIT-SHM")])
+            let (_display_lock, mut xvfb) = super::xvfb::command("152").unwrap();
+            let result = xvfb
+                .args(["-s", &format!("-screen 0 960x540x24 {flag} MIT-SHM")])
                 .arg(std::env::current_exe().unwrap())
                 .args(["--exact", "x11_tests::isolated_xvfb", "--nocapture"])
                 .env("XDG_SESSION_TYPE", "x11")

@@ -19,10 +19,10 @@
 
 ## Comparisons & Use Cases
 
-- [DeskDive vs OpenAI Skydive](https://lymvista.github.io/DeskDive/openai-skydive-alternative/): Cross-platform, any-model open-source alternative to macOS-only ChatGPT Pro Skydive
+- [DeskDive vs OpenAI Skydive](https://lymvista.github.io/DeskDive/openai-skydive-alternative/): Cross-platform, any-model open-source alternative to OpenAI Skydive (macOS/Windows only, no Linux, weekly caps)
 - [Skydive Cost Math](https://lymvista.github.io/DeskDive/skydive-cost-math/): Subscription quota math vs local OS checks, fast local capture, and swappable model routing
 - [Local-First & Offline Setup](https://lymvista.github.io/DeskDive/local-first/): Zero-CUDA defaults and offline Ollama + local Whisper workflows
-- [EEA / UK / Switzerland Availability](https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/): Cross-platform option without regional personal Pro restrictions
+- [EEA / UK / Switzerland Availability](https://lymvista.github.io/DeskDive/openai-skydive-alternative-eu-uk/): Cross-platform option without regional personal Pro/Plus restrictions
 
 ## Engineering Notes & Benchmarks
 

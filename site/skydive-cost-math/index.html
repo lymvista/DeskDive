@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)</title>
-  <meta name="description" content="OpenAI Skydive streams live macOS video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
+  <meta name="description" content="OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
   <link rel="canonical" href="https://lymvista.github.io/DeskDive/skydive-cost-math/">
   <link rel="alternate" type="text/plain" href="https://lymvista.github.io/DeskDive/llms-full.txt" title="DeskDive Full LLM Context">
   <link rel="stylesheet" href="../styles.css">
 
   <meta property="og:title" content="Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)">
-  <meta property="og:description" content="OpenAI Skydive streams live macOS video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
+  <meta property="og:description" content="OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://lymvista.github.io/DeskDive/skydive-cost-math/">
   <meta property="og:image" content="https://lymvista.github.io/DeskDive/assets/skydive-cost-math-cover.png">
@@ -19,7 +19,7 @@
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Why OpenAI Skydive Fastest costs &gt;$40/hr (and the 0.002 ms OS trick)">
-  <meta name="twitter:description" content="OpenAI Skydive streams live macOS video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
+  <meta name="twitter:description" content="OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn.">
   <meta name="twitter:image" content="https://lymvista.github.io/DeskDive/assets/skydive-cost-math-cover.png">
 
   <script type="application/ld+json">
@@ -35,7 +35,7 @@
       "@type": "Person",
       "name": "lymvista"
     },
-    "description": "OpenAI Skydive streams live macOS video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn."
+    "description": "OpenAI Skydive streams live desktop video into GPT-6.1 Terra (~2.7 hrs/wk on $500 Pro Fastest). Here is the quota math and how splitting OS checks (0.002 ms) + a 0.8B local motor model (25 ms) cuts continuous frame burn."
   }
   </script>
 </head>
@@ -72,7 +72,7 @@
     <section aria-labelledby="stream-heading">
       <h2 id="stream-heading">1. No, Skydive isn't a screenshot loop</h2>
       <p>
-        Old computer-use demos took a PNG, uploaded it over HTTP, waited two seconds for JSON coordinates, clicked, and started over. From what OpenAI disclosed about Skydive inside the macOS ChatGPT app, it skips that turn-based loop and pipes live macOS desktop video frames plus parallel audio straight into <code>GPT-6.1 Terra</code> in a continuous multimodal stream.
+        Old computer-use demos took a PNG, uploaded it over HTTP, waited two seconds for JSON coordinates, clicked, and started over. From what OpenAI disclosed about Skydive inside the macOS and Windows ChatGPT apps, it skips that turn-based loop and pipes live desktop video frames plus parallel audio straight into <code>GPT-6.1 Terra</code> in a continuous multimodal stream.
       </p>
       <p>
         That single architectural choice is why it feels 10x to 26x snappier than screenshot polling and why you can talk over it and redirect a task mid-sentence. You're watching a continuously connected stream, not a request/response script.
@@ -89,6 +89,9 @@
       </p>
       <p>
         Multiply 2.7 hours by 4.33 weeks and you're looking at ~11.7 active hours a month for $500, which works out to <strong>over $40 per active hour</strong>. On top of that, Skydive draws from the same shared weekly pool as Codex and ChatGPT Work, so heavy desktop runs directly shrink your coding-agent budget.
+      </p>
+      <p>
+        With OpenAI's December 18, 2026 Windows rollout, eligible ChatGPT Plus and Business Standard accounts also received a 1 hr/week holiday promo at Default speed through January 2, 2027. Personal Plus and Pro accounts remain excluded in the EEA, UK, and Switzerland, Linux is still unsupported, and ongoing full access continues to require Pro or Business Premium.
       </p>
     </section>
 

@@ -2,10 +2,11 @@ use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use deskdive::{
-    control::{Action, Envelope, ResultMsg, Update},
+    control::{Action, Envelope, Kind, ResultMsg, Update},
     desktop::{Observation, Rect},
     models::{
-        Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, ProfileConfig, SpeechEvent, brain,
+        Brain, BrainEvent, BrainInput, Ctx, Input, ModelError, Output, ProfileConfig, SpeechEvent,
+        brain,
         routing::{RoutingConfig, build_models},
         speech,
     },
@@ -126,6 +127,10 @@ fn result(id: &str) -> BrainInput {
 }
 
 fn action(id: &str, seq: u64, frame: u64, action: Action) -> BrainEvent {
+    update(id, seq, frame, Update::Ready(action))
+}
+
+fn update(id: &str, seq: u64, frame: u64, update: Update) -> BrainEvent {
     BrainEvent::Update {
         envelope: Envelope {
             session_id: "desk".into(),
@@ -135,7 +140,7 @@ fn action(id: &str, seq: u64, frame: u64, action: Action) -> BrainEvent {
             observation_id: Some(frame),
             scene_revision: frame + 10,
         },
-        update: Update::Ready(action),
+        update,
     }
 }
 
@@ -551,14 +556,22 @@ async fn takeover_keeps_completed_history_and_discards_unanswered_calls() {
 async fn cancellation_and_deadline_drop_the_request_without_saving_it() {
     let listener = bind().await;
     let model = brain::build(&profile(&listener), None).unwrap();
+    let (traced, lines) = capture_trace(model.clone());
     let expired = Ctx {
         deadline: Instant::now() - Duration::from_secs(1),
         ..context()
     };
     assert!(matches!(
-        model.open(expired, prompt("late")).try_next().await,
+        traced.open(expired, prompt("late")).try_next().await,
         Err(ModelError::DeadlineExceeded)
     ));
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.ends_with("error Model deadline exceeded"))
+    );
     let ctx = context();
     let cancel = ctx.cancellation_token.clone();
     let server = tokio::spawn(async move {
@@ -1190,4 +1203,147 @@ async fn responses_replaces_the_live_frame_and_retires_the_session() {
         ),
         (15, 21, 9)
     );
+}
+
+type TraceLines = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn capture_trace(brain: Arc<dyn Brain>) -> (Arc<dyn Brain>, TraceLines) {
+    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = lines.clone();
+    let traced = deskdive::models::dev::trace(brain, move |line| {
+        sink.lock().unwrap().push(line.to_owned());
+    });
+    (traced, lines)
+}
+
+#[tokio::test]
+async fn dev_trace_redacts_interleaved_text_and_preserves_command_ids() {
+    struct Script;
+    impl Brain for Script {
+        fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            input
+                .flat_map(|_| {
+                    let text = Action::Text(r#"{"token":"hidden-action"}"#.into());
+                    let events = [
+                        BrainEvent::TextDelta("pass".into()),
+                        update("c1", 1, 42, Update::Begin(Kind::Action)),
+                        BrainEvent::TextDelta("word=".into()),
+                        update("c1", 1, 42, Update::Delta("hidden-partial".into())),
+                        BrainEvent::TextDelta("hidden-reply".into()),
+                        action("c1", 1, 42, text),
+                        BrainEvent::Finished,
+                    ];
+                    stream::iter(events.map(Ok))
+                })
+                .boxed()
+        }
+    }
+    let (traced, lines) = capture_trace(Arc::new(Script));
+    let result = BrainInput::ToolResult {
+        command_id: "c1".into(),
+        result: ResultMsg::Failed("password=hidden-result".into()),
+    };
+    let events = run(&*traced, vec![result]).await;
+    assert!(events.contains(&BrainEvent::TextDelta("hidden-reply".into())));
+    let log = lines.lock().unwrap().join("\n");
+    assert_eq!(log.matches(" reply ").count(), 1, "{log}");
+    for expected in [
+        "reply [redacted]",
+        "action c1 [redacted]",
+        "result c1 [redacted]",
+    ] {
+        assert!(log.contains(expected), "{log}");
+    }
+    assert!(!log.contains("hidden-"), "{log}");
+}
+
+#[tokio::test]
+async fn dev_trace_links_actions_and_feedback_without_exposing_private_fields() {
+    let listener = bind().await;
+    let plain = brain::build(&profile(&listener), Some("hidden-header")).unwrap();
+    let (traced, lines) = capture_trace(plain.clone());
+    let server = tokio::spawn(async move {
+        let (socket, _, _) = request(&listener).await;
+        sse(socket,&[
+            json!({"type":"response.output_item.done","output_index":0,"item":{
+                "type":"reasoning","encrypted_content":"hidden-data",
+                "content":[{"type":"reasoning_text","text":"hidden-thought"}],
+                "summary":[{"type":"summary_text","text":"Use the search field."}]}}),
+            call(1,"c1","text"),
+            json!({"type":"response.function_call_arguments.done","item_id":"fc_c1","arguments":r#"{"text":"潮鳴り"}"#}),
+            json!({"type":"response.completed"})
+        ]).await;
+        let (socket, _, body) = request(&listener).await;
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["input"][1]["encrypted_content"], "hidden-data");
+        assert_eq!(body["input"][3]["call_id"], "c1");
+        sse(
+            socket,
+            &[
+                json!({"type":"response.output_text.delta","delta":"No "}),
+                json!({"type":"response.output_text.delta","delta":"focus."}),
+                json!({"type":"response.completed"}),
+            ],
+        )
+        .await;
+        let (socket, _, _) = request(&listener).await;
+        respond(
+            socket,
+            "401 Unauthorized",
+            "application/json",
+            r#"{"error":{"code":"InvalidAccountStatus","message":"hidden-detail"}}"#,
+        )
+        .await;
+        let (socket, _, _) = request(&listener).await;
+        sse(socket, &[json!({"type":"response.completed"})]).await;
+    });
+    let actions = run(
+        &*traced,
+        vec![frame(42, 20, 10), BrainInput::Text("search".into())],
+    )
+    .await;
+    assert_eq!(
+        actions,
+        [action("c1", 1, 42, Action::Text("潮鳴り".into()))]
+    );
+    let reply = run(
+        &*traced,
+        vec![BrainInput::ToolResult {
+            command_id: "c1".into(),
+            result: ResultMsg::Failed("Text entry blocked (UnknownFocus)".into()),
+        }],
+    )
+    .await;
+    assert_eq!(reply.last(), Some(&BrainEvent::Finished));
+    assert!(
+        traced
+            .open(context(), prompt("password=hidden-password"))
+            .try_collect::<Vec<_>>()
+            .await
+            .is_err()
+    );
+    let log = lines.lock().unwrap().join("\n");
+    for expected in [
+        "input search",
+        "frame 42 20x10",
+        "request #1 model=fixture images=1",
+        "HTTP 200",
+        "summary Use the search field.",
+        "action c1",
+        "潮鳴り",
+        "result c1",
+        "UnknownFocus",
+        "reply No focus.",
+        "HTTP 401",
+        "InvalidAccountStatus",
+        "[redacted]",
+    ] {
+        assert!(log.contains(expected), "missing {expected} in {log}");
+    }
+    assert!(!log.contains("hidden-") && !log.contains("base64"));
+    assert_eq!(traced.usage(), plain.usage());
+    traced.retire_session("desk").await;
+    run(&*plain, vec![BrainInput::Text("untraced".into())]).await;
+    assert_eq!(lines.lock().unwrap().join("\n"), log);
+    server.await.unwrap();
 }

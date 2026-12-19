@@ -20,7 +20,7 @@ Issue:
 
 ## Checklist
 
-- [ ] Change stays focused on a single concern; any core trait, safety-gate, or new-dependency trade-offs (including binary-size impact) are explained above.
+- [ ] Change stays focused on a single concern, reuses existing trait hooks where available, keeps safety/confirmation defaults fail-closed, and explains any core trait, IPC compatibility, docs/disclosure, or new-dependency trade-offs (including binary-size impact) above.
 - [ ] I ran the required local checks (`fmt`, `clippy`, `test`) and verified the changed behavior (with real hardware/repro results above).
 - [ ] If AI tools were used, I disclosed the tool/workflow above.
 - [ ] *(Optional)* I also reviewed the full diff line by line myself.

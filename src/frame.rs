@@ -295,6 +295,13 @@ impl FrameGate {
         };
         // Ignore rounding noise and alpha. A blinking text caret forms a narrow,
         // contiguous vertical stroke, unlike a dot, a horizontal rule or a glyph.
+        // The width bound leaves room for a caret rendered on a scaled display
+        // (a 2-logical-pixel caret at 2x is 4 frame pixels wide), and the stroke
+        // only has to be dense rather than solid, so antialiased edge pixels
+        // that fall under the noise floor do not turn a blink into a change.
+        const CARET_MAX_WIDTH: u32 = 4;
+        const CARET_MAX_HEIGHT: u32 = 48;
+        const CARET_MIN_HEIGHT: u32 = 4;
         let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
         let mut changed = 0;
         for row in 0..h {
@@ -309,14 +316,16 @@ impl FrameGate {
                 right = right.max(col + 1);
                 top = top.min(row);
                 bottom = bottom.max(row + 1);
-                if right - left > 2 || bottom - top > 48 {
+                if right - left > CARET_MAX_WIDTH || bottom - top > CARET_MAX_HEIGHT {
                     return RoiComparison::MeaningfulChange;
                 }
             }
         }
         if changed == 0 {
             RoiComparison::Unchanged
-        } else if bottom - top >= 4 && changed == (right - left) * (bottom - top) {
+        } else if bottom - top >= CARET_MIN_HEIGHT
+            && changed * 4 >= (right - left) * (bottom - top) * 3
+        {
             RoiComparison::CursorFlickerOnly
         } else {
             RoiComparison::MeaningfulChange
@@ -347,4 +356,106 @@ pub(crate) fn frame_roi(obs: &Observation, roi: Rect) -> Option<(u32, u32, u32, 
         obs.frame.height(),
     )?;
     Some((x, y, w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgba, RgbaImage};
+    use std::sync::Arc;
+
+    const ROI: Rect = Rect {
+        x: 10,
+        y: 10,
+        width: 160,
+        height: 120,
+    };
+
+    fn observation(id: u64, paint: &[(u32, u32, u32, u32)]) -> Observation {
+        // paint entries are (x, y, width, height) blocks of white in frame pixels.
+        let mut frame = RgbaImage::new(200, 200);
+        for &(x, y, w, h) in paint {
+            for row in y..y + h {
+                for col in x..x + w {
+                    frame.put_pixel(col, row, Rgba([255; 4]));
+                }
+            }
+        }
+        Observation {
+            observation_id: id,
+            captured_at: tokio::time::Instant::now(),
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 200,
+            },
+            frame: Arc::new(frame),
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        }
+    }
+
+    fn compare(before: &Observation, after: &Observation) -> RoiComparison {
+        FrameGate::default().compare_roi(before, after, ROI)
+    }
+
+    #[test]
+    fn identical_frames_are_unchanged() {
+        let before = observation(1, &[]);
+        let after = observation(2, &[]);
+        assert_eq!(compare(&before, &after), RoiComparison::Unchanged);
+    }
+
+    #[test]
+    fn a_caret_blink_is_flicker_only() {
+        let before = observation(1, &[]);
+        let after = observation(2, &[(50, 40, 2, 16)]);
+        assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
+    }
+
+    #[test]
+    fn a_scaled_caret_blink_is_flicker_only() {
+        // A caret on a 2x display is about 4 frame pixels wide; it must not
+        // read as a meaningful change just for being rendered larger.
+        let before = observation(1, &[]);
+        let after = observation(2, &[(50, 40, 4, 32)]);
+        assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
+    }
+
+    #[test]
+    fn a_caret_with_antialiased_edges_is_flicker_only() {
+        // The stroke is 4 wide, but a quarter of its pixels differ by less
+        // than the noise floor, so the counted change is not a solid block.
+        let mut after = observation(2, &[(50, 40, 4, 32)]);
+        let frame = Arc::make_mut(&mut after.frame);
+        for row in 40..72 {
+            frame.put_pixel(53, row, Rgba([2, 2, 2, 255]));
+        }
+        let before = observation(1, &[]);
+        assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
+    }
+
+    #[test]
+    fn a_filled_region_is_a_meaningful_change() {
+        let before = observation(1, &[]);
+        let after = observation(2, &[(40, 30, 60, 40)]);
+        assert_eq!(compare(&before, &after), RoiComparison::MeaningfulChange);
+    }
+
+    #[test]
+    fn a_horizontal_rule_is_a_meaningful_change() {
+        let before = observation(1, &[]);
+        let after = observation(2, &[(30, 60, 30, 3)]);
+        assert_eq!(compare(&before, &after), RoiComparison::MeaningfulChange);
+    }
+
+    #[test]
+    fn mismatched_geometry_is_inconclusive() {
+        let before = observation(1, &[]);
+        let mut after = observation(2, &[]);
+        after.bounds.width = 320;
+        assert_eq!(compare(&before, &after), RoiComparison::Inconclusive);
+    }
 }

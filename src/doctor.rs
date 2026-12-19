@@ -160,12 +160,73 @@ fn extensions(report: &mut Report) {
     }
 }
 
+/// Advertised device types are not a grant. Never open a RemoteDesktop
+/// session to diagnose the compositor.
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+async fn remote_desktop_devices() -> Option<u32> {
+    let get = async {
+        let bus = zbus::Connection::session().await.ok()?;
+        let reply = bus
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(
+                    "org.freedesktop.portal.RemoteDesktop",
+                    "AvailableDeviceTypes",
+                ),
+            )
+            .await
+            .ok()?;
+        let value: zbus::OwnedVariant = reply.body().deserialize().ok()?;
+        u32::try_from(value).ok()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), get)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn remote_desktop_detail(devices: Option<u32>) -> &'static str {
+    const KEYBOARD: u32 = 1;
+    const POINTER: u32 = 2;
+    match devices.map(|v| v & (KEYBOARD | POINTER)) {
+        Some(3) => "keyboard and pointer advertised",
+        Some(KEYBOARD) => "only keyboard advertised",
+        Some(POINTER) => "only pointer advertised",
+        Some(_) => "neither keyboard nor pointer advertised",
+        None => "could not query the RemoteDesktop portal",
+    }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "wayland"))]
+#[test]
+fn remote_desktop_reports_devices_without_inferring_a_grant() {
+    assert_eq!(
+        remote_desktop_detail(Some(7)),
+        "keyboard and pointer advertised"
+    );
+    assert_eq!(remote_desktop_detail(Some(5)), "only keyboard advertised");
+    assert_eq!(remote_desktop_detail(Some(2)), "only pointer advertised");
+    assert_eq!(
+        remote_desktop_detail(Some(4)),
+        "neither keyboard nor pointer advertised"
+    );
+    assert_eq!(
+        remote_desktop_detail(None),
+        "could not query the RemoteDesktop portal"
+    );
+}
+
 /// Probe the overlay independently, even if capture needs additional tools.
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
     use deskdive::session::Session;
+    let input = "native Wayland is capture-only. Guide cannot click or type";
     #[cfg(feature = "wayland")]
-    {
+    let input = {
         use deskdive::desktop::wayland::CaptureTool;
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
@@ -183,7 +244,8 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
             detail,
             "use Guide/DryRun preview in the terminal or X11/wlroots for an on-screen overlay",
         );
-        if CaptureTool::detect() == CaptureTool::KWin {
+        let tool = CaptureTool::detect();
+        if tool == CaptureTool::KWin {
             let registration = deskdive::desktop::kwin::inspect_current();
             report.check(
                 "KWin desktop entry",
@@ -192,11 +254,19 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
                 registration.fix.unwrap_or_default(),
             );
         }
-    }
+        if tool == CaptureTool::Portal {
+            format!(
+                "{input}. RemoteDesktop: {} (no control requested)",
+                remote_desktop_detail(remote_desktop_devices().await)
+            )
+        } else {
+            input.to_owned()
+        }
+    };
     report.check(
         "Input injection",
         false,
-        "native Wayland is capture-only. Guide cannot click or type",
+        input,
         "use --session x11 to drive XWayland windows only",
     );
     let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";

@@ -557,6 +557,7 @@ fn env_lookup_permissions_is_v1_decide_and_gemini_probe_url() {
         endpoint: Some("wss://generativelanguage.googleapis.com".into()),
         api_key_env: None,
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     };
@@ -688,4 +689,32 @@ fn generic_protocols_require_explicit_model_while_legacy_v03_migrates() {
     .unwrap();
     let app = AppConfig::from_toml_str(&migrated.toml).unwrap();
     assert_eq!(app.providers["local"].model.as_deref(), Some("qwen3:8b"));
+}
+
+#[test]
+fn transcription_language_is_checked_before_capture_and_survives_projection() {
+    let source = r#"
+version = 1
+[routing]
+speech = "remote"
+[providers.remote]
+kind = "openai-transcribe"
+endpoint = "https://speech.example.org/v1"
+model = "large-v3"
+transcription_language = "de"
+"#;
+    let app = AppConfig::from_toml_str(source).unwrap();
+    let routing = to_routing_config(&app, None).unwrap();
+    assert_eq!(
+        routing.profiles["remote"].transcription_language.as_deref(),
+        Some("de")
+    );
+    for invalid in ["", "DE", "de-DE", "a1", "de\\r\\ninvalid", "ä"] {
+        assert!(
+            AppConfig::from_toml_str(&source.replace("\"de\"", &format!("\"{invalid}\""))).is_err()
+        );
+    }
+    assert!(
+        AppConfig::from_toml_str(&source.replace("openai-transcribe", "openai-realtime")).is_err()
+    );
 }

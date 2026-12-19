@@ -129,6 +129,8 @@ pub struct ProviderConfig {
     pub credential_name: Option<String>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    /// Input language for OpenAI-compatible transcription. Omit for provider defaults.
+    pub transcription_language: Option<String>,
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
     pub cache: Option<ProviderCacheConfig>,
@@ -460,6 +462,7 @@ impl ProviderConfig {
             api_key_env: self.api_key_env.clone(),
             thinking: self.thinking,
             reasoning_effort: self.reasoning_effort.clone(),
+            transcription_language: self.transcription_language.clone(),
         }
     }
 
@@ -493,6 +496,9 @@ impl ProviderConfig {
             return Err(invalid("Remove literal credentials from provider settings"));
         }
         self.validate_references()?;
+        if self.transcription_language.is_some() {
+            self.profile().transcription_hint()?;
+        }
         if self.kind.trim().is_empty()
             || self.model.as_ref().is_some_and(|s| s.trim().is_empty())
             || self.vision_max_edge == Some(0)

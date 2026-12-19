@@ -77,6 +77,7 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         api_key_env: None,
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     }
@@ -890,6 +891,7 @@ async fn transcription_uploads_mono_wav_and_does_not_duplicate_streamed_final_te
                 .contains("content-type: multipart/form-data; boundary=")
         );
         let body = String::from_utf8_lossy(&request.body);
+        assert!(!body.contains("name=\"language\""));
         assert!(body.contains("name=\"model\"\r\n\r\nfixture\r\n"));
         assert!(body.contains("name=\"stream\"\r\n\r\ntrue\r\n"));
         assert!(body.contains("name=\"file\"; filename=\"audio.wav\""));
@@ -945,11 +947,15 @@ async fn transcription_remembers_a_successful_non_streaming_retry_across_utteran
         let listener = bind().await;
         let mut p = profile(&listener, "openai-transcription");
         p.model = Some("large-v3".into());
+        p.transcription_language = Some("de".into());
         let stt = speech::build(&p, None).unwrap();
         let server = tokio::spawn(async move {
             let probe = Request::read(&listener).await;
             assert!(
                 String::from_utf8_lossy(&probe.body).contains("name=\"stream\"\r\n\r\ntrue\r\n")
+            );
+            assert!(
+                String::from_utf8_lossy(&probe.body).contains("name=\"language\"\r\n\r\nde\r\n")
             );
             let probe_boundary = probe.body.split(|&b| b == b'\r').next().unwrap().to_vec();
             probe
@@ -958,6 +964,10 @@ async fn transcription_remembers_a_successful_non_streaming_retry_across_utteran
             for text in ["first", "second"] {
                 let request = Request::read(&listener).await;
                 assert!(!String::from_utf8_lossy(&request.body).contains("name=\"stream\""));
+                assert!(
+                    String::from_utf8_lossy(&request.body)
+                        .contains("name=\"language\"\r\n\r\nde\r\n")
+                );
                 assert!(!request.body.starts_with(&probe_boundary));
                 let response = json!({"text": text}).to_string();
                 request.respond("application/json", &response).await;
@@ -1263,6 +1273,7 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
             ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; 5].join(".")
         )),
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     };
@@ -5569,4 +5580,51 @@ data: {"type":"message_stop"}
         "{out:?}"
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn transcription_language_reaches_only_the_selected_provider() {
+    for (language, text) in [
+        ("de", "Guten Morgen"),
+        ("fr", "Ça va"),
+        ("auto", "こんにちは"),
+    ] {
+        let listener = bind().await;
+        let config = deskdive::config::AppConfig::from_toml_str(&format!(
+            r#"
+version = 1
+[routing]
+speech = "dictation"
+[providers.dictation]
+kind = "openai-transcribe"
+endpoint = "http://{}/v1"
+model = "large-v3"
+transcription_language = "{language}"
+"#,
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let profile = config.providers["dictation"].profile();
+        let stt = speech::build(&profile, None).unwrap();
+        let server = tokio::spawn(async move {
+            let request = Request::read(&listener).await;
+            assert!(request.head.starts_with("POST /v1/audio/transcriptions "));
+            let body = String::from_utf8_lossy(&request.body);
+            if language == "auto" {
+                assert!(!body.contains("name=\"language\""));
+            } else {
+                assert!(body.contains(&format!("name=\"language\"\r\n\r\n{language}\r\n")));
+            }
+            request
+                .respond("application/json", &json!({"text": text}).to_string())
+                .await;
+        });
+        let result = stt
+            .open(context(), stream::iter([vec![1024; 320]]).boxed())
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(result.contains(&SpeechEvent::Final(text.into())));
+    }
 }

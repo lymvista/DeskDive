@@ -2631,6 +2631,7 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         endpoint: Some("wss://example.invalid".into()),
         api_key_env: Some("CARGO_PKG_NAME".into()),
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     };

@@ -92,6 +92,7 @@ impl Client {
             model: Some("qwen3.8-omni-flash-realtime".into()),
             endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
             thinking: None,
+            transcription_language: None,
             reasoning_effort: None,
             api_key_env: None,
             cache: None,

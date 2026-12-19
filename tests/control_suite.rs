@@ -2513,6 +2513,7 @@ async fn duplex_speech_keeps_bounded_deadline_and_passthrough_ignores_idle_deadl
             endpoint: None,
             api_key_env: None,
             thinking: None,
+            transcription_language: None,
             reasoning_effort: None,
             cache: None,
         },

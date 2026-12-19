@@ -21,6 +21,7 @@ pub fn normalize_v03(config: &RoutingConfig) -> Result<AppConfig, ModelError> {
                         api_key_env: p.api_key_env.clone(),
                         thinking: p.thinking,
                         reasoning_effort: p.reasoning_effort.clone(),
+                        transcription_language: p.transcription_language.clone(),
                         ..Default::default()
                     },
                 )

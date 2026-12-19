@@ -32,6 +32,7 @@ async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
         endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
         api_key_env: None,
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     };
@@ -554,6 +555,7 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
             endpoint: Some("https://cloud.invalid/v1".into()),
             api_key_env: None,
             thinking: None,
+            transcription_language: None,
             reasoning_effort: None,
             cache: None,
         },

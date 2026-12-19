@@ -58,6 +58,26 @@ In `v0.4.0`, generic and local provider kinds do **not** silently inject hardcod
 
 If `model` is omitted on these kinds, DeskDive returns a configuration error. Official single-protocol endpoints keep aligned defaults: `deepseek-chat` -> `deepseek-chat`, `gemini-live` -> `gemini-4-live`, and `qwen-omni-realtime` -> `qwen3.8-omni-flash-realtime`.
 
+## Dictate in your language on a trusted second computer
+
+Choose a multilingual model on a server that implements the [OpenAI transcription API](https://developers.openai.com/api/reference/resources/audio/subresources/transcriptions/methods/create). Set its base URL explicitly. For example, add this provider to your v1 configuration and set `speech = "dictation"` in your existing `[routing]` table.
+
+```toml
+[providers.dictation]
+kind = "openai-transcribe"
+endpoint = "https://speech.example.org/v1"
+model = "large-v3"
+api_key_env = "DICTATION_API_KEY"
+transcription_language = "de"
+```
+
+Replace the example host and model with your server's address and model ID. Use a trusted HTTPS endpoint and a dedicated credential. For a server running on the same computer, use its loopback URL, such as `http://127.0.0.1:8000/v1`. Omit `api_key_env` only if the local service needs no key. Keep wake words disabled for remote transcription.
+
+- Pick a two-letter lowercase ISO 639-1 input language such as `de`, `en` or `fr`. The client checks the format. Check the model's supported languages before recording.
+- Use `"auto"` or omit the setting to leave out the language field. This enables detection on servers that detect language by default. Some servers instead use a fixed default.
+- DeskDive posts buffered mono WAV segments to `/audio/transcriptions` under the selected base URL. A server may stream partial text or return only final text. If streaming is rejected, the existing retry sends the same audio and language to the same endpoint. The setting does not request translation.
+- Test with a short, nonsensitive phrase. The server receives audio and the configured brain can receive the transcript. Set `speech = "disabled"` to stop using this route.
+
 ## Storing API keys privately
 
 Use either standard environment variables (`DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or DeskDive's owner-only credentials store (`~/.config/deskdive/env`, `chmod 600`):

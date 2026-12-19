@@ -34,6 +34,7 @@ pub fn profile(adapter: &str, endpoint: Option<String>) -> ProfileConfig {
         model: None,
         api_key_env: None,
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     }

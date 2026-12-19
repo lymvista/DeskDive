@@ -73,6 +73,7 @@ fn profile(listener: &TcpListener) -> ProfileConfig {
         endpoint: Some(format!("http://{}/v1/", listener.local_addr().unwrap())),
         api_key_env: None,
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     }

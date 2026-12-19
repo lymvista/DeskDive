@@ -383,6 +383,8 @@ pub struct ProfileConfig {
     pub api_key_env: Option<String>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    /// Input language for OpenAI-compatible transcription. Omit for provider defaults.
+    pub transcription_language: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

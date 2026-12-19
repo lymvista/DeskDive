@@ -55,6 +55,7 @@ async fn adapter() -> (TcpListener, Arc<dyn Brain>) {
         api_key_env: None,
         endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     };
@@ -593,6 +594,7 @@ async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
         api_key_env: None,
         endpoint: None,
         thinking: None,
+        transcription_language: None,
         reasoning_effort: None,
         cache: None,
     };
@@ -905,6 +907,7 @@ async fn aggregate_distinguishes_typed_withdrawal_from_ordinary_cancellation() {
             api_key_env: None,
             endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
             thinking: None,
+            transcription_language: None,
             reasoning_effort: None,
             cache: None,
         },

@@ -97,6 +97,7 @@ impl RoutingConfig {
 }
 
 fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
+    profile.transcription_hint()?;
     if let Some(name) = &profile.api_key_env
         && (name.is_empty()
             || name.starts_with(|c: char| c.is_ascii_digit())
@@ -128,6 +129,7 @@ impl ProfileConfig {
             endpoint: None,
             api_key_env: None,
             thinking: None,
+            transcription_language: None,
             reasoning_effort: None,
             cache: None,
         }

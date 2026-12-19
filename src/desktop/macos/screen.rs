@@ -539,6 +539,7 @@ mod tests {
         wait_timed_out: u32,
         cached_displays: u32,
         newer_status: i64,
+        newest_status: i64,
     }
 
     #[repr(u32)]
@@ -567,6 +568,8 @@ mod tests {
         SkipRestoreAfterHudChange,
         SkipRestoreAfterReplacement,
         SkipStalePublication,
+        MissingDisplay,
+        SkipRestoreAfterNewerFailure,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
@@ -768,6 +771,18 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_display_on_a_partial_cache_hit_starts_no_capture() {
+        const ENODEV: i64 = 19;
+        let (status, stats, requests) = fixture_capture([1, 2, 0], Scenario::MissingDisplay);
+        assert_eq!((status, stats.failure), (ENODEV, 2));
+        assert_eq!(
+            (stats.lookups, stats.starts, stats.cached_displays),
+            (2, 2, 0b01)
+        );
+        assert!(requests.iter().all(|request| request.image.is_none()));
+    }
+
+    #[test]
     fn a_capture_timeout_evicts_only_the_pending_or_failed_display_filters() {
         for (scenario, failure, cached) in [
             (Scenario::WarmTimeout, 0, 0b01),
@@ -821,6 +836,19 @@ mod tests {
     #[test]
     fn late_callbacks_do_not_replace_newer_filter_outcomes() {
         assert!(unsafe { dd_test_filter_orders_uses_by_batch() });
+    }
+
+    #[test]
+    fn a_middle_batch_cannot_restore_an_evicted_filter_after_a_newer_failure() {
+        let (status, stats, requests) =
+            fixture_capture([1, 2, 0], Scenario::SkipRestoreAfterNewerFailure);
+        assert_eq!(status, 60);
+        assert_eq!((stats.newer_status, stats.newest_status), (0, 42));
+        assert_eq!(
+            (stats.lookups, stats.starts, stats.cached_displays),
+            (1, 8, 0b01)
+        );
+        assert!(requests.iter().all(|request| request.image.is_none()));
     }
 
     #[test]

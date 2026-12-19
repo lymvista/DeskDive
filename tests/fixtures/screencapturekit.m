@@ -28,12 +28,14 @@ enum {
     CaptureSkipRestoreAfterHudChange,
     CaptureSkipRestoreAfterReplacement,
     CaptureSkipStalePublication,
+    CaptureMissingDisplay,
+    CaptureSkipRestoreAfterNewerFailure,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
 typedef struct {
     uint32_t lookups, starts, excluded[2], completed, late, failure, waitTimedOut, cachedDisplays;
-    int64_t newerStatus;
+    int64_t newerStatus, newestStatus;
 } CaptureStats;
 
 typedef struct {
@@ -79,7 +81,9 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
     left.displayID = 1;
     right.displayID = 2;
     content.displays = @[right, left];
-    if (fixture->scenario == CaptureUnrequestedDisplay) {
+    if (fixture->scenario == CaptureMissingDisplay && fixture->delivered) {
+        content.displays = @[left];
+    } else if (fixture->scenario == CaptureUnrequestedDisplay) {
         FixtureDisplay *unrequested = [FixtureDisplay new];
         unrequested.displayID = 3;
         content.displays = @[unrequested, right, left];
@@ -192,7 +196,8 @@ static void run_newer_capture(uint32_t scenario);
 
 static bool tests_restore(uint32_t scenario) {
     return scenario == CaptureRestoreAfterEviction || scenario == CaptureRestorePartialAfterEviction ||
-        scenario == CaptureSkipRestoreAfterHudChange || scenario == CaptureSkipRestoreAfterReplacement;
+        scenario == CaptureSkipRestoreAfterHudChange || scenario == CaptureSkipRestoreAfterReplacement ||
+        scenario == CaptureSkipRestoreAfterNewerFailure;
 }
 
 // Both requests must be in flight. A fresh capture budget would admit the late image.
@@ -309,9 +314,14 @@ static int64_t run_eviction_then_success(DDScreenshot *screens, const uint32_t *
     dispatch_semaphore_t resume = dispatch_semaphore_create(0);
     __block CaptureStats newerStats = {0};
     __block int64_t newerStatus = EIO;
+    __block int64_t newestStatus = EIO;
     __block uint64_t hudGeneration = 0;
     older->pauseBeforeDelivery = ^{
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            dispatch_block_t pause = ^{
+                dispatch_semaphore_signal(ready);
+                dispatch_semaphore_wait(resume, DISPATCH_TIME_FOREVER);
+            };
             Fixture newer = {
                 .stats = &newerStats,
                 .images = older->images,
@@ -319,11 +329,21 @@ static int64_t run_eviction_then_success(DDScreenshot *screens, const uint32_t *
                 .scenario = older->scenario == CaptureRestorePartialAfterEviction
                     ? CaptureLateImage : CaptureSuccess,
                 .hudGeneration = &hudGeneration,
-                .pauseBeforeDelivery = ^{
-                    dispatch_semaphore_signal(ready);
-                    dispatch_semaphore_wait(resume, DISPATCH_TIME_FOREVER);
-                },
+                .pauseBeforeDelivery = pause,
             };
+            if (older->scenario == CaptureSkipRestoreAfterNewerFailure) {
+                newer.pauseBeforeDelivery = ^{
+                    // Fail the newest batch after eviction and before the middle batch completes.
+                    Fixture newest = {
+                        .stats = &newerStats,
+                        .images = older->images,
+                        .now = start,
+                        .scenario = CaptureDisplayError,
+                        .pauseBeforeDelivery = pause,
+                    };
+                    newestStatus = capture_with_fixture(&newest, ids, count);
+                };
+            }
             newerStatus = capture_with_fixture(&newer, ids, count);
             dispatch_semaphore_signal(ready);
         });
@@ -338,6 +358,7 @@ static int64_t run_eviction_then_success(DDScreenshot *screens, const uint32_t *
     dispatch_semaphore_signal(resume);
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
     older->stats->newerStatus = newerStatus;
+    older->stats->newestStatus = newestStatus;
     older->stats->lookups += newerStats.lookups;
     older->stats->starts += newerStats.starts;
     return status;
@@ -354,7 +375,8 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             fixture = &state;
             uint64_t generation = scenario == CaptureStaleCacheLookup ? 1 : 0;
             int64_t status = dd_fixture_screenshots(screens, 2, ids, count, generation, &stats->failure);
-            if (scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout) {
+            if (scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout ||
+                scenario == CaptureMissingDisplay) {
                 [filters removeObjectForKey:@2];
             }
             if (!status && tests_restore(scenario)) {
@@ -366,8 +388,9 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
                 status = run_eviction_then_success(screens, ids, count);
             } else if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel ||
                 scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup ||
-                scenario == CapturePartialLookupTimeout || scenario == CaptureWarmTimeout ||
-                scenario == CaptureWarmReverseTimeout || scenario == CaptureWarmDisplayTimeout ||
+                scenario == CapturePartialLookupTimeout || scenario == CaptureMissingDisplay ||
+                scenario == CaptureWarmTimeout || scenario == CaptureWarmReverseTimeout ||
+                scenario == CaptureWarmDisplayTimeout ||
                 scenario == CaptureOlderTimeoutAfterReuse ||
                 scenario == CaptureOlderTimeoutAfterPartialReuse) {
                 const uint32_t visible[] = {1, 2, 3};

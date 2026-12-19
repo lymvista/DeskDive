@@ -23,6 +23,11 @@ enum {
     CaptureWarmDisplayTimeout,
     CaptureOlderTimeoutAfterReuse,
     CaptureOlderTimeoutAfterPartialReuse,
+    CaptureRestoreAfterEviction,
+    CaptureRestorePartialAfterEviction,
+    CaptureSkipRestoreAfterHudChange,
+    CaptureSkipRestoreAfterReplacement,
+    CaptureSkipStalePublication,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
@@ -36,6 +41,8 @@ typedef struct {
     const CGImageRef *images;
     CaptureCompletion callbacks[2];
     dispatch_block_t afterWait;
+    dispatch_block_t pauseBeforeDelivery;
+    const uint64_t *hudGeneration;
     dispatch_time_t now;
     uint32_t scenario;
     uint32_t delivered;
@@ -181,19 +188,28 @@ static void deliver_concurrently(void) {
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 
-static void run_newer_capture(void);
+static void run_newer_capture(uint32_t scenario);
+
+static bool tests_restore(uint32_t scenario) {
+    return scenario == CaptureRestoreAfterEviction || scenario == CaptureRestorePartialAfterEviction ||
+        scenario == CaptureSkipRestoreAfterHudChange || scenario == CaptureSkipRestoreAfterReplacement;
+}
 
 // Both requests must be in flight. A fresh capture budget would admit the late image.
 static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
     if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
     if (fixture->callbacks[0] && fixture->callbacks[1]) {
-        if (fixture->scenario == CaptureConcurrent) {
+        if (fixture->pauseBeforeDelivery) fixture->pauseBeforeDelivery();
+        if (fixture->delivered >= 2 && tests_restore(fixture->scenario)) {
+            // Let the older batch time out after the newer batch starts.
+        } else if (fixture->scenario == CaptureConcurrent) {
             deliver_concurrently();
             if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
         } else if (fixture->delivered >= 2 &&
             (fixture->scenario == CaptureOlderTimeoutAfterReuse ||
              fixture->scenario == CaptureOlderTimeoutAfterPartialReuse)) {
-            run_newer_capture();
+            run_newer_capture(fixture->scenario == CaptureOlderTimeoutAfterPartialReuse
+                ? CaptureLateImage : CaptureSuccess);
         } else {
             int lateIndex = fixture->scenario == CaptureLateImage ? 1 : -1;
             if (fixture->delivered >= 2) {
@@ -233,42 +249,98 @@ static bool fixture_window_retired(uint64_t generation, uint32_t id) {
 #define dd_has_screenshots dd_fixture_has_screenshots
 #define dd_screenshots dd_fixture_screenshots
 #define dd_hud_window_retired fixture_window_retired
+#define dd_hud_filter_current fixture_hud_filter_current
 #define dispatch_time fixture_time
 #define dispatch_semaphore_wait fixture_wait
 #define dispatch_semaphore_signal fixture_signal
 #include "../../src/desktop/macos/screenshot.m"
+#undef dispatch_semaphore_wait
+#undef dispatch_semaphore_signal
 
-bool dd_test_filter_keeps_latest_success(void) {
+bool fixture_hud_filter_current(DDFilterKey key) {
+    if (fixture->scenario == CaptureSkipStalePublication && fixture->delivered == 2) return false;
+    return !fixture->hudGeneration || key.generation == *fixture->hudGeneration;
+}
+
+bool dd_test_filter_orders_uses_by_batch(void) {
     DDFixtureFilterEntry *entry = [DDFixtureFilterEntry new];
     [entry recordSuccessForBatch:3];
     [entry recordSuccessForBatch:1];
-    return ![entry invalidateForFailureOfBatch:2];
+    return ![entry invalidateForFailureOfBatch:2] && [entry invalidateForFailureOfBatch:4] &&
+        ![entry recordSuccessForBatch:3] && [entry recordSuccessForBatch:5] && [entry lastUseSucceeded];
 }
 
-static void run_newer_capture(void) {
+static int64_t capture_with_fixture(Fixture *state, const uint32_t *ids, size_t count) {
+    Fixture *previous = fixture;
+    DDScreenshot screens[2] = {0};
+    for (size_t i = 0; i < 2; ++i) {
+        screens[i].display = (uint32_t)i + 1;
+        screens[i].width = (uint32_t)CGImageGetWidth(state->images[i]);
+        screens[i].height = (uint32_t)CGImageGetHeight(state->images[i]);
+    }
+    uint32_t failure = 0;
+    fixture = state;
+    int64_t status = dd_fixture_screenshots(screens, 2, ids, count, 0, &failure);
+    state->now = start + late;
+    for (size_t i = 0; i < 2; ++i) {
+        deliver(i);
+        if (screens[i].image) CGImageRelease(screens[i].image);
+    }
+    fixture = previous;
+    return status;
+}
+
+static void run_newer_capture(uint32_t scenario) {
     Fixture *older = fixture;
     Fixture newer = {
         .stats = older->stats,
         .images = older->images,
         .now = start,
-        .scenario = older->scenario == CaptureOlderTimeoutAfterPartialReuse ? CaptureLateImage : CaptureSuccess,
+        .scenario = scenario,
     };
-    DDScreenshot screens[2] = {0};
-    for (size_t i = 0; i < 2; ++i) {
-        screens[i].display = (uint32_t)i + 1;
-        screens[i].width = (uint32_t)CGImageGetWidth(newer.images[i]);
-        screens[i].height = (uint32_t)CGImageGetHeight(newer.images[i]);
-    }
     const uint32_t ids[] = {1, 2};
-    uint32_t failure = 0;
-    fixture = &newer;
-    older->stats->newerStatus = dd_fixture_screenshots(screens, 2, ids, 2, 0, &failure);
-    newer.now = start + late;
-    for (size_t i = 0; i < 2; ++i) {
-        deliver(i);
-        if (screens[i].image) CGImageRelease(screens[i].image);
+    older->stats->newerStatus = capture_with_fixture(&newer, ids, 2);
+}
+
+static int64_t run_eviction_then_success(DDScreenshot *screens, const uint32_t *ids, size_t count) {
+    Fixture *older = fixture;
+    dispatch_group_t group = dispatch_group_create();
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+    __block CaptureStats newerStats = {0};
+    __block int64_t newerStatus = EIO;
+    __block uint64_t hudGeneration = 0;
+    older->pauseBeforeDelivery = ^{
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            Fixture newer = {
+                .stats = &newerStats,
+                .images = older->images,
+                .now = start,
+                .scenario = older->scenario == CaptureRestorePartialAfterEviction
+                    ? CaptureLateImage : CaptureSuccess,
+                .hudGeneration = &hudGeneration,
+                .pauseBeforeDelivery = ^{
+                    dispatch_semaphore_signal(ready);
+                    dispatch_semaphore_wait(resume, DISPATCH_TIME_FOREVER);
+                },
+            };
+            newerStatus = capture_with_fixture(&newer, ids, count);
+            dispatch_semaphore_signal(ready);
+        });
+        dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+    };
+    int64_t status = dd_fixture_screenshots(screens, 2, ids, count, 0, &older->stats->failure);
+    if (older->scenario == CaptureSkipRestoreAfterHudChange) ++hudGeneration;
+    if (older->scenario == CaptureSkipRestoreAfterReplacement) {
+        run_newer_capture(CaptureSuccess);
+        run_newer_capture(CaptureLateImage);
     }
-    fixture = older;
+    dispatch_semaphore_signal(resume);
+    dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+    older->stats->newerStatus = newerStatus;
+    older->stats->lookups += newerStats.lookups;
+    older->stats->starts += newerStats.starts;
+    return status;
 }
 
 int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const uint32_t *ids,
@@ -276,6 +348,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
     @synchronized ([FixtureManager class]) {
         @autoreleasepool {
             filters = nil;
+            evictedFilters = nil;
             *stats = (CaptureStats){0};
             Fixture state = {.stats = stats, .images = images, .now = start, .scenario = scenario};
             fixture = &state;
@@ -284,7 +357,14 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             if (scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout) {
                 [filters removeObjectForKey:@2];
             }
-            if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel ||
+            if (!status && tests_restore(scenario)) {
+                for (size_t i = 0; i < 2; ++i) {
+                    CGImageRelease(screens[i].image);
+                    screens[i].image = NULL;
+                }
+                state.now = start;
+                status = run_eviction_then_success(screens, ids, count);
+            } else if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel ||
                 scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup ||
                 scenario == CapturePartialLookupTimeout || scenario == CaptureWarmTimeout ||
                 scenario == CaptureWarmReverseTimeout || scenario == CaptureWarmDisplayTimeout ||
@@ -317,6 +397,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             stats->late += state.delivered - stats->completed;
             stats->cachedDisplays = (filters[@1] ? 1 : 0) | (filters[@2] ? 2 : 0);
             filters = nil;
+            evictedFilters = nil;
             fixture = NULL;
             return status;
         }

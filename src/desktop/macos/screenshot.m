@@ -23,41 +23,66 @@ typedef struct {
 } DDFilterKey;
 extern bool dd_filter_covers(DDFilterKey old, DDFilterKey next);
 extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
+extern bool dd_hud_filter_current(DDFilterKey key);
 
 @interface DDFilterEntry : NSObject {
-    _Atomic(uint64_t) _lastSuccessfulBatch;
+    // The low bit marks failure; the remaining bits order the batches.
+    _Atomic(uint64_t) _lastUse;
 }
 @property DDFilterKey key;
 @property(strong) SCDisplay *display;
 @property(strong) SCContentFilter *filter;
-- (void)recordSuccessForBatch:(uint64_t)batchID;
+- (BOOL)recordSuccessForBatch:(uint64_t)batchID;
 - (BOOL)invalidateForFailureOfBatch:(uint64_t)batchID;
+- (BOOL)lastUseSucceeded;
 @end
 
 @implementation DDFilterEntry
 - (instancetype)init {
-    if ((self = [super init])) atomic_init(&_lastSuccessfulBatch, 0);
+    if ((self = [super init])) atomic_init(&_lastUse, 0);
     return self;
 }
 
-- (void)recordSuccessForBatch:(uint64_t)batchID {
-    uint64_t previous = atomic_load_explicit(&_lastSuccessfulBatch, memory_order_relaxed);
-    while (previous < batchID) {
-        if (atomic_compare_exchange_weak_explicit(&_lastSuccessfulBatch, &previous, batchID,
-            memory_order_relaxed, memory_order_relaxed)) return;
+- (BOOL)recordSuccessForBatch:(uint64_t)batchID {
+    uint64_t success = batchID << 1;
+    uint64_t previous = atomic_load_explicit(&_lastUse, memory_order_relaxed);
+    while (previous < success) {
+        if (atomic_compare_exchange_weak_explicit(&_lastUse, &previous, success,
+            memory_order_relaxed, memory_order_relaxed)) return previous & 1;
     }
+    return NO;
 }
 
 - (BOOL)invalidateForFailureOfBatch:(uint64_t)batchID {
-    uint64_t previous = atomic_load_explicit(&_lastSuccessfulBatch, memory_order_relaxed);
-    while (previous <= batchID) {
-        // Mark eviction atomically with respect to successful callbacks.
-        if (atomic_compare_exchange_weak_explicit(&_lastSuccessfulBatch, &previous, UINT64_MAX,
+    uint64_t failure = (batchID << 1) | 1;
+    uint64_t previous = atomic_load_explicit(&_lastUse, memory_order_relaxed);
+    while (previous < failure) {
+        if (atomic_compare_exchange_weak_explicit(&_lastUse, &previous, failure,
             memory_order_relaxed, memory_order_relaxed)) return YES;
     }
     return NO;
 }
+
+- (BOOL)lastUseSucceeded {
+    return !(atomic_load_explicit(&_lastUse, memory_order_relaxed) & 1);
+}
 @end
+
+static NSMutableDictionary<NSNumber *, DDFilterEntry *> *filters;
+// In-flight batches own the evicted entries that can still recover.
+static NSMapTable<NSNumber *, DDFilterEntry *> *evictedFilters;
+static uint64_t nextBatchID;
+
+static void restore_filter(DDFilterEntry *entry) {
+    NSNumber *number = @(entry.key.display);
+    @synchronized ([DDFilterEntry class]) {
+        if (!filters[number] && [evictedFilters objectForKey:number] == entry &&
+            [entry lastUseSucceeded] && dd_hud_filter_current(entry.key)) {
+            filters[number] = entry;
+            [evictedFilters removeObjectForKey:number];
+        }
+    }
+}
 
 // Callbacks may outlive the deadline. They own the batch, never the caller's
 // array. The lock protects completion state and ownership of the images.
@@ -133,13 +158,14 @@ extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
     filter:(DDFilterEntry *)filter batchID:(uint64_t)batchID {
     os_unfair_lock_lock(&_lock);
     BOOL finished = NO;
+    BOOL restore = NO;
     if (_status == 0) {
         if (dispatch_time(DISPATCH_TIME_NOW, 0) >= _deadline) {
             _status = ETIMEDOUT;
             finished = YES;
         } else if (image && !error) {
             _screens[index].image = CGImageRetain(image);
-            [filter recordSuccessForBatch:batchID];
+            restore = [filter recordSuccessForBatch:batchID];
             finished = --_pending == 0;
         } else {
             int64_t code = error.code;
@@ -149,6 +175,7 @@ extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
         }
     }
     os_unfair_lock_unlock(&_lock);
+    if (restore) restore_filter(filter);
     if (finished) dispatch_semaphore_signal(_done);
 }
 
@@ -206,8 +233,6 @@ static NSArray<SCWindow *> *match_exclusions(SCShareableContent *content,
     return matches;
 }
 
-static NSMutableDictionary<NSNumber *, DDFilterEntry *> *filters;
-static uint64_t nextBatchID;
 int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excluded_ids,
                        size_t excluded_count, uint64_t generation, uint32_t *failure) {
     *failure = 0;
@@ -319,8 +344,14 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                     if (failedDisplay ? failedDisplay != display : batch->_screens[i].image != NULL) continue;
                     NSNumber *number = @(display);
                     DDFilterEntry *entry = cached[number];
-                    if (entry && filters[number] == entry && [entry invalidateForFailureOfBatch:batchID]) {
-                        [filters removeObjectForKey:number];
+                    if (!entry) continue;
+                    BOOL active = filters[number] == entry;
+                    if (active || [evictedFilters objectForKey:number] == entry) {
+                        if ([entry invalidateForFailureOfBatch:batchID] && active) {
+                            if (!evictedFilters) evictedFilters = [NSMapTable strongToWeakObjectsMapTable];
+                            [evictedFilters setObject:entry forKey:number];
+                            [filters removeObjectForKey:number];
+                        }
                     }
                 }
             }
@@ -337,9 +368,10 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
             for (NSNumber *number in created) {
                 DDFilterEntry *existing = filters[number];
                 DDFilterEntry *entry = created[number];
-                if (!existing || (existing.key.generation <= entry.key.generation &&
-                    !dd_filter_covers(existing.key, entry.key))) {
+            if ((!existing || (existing.key.generation <= entry.key.generation &&
+                !dd_filter_covers(existing.key, entry.key))) && dd_hud_filter_current(entry.key)) {
                     filters[number] = entry;
+                [evictedFilters removeObjectForKey:number];
                 }
             }
         }

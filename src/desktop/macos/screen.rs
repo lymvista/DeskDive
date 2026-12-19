@@ -183,6 +183,12 @@ extern "C" fn dd_hud_window_retired(generation: u64, id: u32) -> bool {
         .is_ok_and(|hud| hud.window_retired(generation, id))
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn dd_hud_filter_current(key: FilterCacheState) -> bool {
+    HUD.lock()
+        .is_ok_and(|hud| hud.post_capture_covered((key.ids, key.generation)))
+}
+
 fn screenshots(
     screens: &mut [Screenshot],
     ids: [u32; 3],
@@ -556,11 +562,16 @@ mod tests {
         WarmDisplayTimeout,
         OlderTimeoutAfterReuse,
         OlderTimeoutAfterPartialReuse,
+        RestoreAfterEviction,
+        RestorePartialAfterEviction,
+        SkipRestoreAfterHudChange,
+        SkipRestoreAfterReplacement,
+        SkipStalePublication,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
     unsafe extern "C" {
-        fn dd_test_filter_keeps_latest_success() -> bool;
+        fn dd_test_filter_orders_uses_by_batch() -> bool;
         fn dd_test_capture(
             screens: *mut Screenshot,
             images: *const *mut core_graphics::sys::CGImage,
@@ -787,8 +798,39 @@ mod tests {
     }
 
     #[test]
-    fn a_late_older_success_does_not_replace_the_latest_success() {
-        assert!(unsafe { dd_test_filter_keeps_latest_success() });
+    fn a_newer_capture_restores_only_evicted_filters_that_still_cover_the_hud() {
+        for (scenario, newer_status, lookups, starts, cached) in [
+            (Scenario::RestoreAfterEviction, 0, 1, 6, 0b11),
+            (Scenario::RestorePartialAfterEviction, 60, 1, 6, 0b01),
+            (Scenario::SkipRestoreAfterHudChange, 0, 1, 6, 0b00),
+            (Scenario::SkipRestoreAfterReplacement, 0, 2, 10, 0b01),
+        ] {
+            let (status, stats, requests) = fixture_capture([1, 2, 0], scenario);
+            assert_eq!(status, 60, "{scenario:?}");
+            assert_eq!(stats.newer_status, newer_status, "{scenario:?}");
+            assert_eq!(
+                (stats.lookups, stats.starts),
+                (lookups, starts),
+                "{scenario:?}"
+            );
+            assert_eq!(stats.cached_displays, cached, "{scenario:?}");
+            assert!(requests.iter().all(|request| request.image.is_none()));
+        }
+    }
+
+    #[test]
+    fn late_callbacks_do_not_replace_newer_filter_outcomes() {
+        assert!(unsafe { dd_test_filter_orders_uses_by_batch() });
+    }
+
+    #[test]
+    fn a_cold_capture_skips_cache_publication_after_the_hud_changes() {
+        let (status, stats, _) = fixture_capture([1, 2, 0], Scenario::SkipStalePublication);
+        assert_eq!(status, 0);
+        assert_eq!(
+            (stats.lookups, stats.starts, stats.cached_displays),
+            (1, 2, 0)
+        );
     }
 
     #[test]

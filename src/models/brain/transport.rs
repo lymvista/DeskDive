@@ -503,6 +503,16 @@ impl Recovery {
     }
 }
 
+fn is_single_json_content_type(header: &HeaderValue) -> bool {
+    header
+        .as_bytes()
+        .split(|&b| b == b';')
+        .next()
+        .unwrap_or_default()
+        .trim_ascii()
+        .eq_ignore_ascii_case(b"application/json")
+}
+
 impl Records {
     pub(in crate::models) async fn attempt(request: RequestBuilder) -> Result<Self, AttemptError> {
         let started = tokio::time::Instant::now();
@@ -522,7 +532,7 @@ impl Records {
         let single = response
             .headers()
             .get(CONTENT_TYPE)
-            .is_some_and(|v| v.as_bytes().starts_with(b"application/json"));
+            .is_some_and(is_single_json_content_type);
         let reader = response
             .bytes_stream()
             .map_err(io::Error::other)
@@ -636,6 +646,60 @@ mod tests {
             .unwrap();
             assert!(!format!("{client:?}").contains("not-a-real-credential"));
             assert!(!format!("{client:?}").contains("private-route"));
+        }
+    }
+
+    #[tokio::test]
+    async fn records_matches_application_json_media_type_case_insensitively_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(content_type: &'static str, body: &'static str) -> Records {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            Records::attempt(client.get(format!("http://{addr}/")))
+                .await
+                .map_err(|e| e.error)
+                .unwrap()
+        }
+
+        // Case-insensitive application/json must buffer multi-line JSON as one document.
+        let mut pretty =
+            serve_once("Application/JSON; charset=utf-8", "{\n  \"ok\": true\n}\n").await;
+        assert_eq!(
+            pretty.next_attempt().await.map_err(|e| e.error).unwrap(),
+            Some(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(
+            pretty.next_attempt().await.map_err(|e| e.error).unwrap(),
+            None
+        );
+
+        // Streaming JSONL media types share the `application/json` prefix but must stream line-by-line.
+        for media_type in ["application/jsonl", "application/jsonlines; charset=utf-8"] {
+            let mut stream = serve_once(media_type, "{\"n\":1}\n{\"n\":2}\n").await;
+            assert_eq!(
+                stream.next_attempt().await.map_err(|e| e.error).unwrap(),
+                Some(serde_json::json!({"n": 1}))
+            );
+            assert_eq!(
+                stream.next_attempt().await.map_err(|e| e.error).unwrap(),
+                Some(serde_json::json!({"n": 2}))
+            );
+            assert_eq!(
+                stream.next_attempt().await.map_err(|e| e.error).unwrap(),
+                None
+            );
         }
     }
 }

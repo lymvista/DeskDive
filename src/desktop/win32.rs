@@ -297,6 +297,10 @@ impl Driver for Win32Desktop {
         input::button(button, pressed)
     }
 
+    fn click_count(&self, count: u8) {
+        input::click_count(count)
+    }
+
     fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
         input::wheel(delta)
     }

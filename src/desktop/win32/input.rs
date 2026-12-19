@@ -1,5 +1,6 @@
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc;
 
 use tokio::sync::broadcast;
@@ -40,6 +41,33 @@ pub(crate) fn take_overlay_press(hwnd: HWND, x: i32, y: i32) -> Option<Instant> 
     }
 }
 
+// Clicks of a multi-click carry timestamps measured from the first press. Windows
+// recognises a double-click by the time between presses, and other programs' mouse
+// hooks can delay each SendInput by hundreds of milliseconds; without these stamps
+// a double-click can arrive as two single clicks.
+static CLICK_INDEX: AtomicU8 = AtomicU8::new(0);
+static CLICK_BASE: AtomicU32 = AtomicU32::new(0);
+const CLICK_STEP_MS: u32 = 60;
+const RELEASE_AFTER_MS: u32 = 10;
+
+pub(super) fn click_count(index: u8) {
+    if index == 1 {
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+        CLICK_BASE.store(now, Ordering::SeqCst);
+    }
+    CLICK_INDEX.store(index, Ordering::SeqCst);
+}
+
+fn click_time(pressed: bool) -> u32 {
+    match CLICK_INDEX.load(Ordering::SeqCst) {
+        0 => 0,
+        index => CLICK_BASE
+            .load(Ordering::SeqCst)
+            .wrapping_add(u32::from(index - 1) * CLICK_STEP_MS)
+            .wrapping_add(if pressed { 0 } else { RELEASE_AFTER_MS }),
+    }
+}
+
 pub(crate) fn is_own_input() -> bool {
     unsafe { GetMessageExtraInfo() as usize == MARKER }
 }
@@ -70,6 +98,16 @@ fn send(inputs: &[INPUT]) -> Result<(), DesktopError> {
 }
 
 fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> Result<(), DesktopError> {
+    mouse_at(dx, dy, data, flags, 0)
+}
+
+fn mouse_at(
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: MOUSE_EVENT_FLAGS,
+    time: u32,
+) -> Result<(), DesktopError> {
     send(&[INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -78,7 +116,7 @@ fn mouse(dx: i32, dy: i32, data: u32, flags: MOUSE_EVENT_FLAGS) -> Result<(), De
                 dy,
                 mouseData: data,
                 dwFlags: flags,
-                time: 0,
+                time,
                 dwExtraInfo: MARKER,
             },
         },
@@ -107,7 +145,7 @@ pub(super) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopEr
         (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
         (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
     };
-    mouse(0, 0, 0, flags)
+    mouse_at(0, 0, 0, flags, click_time(pressed))
 }
 
 pub(super) fn wheel(delta: i32) -> Result<(), DesktopError> {

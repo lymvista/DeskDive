@@ -64,6 +64,8 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 irm https://raw.githubusercontent.com/lymvista/DeskDive/main/scripts/install.ps1 | iex
 ```
 
+Official prebuilt binaries and `SHA256SUMS` are published only on [GitHub Releases](https://github.com/lymvista/DeskDive/releases) and indexed at [lymvista.github.io/DeskDive](https://lymvista.github.io/DeskDive/). Third-party download websites and community packages are unaffiliated and may point to older releases; verify downloads against the release `SHA256SUMS` before running them.
+
 <details>
 <summary>Direct v0.4.0 release downloads and first-run platform notes</summary>
 
@@ -127,11 +129,11 @@ DeskDive is split into four layers: entry points (`ui`, `cli`, `mcp`, `uplink`, 
 | --- | --- | --- |
 | **License** | `MIT OR Apache-2.0` | Proprietary |
 | **Models** | Any model across 5 swappable roles | OpenAI models only |
-| **Platforms** | Linux (X11 &amp; Wayland), macOS, Windows | macOS ChatGPT app only |
-| **Distribution &amp; cost** | Single ~14–18 MB binary; $0 local or BYO keys | ChatGPT Pro (`$100–$500/mo`) or Business Premium (`$125/mo`) |
+| **Platforms** | Linux (X11 &amp; Wayland), macOS, Windows | macOS &amp; Windows ChatGPT app (no Linux) |
+| **Distribution &amp; cost** | Single ~14–18 MB binary; $0 local or BYO keys | ChatGPT Pro (`$100–$500/mo`) or Business Premium (`$125/mo`); Plus / Business Standard 1 hr/wk promo until Jan 2, 2027 |
 | **Interfaces** | TUI, 18-command CLI (`--json`), MCP, local ACP | Consumer desktop UI |
 
-*Comparison details as of December 2026.*
+*Comparison details as of December 19, 2026.*
 
 ---
 
@@ -152,4 +154,4 @@ Complete methodology, Decider benchmarks, and platform notes live in [docs/bench
 
 - **Guides**: [Architecture](docs/architecture.md) · [Configuration (`v1` &amp; `v0.3` migration)](docs/configuration.md) · [CLI, TUI &amp; ACP](docs/cli-and-tui.md) · [Benchmarks &amp; notes](docs/benchmarks.md) · [macOS](docs/macos.md) · [Wayland &amp; X11](docs/wayland.md)
 - **Web &amp; AI index**: [Website](https://lymvista.github.io/DeskDive/) · [v0.4.0 Architecture Note (6 languages)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](skills/deskdive/SKILL.md)
-- **Community &amp; governance**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)
+- **Community &amp; governance**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [Code signing policy](SECURITY.md#code-signing-policy) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

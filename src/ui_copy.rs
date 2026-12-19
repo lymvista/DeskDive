@@ -15,6 +15,8 @@ pub const FMT_AUTO_CANCEL: &str = "Cancels in {}s";
 pub const ERR_MISSING_ENV: &str = "Missing environment variable {} for profile '{}'. Set it in your shell or ~/.config/deskdive/env.";
 pub const ERR_DRIFT_CANCELLED: &str = "Screen changed before confirm. Action cancelled.";
 pub const ERR_MCP_BLOCKED: &str = "Action rejected: session is currently {}.";
+pub const ERR_REVIEW_UNAVAILABLE: &str =
+    "Action requires local confirmation, which is unavailable on the active overlay.";
 pub const PHASE_THINKING: &str = "Thinking...";
 pub const PHASE_LOCATING: &str = "Locating...";
 pub const PHASE_MOVING: &str = "Moving...";

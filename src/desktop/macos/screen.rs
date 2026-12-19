@@ -531,6 +531,7 @@ mod tests {
         late: u32,
         failure: u32,
         wait_timed_out: u32,
+        cached_displays: u32,
     }
 
     #[repr(u32)]
@@ -548,6 +549,10 @@ mod tests {
         RetiredPanel,
         UnrequestedDisplay,
         StaleCacheLookup,
+        PartialLookupTimeout,
+        WarmTimeout,
+        WarmReverseTimeout,
+        WarmDisplayTimeout,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
@@ -734,6 +739,32 @@ mod tests {
         let (status, stats, _) = fixture_capture([1, 2, 0], Scenario::StaleCacheLookup);
         assert_eq!(status, 0);
         assert_eq!((stats.lookups, stats.starts), (2, 6));
+    }
+
+    #[test]
+    fn a_lookup_timeout_preserves_unused_cached_filters() {
+        let (status, stats, requests) = fixture_capture([1, 2, 0], Scenario::PartialLookupTimeout);
+        assert_eq!(status, 60);
+        assert_eq!(
+            (stats.lookups, stats.starts, stats.cached_displays),
+            (2, 2, 0b01)
+        );
+        assert!(requests.iter().all(|request| request.image.is_none()));
+    }
+
+    #[test]
+    fn a_capture_timeout_evicts_only_the_pending_or_failed_display_filters() {
+        for (scenario, failure, cached) in [
+            (Scenario::WarmTimeout, 0, 0b01),
+            (Scenario::WarmReverseTimeout, 0, 0b10),
+            (Scenario::WarmDisplayTimeout, 2, 0b01),
+        ] {
+            let (status, stats, requests) = fixture_capture([1, 2, 0], scenario);
+            assert_eq!((status, stats.failure), (60, failure), "{scenario:?}");
+            assert_eq!((stats.lookups, stats.starts), (1, 4), "{scenario:?}");
+            assert_eq!(stats.cached_displays, cached, "{scenario:?}");
+            assert!(requests.iter().all(|request| request.image.is_none()));
+        }
     }
 
     #[test]

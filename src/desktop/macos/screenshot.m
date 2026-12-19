@@ -24,16 +24,17 @@ typedef struct {
     dispatch_semaphore_t _done;
     dispatch_time_t _deadline;
     size_t _pending;
+    size_t _submitted;
     int64_t _status;
     uint32_t _failedDisplay;
 }
 - (instancetype)initWithScreens:(const DDScreenshot *)screens
                          count:(size_t)count
                       deadline:(dispatch_time_t)deadline;
-- (BOOL)canSubmit;
+- (BOOL)canSubmit:(BOOL)startingCapture;
 - (void)fail:(int64_t)status display:(uint32_t)display;
 - (void)complete:(size_t)index image:(CGImageRef)image error:(NSError *)error;
-- (int64_t)takeImages:(DDScreenshot *)screens count:(size_t)count failure:(uint32_t *)failure;
+- (int64_t)waitForImagesWithFailure:(uint32_t *)failure submitted:(size_t *)submitted;
 @end
 
 @implementation DDCaptureBatch
@@ -58,9 +59,10 @@ typedef struct {
     if (_screens != &_single) free(_screens);
 }
 
-- (BOOL)canSubmit {
+- (BOOL)canSubmit:(BOOL)startingCapture {
     os_unfair_lock_lock(&_lock);
     BOOL open = _status == 0 && dispatch_time(DISPATCH_TIME_NOW, 0) < _deadline;
+    if (open && startingCapture) ++_submitted;
     os_unfair_lock_unlock(&_lock);
     return open;
 }
@@ -101,23 +103,16 @@ typedef struct {
     if (finished) dispatch_semaphore_signal(_done);
 }
 
-- (int64_t)takeImages:(DDScreenshot *)screens count:(size_t)count failure:(uint32_t *)failure {
+- (int64_t)waitForImagesWithFailure:(uint32_t *)failure submitted:(size_t *)submitted {
     if (dispatch_semaphore_wait(_done, _deadline) != 0) {
         os_unfair_lock_lock(&_lock);
         // A completion can reach the lock before the deadline and signal after it.
         if (_status == 0 && _pending != 0) _status = ETIMEDOUT;
         os_unfair_lock_unlock(&_lock);
     }
-    int64_t status = _status;
     *failure = _failedDisplay;
-
-    for (size_t i = 0; i < count; ++i) {
-        CGImageRef image = _screens[i].image;
-        _screens[i].image = NULL;
-        if (status == 0) screens[i].image = image;
-        else if (image) CGImageRelease(image);
-    }
-    return status;
+    *submitted = _submitted;
+    return _status;
 }
 @end
 
@@ -213,7 +208,7 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
         size_t missing = count - cached.count;
         __block NSDictionary<NSNumber *, DDFilterEntry *> *created = nil;
         void (^submit)(SCShareableContent *, NSError *) = ^(SCShareableContent *content, NSError *err) {
-            if (![batch canSubmit]) return;
+            if (![batch canSubmit:NO]) return;
             if (err || (!content && missing)) {
                 [batch fail:err ? err.code : EIO display:0];
                 return;
@@ -267,7 +262,7 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                     [batch fail:EIO display:screen->display];
                     return;
                 }
-                if (![batch canSubmit]) return;
+                if (![batch canSubmit:YES]) return;
                 [SCScreenshotManager captureImageWithFilter:entry.filter configuration:config
                     completionHandler:^(CGImageRef image, NSError *error) {
                     [batch complete:i image:image error:error];
@@ -279,26 +274,40 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
         else [SCShareableContent getShareableContentExcludingDesktopWindows:excluded_count == 0
             onScreenWindowsOnly:excluded_count == 0 completionHandler:submit];
 
-        int64_t status = [batch takeImages:screens count:count failure:failure];
-        NSDictionary<NSNumber *, DDFilterEntry *> *entries = status ? cached : created;
-        if (!entries.count || (status && status != ETIMEDOUT && !*failure)) return status;
+        size_t submitted = 0;
+        int64_t status = [batch waitForImagesWithFailure:failure submitted:&submitted];
+        uint32_t failedDisplay = *failure;
+        if (status && cached.count && submitted && (failedDisplay || status == ETIMEDOUT)) {
+            @synchronized ([DDFilterEntry class]) {
+                // A shared timeout invalidates only submitted requests without images.
+                for (size_t i = 0; i < submitted; ++i) {
+                    uint32_t display = screens[i].display;
+                    if (failedDisplay ? failedDisplay != display : batch->_screens[i].image != NULL) continue;
+                    NSNumber *number = @(display);
+                    DDFilterEntry *entry = cached[number];
+                    if (entry && filters[number] == entry) [filters removeObjectForKey:number];
+                }
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            CGImageRef image = batch->_screens[i].image;
+            batch->_screens[i].image = NULL;
+            if (!status) screens[i].image = image;
+            else if (image) CGImageRelease(image);
+        }
+        if (status || !created.count) return status;
         @synchronized ([DDFilterEntry class]) {
-            if (!status && !filters) filters = [NSMutableDictionary new];
-            for (NSNumber *number in entries) {
+            if (!filters) filters = [NSMutableDictionary new];
+            for (NSNumber *number in created) {
                 DDFilterEntry *existing = filters[number];
-                DDFilterEntry *entry = entries[number];
-                if (status) {
-                    if (existing == entry &&
-                        (status == ETIMEDOUT || *failure == number.unsignedIntValue)) {
-                        [filters removeObjectForKey:number];
-                    }
-                } else if (!existing || (existing.key.generation <= entry.key.generation &&
+                DDFilterEntry *entry = created[number];
+                if (!existing || (existing.key.generation <= entry.key.generation &&
                     !dd_filter_covers(existing.key, entry.key))) {
                     filters[number] = entry;
                 }
             }
         }
-        return status;
+        return 0;
     }
 }
 #pragma clang diagnostic pop

@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <errno.h>
 
 typedef void (^CaptureCompletion)(CGImageRef, NSError *);
 
@@ -16,11 +17,15 @@ enum {
     CaptureRetiredPanel,
     CaptureUnrequestedDisplay,
     CaptureStaleCacheLookup,
+    CapturePartialLookupTimeout,
+    CaptureWarmTimeout,
+    CaptureWarmReverseTimeout,
+    CaptureWarmDisplayTimeout,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
 typedef struct {
-    uint32_t lookups, starts, excluded[2], completed, late, failure, waitTimedOut;
+    uint32_t lookups, starts, excluded[2], completed, late, failure, waitTimedOut, cachedDisplays;
 } CaptureStats;
 
 typedef struct {
@@ -77,7 +82,8 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
     content.windows = fixture->scenario == CaptureMissingPanel || fixture->delivered ||
         (fixture->scenario == CaptureHidePanelDuringLookup && onScreen)
         ? @[pill, canvas] : @[pill, other, canvas];
-    if (fixture->scenario == CaptureLateContent) {
+    if (fixture->scenario == CaptureLateContent ||
+        (fixture->scenario == CapturePartialLookupTimeout && fixture->delivered)) {
         fixture->afterWait = ^{ handler(content, nil); };
     } else {
         handler(content, nil);
@@ -131,6 +137,8 @@ static void deliver(size_t index) {
     ++fixture->delivered;
     if (fixture->scenario == CaptureDisplayError && index == 1) {
         callback(NULL, [NSError errorWithDomain:@"fixture" code:42 userInfo:nil]);
+    } else if (fixture->scenario == CaptureWarmDisplayTimeout && index == 1 && fixture->delivered > 2) {
+        callback(NULL, [NSError errorWithDomain:NSPOSIXErrorDomain code:ETIMEDOUT userInfo:nil]);
     } else {
         callback(fixture->images[index], nil);
     }
@@ -178,10 +186,15 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
             deliver_concurrently();
             if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
         } else {
-            bool forward = fixture->scenario == CaptureLateImage || fixture->scenario == CaptureDisplayError;
+            int lateIndex = fixture->scenario == CaptureLateImage ? 1 : -1;
+            if (fixture->delivered >= 2) {
+                if (fixture->scenario == CaptureWarmTimeout) lateIndex = 1;
+                if (fixture->scenario == CaptureWarmReverseTimeout) lateIndex = 0;
+            }
+            bool forward = lateIndex == 1 || fixture->scenario == CaptureDisplayError;
             for (size_t order = 0; order < 2; ++order) {
                 size_t index = forward ? order : 1 - order;
-                dispatch_time_t ready = start + (fixture->scenario == CaptureLateImage && index == 1 ? late : onTime);
+                dispatch_time_t ready = start + ((int)index == lateIndex ? late : onTime);
                 if (ready >= deadline) break;
                 fixture->now = ready;
                 deliver(index);
@@ -226,11 +239,15 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             fixture = &state;
             uint64_t generation = scenario == CaptureStaleCacheLookup ? 1 : 0;
             int64_t status = dd_fixture_screenshots(screens, 2, ids, count, generation, &stats->failure);
-            if (scenario == CaptureRetiredPanel) [filters removeObjectForKey:@2];
+            if (scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout) {
+                [filters removeObjectForKey:@2];
+            }
             if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel ||
-                scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup) {
+                scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup ||
+                scenario == CapturePartialLookupTimeout || scenario == CaptureWarmTimeout ||
+                scenario == CaptureWarmReverseTimeout || scenario == CaptureWarmDisplayTimeout) {
                 const uint32_t visible[] = {1, 2, 3};
-                size_t steps = scenario == CaptureRetiredPanel ? 1 : 2;
+                size_t steps = scenario == CaptureHidePanel || scenario == CaptureStaleCacheLookup ? 2 : 1;
                 for (size_t step = 0; step < steps && !status; ++step) {
                     for (size_t i = 0; i < 2; ++i) {
                         CGImageRelease(screens[i].image);
@@ -254,6 +271,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             deliver(0);
             deliver(1);
             stats->late += state.delivered - stats->completed;
+            stats->cachedDisplays = (filters[@1] ? 1 : 0) | (filters[@2] ? 2 : 0);
             filters = nil;
             fixture = NULL;
             return status;

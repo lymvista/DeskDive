@@ -36,6 +36,8 @@ pub(crate) struct Hud {
 pub(crate) struct HudState {
     pub(crate) visible: Option<Hud>,
     generation: u64,
+    // Keep the IDs published at the start of this generation as windows hide.
+    shown_ids: [u32; 3],
     show_pending: bool,
 }
 
@@ -48,11 +50,14 @@ impl HudState {
     pub(crate) fn publish(&mut self, visible: Option<Hud>) {
         let previous = self.visible.as_ref().map_or([0; 3], |hud| hud.ids);
         let next = visible.as_ref().map_or([0; 3], |hud| hud.ids);
-        if !self.show_pending
-            && (visible.as_ref().is_some_and(|hud| !hud.ids_complete)
-                || !filter::covers_ids(previous, next))
+        if self.show_pending
+            || visible.as_ref().is_some_and(|hud| !hud.ids_complete)
+            || !filter::covers_ids(previous, next)
         {
-            self.generation = self.generation.wrapping_add(1);
+            if !self.show_pending {
+                self.generation = self.generation.wrapping_add(1);
+            }
+            self.shown_ids = next;
         }
         self.visible = visible;
         self.show_pending = false;
@@ -62,6 +67,14 @@ impl HudState {
         self.snapshot().is_some_and(|(ids, generation)| {
             generation == before.1 && filter::covers_ids(before.0, ids)
         })
+    }
+
+    fn window_retired(&self, generation: u64, id: u32) -> bool {
+        id != 0
+            && self.shown_ids.contains(&id)
+            && self
+                .snapshot()
+                .is_some_and(|(visible, current)| current == generation && !visible.contains(&id))
     }
 
     fn snapshot(&self) -> Option<([u32; 3], u64)> {
@@ -76,6 +89,7 @@ impl HudState {
 pub(crate) static HUD: Mutex<HudState> = Mutex::new(HudState {
     visible: None,
     generation: 0,
+    shown_ids: [0; 3],
     show_pending: false,
 });
 
@@ -592,6 +606,9 @@ mod tests {
             pill_ignoring: false,
         }));
         assert!(state.post_capture_covered(shown));
+        assert!(state.window_retired(shown.1, 2));
+        assert!(!state.window_retired(shown.1, 1));
+        assert!(!state.window_retired(shown.1, 3));
         state.publish(Some(Hud {
             ids: [1, 2, 3],
             ids_complete: true,
@@ -607,8 +624,11 @@ mod tests {
         let before = state.snapshot().unwrap();
         state.publish(None);
         assert!(state.post_capture_covered(before));
+        assert!(!state.window_retired(shown.1, 2));
+        assert!(state.window_retired(before.1, 2));
         state.begin_show();
         assert!(state.snapshot().is_none());
+        assert!(!state.window_retired(before.1, 2));
         assert!(!state.post_capture_covered(before));
     }
 

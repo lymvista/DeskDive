@@ -131,7 +131,6 @@ struct Screenshot {
     display: u32,
     width: u32,
     height: u32,
-    generation: u64,
     image: Option<NonNull<core_graphics::sys::CGImage>>,
 }
 
@@ -141,7 +140,6 @@ impl Screenshot {
             display: screen.id,
             width: screen.pixels.width,
             height: screen.pixels.height,
-            generation: 0,
             image: None,
         }
     }
@@ -167,6 +165,7 @@ unsafe extern "C" {
         count: usize,
         ids: *const u32,
         excluded_count: usize,
+        generation: u64,
         failed_display: *mut u32,
     ) -> i64;
 }
@@ -178,7 +177,17 @@ extern "C" fn dd_filter_covers(old: FilterCacheState, next: FilterCacheState) ->
     old.covers(next)
 }
 
-fn screenshots(screens: &mut [Screenshot], ids: [u32; 3]) -> Result<(), DesktopError> {
+#[unsafe(no_mangle)]
+extern "C" fn dd_hud_window_retired(generation: u64, id: u32) -> bool {
+    HUD.lock()
+        .is_ok_and(|hud| hud.window_retired(generation, id))
+}
+
+fn screenshots(
+    screens: &mut [Screenshot],
+    ids: [u32; 3],
+    generation: u64,
+) -> Result<(), DesktopError> {
     let (ids, count) = active_ids(ids);
     let mut failed_display = 0;
     // The bridge copies its inputs and transfers images only when the batch succeeds.
@@ -188,6 +197,7 @@ fn screenshots(screens: &mut [Screenshot], ids: [u32; 3]) -> Result<(), DesktopE
             screens.len(),
             ids.as_ptr(),
             count,
+            generation,
             &mut failed_display,
         )
     };
@@ -265,10 +275,7 @@ fn capture_displays(
         } else {
             first.as_mut_slice()
         };
-        for request in requests.iter_mut() {
-            request.generation = generation;
-        }
-        screenshots(requests, excluded)?;
+        screenshots(requests, excluded, generation)?;
         return compose_screenshots(bounds, selected, requests);
     }
 
@@ -537,6 +544,10 @@ mod tests {
         MissingPanel,
         LateContent,
         Concurrent,
+        HidePanelDuringLookup,
+        RetiredPanel,
+        UnrequestedDisplay,
+        StaleCacheLookup,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
@@ -692,6 +703,40 @@ mod tests {
     }
 
     #[test]
+    fn fresh_filters_find_a_panel_ordered_out_during_lookup() {
+        let (status, stats, _) = fixture_capture([1, 2, 3], Scenario::HidePanelDuringLookup);
+        assert_eq!(status, 0);
+        assert_eq!(
+            (stats.lookups, stats.starts, stats.excluded),
+            (1, 2, [7; 2])
+        );
+    }
+
+    #[test]
+    fn a_partial_cache_miss_can_skip_a_retired_panel() {
+        let (status, stats, _) = fixture_capture([1, 2, 3], Scenario::RetiredPanel);
+        assert_eq!(status, 0);
+        assert_eq!(
+            (stats.lookups, stats.starts, stats.excluded),
+            (2, 4, [7, 3])
+        );
+    }
+
+    #[test]
+    fn cache_misses_only_build_filters_for_requested_displays() {
+        let (status, stats, _) = fixture_capture([1, 2, 0], Scenario::UnrequestedDisplay);
+        assert_eq!(status, 0);
+        assert_eq!((stats.lookups, stats.starts), (1, 2));
+    }
+
+    #[test]
+    fn a_stale_lookup_keeps_newer_cached_filters() {
+        let (status, stats, _) = fixture_capture([1, 2, 0], Scenario::StaleCacheLookup);
+        assert_eq!(status, 0);
+        assert_eq!((stats.lookups, stats.starts), (2, 6));
+    }
+
+    #[test]
     fn newly_visible_panel_requires_a_fresh_complete_filter() {
         let (status, stats, requests) = fixture_capture([1, 2, 0], Scenario::MissingPanel);
         assert_eq!(status, i64::MIN);
@@ -749,7 +794,7 @@ mod tests {
     fn screen_capture_kit_requires_complete_hud_exclusion() {
         assert!(unsafe { dd_has_screenshots() });
         let display = screens().unwrap()[0];
-        let grab = |ids| screenshots(&mut [Screenshot::new(&display)], ids);
+        let grab = |ids| screenshots(&mut [Screenshot::new(&display)], ids, 0);
         // Pick an ID that ScreenCaptureKit actually exposes. The Quartz
         // list can also include system windows that aren't shareable.
         let windows = window::create_window_list(window::kCGWindowListOptionOnScreenOnly, 0)

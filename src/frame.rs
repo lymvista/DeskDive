@@ -294,16 +294,37 @@ impl FrameGate {
             return RoiComparison::Inconclusive;
         };
         // Ignore rounding noise and alpha. A blinking text caret forms a narrow,
-        // contiguous vertical stroke, unlike a dot, a horizontal rule or a glyph.
-        // The width bound leaves room for a caret rendered on a scaled display
-        // (a 2-logical-pixel caret at 2x is 4 frame pixels wide), and the stroke
-        // only has to be dense rather than solid, so antialiased edge pixels
-        // that fall under the noise floor do not turn a blink into a change.
+        // contiguous vertical stroke. The width bound leaves room for a caret
+        // rendered on a scaled display (a 2-logical-pixel caret at 2x is 4 frame
+        // pixels wide), and the stroke only has to be dense rather than solid,
+        // so antialiased edge pixels that fall under the noise floor do not turn
+        // a blink into a change.
+        //
+        // Density over the bounding box alone is not enough: a solid 4x4 dot is
+        // 100% dense, and two bars separated by blank rows can still reach 75%.
+        // So the stroke must also be genuinely vertical and contiguous:
+        // - at least 4x taller than wide and at least 8px tall, which excludes
+        //   dots, bullets, periods and other near-square marks;
+        // - every row inside the box carries at least half the stroke width in
+        //   changed pixels, so there is no blank gap row (the dot of an i or !,
+        //   or separated bars) and no row narrows to a stray pixel;
+        // - no blank column inside the box, so side-by-side marks do not pass.
+        // A plain vertical glyph stroke (l, I, |) is geometrically the same
+        // shape as a caret and still reads as flicker; shape alone cannot
+        // separate those, and this check does not pretend otherwise.
         const CARET_MAX_WIDTH: u32 = 4;
         const CARET_MAX_HEIGHT: u32 = 48;
-        const CARET_MIN_HEIGHT: u32 = 4;
+        const CARET_MIN_HEIGHT: u32 = 8;
         let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
         let mut changed = 0;
+        // Changed-pixel count per row, indexed from the first changed row.
+        // Scanning top-down keeps `top` fixed once set, and the height bound
+        // below returns before any index can leave the array.
+        let mut row_changed = [0u32; CARET_MAX_HEIGHT as usize];
+        // Distinct changed columns; at most CARET_MAX_WIDTH can exist before
+        // the width bound below returns.
+        let mut columns = [(0u32, 0u32); CARET_MAX_WIDTH as usize];
+        let mut column_count = 0;
         for row in 0..h {
             for col in 0..w {
                 let a = before.frame.get_pixel(x + col, y + row);
@@ -319,13 +340,28 @@ impl FrameGate {
                 if right - left > CARET_MAX_WIDTH || bottom - top > CARET_MAX_HEIGHT {
                     return RoiComparison::MeaningfulChange;
                 }
+                row_changed[(row - top) as usize] += 1;
+                match columns[..column_count].iter_mut().find(|(c, _)| *c == col) {
+                    Some((_, count)) => *count += 1,
+                    None => {
+                        columns[column_count] = (col, 1);
+                        column_count += 1;
+                    }
+                }
             }
         }
         if changed == 0 {
-            RoiComparison::Unchanged
-        } else if bottom - top >= CARET_MIN_HEIGHT
-            && changed * 4 >= (right - left) * (bottom - top) * 3
-        {
+            return RoiComparison::Unchanged;
+        }
+        let (width, height) = (right - left, bottom - top);
+        let min_row = width.div_ceil(2);
+        let contiguous_stroke = height >= CARET_MIN_HEIGHT
+            && height >= width * 4
+            && column_count as u32 == width
+            && row_changed[..height as usize]
+                .iter()
+                .all(|&count| count >= min_row);
+        if contiguous_stroke && changed * 4 >= width * height * 3 {
             RoiComparison::CursorFlickerOnly
         } else {
             RoiComparison::MeaningfulChange
@@ -424,17 +460,89 @@ mod tests {
         assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
     }
 
+    /// A 4x32 stroke whose edge columns only clear the noise floor on half
+    /// their rows: the left edge on the top half, the right edge on the
+    /// bottom half. The measured box stays 4 wide on both sides, and exactly
+    /// 96 of its 128 pixels changed, the 75% density boundary. Dropping one
+    /// more pixel leaves every other caret property intact (box, aspect,
+    /// contiguity), so only the density rule can reject it.
+    fn antialiased_caret(drop_one: bool) -> Observation {
+        let mut after = observation(2, &[(51, 40, 2, 32), (50, 40, 1, 16), (53, 56, 1, 16)]);
+        if drop_one {
+            Arc::make_mut(&mut after.frame).put_pixel(51, 40, Rgba([0, 0, 0, 255]));
+        }
+        after
+    }
+
     #[test]
     fn a_caret_with_antialiased_edges_is_flicker_only() {
-        // The stroke is 4 wide, but a quarter of its pixels differ by less
-        // than the noise floor, so the counted change is not a solid block.
-        let mut after = observation(2, &[(50, 40, 4, 32)]);
-        let frame = Arc::make_mut(&mut after.frame);
-        for row in 40..72 {
-            frame.put_pixel(53, row, Rgba([2, 2, 2, 255]));
-        }
+        // 96/128 changed pixels is exactly the density boundary.
         let before = observation(1, &[]);
-        assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
+        assert_eq!(
+            compare(&before, &antialiased_caret(false)),
+            RoiComparison::CursorFlickerOnly
+        );
+    }
+
+    #[test]
+    fn a_stroke_below_the_density_boundary_is_a_meaningful_change() {
+        // 95/128 changed pixels, same 4x32 box: just under the boundary.
+        let before = observation(1, &[]);
+        assert_eq!(
+            compare(&before, &antialiased_caret(true)),
+            RoiComparison::MeaningfulChange
+        );
+    }
+
+    #[test]
+    fn a_dot_is_a_meaningful_change() {
+        // A solid 4x4 status dot or bullet is 100% dense, but it is not a
+        // vertical stroke: too short, and no taller than it is wide.
+        let before = observation(1, &[]);
+        let after = observation(2, &[(50, 40, 4, 4)]);
+        assert_eq!(compare(&before, &after), RoiComparison::MeaningfulChange);
+    }
+
+    #[test]
+    fn a_short_thick_bar_is_a_meaningful_change() {
+        // 4x12 is solid and contiguous, but only 3x taller than wide; a caret
+        // rendered 4px wide by scaling is proportionally taller than this.
+        let before = observation(1, &[]);
+        let after = observation(2, &[(50, 40, 4, 12)]);
+        assert_eq!(compare(&before, &after), RoiComparison::MeaningfulChange);
+    }
+
+    #[test]
+    fn a_disconnected_glyph_is_a_meaningful_change() {
+        // An i (dot over stem) and an exclamation mark (stem over dot) are
+        // each dense inside their box, but the blank gap rows break the
+        // stroke, so neither is a caret blink.
+        let before = observation(1, &[]);
+        let dotted_i = observation(2, &[(50, 40, 2, 2), (50, 44, 2, 10)]);
+        assert_eq!(compare(&before, &dotted_i), RoiComparison::MeaningfulChange);
+        let exclamation = observation(2, &[(50, 40, 2, 10), (50, 52, 2, 2)]);
+        assert_eq!(
+            compare(&before, &exclamation),
+            RoiComparison::MeaningfulChange
+        );
+    }
+
+    #[test]
+    fn separated_bars_are_a_meaningful_change() {
+        // Two solid 4x18 bars with 12 blank rows between them fill exactly
+        // 75% of their 4x48 box; the blank rows are what give them away.
+        let before = observation(1, &[]);
+        let after = observation(2, &[(50, 20, 4, 18), (50, 50, 4, 18)]);
+        assert_eq!(compare(&before, &after), RoiComparison::MeaningfulChange);
+    }
+
+    #[test]
+    fn side_by_side_marks_are_a_meaningful_change() {
+        // Marks filling 75% of a 4x16 box but leaving a blank column inside
+        // it are not one caret; only the blank column rejects this shape.
+        let before = observation(1, &[]);
+        let after = observation(2, &[(50, 40, 2, 16), (53, 40, 1, 16)]);
+        assert_eq!(compare(&before, &after), RoiComparison::MeaningfulChange);
     }
 
     #[test]

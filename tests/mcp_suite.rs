@@ -8,8 +8,8 @@ use deskdive::{
     control::{ControlHandle, ExecutionMode, GrantOwner, SessionState},
     desktop::{FakeDesktop, InputKind, MonitorInfo, Primitive, Rect},
     mcp::{serve_rw, serve_rw_attached},
-    overlay::PillState,
-    ui_copy::ERR_MCP_BLOCKED,
+    overlay::{NoopOverlay, PillState},
+    ui_copy::{ERR_MCP_BLOCKED, ERR_REVIEW_UNAVAILABLE},
 };
 use serde_json::{Value, json};
 use support::*;
@@ -911,6 +911,81 @@ async fn guide_can_draw_but_review_rejects_canvas_changes_on_both_transports() {
         assert_blocked(&request(annotation).await, "reviewing");
         assert_eq!(io.last_review().review_id, id);
         assert!(io.applied.lock().unwrap().is_empty());
+        if let Some(task) = task {
+            server.cancellation_token().cancel();
+            task.await.unwrap().unwrap();
+        } else {
+            control.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn headless_overlay_refuses_confirmation_gated_actions_without_entering_reviewing() {
+    use deskdive::{
+        config::AppConfig,
+        daemon::{DaemonServer, LocalIpcClient, spawn_ipc_server},
+        mcp::serve_rw_over_ipc,
+        overlay::Overlay,
+        telemetry::JsonlLedger,
+    };
+    for remote in [false, true] {
+        let io = Arc::new(Harness::default());
+        let overlay: Arc<dyn Overlay> = Arc::new(NoopOverlay::new());
+        let control = io.start_with_overlay(config(), overlay.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new(
+            control.clone(),
+            overlay,
+            dir.path().join("app.toml"),
+            &AppConfig::default(),
+            JsonlLedger::new(dir.path().join("logs")).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        let endpoint = dir.path().join("run/mcp.sock");
+        #[cfg(windows)]
+        let endpoint =
+            std::path::PathBuf::from(format!(r"\\.\pipe\deskdive-test-{}", uuid::Uuid::new_v4()));
+        let task = remote.then(|| spawn_ipc_server(&endpoint, server.clone()).unwrap());
+        let request = |rpc: Value| {
+            let control = control.clone();
+            let client = Arc::new(LocalIpcClient::new(&endpoint));
+            async move {
+                if !remote {
+                    return exchange(&control, &[rpc]).await.remove(0);
+                }
+                let line = format!("{rpc}\n");
+                let mut out = vec![];
+                serve_rw_over_ipc(client, line.as_bytes(), &mut out)
+                    .await
+                    .unwrap();
+                serde_json::from_slice(&out).unwrap()
+            }
+        };
+        let refused = request(call(
+            1,
+            "desktop_act",
+            json!({"action":{"key":{"chord":["Delete"]}}}),
+        ))
+        .await;
+        let refused = &refused["result"];
+        assert_eq!(refused["isError"], true);
+        assert_eq!(refused["structuredContent"]["status"], "failed");
+        assert_eq!(
+            refused["structuredContent"]["reason"],
+            ERR_REVIEW_UNAVAILABLE
+        );
+        let status = request(call(2, "session_status", json!({}))).await;
+        let status = &status["result"]["structuredContent"];
+        assert_eq!(status["state"], "ready");
+        assert!(status["review_id"].is_null());
+        let safe = request(call(3, "desktop_act", json!({"action":{"text":"safe"}}))).await;
+        assert_eq!(safe["result"]["structuredContent"]["status"], "executed");
+        assert_eq!(
+            *io.applied.lock().unwrap(),
+            [(1, Primitive::Text("safe".into()))]
+        );
         if let Some(task) = task {
             server.cancellation_token().cancel();
             task.await.unwrap().unwrap();

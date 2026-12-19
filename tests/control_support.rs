@@ -98,10 +98,18 @@ impl Harness {
     }
 
     pub async fn start_with_config(self: &Arc<Self>, config: ControlConfig) -> ControlHandle {
+        self.start_with_overlay(config, self.clone()).await
+    }
+
+    pub async fn start_with_overlay(
+        self: &Arc<Self>,
+        config: ControlConfig,
+        overlay: Arc<dyn Overlay>,
+    ) -> ControlHandle {
         start_control(
             config,
             self.clone(),
-            self.clone(),
+            overlay,
             Some(self.clone()),
             ModelBundle {
                 decider: Arc::new(NoopDecider),

@@ -145,15 +145,17 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
     if cancelled.load(Ordering::Acquire) {
         return Err(DesktopError::Cancelled);
     }
+    // A background process may only take the foreground under the rules
+    // documented for SetForegroundWindow; a long-lived MCP or daemon process
+    // usually keeps that right for its first activation only. A refusal is
+    // therefore not fatal: report `Ok(false)` so the caller can fall back to
+    // its native activation path, and let exact-ID verification decide.
     unsafe {
-        if SetForegroundWindow(hwnd) == 0 {
-            return Err(DesktopError::Backend(format!(
-                "focus_window failed: could not activate window {id}"
-            )));
-        }
+        SetForegroundWindow(hwnd);
     }
-    // SetForegroundWindow can settle asynchronously; wait briefly for the
-    // foreground handle to reflect the target before post-activation capture.
+    // SetForegroundWindow can settle asynchronously (and occasionally reports
+    // a refusal for a window that still comes to the front), so wait briefly
+    // for the foreground handle to reflect the target before deciding.
     let deadline = Instant::now() + FOREGROUND_SETTLE_TIMEOUT;
     while unsafe { GetForegroundWindow() } != hwnd && Instant::now() < deadline {
         if cancelled.load(Ordering::Acquire) {
@@ -161,7 +163,7 @@ fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, D
         }
         std::thread::sleep(FOREGROUND_SETTLE_POLL);
     }
-    Ok(true)
+    Ok(unsafe { GetForegroundWindow() } == hwnd)
 }
 
 pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, DesktopError> {

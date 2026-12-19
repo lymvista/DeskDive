@@ -97,10 +97,11 @@ pub fn pick_focus_window<'a>(candidates: &'a [FocusCandidate], target: &str) -> 
             || app_lower
                 .as_deref()
                 .is_some_and(|app| app.contains(&needle))
-            || class_lower
-                .as_deref()
-                .is_some_and(|class| class.contains(&needle))
         {
+            // Class names match only exactly (Tier 1). Toolkit classes such as
+            // Win32 `Chrome_WidgetWin_1` (every Chromium/Electron app) or
+            // `HwndWrapper[...]` (every WPF app) are shared by unrelated apps,
+            // so a substring of one says nothing about which app was meant.
             Some(3)
         } else {
             None
@@ -244,6 +245,49 @@ mod tests {
     }
 
     #[test]
+    fn toolkit_class_substrings_do_not_match_unrelated_apps() {
+        // Chrome is not running: Edge and Electron apps share the Chromium
+        // window class, which must not make them match "Chrome".
+        let edge_only = vec![
+            candidate(
+                "0x1e0464",
+                "New tab - Personal - Microsoft\u{200b} Edge",
+                Some("msedge.exe"),
+                Some("Chrome_WidgetWin_1"),
+            ),
+            candidate(
+                "0x10250",
+                "Program Manager",
+                Some("explorer.exe"),
+                Some("Progman"),
+            ),
+        ];
+        assert_eq!(pick_focus_window(&edge_only, "Chrome"), FocusMatch::None);
+        let electron_only = vec![candidate(
+            "0x270928",
+            "GitHub Desktop",
+            Some("GitHubDesktop.exe"),
+            Some("Chrome_WidgetWin_1"),
+        )];
+        assert_eq!(
+            pick_focus_window(&electron_only, "chrome"),
+            FocusMatch::None
+        );
+        let wpf = vec![candidate(
+            "0x508ae",
+            "Status",
+            Some("NetTool.exe"),
+            Some("HwndWrapper[NetTool.exe;;006eff03]"),
+        )];
+        assert_eq!(pick_focus_window(&wpf, "wrapper"), FocusMatch::None);
+        // An exact class name still matches at Tier 1.
+        assert_eq!(
+            pick_focus_window(&electron_only, "Chrome_WidgetWin_1"),
+            FocusMatch::Unique(&electron_only[0])
+        );
+    }
+
+    #[test]
     fn windows_executable_does_not_split_on_dots_for_tier1_app_match() {
         let candidates = vec![
             candidate(
@@ -330,7 +374,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_window_tier3_matches_substring_in_title_app_or_class_name() {
+    fn focus_window_tier3_matches_substring_in_title_or_app_but_not_class_name() {
         let candidates = vec![
             candidate(
                 "0x1",
@@ -344,8 +388,13 @@ mod tests {
             pick_focus_window(&candidates, "thunder"),
             FocusMatch::Unique(&candidates[0])
         );
+        // Class names match only exactly (Tier 1), never by substring.
         assert_eq!(
             pick_focus_window(&candidates, "MozillaMail"),
+            FocusMatch::None
+        );
+        assert_eq!(
+            pick_focus_window(&candidates, "MozillaMailClass"),
             FocusMatch::Unique(&candidates[0])
         );
     }

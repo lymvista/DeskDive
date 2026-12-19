@@ -6011,3 +6011,246 @@ async fn hud_editing_remember_returns_to_active_state() {
     .unwrap();
     control.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn noop_overlay_refuses_confirmation_gated_actions_outside_mcp() {
+    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_overlay(
+            ControlConfig {
+                action_block_enabled: true,
+                ..config()
+            },
+            Arc::new(NoopOverlay::new()),
+        )
+        .await;
+
+    // Direct non-MCP submission fails fast before entering Reviewing.
+    let direct = submit(&control, delete()).await.unwrap();
+    assert_eq!(direct, ResultMsg::Failed(ERR_REVIEW_UNAVAILABLE.into()));
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert!(status.review_id.is_none());
+
+    // Action block containing a destructive step aborts cleanly with the same error.
+    let block = ActionBlock::new(vec![ActionBlockStep::PressKey {
+        chord: vec!["Delete".into()],
+    }])
+    .unwrap();
+    let block_result = submit(&control, Update::Block(block)).await.unwrap();
+    assert!(matches!(
+        block_result,
+        ResultMsg::Block(BlockOutcome::Aborted {
+            completed_steps: 0,
+            planned_steps: 1,
+            state: SessionState::Ready,
+            ref reason,
+        }) if reason == ERR_REVIEW_UNAVAILABLE
+    ));
+    assert!(control.status().await.unwrap().review_id.is_none());
+
+    // Non-MCP Brain turn tool call also receives Failed instead of entering Reviewing.
+    control.command("remove it".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let id = queue_brain_update(&io, &control, delete()).await;
+    until_inputs(&io, offset + 1).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[offset],
+        BrainInput::ToolResult {
+            command_id,
+            result: ResultMsg::Failed(reason),
+        } if command_id == &id && reason == ERR_REVIEW_UNAVAILABLE
+    ));
+    let status = control.status().await.unwrap();
+    assert_ne!(status.state, SessionState::Reviewing);
+    assert!(status.review_id.is_none());
+    assert!(io.applied.lock().unwrap().is_empty());
+
+    // Subsequent safe action still executes normally.
+    let safe = submit(&control, Update::Ready(Action::Text("safe".into())))
+        .await
+        .unwrap();
+    assert!(matches!(safe, ResultMsg::Executed { .. }));
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Text(text))] if text == "safe"
+    ));
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn noop_overlay_step_confirm_refuses_safe_action_without_entering_reviewing() {
+    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_overlay(
+            ControlConfig {
+                execution_mode: ExecutionMode::StepConfirm,
+                ..config()
+            },
+            Arc::new(NoopOverlay::new()),
+        )
+        .await;
+    let mut events = control.events().await.unwrap();
+
+    let result = submit(&control, Update::Ready(Action::Text("safe".into())))
+        .await
+        .unwrap();
+    assert_eq!(result, ResultMsg::Failed(ERR_REVIEW_UNAVAILABLE.into()));
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert!(status.review_id.is_none());
+    assert!(io.applied.lock().unwrap().is_empty());
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            SessionEvent::State(SessionState::Reviewing)
+        ));
+    }
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn noop_overlay_mixed_action_block_aborts_on_destructive_step_without_reviewing() {
+    use deskdive::{overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+
+    let io = Arc::new(Harness::default());
+    let control = io
+        .start_with_overlay(
+            ControlConfig {
+                action_block_enabled: true,
+                ..config()
+            },
+            Arc::new(NoopOverlay::new()),
+        )
+        .await;
+    let mut events = control.events().await.unwrap();
+
+    let block = ActionBlock::new(vec![
+        ActionBlockStep::TypeText {
+            text: "first".into(),
+        },
+        ActionBlockStep::PressKey {
+            chord: vec!["Delete".into()],
+        },
+        ActionBlockStep::TypeText {
+            text: "tail".into(),
+        },
+    ])
+    .unwrap();
+    let result = submit(&control, Update::Block(block)).await.unwrap();
+    assert!(matches!(
+        result,
+        ResultMsg::Block(BlockOutcome::Aborted {
+            completed_steps: 1,
+            planned_steps: 2,
+            state,
+            ref reason,
+        }) if state != SessionState::Reviewing && reason == ERR_REVIEW_UNAVAILABLE
+    ));
+    assert!(matches!(
+        io.applied.lock().unwrap().as_slice(),
+        [(_, Primitive::Text(text))] if text == "first"
+    ));
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert!(status.review_id.is_none());
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            SessionEvent::State(SessionState::Reviewing)
+        ));
+    }
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn noop_overlay_refusal_does_not_leave_stale_review_observation() {
+    use deskdive::{desktop::FakeDesktop, overlay::NoopOverlay, ui_copy::ERR_REVIEW_UNAVAILABLE};
+
+    let io = Arc::new(Harness::default());
+    let desktop = Arc::new(FakeDesktop::new());
+    let control = start_control(
+        config(),
+        desktop.clone(),
+        Arc::new(NoopOverlay::new()),
+        Some(io.clone()),
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+
+    control.command("edit".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let refused_obs = control.status().await.unwrap().observation_id;
+    assert_eq!(refused_obs, Some(1));
+
+    // FakeDesktop has no active window, so single Backspace captures frame 2 before refusal.
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let backspace_id = queue_brain_update(
+        &io,
+        &control,
+        Update::Ready(Action::Key {
+            chord: vec!["Backspace".into()],
+        }),
+    )
+    .await;
+    until_inputs(&io, offset + 2).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[offset],
+        BrainInput::ToolResult {
+            command_id,
+            result: ResultMsg::Failed(reason),
+        } if command_id == &backspace_id && reason == ERR_REVIEW_UNAVAILABLE
+    ));
+    let after_refusal = control.status().await.unwrap();
+    assert_ne!(after_refusal.observation_id, refused_obs);
+    assert!(desktop.recorded().is_empty());
+
+    // Action::Wait bypasses admission, keeping review_observation untouched if it had leaked.
+    let wait_envelope = envelope(&after_refusal);
+    let brain = io.brains.lock().unwrap().last().unwrap().1.clone();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: wait_envelope.clone(),
+            update: Update::Ready(Action::Wait(Duration::from_secs(60))),
+        })
+        .unwrap();
+    timeout(Duration::from_secs(2), async {
+        while control.status().await.unwrap().next_seq <= wait_envelope.seq {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let stale_cancel = Envelope {
+        observation_id: refused_obs,
+        ..wait_envelope
+    };
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: stale_cancel.clone(),
+            update: Update::Cancelled("cancel".into()),
+        })
+        .unwrap();
+    assert!(matches!(
+        control
+            .submit(stale_cancel, Update::Cancelled("cancel".into()))
+            .await
+            .unwrap(),
+        ResultMsg::Nack { ref reason, .. } if reason == "Stale observation"
+    ));
+    assert_eq!(control.status().await.unwrap().state, SessionState::Running);
+    control.stop().await.unwrap();
+}

@@ -377,8 +377,14 @@ impl Owner {
                         self.job = None;
                         self.active_command = None;
                         self.review_observation = match completion {
-                            Completion::Admitted(_, _, Ok(AdmissionDecision::Review { .. })) => self.status.observation_id,
-                            Completion::Proposed(..) | Completion::Rechecked(..) => self.review_observation,
+                            Completion::Admitted(_, _, Ok(AdmissionDecision::Review { .. }))
+                                if self.overlay.supports_confirmation() =>
+                            {
+                                self.status.observation_id
+                            }
+                            Completion::Proposed(..) | Completion::Rechecked(..) => {
+                                self.review_observation
+                            }
                             _ => None,
                         };
                         if let Completion::Observed(reply, Err(error)) = completion {
@@ -937,6 +943,16 @@ impl Owner {
                     }));
                 }
                 Ok(AdmissionDecision::Review { review_id, deadline }) => {
+                    if !self.overlay.supports_confirmation() {
+                        self.finish_step(
+                            reply,
+                            None,
+                            Ok(ResultMsg::Failed(
+                                crate::ui_copy::ERR_REVIEW_UNAVAILABLE.into(),
+                            )),
+                        );
+                        return;
+                    }
                     self.propose(update, reply, review_id, deadline);
                 }
                 Ok(AdmissionDecision::Block(reason)) => {

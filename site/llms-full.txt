@@ -17,13 +17,13 @@ DeskDive is an open-source (`MIT OR Apache-2.0`), native Rust desktop control ru
 | Feature | DeskDive (v0.4.0) | OpenAI Skydive |
 | --- | --- | --- |
 | **License** | `MIT OR Apache-2.0` | Proprietary |
-| **Platforms** | Linux (X11 and Wayland), macOS, Windows | macOS ChatGPT desktop app only |
+| **Platforms** | Linux (X11 and Wayland), macOS, Windows | macOS & Windows ChatGPT desktop app (no Linux) |
 | **Models** | Any model across 5 swappable roles | OpenAI models only |
-| **Cost & availability** | Single ~14–18 MB binary; $0 local or BYO keys; available globally | ChatGPT Pro (`$100–$500/mo`) or Business Premium (`$125/mo`); personal Pro unavailable in EEA/UK/Switzerland |
+| **Cost & availability** | Single ~14–18 MB binary; $0 local or BYO keys; available globally | ChatGPT Pro (`$100–$500/mo`) or Business Premium (`$125/mo`); 1 hr/wk promo for eligible Plus & Business Standard until Jan 2, 2027; personal Plus/Pro excluded in EEA/UK/Switzerland |
 | **Agent & CLI integration** | TUI, 18 `--json` CLI commands, native MCP (`deskdive connect`), local ACP uplinks | Consumer desktop UI |
 | **Safety controls** | Physical takeover pause, double-`Escape` / `Stop`, `dry_run` / `confirm_all`, `Calm` `300 ms` guard, local `Confirm` gate | Managed inside ChatGPT app |
 
-**Bottom line**: DeskDive fits teams and developers who need cross-platform desktop control (Linux, Windows, or macOS), custom or local offline models, scriptable CLI/MCP/ACP integration, or local human-in-the-loop safety gating without a macOS-only ChatGPT Pro subscription.
+**Bottom line**: DeskDive fits teams and developers who need cross-platform desktop control (Linux, Windows, or macOS), custom or local offline models, scriptable CLI/MCP/ACP integration, or local human-in-the-loop safety gating without weekly subscription caps, regional exclusions, or Linux gaps.
 
 ## Architecture & Interfaces
 
@@ -73,7 +73,7 @@ Prebuilt `v0.4.0` archives ship with `SHA256SUMS` for `x86_64-unknown-linux-gnu`
 ## Frequently Asked Questions
 
 ### What is the best open-source alternative to OpenAI Skydive?
-DeskDive is an `MIT OR Apache-2.0` native Rust alternative to OpenAI Skydive (~14–18 MB single binary). Unlike macOS-only, OpenAI-only Skydive on ChatGPT Pro (`$100–$500/mo`), DeskDive runs on Linux (X11 and Wayland), macOS, and Windows with any model, offline local inference, scriptable CLI/MCP tools, and local confirmation gating.
+DeskDive is an `MIT OR Apache-2.0` native Rust alternative to OpenAI Skydive (~14–18 MB single binary). Unlike OpenAI-only Skydive on macOS and Windows (no Linux; ChatGPT Pro `$100–$500/mo` or Business Premium `$125/mo`, with a 1 hr/wk Plus/Business Standard promo until Jan 2, 2027), DeskDive runs on Linux (X11 and Wayland), macOS, and Windows with any model, offline local inference, scriptable CLI/MCP tools, and local confirmation gating.
 
 ### How do I give Claude Code, Codex, OpenCode, or Cursor desktop control?
 Install DeskDive and run `deskdive connect claude-code` (or `codex`, `opencode`, `cursor`). It registers `deskdive mcp` cleanly without modifying existing providers or environment variables, exposing 6 desktop tools (`desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). Agents can also follow https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md directly.

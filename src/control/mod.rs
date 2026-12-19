@@ -690,7 +690,11 @@ impl ControlHandle {
     }
 
     /// A proposal requiring review returns a Nack without applying it. Only a
-    /// matching local confirmation can resume that specific proposal.
+    /// matching local confirmation can resume that specific proposal. When the
+    /// active overlay does not support local confirmation
+    /// (`!supports_confirmation()`), confirmation-gated proposals return
+    /// [`ResultMsg::Failed`] immediately without entering
+    /// [`SessionState::Reviewing`] or applying input.
     pub async fn submit(
         &self,
         envelope: Envelope,

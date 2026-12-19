@@ -72,6 +72,23 @@ deskdive credential list
 
 Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you explicitly set `api_key_env` or `credential_name`.
 
+## Custom provider headers
+
+Some gateways require extra HTTP headers on inference requests, such as a stable routing session ID or attribution header. Add them per provider with a `headers` table (or pass `--header NAME=VALUE` repeatedly to `deskdive provider add|edit`):
+
+```toml
+[providers.gateway]
+kind = "openai-compat"
+endpoint = "https://gateway.example/v1"
+model = "<your-model-id>"
+api_key_env = "GATEWAY_API_KEY"
+
+[providers.gateway.headers]
+x-session-id = "deskdive"
+```
+
+Configured headers are sent on that provider's model HTTP and WebSocket requests, including speech, motor and verification roles. Header names must be valid HTTP tokens, values must be single-line and non-empty, and DeskDive-managed headers (`authorization`, `x-api-key`, `x-goog-api-key`, `content-type`, `host`, framing headers) are rejected. Literal secrets are not allowed in header values; keep credentials in `api_key_env` or `credential_name`.
+
 ## Execution modes, pacing, and HUD settings
 
 Under `[control]`:

@@ -67,7 +67,8 @@ impl Live {
         motor: MotorMode,
     ) -> Result<Self, ModelError> {
         let (url, model) = route(profile)?;
-        let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
+        let transport =
+            Transport::new(url.as_str(), key, "x-goog-api-key")?.with_headers(&profile.headers)?;
         let wire = GeminiLive {
             model: format!("models/{model}"),
             stable_prefix: profile

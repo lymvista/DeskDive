@@ -236,6 +236,8 @@ pub struct ProviderFields {
     credential_name: Option<String>,
     #[arg(long, action = clap::ArgAction::Set)]
     thinking: Option<bool>,
+    #[arg(long = "header", value_name = "NAME=VALUE", action = clap::ArgAction::Append)]
+    headers: Vec<String>,
 }
 
 #[derive(Subcommand)]

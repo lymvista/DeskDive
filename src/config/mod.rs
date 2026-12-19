@@ -132,6 +132,8 @@ pub struct ProviderConfig {
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
     pub cache: Option<ProviderCacheConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -460,7 +462,42 @@ impl ProviderConfig {
             api_key_env: self.api_key_env.clone(),
             thinking: self.thinking,
             reasoning_effort: self.reasoning_effort.clone(),
+            headers: self.headers.clone(),
         }
+    }
+
+    fn validate_headers(&self) -> Result<(), ModelError> {
+        use reqwest::header::{HeaderName, HeaderValue};
+        const RESERVED: [&str; 10] = [
+            "authorization",
+            "proxy-authorization",
+            "x-api-key",
+            "x-goog-api-key",
+            "content-type",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "upgrade",
+            "host",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, value) in &self.headers {
+            let header = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| invalid("Invalid provider header name"))?;
+            if RESERVED.contains(&header.as_str()) {
+                return Err(invalid("Provider header is managed by DeskDive"));
+            }
+            if !seen.insert(header.as_str().to_owned()) {
+                return Err(invalid("Duplicate provider header name"));
+            }
+            if looks_secret(value) {
+                return Err(invalid("Remove literal credentials from provider headers"));
+            }
+            if value.trim().is_empty() || HeaderValue::from_str(value).is_err() {
+                return Err(invalid("Invalid provider header value"));
+            }
+        }
+        Ok(())
     }
 
     fn validate_references(&self) -> Result<(), ModelError> {
@@ -493,6 +530,7 @@ impl ProviderConfig {
             return Err(invalid("Remove literal credentials from provider settings"));
         }
         self.validate_references()?;
+        self.validate_headers()?;
         if self.kind.trim().is_empty()
             || self.model.as_ref().is_some_and(|s| s.trim().is_empty())
             || self.vision_max_edge == Some(0)

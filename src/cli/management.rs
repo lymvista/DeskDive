@@ -168,7 +168,7 @@ pub fn dispatch_config(path: &Path, action: ConfigCommand) -> Result<Value, Mode
 }
 
 impl ProviderFields {
-    fn apply(self, mut provider: ProviderConfig) -> ProviderConfig {
+    fn apply(self, mut provider: ProviderConfig) -> Result<ProviderConfig, ModelError> {
         if let Some(kind) = self.kind {
             provider.kind = kind;
         }
@@ -178,7 +178,17 @@ impl ProviderFields {
         provider.api_key_env = self.api_key_env.or(provider.api_key_env);
         provider.credential_name = self.credential_name.or(provider.credential_name);
         provider.thinking = self.thinking.or(provider.thinking);
-        provider
+        for header in self.headers {
+            let (name, value) = header
+                .split_once('=')
+                .ok_or_else(|| ModelError::Config("Expected --header NAME=VALUE".into()))?;
+            let name = name.trim().to_ascii_lowercase();
+            provider
+                .headers
+                .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+            provider.headers.insert(name, value.trim().to_owned());
+        }
+        Ok(provider)
     }
 }
 
@@ -195,7 +205,7 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
         }
         Add { name, fields } => ModelEdit::Add {
             name,
-            provider: fields.apply(ProviderConfig::default()),
+            provider: fields.apply(ProviderConfig::default())?,
         },
         Edit {
             name,
@@ -210,7 +220,7 @@ pub async fn dispatch_provider(path: &Path, action: ProviderCommand) -> Result<V
             ModelEdit::Edit {
                 name: rename.unwrap_or_else(|| name.clone()),
                 original: name,
-                provider: fields.apply(provider),
+                provider: fields.apply(provider)?,
             }
         }
         Remove { name } => ModelEdit::Remove { name },

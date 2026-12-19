@@ -95,6 +95,7 @@ impl Client {
             reasoning_effort: None,
             api_key_env: None,
             cache: None,
+            headers: Default::default(),
         };
         let brain = brain::build(&profile, Some("loopback")).unwrap();
         let ctx = Ctx {

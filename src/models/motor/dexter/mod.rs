@@ -13,7 +13,10 @@ use tokio::{
 };
 use tokio_tungstenite::{
     connect_async_with_config,
-    tungstenite::{client::IntoClientRequest, http::HeaderValue},
+    tungstenite::{
+        client::IntoClientRequest,
+        http::{HeaderMap, HeaderValue},
+    },
 };
 use url::Url;
 
@@ -37,7 +40,7 @@ struct Warm {
 pub(super) struct Dexter {
     billing: super::Billing,
     endpoint: Url,
-    auth: Option<HeaderValue>,
+    headers: HeaderMap,
     warm: Arc<Mutex<Option<Warm>>>,
 }
 
@@ -55,18 +58,18 @@ impl Dexter {
         if endpoint.path() == "/" {
             endpoint.set_path("/ws");
         }
-        let auth = key
-            .map(|key| {
-                let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
-                    .map_err(|_| ModelError::Config("Invalid VLA credential".into()))?;
-                auth.set_sensitive(true);
-                Ok(auth)
-            })
-            .transpose()?;
+        let mut headers = HeaderMap::new();
+        if let Some(key) = key {
+            let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| ModelError::Config("Invalid VLA credential".into()))?;
+            auth.set_sensitive(true);
+            headers.insert("authorization", auth);
+        }
+        crate::models::brain::transport::add_headers(&mut headers, &profile.headers)?;
         Ok(Self {
             billing,
             endpoint,
-            auth,
+            headers,
             warm: Arc::default(),
         })
     }
@@ -104,9 +107,7 @@ impl Dexter {
             .as_str()
             .into_client_request()
             .map_err(|_| ModelError::Config("Invalid VLA endpoint".into()))?;
-        if let Some(auth) = &self.auth {
-            request.headers_mut().insert("authorization", auth.clone());
-        }
+        request.headers_mut().extend(self.headers.clone());
         // Don't hold a short instruction or acknowledgement behind a video frame.
         let (ws, _) = connect_async_with_config(request, None, true)
             .await

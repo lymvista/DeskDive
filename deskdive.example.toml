@@ -49,6 +49,9 @@ hud_scale = 1.0
 # endpoint = "https://api.example.com/v1"
 # model = "<your-model-id>"
 # api_key_env = "OPENAI_API_KEY"
+# Optional non-secret HTTP headers sent with model requests for this provider:
+# [providers.openai_compat.headers]
+# x-session-id = "deskdive"
 
 # Anthropic Messages (explicit model ID required):
 # [providers.claude]

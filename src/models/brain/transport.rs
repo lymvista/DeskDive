@@ -1,5 +1,5 @@
 //! Shared transport for model streams. Dropping a stream drops its producer and socket.
-use std::{future::Future, io, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, future::Future, io, net::SocketAddr, time::Duration};
 
 use futures::{
     FutureExt, SinkExt, StreamExt, TryStreamExt,
@@ -8,7 +8,7 @@ use futures::{
 };
 use reqwest::{
     Client, RequestBuilder,
-    header::{CONTENT_TYPE, HeaderMap, HeaderValue},
+    header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::Value;
 use tokio::{net::TcpStream, sync::mpsc, time::sleep_until};
@@ -199,6 +199,11 @@ impl Transport {
         })
     }
 
+    pub fn with_headers(mut self, headers: &BTreeMap<String, String>) -> Result<Self, ModelError> {
+        add_headers(&mut self.headers, headers)?;
+        Ok(self)
+    }
+
     pub(in crate::models) fn realtime(url: Url, key: Option<&str>) -> Result<Self, ModelError> {
         let mut base = url.clone();
         base.set_query(None);
@@ -268,6 +273,26 @@ impl Transport {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
     }
+}
+
+pub(in crate::models) fn add_headers(
+    target: &mut HeaderMap,
+    headers: &BTreeMap<String, String>,
+) -> Result<(), ModelError> {
+    for (name, value) in headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ModelError::Config("Invalid provider header name".into()))?;
+        if target.contains_key(&name) {
+            return Err(ModelError::Config(
+                "Provider header conflicts with request credentials".into(),
+            ));
+        }
+        let mut value = HeaderValue::from_str(value)
+            .map_err(|_| ModelError::Config("Invalid provider header value".into()))?;
+        value.set_sensitive(true);
+        target.insert(name, value);
+    }
+    Ok(())
 }
 
 fn handshake_error(error: WsError) -> (String, bool) {
@@ -620,6 +645,30 @@ mod tests {
             Err(ModelError::DeadlineExceeded)
         ));
         assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn custom_headers_are_sensitive_and_do_not_replace_credentials() {
+        let mut custom = BTreeMap::new();
+        custom.insert("X-Custom".into(), "value".into());
+        custom.insert("x-session".into(), "ses_fixture".into());
+        let client = Transport::new("https://example.test/v1", Some("token"), "authorization")
+            .unwrap()
+            .with_headers(&custom)
+            .unwrap();
+        assert_eq!(client.headers["x-custom"], "value");
+        assert_eq!(client.headers["x-session"], "ses_fixture");
+        assert_eq!(client.headers["authorization"], "Bearer token");
+        assert!(client.headers.get("x-session").unwrap().is_sensitive());
+        assert!(!format!("{client:?}").contains("ses_fixture"));
+
+        let mut conflict = BTreeMap::new();
+        conflict.insert("Authorization".into(), "other".into());
+        let error = Transport::new("https://example.test/v1", Some("token"), "authorization")
+            .unwrap()
+            .with_headers(&conflict)
+            .unwrap_err();
+        assert!(error.to_string().contains("conflicts"));
     }
 
     #[test]

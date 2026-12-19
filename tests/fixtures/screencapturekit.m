@@ -30,6 +30,9 @@ enum {
     CaptureSkipStalePublication,
     CaptureMissingDisplay,
     CaptureSkipRestoreAfterNewerFailure,
+    CaptureAtDeadline,
+    CaptureSingleDisplay,
+    CapturePartialSubmissionTimeout,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
@@ -141,6 +144,9 @@ static const dispatch_time_t late = 3500 * NSEC_PER_MSEC;
         return;
     }
     fixture->callbacks[index] = handler;
+    if (fixture->scenario == CapturePartialSubmissionTimeout && fixture->delivered == 2 && index == 0) {
+        fixture->now = start + 3 * NSEC_PER_SEC;
+    }
 }
 @end
 
@@ -200,10 +206,11 @@ static bool tests_restore(uint32_t scenario) {
         scenario == CaptureSkipRestoreAfterNewerFailure;
 }
 
-// Both requests must be in flight. A fresh capture budget would admit the late image.
+// A fresh capture budget would admit the late image.
 static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
     if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
-    if (fixture->callbacks[0] && fixture->callbacks[1]) {
+    size_t displays = fixture->scenario == CaptureSingleDisplay ? 1 : 2;
+    if (fixture->callbacks[0] && (displays == 1 || fixture->callbacks[1])) {
         if (fixture->pauseBeforeDelivery) fixture->pauseBeforeDelivery();
         if (fixture->delivered >= 2 && tests_restore(fixture->scenario)) {
             // Let the older batch time out after the newer batch starts.
@@ -221,11 +228,13 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
                 if (fixture->scenario == CaptureWarmTimeout) lateIndex = 1;
                 if (fixture->scenario == CaptureWarmReverseTimeout) lateIndex = 0;
             }
-            bool forward = lateIndex == 1 || fixture->scenario == CaptureDisplayError;
-            for (size_t order = 0; order < 2; ++order) {
-                size_t index = forward ? order : 1 - order;
-                dispatch_time_t ready = start + ((int)index == lateIndex ? late : onTime);
-                if (ready >= deadline) break;
+            bool atDeadline = fixture->scenario == CaptureAtDeadline;
+            bool forward = lateIndex == 1 || fixture->scenario == CaptureDisplayError || atDeadline;
+            for (size_t order = 0; order < displays; ++order) {
+                size_t index = forward ? order : displays - 1 - order;
+                dispatch_time_t ready = atDeadline && index == 1
+                    ? deadline : start + ((int)index == lateIndex ? late : onTime);
+                if (ready > deadline || (ready == deadline && !atDeadline)) break;
                 fixture->now = ready;
                 deliver(index);
                 if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
@@ -374,7 +383,8 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             Fixture state = {.stats = stats, .images = images, .now = start, .scenario = scenario};
             fixture = &state;
             uint64_t generation = scenario == CaptureStaleCacheLookup ? 1 : 0;
-            int64_t status = dd_fixture_screenshots(screens, 2, ids, count, generation, &stats->failure);
+            size_t displays = scenario == CaptureSingleDisplay ? 1 : 2;
+            int64_t status = dd_fixture_screenshots(screens, displays, ids, count, generation, &stats->failure);
             if (scenario == CaptureRetiredPanel || scenario == CapturePartialLookupTimeout ||
                 scenario == CaptureMissingDisplay) {
                 [filters removeObjectForKey:@2];
@@ -390,7 +400,7 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
                 scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup ||
                 scenario == CapturePartialLookupTimeout || scenario == CaptureMissingDisplay ||
                 scenario == CaptureWarmTimeout || scenario == CaptureWarmReverseTimeout ||
-                scenario == CaptureWarmDisplayTimeout ||
+                scenario == CaptureWarmDisplayTimeout || scenario == CapturePartialSubmissionTimeout ||
                 scenario == CaptureOlderTimeoutAfterReuse ||
                 scenario == CaptureOlderTimeoutAfterPartialReuse) {
                 const uint32_t visible[] = {1, 2, 3};

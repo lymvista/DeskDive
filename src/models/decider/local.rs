@@ -51,18 +51,30 @@ impl LocalDecider {
         let text = normalized(transcript);
         let mut phrase = text.as_str();
         if !self.wake_words.is_empty() {
-            let Some(rest) = self.wake_words.iter().find_map(|word| {
-                let word = normalized(word);
-                let rest = text.strip_prefix(&word)?;
-                (!word.is_empty() && (rest.is_empty() || rest.starts_with(' ') || !word.is_ascii()))
-                    .then_some(rest.trim_start())
-            }) else {
+            let Some((_, rest)) = self
+                .wake_words
+                .iter()
+                .filter_map(|word| {
+                    let word = normalized(word);
+                    let rest = text.strip_prefix(&word)?;
+                    (!word.is_empty()
+                        && (rest.is_empty() || rest.starts_with(' ') || !word.is_ascii()))
+                    .then_some((word.len(), rest.trim_start()))
+                })
+                .max_by_key(|(len, _)| *len)
+            else {
                 return Ignore;
             };
             phrase = rest;
         }
-        for prefix in ["could you ", "can you ", "please ", "请", "帮我"] {
-            phrase = phrase.strip_prefix(prefix).unwrap_or(phrase).trim_start();
+        loop {
+            let Some(rest) = ["could you ", "can you ", "please ", "请", "帮我"]
+                .into_iter()
+                .find_map(|prefix| phrase.strip_prefix(prefix))
+            else {
+                break;
+            };
+            phrase = rest.trim_start();
         }
         if chatter(phrase) {
             return Ignore;
@@ -319,5 +331,42 @@ fn risky(input: &RiskInput) -> bool {
             _ => true,
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_strips_stacked_polite_prefixes_in_any_order() {
+        let decider = LocalDecider::default();
+        for utterance in [
+            "please can you click Save",
+            "Please, could you open Settings?",
+            "帮我请点击保存",
+            "请帮我打开设置",
+        ] {
+            assert_eq!(
+                decider.classify(utterance, &[]),
+                AddressabilityVerdict::Command,
+                "{utterance}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_prefers_longest_matching_wake_word_prefix() {
+        let decider = LocalDecider {
+            wake_words: vec!["hey".into(), "hey deskdive".into()],
+        };
+        assert_eq!(
+            decider.classify("Hey DeskDive, click Save", &[]),
+            AddressabilityVerdict::Command
+        );
+        assert_eq!(
+            decider.classify("Hey, click Save", &[]),
+            AddressabilityVerdict::Command
+        );
     }
 }

@@ -18,6 +18,8 @@ pub mod kwin;
 pub(crate) mod macos;
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub mod wayland;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+mod wayland_input;
 #[cfg(target_os = "windows")]
 pub(crate) mod win32;
 #[path = "win32/plan.rs"]
@@ -65,17 +67,35 @@ pub fn platform_desktop() -> Result<Arc<dyn DesktopBackend>, DesktopError> {
         use crate::session::{Outcome, resolve};
         match resolve() {
             Outcome::Ready { control, .. } => {
-                match control.note {
-                    Some(note) => tracing::info!("{note}"),
-                    None if control.backend == crate::session::Session::Wayland => {
+                if let Some(note) = control.note {
+                    tracing::info!("{note}");
+                }
+                let desktop = desktop_for(control.backend)?;
+                if control.backend == crate::session::Session::Wayland {
+                    if desktop.capabilities().input_injection {
+                        if desktop.capabilities().physical_input_monitoring {
+                            tracing::warn!(
+                                "Wayland input injection is active with the physical input beacon \
+                                 (physical takeover and double-Escape are monitored), but synthetic \
+                                 input cannot be distinguished from physical clicks on the HUD \
+                                 Confirm control yet; use the HUD Stop button or cancel the action \
+                                 to release held inputs."
+                            );
+                        } else {
+                            tracing::warn!(
+                                "Wayland input injection is active, but physical input takeover and \
+                                 double-Escape are not monitored on native Wayland yet; use the HUD \
+                                 Stop button or cancel the action to release held inputs."
+                            );
+                        }
+                    } else {
                         tracing::warn!(
                             "Wayland support is in development: screen capture works, \
                              but mouse and keyboard control are not available yet."
                         );
                     }
-                    None => {}
                 }
-                desktop_for(control.backend)
+                Ok(desktop)
             }
             Outcome::Unsupported { reason, .. } => Err(DesktopError::Unavailable(reason)),
             Outcome::NeedsChoice { reason, .. } => Err(DesktopError::Unavailable(format!(
@@ -143,6 +163,10 @@ pub trait DesktopBackend: Send + Sync {
     }
     /// Name of the capture helper, when one is used, for diagnostics.
     fn capture_backend(&self) -> Option<&'static str> {
+        None
+    }
+    /// Detailed pointer/keyboard readiness when a backend can report it.
+    fn input_injection_status(&self) -> Option<InputInjectionStatus> {
         None
     }
 }
@@ -332,6 +356,9 @@ pub enum InputKind {
         key: String,
         pressed: bool,
     },
+    /// Coarse physical input activity reported by the evdev safety beacon.
+    /// It carries no keycode or coordinates, so it only triggers takeover.
+    Activity,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,6 +373,16 @@ pub enum InterventionSource {
 pub struct InterventionCapability {
     pub source: InterventionSource,
     pub relinquishment_bound: std::time::Duration,
+}
+
+/// Separate pointer and keyboard readiness for a backend that can report
+/// partial input injection (for example KDE Wayland before a keymap arrives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputInjectionStatus {
+    pub pointer_ready: bool,
+    pub pointer_detail: String,
+    pub keyboard_ready: bool,
+    pub keyboard_detail: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

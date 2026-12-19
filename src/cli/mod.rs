@@ -172,13 +172,28 @@ pub enum Command {
         #[arg(long)]
         headless: bool,
     },
-    /// Register this executable's KDE desktop entry for KWin Wayland permissions.
+    /// Register this executable's KDE desktop entry for KWin Wayland permissions,
+    /// or install the physical input safety beacon with --input-beacon.
     #[cfg(all(target_os = "linux", feature = "wayland"))]
-    #[command(after_help = examples!("register", "register --overwrite"))]
+    #[command(after_help = examples!(
+        "register",
+        "register --overwrite",
+        "register --input-beacon",
+        "register --input-beacon --no-root"
+    ))]
     Register {
         /// Update an existing deskdive.desktop entry instead of refusing.
         #[arg(long)]
         overwrite: bool,
+        /// Install the physical input safety beacon service instead of the
+        /// KDE desktop entry.
+        #[arg(long)]
+        input_beacon: bool,
+        /// Install the beacon as a systemd user service without root.
+        /// The user must already have read access to /dev/input/event* or
+        /// arrange it out of band.
+        #[arg(long, requires = "input_beacon")]
+        no_root: bool,
     },
 }
 

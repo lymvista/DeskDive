@@ -10,6 +10,8 @@ pub mod diagnostics;
 pub mod frame;
 pub mod host;
 pub mod i18n;
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+pub mod input_beacon;
 pub mod mcp;
 pub mod models;
 pub mod overlay;

@@ -782,7 +782,48 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
         }
     }
     #[cfg(all(target_os = "linux", feature = "wayland"))]
-    if let Some(Command::Register { overwrite }) = &cli.command {
+    if let Some(Command::Register {
+        overwrite,
+        input_beacon,
+        no_root,
+    }) = &cli.command
+    {
+        if *input_beacon {
+            let mode = if *no_root {
+                deskdive::input_beacon::InstallMode::User
+            } else {
+                deskdive::input_beacon::InstallMode::System
+            };
+            let report = deskdive::input_beacon::install(mode)?;
+            let value = serde_json::json!({
+                "installed": report.binary_path,
+                "service": report.unit_path,
+                "socket": report.socket_path,
+                "mode": match report.mode {
+                    deskdive::input_beacon::InstallMode::System => "system",
+                    deskdive::input_beacon::InstallMode::User => "user",
+                },
+                "warning": report.warning,
+            });
+            if cli.json {
+                print_result(&value, true)?;
+            } else {
+                println!(
+                    "Installed input beacon at {} ({})",
+                    report.binary_path.display(),
+                    match report.mode {
+                        deskdive::input_beacon::InstallMode::System => "system service",
+                        deskdive::input_beacon::InstallMode::User => "user service",
+                    }
+                );
+                println!("  service: {}", report.unit_path.display());
+                println!("  socket: {}", report.socket_path.display());
+                if let Some(warning) = report.warning {
+                    eprintln!("Note: {warning}");
+                }
+            }
+            return Ok(());
+        }
         let path = deskdive::desktop::kwin::register_current(*overwrite)?;
         if cli.json {
             print_result(&serde_json::json!({"registered":path}), true)?;

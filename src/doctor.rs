@@ -165,7 +165,7 @@ fn extensions(report: &mut Report) {
 async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
     use deskdive::session::Session;
     #[cfg(feature = "wayland")]
-    {
+    let beacon_probe = {
         use deskdive::desktop::wayland::CaptureTool;
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
@@ -192,22 +192,141 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
                 registration.fix.unwrap_or_default(),
             );
         }
-    }
-    report.check(
-        "Input injection",
-        false,
-        "native Wayland is capture-only. Guide cannot click or type",
-        "use --session x11 to drive XWayland windows only",
-    );
+        let probe = deskdive::input_beacon::probe();
+        match &probe {
+            Ok(snapshot) if snapshot.monitored > 0 => report.check(
+                "Input beacon",
+                true,
+                format!(
+                    "connected at {} ({} physical input devices)",
+                    snapshot.path.display(),
+                    snapshot.monitored
+                ),
+                "",
+            ),
+            Ok(snapshot) => report.check(
+                "Input beacon",
+                false,
+                format!(
+                    "connected at {} but monitors 0 physical input devices",
+                    snapshot.path.display()
+                ),
+                "check read access to /dev/input/event* or rerun deskdive register --input-beacon --no-root",
+            ),
+            Err(error) => report.check(
+                "Input beacon",
+                false,
+                error.clone(),
+                "run deskdive register --input-beacon (or --no-root if you manage /dev/input access yourself)",
+            ),
+        }
+        probe
+    };
     let fix = "use grim on wlroots, approve ScreenCast monitor sharing on GNOME, or run deskdive register on KDE Plasma";
 
     let desktop = match deskdive::desktop::desktop_for(Session::Wayland) {
         Ok(desktop) => desktop,
         Err(e) => {
             report.check("Wayland capture", false, e.to_string(), fix);
+            report.check(
+                "Input injection",
+                false,
+                "unavailable because the Wayland desktop backend could not start",
+                "use --session x11 to drive XWayland windows only",
+            );
+            report.check(
+                "Physical input monitoring",
+                false,
+                "unavailable because the Wayland desktop backend could not start",
+                "use --session x11 to drive XWayland windows only",
+            );
             return Ok(());
         }
     };
+    let caps = desktop.capabilities();
+    if let Some(status) = desktop.input_injection_status() {
+        let disabled_by_default = status.pointer_detail.contains("DESKDIVE_WAYLAND_INPUT");
+        let detail = if caps.input_injection {
+            "via org_kde_kwin_fake_input".to_owned()
+        } else if status.pointer_ready || status.keyboard_ready {
+            format!(
+                "partial: pointer {} ({}); keyboard {} ({})",
+                if status.pointer_ready {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                status.pointer_detail,
+                if status.keyboard_ready {
+                    "ready"
+                } else {
+                    "unavailable"
+                },
+                status.keyboard_detail
+            )
+        } else {
+            status.pointer_detail.clone()
+        };
+        let fix = if disabled_by_default {
+            "Wayland input is experimental and disabled by default; install the input beacon with deskdive register --input-beacon and set DESKDIVE_WAYLAND_INPUT=1 to opt in"
+        } else {
+            "on KDE run deskdive register --overwrite and restart DeskDive; otherwise use --session x11 to drive XWayland windows only"
+        };
+        report.check("Input injection", caps.input_injection, detail, fix);
+        report.check(
+            "Pointer input",
+            status.pointer_ready,
+            status.pointer_detail,
+            fix,
+        );
+        report.check(
+            "Keyboard input",
+            status.keyboard_ready,
+            status.keyboard_detail,
+            fix,
+        );
+    } else {
+        report.check(
+            "Input injection",
+            caps.input_injection,
+            if caps.input_injection {
+                "via org_kde_kwin_fake_input"
+            } else {
+                "not available on Wayland yet"
+            },
+            "use --session x11 to drive XWayland windows only",
+        );
+    }
+    let physical = caps.physical_input_monitoring;
+    #[cfg(feature = "wayland")]
+    let detail = if physical {
+        beacon_probe
+            .as_ref()
+            .ok()
+            .filter(|snapshot| snapshot.monitored > 0)
+            .map(|snapshot| {
+                format!(
+                    "via deskdive-input-beacon at {} ({} physical input devices)",
+                    snapshot.path.display(),
+                    snapshot.monitored
+                )
+            })
+            .unwrap_or_else(|| "via deskdive-input-beacon".into())
+    } else {
+        "not available; physical takeover is not detected".to_owned()
+    };
+    #[cfg(not(feature = "wayland"))]
+    let detail = if physical {
+        "via deskdive-input-beacon".to_owned()
+    } else {
+        "not available; physical takeover is not detected".to_owned()
+    };
+    let fix = if physical {
+        ""
+    } else {
+        "install the input beacon with deskdive register --input-beacon (or --no-root if you manage /dev/input access yourself); use --session x11 to drive XWayland windows only"
+    };
+    report.check("Physical input monitoring", physical, detail, fix);
     let obs = match desktop.observe(request).await {
         Ok(obs) => obs,
         Err(e) => {

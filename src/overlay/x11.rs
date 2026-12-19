@@ -1545,8 +1545,8 @@ mod tests {
     fn isolated(test: &str) -> XResult<bool> {
         const CHILD: &str = "DESKDIVE_XVFB_SURFACE_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new("xvfb-run")
-                .args(["-a", "-n", "152"])
+            let (_display_lock, mut xvfb) = crate::xvfb::command("152")?;
+            let status = xvfb
                 .arg(std::env::current_exe()?)
                 .arg("--exact")
                 .arg(format!("overlay::x11::tests::{test}"))

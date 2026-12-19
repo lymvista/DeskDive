@@ -1,5 +1,8 @@
 #[path = "control_support.rs"]
 pub mod support;
+#[cfg(target_os = "linux")]
+#[path = "fixtures/xvfb.rs"]
+mod xvfb;
 
 use std::{sync::Arc, time::Duration};
 
@@ -451,8 +454,8 @@ async fn native_feedback_contention_does_not_starve_presentations() {
     };
     const CHILD: &str = "DESKDIVE_XVFB_FEEDBACK_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let result = std::process::Command::new("xvfb-run")
-            .args(["-a", "-n", "152"])
+        let (_display_lock, mut xvfb) = xvfb::command("152").unwrap();
+        let result = xvfb
             .arg(std::env::current_exe().unwrap())
             .args([
                 "--exact",

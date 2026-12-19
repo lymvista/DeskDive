@@ -2,6 +2,9 @@
 pub mod fixture;
 #[path = "control_support.rs"]
 pub mod support;
+#[cfg(target_os = "linux")]
+#[path = "fixtures/xvfb.rs"]
+mod xvfb;
 
 use deskdive::{control::*, desktop::*, models::*, overlay::*, ui_copy::ERR_DRIFT_CANCELLED};
 use futures::{FutureExt, StreamExt, TryStreamExt, future::pending, poll, stream};
@@ -1652,8 +1655,9 @@ async fn native_trail_and_canvas_replay_without_raw_input() -> Result<(), Box<dy
     };
     const CHILD: &str = "DESKDIVE_XVFB_TRAIL_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let status = std::process::Command::new("xvfb-run")
-            .args(["-a", "-n", "182", "-s", "-screen 0 800x600x24"])
+        let (_display_lock, mut xvfb) = xvfb::command("182")?;
+        let status = xvfb
+            .args(["-s", "-screen 0 800x600x24"])
             .arg(std::env::current_exe()?)
             .args([
                 "--exact",

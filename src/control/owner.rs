@@ -703,6 +703,13 @@ impl Owner {
                     return;
                 }
                 self.last_escape = Some(event);
+                // The macOS editor owns Escape in Editing: it cancels a
+                // composition first and only then emits CancelEdit. Other
+                // editors ignore (or don't consume) it, so fall through and
+                // pause as before.
+                if self.status.state == Editing && self.overlay.handles_edit_escape() {
+                    return;
+                }
                 if !matches!(self.status.state, Paused | Terminated) {
                     let _ = self.interrupt(Paused).await;
                 }

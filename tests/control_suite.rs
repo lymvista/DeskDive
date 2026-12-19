@@ -510,6 +510,48 @@ async fn double_escape_ignores_synthetic_keys_and_escapes_outside_the_window() {
 }
 
 #[tokio::test]
+async fn single_escape_in_editing_is_left_to_the_editor() {
+    let io = Arc::new(Harness::default());
+    io.handles_edit_escape.store(true, Ordering::Relaxed);
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    // The editor consumes Escape while editing (cancel composition first,
+    // then emit CancelEdit). A separate physical Escape must not pause or
+    // clear the draft behind its back.
+    io.physical(key("Escape"));
+    tokio::task::yield_now().await;
+    assert_eq!(control.status().await.unwrap().state, SessionState::Editing);
+    // Double-Escape emergency stop still terminates from editing.
+    io.physical(key("Escape"));
+    until_state(&control, SessionState::Terminated).await;
+}
+
+#[tokio::test]
+async fn escape_in_editing_still_pauses_when_the_editor_does_not_consume_it() {
+    // X11 ignores modified Escape while editing; the session must still pause.
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.physical(key("Escape"));
+    until_state(&control, SessionState::Paused).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn double_escape_from_editing_terminates() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    io.hud.push(OverlayEvent::BeginEdit);
+    until_state(&control, SessionState::Editing).await;
+    io.physical(key("Escape"));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    io.physical(key("Escape"));
+    until_state(&control, SessionState::Terminated).await;
+}
+
+#[tokio::test]
 async fn cancelling_pill_edit_pauses_and_discards_late_submission() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;

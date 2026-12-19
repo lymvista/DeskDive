@@ -121,6 +121,8 @@ pub(super) struct Renderer {
     pub(super) fonts: FontSystem,
     cache: SwashCache,
     pub(super) displays: Vec<crate::desktop::MonitorInfo>,
+    /// Editor caret rect from the last `pill` render (pill-local pixels).
+    pub(super) caret: Option<Rect>,
 }
 
 fn paint(color: Color) -> Paint<'static> {
@@ -320,6 +322,7 @@ impl Renderer {
             fonts: font_system(),
             cache: SwashCache::new(),
             displays: vec![],
+            caret: None,
         }
     }
 
@@ -677,6 +680,7 @@ impl Renderer {
         phase: Option<HudPhase>,
     ) -> Result<Pixmap, OverlayError> {
         use MsgKey::*;
+        self.caret = None;
         let s = layout.scale;
         let px = |n: f32| (s * n).round() as u32;
         let c = I18nCatalog::new(layout.locale);
@@ -833,6 +837,12 @@ impl Renderer {
                     {
                         p.fill_rect(cursor, &paint(INK), Transform::identity(), None);
                     }
+                    self.caret = Some(Rect {
+                        x: caret,
+                        y: (y - 9. * s).round() as i32,
+                        width: (1.5 * s).round().max(1.) as u32,
+                        height: (18. * s).round() as u32,
+                    });
                 } else {
                     pencil(&mut p, r.x as f32 + r.width as f32 / 2.);
                 }
@@ -1411,5 +1421,43 @@ mod tests {
             };
             assert!(paint(first).data() != paint(second).data());
         }
+    }
+
+    #[test]
+    fn editor_caret_follows_the_draft_and_stays_inside_the_editor() {
+        let mut renderer = Renderer::new();
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        let scene = Scene {
+            revision: 1,
+            bounds: host,
+            shapes: vec![],
+            pill: PillState::Editing,
+        };
+        let layout = PillLayout::live_with_fonts(
+            &scene,
+            host,
+            HudOptions::default(),
+            &HudPresentation::None,
+            &mut renderer.fonts,
+        );
+        let editor = layout.editor.unwrap();
+        renderer
+            .pill(&PillState::Editing, &layout, "", None)
+            .unwrap();
+        let empty = renderer.caret.unwrap();
+        assert_eq!(empty.x, editor.x);
+        renderer
+            .pill(&PillState::Editing, &layout, "你好", None)
+            .unwrap();
+        let typed = renderer.caret.unwrap();
+        assert!(typed.x > empty.x);
+        assert!(typed.x <= editor.x + editor.width as i32);
+        assert!(typed.y >= editor.y);
+        assert!(typed.y + typed.height as i32 <= editor.y + editor.height as i32);
     }
 }

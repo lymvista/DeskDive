@@ -48,6 +48,7 @@ struct TestSurfaces {
     canvas: Option<Pixmap>,
     pill_bounds: Option<Rect>,
     canvas_reset: bool,
+    synced_drafts: Vec<String>,
 }
 
 impl Surfaces for TestSurfaces {
@@ -136,6 +137,10 @@ impl Surfaces for TestSurfaces {
             return Err(OverlayError::Backend("BadWindow".into()));
         }
         self.editing = editing;
+        Ok(())
+    }
+    fn sync_edit_draft(&mut self, draft: &str) -> ResultOf<()> {
+        self.synced_drafts.push(draft.to_owned());
         Ok(())
     }
     fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
@@ -253,6 +258,91 @@ fn focus_requires_ack_and_unfocused_keystrokes_are_ignored() {
 }
 
 #[test]
+fn input_method_composition_preview_is_not_submitted() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("打".into()),
+        UiInput::Composing("zi".into()),
+        UiInput::Composing("字".into()),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "打");
+    assert_eq!(hud.marked, "字");
+    assert!(events.next().now_or_never().is_none());
+}
+
+#[test]
+fn input_method_commit_replaces_the_draft_without_submitting() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("打".into()),
+        UiInput::Composing("zi".into()),
+        UiInput::Draft("打字".into()),
+        UiInput::Composing("".into()),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "打字");
+    assert!(hud.marked.is_empty());
+    assert!(events.next().now_or_never().is_none());
+    assert!(hud.windows.editing);
+}
+
+#[test]
+fn return_after_the_commit_submits_the_draft() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Composing("zi".into()),
+        UiInput::Composing("字".into()),
+    ];
+    hud.poll().unwrap();
+    assert!(hud.command.is_empty());
+    // The IME commits the candidate; a following Return is a real submit.
+    hud.windows.inputs = vec![
+        UiInput::Draft("字".into()),
+        UiInput::Composing("".into()),
+        UiInput::Enter,
+    ];
+    hud.poll().unwrap();
+    assert!(!hud.windows.editing);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::SubmitCommand("字".into())
+    );
+}
+
+#[test]
+fn escape_cancels_only_the_composition() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    let mut events = hud.events.stream();
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("draft".into()),
+        UiInput::Composing("ni".into()),
+        UiInput::Escape,
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "draft");
+    assert!(hud.marked.is_empty());
+    assert!(hud.windows.editing);
+    assert!(events.next().now_or_never().is_none());
+
+    // A second Escape with no composition leaves the editor and cancels it.
+    hud.windows.inputs = vec![UiInput::Escape];
+    hud.poll().unwrap();
+    assert!(!hud.windows.editing);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelEdit
+    );
+}
+
+#[test]
 fn leaving_the_editor_notifies_control_without_submitting_a_draft() {
     for exit in [UiInput::FocusLost, UiInput::Escape] {
         let mut hud = Hud::new(TestSurfaces::default(), Events::default());
@@ -284,6 +374,33 @@ fn capture_barrier_defers_mapping_until_the_outermost_restore() {
     hud.present(scene(PillState::Running), true).unwrap();
     hud.request(Command::Restore).unwrap();
     assert!(hud.windows.visible && !hud.windows.editing);
+}
+
+#[test]
+fn hide_and_restore_re_seed_the_editor_draft_and_drop_the_composition() {
+    let mut hud = Hud::new(TestSurfaces::default(), Events::default());
+    hud.present(scene(PillState::Editing), true).unwrap();
+    hud.windows.inputs = vec![
+        UiInput::Draft("abc".into()),
+        UiInput::Composing("ni".into()),
+    ];
+    hud.poll().unwrap();
+    assert_eq!(hud.command, "abc");
+    assert_eq!(hud.marked, "ni");
+    assert_eq!(hud.windows.synced_drafts, vec!["".to_owned()]);
+
+    hud.request(Command::Hide).unwrap();
+    assert!(
+        hud.marked.is_empty(),
+        "a composition cannot survive the hide"
+    );
+    hud.request(Command::Restore).unwrap();
+    assert_eq!(hud.command, "abc");
+    assert_eq!(
+        hud.windows.synced_drafts.last().map(String::as_str),
+        Some("abc"),
+        "the native draft must be re-seeded before focus returns"
+    );
 }
 
 #[test]
@@ -556,6 +673,7 @@ fn queued_hud() -> (NativeOverlay, Hud<TestSurfaces>, mpsc::Receiver<Request>) {
         events: hud.events.clone(),
         waker: None,
         supports_confirmation: true,
+        handles_edit_escape: false,
         worker: None,
     };
     (overlay, hud, rx)

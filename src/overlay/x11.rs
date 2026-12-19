@@ -1306,6 +1306,7 @@ impl Surfaces for Windows {
                 face: super::FaceKind::Pill,
                 pill_input: None,
                 panel_input: None,
+                pill_caret: None,
             },
             false,
         )
@@ -1697,6 +1698,7 @@ mod tests {
             face: super::FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            pill_caret: None,
             damage: Some(&[
                 Rect {
                     x: -2,
@@ -1736,6 +1738,7 @@ mod tests {
             face: super::FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            pill_caret: None,
             pill_damage: Some(Rect {
                 x: 3,
                 y: 2,
@@ -1872,6 +1875,7 @@ mod tests {
             face: super::FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            pill_caret: None,
         })?;
         assert!(input()?.is_empty());
         hud.draw_update(DrawUpdate {
@@ -1896,6 +1900,7 @@ mod tests {
                 radius_px: 0,
             }),
             panel_input: None,
+            pill_caret: None,
         })?;
         hud.set_visible(false)?;
         hud.set_visible(true)?;
@@ -1996,6 +2001,7 @@ mod tests {
                 },
                 radius_px: 8,
             }),
+            pill_caret: None,
         })?;
         for name in [PILL_ATOM, b"_DESKDIVE_PANEL"] {
             let atom = conn.intern_atom(true, name)?.reply()?.atom;
@@ -2027,6 +2033,7 @@ mod tests {
                 },
                 radius_px: 8,
             }),
+            pill_caret: None,
         })?;
         conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 135, 16, 0)?
             .check()?;

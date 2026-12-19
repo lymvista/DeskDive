@@ -13,14 +13,23 @@ fn main() {
         build.flag("-fobjc-arc").flag("-fblocks");
         // Cargo runs the same build script for tests and normal builds. Only
         // the Rust unit tests link this second copy of the bridge.
+        let mut base = build.clone();
         let fixture = "tests/fixtures/screencapturekit.m";
         println!("cargo:rerun-if-changed={fixture}");
-        build
-            .clone()
+        base.clone()
             .file(fixture)
             .cargo_metadata(false)
             .compile("deskdive_capture_fixture");
-        build.file(file).compile("deskdive_capture");
+        base.clone().file(file).compile("deskdive_capture");
+        let input = "src/overlay/macos/input.m";
+        println!("cargo:rerun-if-changed={input}");
+        let ime_fixture = "tests/fixtures/ime_input.m";
+        println!("cargo:rerun-if-changed={ime_fixture}");
+        base.clone()
+            .file(ime_fixture)
+            .cargo_metadata(false)
+            .compile("deskdive_ime_fixture");
+        base.file(input).compile("deskdive_input");
         println!("cargo:rustc-link-lib=framework=Foundation");
         println!("cargo:rustc-link-arg=-fapple-link-rtlib");
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");

@@ -255,6 +255,7 @@ impl Surfaces for Windows {
             face: FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            pill_caret: None,
         })
     }
 

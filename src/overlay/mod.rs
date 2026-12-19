@@ -287,6 +287,8 @@ struct DrawUpdate<'a> {
     pub face: FaceKind,
     pub pill_input: Option<InputShape>,
     pub panel_input: Option<InputShape>,
+    /// Rendered editor caret (pill-local pixels) for IME candidate placement.
+    pub pill_caret: Option<Rect>,
 }
 
 trait Surfaces {
@@ -306,6 +308,13 @@ trait Surfaces {
     }
     fn supports_confirmation(&self) -> bool {
         true
+    }
+    fn handles_edit_escape(&self) -> bool {
+        false
+    }
+    /// Re-seed a native editor whose draft was cleared by a temporary hide.
+    fn sync_edit_draft(&mut self, _draft: &str) -> ResultOf<()> {
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {
@@ -348,6 +357,7 @@ trait Surfaces {
             update.face,
             update.pill_input,
             update.panel_input,
+            update.pill_caret,
         );
         self.draw(
             update.canvas,
@@ -545,6 +555,11 @@ pub trait Overlay: Send + Sync {
     }
     fn is_visible_surface(&self) -> bool {
         self.supports_confirmation()
+    }
+    /// The editor consumes Escape itself while editing (cancel composition,
+    /// then leave the editor), so the controller must not also pause on it.
+    fn handles_edit_escape(&self) -> bool {
+        false
     }
     fn toggle_quick_panel(&self) {}
 

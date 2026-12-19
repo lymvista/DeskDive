@@ -70,6 +70,10 @@ pub(super) enum UiInput {
     CardScroll(i32),
     TogglePanel,
     Text(String),
+    /// Full committed draft snapshot from a platform input method (UTF-8).
+    Draft(String),
+    /// Input-method composition preview (not committed yet). Empty clears it.
+    Composing(String),
     Backspace,
     Enter,
     Escape,
@@ -152,6 +156,7 @@ pub struct NativeOverlay {
     events: Events,
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
     supports_confirmation: bool,
+    handles_edit_escape: bool,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -204,7 +209,7 @@ impl NativeOverlay {
         create: impl FnOnce() -> ResultOf<S> + Send + 'static,
         options: HudOptions,
     ) -> ResultOf<Self> {
-        type Startup = (Option<Arc<dyn Fn() + Send + Sync>>, bool);
+        type Startup = (Option<Arc<dyn Fn() + Send + Sync>>, bool, bool);
         let (ready, started) = mpsc::sync_channel::<ResultOf<Startup>>(1);
         let (tx, rx) = mpsc::channel::<Request>();
         let tx = Arc::new(tx);
@@ -225,6 +230,7 @@ impl NativeOverlay {
                 };
                 let waker = windows.waker();
                 let supports_confirmation = windows.supports_confirmation();
+                let handles_edit_escape = windows.handles_edit_escape();
                 let wake_pending = worker_state.wake_pending.clone();
                 let mut hud = Hud::with_options(windows, sink.clone(), options, worker_state);
                 if let Err(e) = platform::install(&mut hud.windows, weak.clone(), waker.clone()) {
@@ -246,7 +252,11 @@ impl NativeOverlay {
                 hud.chrome
                     .start_loader(weak, hud.options.skin.clone(), waker.clone());
                 if ready
-                    .send(Ok((waker.clone(), supports_confirmation)))
+                    .send(Ok((
+                        waker.clone(),
+                        supports_confirmation,
+                        handles_edit_escape,
+                    )))
                     .is_err()
                 {
                     return;
@@ -321,13 +331,15 @@ impl NativeOverlay {
                 let _ = hud.windows.set_editing(false);
             })
             .map_err(|e| OverlayError::Unavailable(e.to_string()))?;
-        let (waker, supports_confirmation) = started.recv().map_err(|_| closed())??;
+        let (waker, supports_confirmation, handles_edit_escape) =
+            started.recv().map_err(|_| closed())??;
         Ok(Self {
             requests: Some(tx),
             shared,
             events,
             waker,
             supports_confirmation,
+            handles_edit_escape,
             worker: Some(worker),
         })
     }
@@ -404,6 +416,10 @@ impl Overlay for NativeOverlay {
 
     fn is_visible_surface(&self) -> bool {
         true
+    }
+
+    fn handles_edit_escape(&self) -> bool {
+        self.handles_edit_escape
     }
 
     fn toggle_quick_panel(&self) {
@@ -511,6 +527,10 @@ struct Hud<S> {
     focused_editing: bool,
     // Local draft only. The accepted command lives in context.
     command: String,
+    /// Input-method composition preview shown after the draft.
+    marked: String,
+    /// Rendered editor caret (pill-local pixels) for IME candidate placement.
+    editor_caret: Option<Rect>,
     shared: Shared,
     context: HudContext,
     animation: Animation,
@@ -580,6 +600,8 @@ impl<S: Surfaces> Hud<S> {
             desired_editing: false,
             focused_editing: false,
             command: String::new(),
+            marked: String::new(),
+            editor_caret: None,
             countdown: None,
             expired_presentation: None,
             last_panel_gen: Some(0),
@@ -891,6 +913,9 @@ impl<S: Surfaces> Hud<S> {
 
     fn set_focus(&mut self, editing: bool) -> ResultOf<()> {
         if self.focused_editing != editing {
+            if editing {
+                self.windows.sync_edit_draft(&self.command)?;
+            }
             self.windows.set_editing(editing)?;
             self.focused_editing = editing;
         }
@@ -901,6 +926,9 @@ impl<S: Surfaces> Hud<S> {
         if self.hidden == 0 && (self.mapped || self.pending_remap) {
             self.set_focus(false)?;
             self.set_mapped(false)?;
+            // The native editor drops its composition preview when focus
+            // leaves; a preview cannot survive the hide either.
+            self.marked.clear();
         }
         self.hidden += 1;
         Ok(())
@@ -1099,6 +1127,8 @@ impl<S: Surfaces> Hud<S> {
             self.desired_editing = scene.pill == PillState::Editing;
             if !self.desired_editing {
                 self.command.clear();
+                self.marked.clear();
+                self.editor_caret = None;
             }
         }
         let now = Instant::now();
@@ -1179,8 +1209,13 @@ impl<S: Surfaces> Hud<S> {
                 state,
                 &mut self.renderer.fonts,
             )?;
+            let draft;
             let text = match state {
-                PillState::Editing => self.command.as_str(),
+                PillState::Editing if self.marked.is_empty() => self.command.as_str(),
+                PillState::Editing => {
+                    draft = format!("{}{}", self.command, self.marked);
+                    draft.as_str()
+                }
                 PillState::Listening => &self.animation.partial,
                 _ => "",
             };
@@ -1188,6 +1223,7 @@ impl<S: Surfaces> Hud<S> {
                 self.renderer
                     .pill(state, layout, text, self.animation.phase())?,
             );
+            self.editor_caret = self.renderer.caret;
         }
         let partial = self.windows.supports_partial_canvas_updates();
         let mut cues = self.animation.cues(now, partial);
@@ -1273,6 +1309,7 @@ impl<S: Surfaces> Hud<S> {
                 face,
                 pill_input,
                 panel_input,
+                pill_caret: self.editor_caret,
             })?;
             self.last_panel_gen = Some(self.chrome.panel_gen);
         }
@@ -1281,6 +1318,8 @@ impl<S: Surfaces> Hud<S> {
 
     fn finish_edit(&mut self) -> ResultOf<String> {
         self.desired_editing = false;
+        self.marked.clear();
+        self.editor_caret = None;
         self.set_focus(false)?;
         Ok(std::mem::take(&mut self.command))
     }
@@ -1546,15 +1585,41 @@ impl<S: Surfaces> Hud<S> {
                 _ if self.desired_editing && !self.focused_editing => {}
                 UiInput::Text(s) if self.desired_editing => {
                     self.command.extend(s.chars().filter(|c| !c.is_control()));
+                    self.marked.clear();
                     repaint = true;
+                }
+                UiInput::Draft(s) if self.desired_editing => {
+                    let next: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if self.command != next {
+                        self.command = next;
+                        repaint = true;
+                    }
+                }
+                UiInput::Composing(s) if self.desired_editing => {
+                    if self.marked != s {
+                        self.marked = s;
+                        repaint = true;
+                    }
                 }
                 UiInput::Backspace if self.desired_editing => {
-                    self.command.pop();
-                    repaint = true;
+                    if self.marked.is_empty() {
+                        self.command.pop();
+                        repaint = true;
+                    }
                 }
-                UiInput::Enter if self.desired_editing && !self.command.trim().is_empty() => {
+                UiInput::Enter
+                    if self.desired_editing
+                        && self.marked.is_empty()
+                        && !self.command.trim().is_empty() =>
+                {
                     let command = self.finish_edit()?;
                     self.emit(OverlayEvent::SubmitCommand(command))?;
+                    repaint = true;
+                }
+                // Escape while composing only cancels the composition; the
+                // draft stays and editing continues.
+                UiInput::Escape if self.desired_editing && !self.marked.is_empty() => {
+                    self.marked.clear();
                     repaint = true;
                 }
                 UiInput::Escape | UiInput::FocusLost if self.desired_editing => {

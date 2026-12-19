@@ -110,6 +110,7 @@ struct Frame {
     pill_dirty: bool,
     panel: Option<(Pixmap, Rect)>,
     panel_dirty: bool,
+    pill_caret: Option<Rect>,
 }
 
 fn disconnected() -> OverlayError {
@@ -194,6 +195,9 @@ impl Surfaces for Panels {
     fn supports_partial_canvas_updates(&self) -> bool {
         true
     }
+    fn handles_edit_escape(&self) -> bool {
+        true
+    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         if self.displays.borrow().is_empty() {
             self.workspace()?;
@@ -265,6 +269,7 @@ impl Surfaces for Panels {
             pill_dirty: u.pill_dirty,
             panel: u.panel.map(|(p, b)| (p.clone(), b)),
             panel_dirty: u.panel_dirty,
+            pill_caret: u.pill_caret,
         };
         self.call(move |w| w.draw(frame))?;
         if uploaded {
@@ -321,6 +326,7 @@ impl Surfaces for Panels {
             face: super::FaceKind::Pill,
             pill_input: None,
             panel_input: None,
+            pill_caret: None,
         })
     }
 
@@ -330,6 +336,11 @@ impl Surfaces for Panels {
 
     fn set_editing(&mut self, editing: bool) -> Result<(), OverlayError> {
         self.call(move |windows| windows.set_editing(editing))
+    }
+
+    fn sync_edit_draft(&mut self, draft: &str) -> ResultOf<()> {
+        let draft = draft.to_owned();
+        self.call(move |windows| windows.set_input_draft(&draft))
     }
 
     fn poll(&mut self) -> Result<Vec<UiInput>, OverlayError> {

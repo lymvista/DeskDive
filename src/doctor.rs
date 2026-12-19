@@ -12,19 +12,94 @@ use deskdive::desktop::DesktopBackend;
 use deskdive::{
     config::{AppConfig, CredentialsStore, EnvFileStore},
     desktop::CaptureRequest,
+    i18n::{I18nCatalog, Locale, MsgKey, MsgKey::*},
     models::ModelError,
     overlay::{self, PillState, Scene},
+    recording::{self, RecordingErrorCode},
 };
 use futures::{FutureExt, StreamExt};
 use serde::Serialize;
 use tokio::{process::Command, time::timeout};
 use url::Url;
 
+/// Only the original English text is part of the diagnostics wire format.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct CheckText {
+    english: String,
+    #[serde(skip)]
+    key: Option<MsgKey>,
+    #[serde(skip)]
+    arg: Option<CheckArg>,
+}
+
+enum CheckArg {
+    Slot(&'static str, String),
+    Context(String),
+}
+
+impl CheckText {
+    fn translated(english: impl Into<String>, key: MsgKey) -> Self {
+        Self {
+            english: english.into(),
+            key: Some(key),
+            arg: None,
+        }
+    }
+
+    fn with_arg(mut self, slot: &'static str, value: impl ToString) -> Self {
+        self.arg = Some(CheckArg::Slot(slot, value.to_string()));
+        self
+    }
+
+    fn with_context(mut self, value: impl Into<String>) -> Self {
+        self.arg = Some(CheckArg::Context(value.into()));
+        self
+    }
+
+    fn render(&self, catalog: I18nCatalog) -> String {
+        let Some(key) = self.key else {
+            return self.english.clone();
+        };
+        let text = catalog.text(key);
+        match &self.arg {
+            Some(CheckArg::Slot(slot, value)) => text.replace(slot, value),
+            Some(CheckArg::Context(value)) => format!("{text} ({value})"),
+            None if catalog.locale == Locale::En && key != DoctorCheckRealtimeAuth => {
+                self.english.clone()
+            }
+            None => text.to_owned(),
+        }
+    }
+}
+
+impl From<MsgKey> for CheckText {
+    fn from(key: MsgKey) -> Self {
+        Self::translated(I18nCatalog::new(Locale::En).text(key), key)
+    }
+}
+
+impl From<String> for CheckText {
+    fn from(english: String) -> Self {
+        Self {
+            english,
+            key: None,
+            arg: None,
+        }
+    }
+}
+
+impl From<&str> for CheckText {
+    fn from(english: &str) -> Self {
+        Self::from(english.to_owned())
+    }
+}
+
 #[derive(Serialize)]
 struct Check {
-    name: String,
+    name: CheckText,
     ok: bool,
-    detail: String,
+    detail: CheckText,
     fix: Option<String>,
 }
 
@@ -34,9 +109,9 @@ pub(crate) struct Report(Vec<Check>);
 impl Report {
     fn check(
         &mut self,
-        name: impl Into<String>,
+        name: impl Into<CheckText>,
         ok: bool,
-        detail: impl Into<String>,
+        detail: impl Into<CheckText>,
         fix: impl Into<String>,
     ) {
         self.0.push(Check {
@@ -47,7 +122,7 @@ impl Report {
         });
     }
 
-    fn print(&self, json: bool) -> io::Result<()> {
+    fn print(&self, json: bool, locale: Locale) -> io::Result<()> {
         let mut out = io::stdout().lock();
         if json {
             let mut next = Vec::new();
@@ -68,12 +143,26 @@ impl Report {
             )?;
             return writeln!(out);
         }
-        writeln!(out, "DeskDive diagnostics")?;
+        let catalog = I18nCatalog::new(locale);
+        writeln!(out, "{}", catalog.text(DoctorTitle))?;
         for check in &self.0 {
-            let status = if check.ok { "ok" } else { "missing" };
-            writeln!(out, "[{status}] {} {}", check.name, check.detail)?;
+            let status = catalog.text(if check.ok {
+                DoctorStatusOk
+            } else {
+                DoctorStatusMissing
+            });
+            writeln!(
+                out,
+                "[{status}] {} {}",
+                check.name.render(catalog),
+                check.detail.render(catalog)
+            )?;
             if let Some(fix) = &check.fix {
-                writeln!(out, "  Fix: {fix}")?;
+                writeln!(
+                    out,
+                    "  {}",
+                    catalog.text(DoctorFixPrefix).replace("{fix}", fix)
+                )?;
             }
         }
         Ok(())
@@ -151,9 +240,9 @@ fn extensions(report: &mut Report) {
             format!("X11 {name}"),
             available,
             if available {
-                "available"
+                CheckText::from(DoctorDetailAvailable)
             } else {
-                "unavailable on this server"
+                CheckText::translated("unavailable on this server", DoctorDetailUnavailable)
             },
             DISPLAY_FIX,
         );
@@ -194,7 +283,7 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
         }
     }
     report.check(
-        "Input injection",
+        DoctorCheckInputInjection,
         false,
         "native Wayland is capture-only. Guide cannot click or type",
         "use --session x11 to drive XWayland windows only",
@@ -231,7 +320,8 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
-            format!("Monitor {}", m.id),
+            CheckText::translated(format!("Monitor {}", m.id), DoctorCheckMonitor)
+                .with_arg("{id}", &m.id),
             true,
             format!(
                 "{}x{} at ({}, {}) · {:.2}x{}",
@@ -259,20 +349,23 @@ async fn display(
         let xwayland = match session::resolve() {
             Outcome::Headless => {
                 report.check(
-                    "DISPLAY",
+                    CheckText::translated("DISPLAY", DoctorCheckDisplay).with_context("DISPLAY"),
                     false,
-                    "unset. Use a graphical session for desktop control.",
+                    CheckText::translated(
+                        "unset. Use a graphical session for desktop control.",
+                        DoctorDetailMissing,
+                    ),
                     DISPLAY_FIX,
                 );
                 return Ok(());
             }
             Outcome::Unreachable { reason } => {
-                report.check("Display session", false, reason, DISPLAY_FIX);
+                report.check(DoctorCheckDisplay, false, reason, DISPLAY_FIX);
                 return Ok(());
             }
             Outcome::NeedsChoice { reason, .. } => {
                 report.check(
-                    "Display session",
+                    DoctorCheckDisplay,
                     false,
                     reason,
                     "deskdive doctor --session wayland (or --session x11)",
@@ -284,7 +377,7 @@ async fn display(
                 how,
                 reason,
             } => {
-                report.check("Display session", true, format!("{session}, {how}"), "");
+                report.check(DoctorCheckDisplay, true, format!("{session}, {how}"), "");
                 report.check(
                     format!("{session} support"),
                     false,
@@ -298,9 +391,9 @@ async fn display(
                 how,
                 control,
             } => {
-                report.check("Display session", true, format!("{session}, {how}"), "");
+                report.check(DoctorCheckDisplay, true, format!("{session}, {how}"), "");
                 if let Some(note) = control.note {
-                    report.check("Display control", true, note, "");
+                    report.check(DoctorCheckDisplayControl, true, note, "");
                 }
                 if control.backend == Session::Wayland {
                     return wayland_display(report, request).await;
@@ -313,7 +406,10 @@ async fn display(
             report.check(
                 "DISPLAY",
                 false,
-                "unset. Use an X11 session for desktop control.",
+                CheckText::translated(
+                    "unset. Use an X11 session for desktop control.",
+                    DoctorDetailMissing,
+                ),
                 DISPLAY_FIX,
             );
             return Ok(());
@@ -333,25 +429,30 @@ async fn display(
         );
     report.check(
         if cfg!(target_os = "linux") {
-            "XI2 physical input monitoring"
+            CheckText::translated("XI2 physical input monitoring", DoctorCheckInputMonitor)
+                .with_context("XI2")
         } else {
-            "Physical input monitoring"
+            CheckText::from(DoctorCheckInputMonitor)
         },
         monitoring,
-        if monitoring { "active" } else { "unavailable" },
+        if monitoring {
+            DoctorDetailActive
+        } else {
+            DoctorDetailUnavailable
+        },
         DISPLAY_FIX,
     );
     report.check(
-        "Input injection",
+        DoctorCheckInputInjection,
         caps.input_injection,
         if caps.input_injection {
             if xwayland {
-                "available for XWayland windows only"
+                CheckText::from("available for XWayland windows only")
             } else {
-                "available"
+                CheckText::from(DoctorDetailAvailable)
             }
         } else {
-            "unavailable"
+            CheckText::from(DoctorDetailUnavailable)
         },
         if xwayland {
             "deskdive doctor --session wayland (or sign in on Xorg)"
@@ -363,7 +464,8 @@ async fn display(
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
-            format!("Monitor {}", m.id),
+            CheckText::translated(format!("Monitor {}", m.id), DoctorCheckMonitor)
+                .with_arg("{id}", &m.id),
             true,
             format!(
                 "{}x{} at ({}, {}) · {:.1} DPI ({:.2}x){}",
@@ -409,7 +511,7 @@ async fn display(
     let clean = capture?;
     let diag = overlay.hud_diagnostics();
     let mode = if let Some((scale, strategy)) = diag {
-        report.check("HUD scale", true, format!("{scale:.2}x"), "");
+        report.check(DoctorCheckHudScale, true, format!("{scale:.2}x"), "");
         if requested == Some(overlay::CaptureStrategy::Reconstruct)
             && strategy == overlay::CaptureStrategy::Hide
         {
@@ -434,7 +536,7 @@ async fn display(
                         | overlay::CaptureStrategy::Reconstruct
                 ))
             ));
-    report.check("Capture exclusion", exclusion_ok, mode, DISPLAY_FIX);
+    report.check(DoctorCheckCaptureExclusion, exclusion_ok, mode, DISPLAY_FIX);
     Ok(())
 }
 
@@ -450,6 +552,22 @@ fn key_fix(key: &str) -> String {
 
 use deskdive::diagnostics::PROBE_TIMEOUT;
 pub use deskdive::diagnostics::{ProbeFailure, probe};
+
+fn probe_detail(error: &ProbeFailure) -> CheckText {
+    let key = match error {
+        ProbeFailure::Endpoint => ModelsInvalidEndpoint,
+        ProbeFailure::Dns => ProbeDns,
+        ProbeFailure::Tcp => ProbeTcp,
+        ProbeFailure::Tls => ProbeTls,
+        ProbeFailure::Http => ProbeHttp,
+        ProbeFailure::WebSocket => ProbeWebSocket,
+        ProbeFailure::Status(status) | ProbeFailure::WebSocketStatus(status) => {
+            return CheckText::translated(error.to_string(), ProbeStatus)
+                .with_arg("{status}", status);
+        }
+    };
+    CheckText::translated(error.to_string(), key)
+}
 
 fn local(url: &Url) -> bool {
     match url.host() {
@@ -504,15 +622,18 @@ pub(crate) async fn models(
             .credential_name
             .as_deref()
             .or(key)
-            .unwrap_or("Credentials");
+            .map(CheckText::from)
+            .unwrap_or_else(|| DoctorCheckCredentials.into());
         match store.resolve(provider) {
-            Ok((Some(_), _)) => report.check(label, true, "present", ""),
+            Ok((Some(_), _)) => report.check(label, true, DoctorDetailPresent, ""),
             Ok((None, _)) => {}
-            Err(ModelError::MissingEnv { .. }) => report.check(label, false, "missing", fix),
+            Err(ModelError::MissingEnv { .. }) => {
+                report.check(label, false, DoctorDetailMissing, fix)
+            }
             Err(_) => report.check(
                 label,
                 false,
-                "credentials file unavailable",
+                CheckText::translated("credentials file unavailable", DoctorDetailUnavailable),
                 "Check credentials file ownership and permissions",
             ),
         }
@@ -524,9 +645,9 @@ pub(crate) async fn models(
         }
         let Ok(url) = profile.probe_url() else {
             report.check(
-                "Provider endpoint",
+                DoctorCheckEndpoint,
                 false,
-                "missing",
+                DoctorDetailMissing,
                 "Configure the provider endpoint",
             );
             continue;
@@ -585,11 +706,11 @@ pub(crate) async fn models(
     });
     for (origin, result) in futures::future::join_all(probes).await {
         match result {
-            Ok(()) => report.check(origin, true, "connected", ""),
+            Ok(()) => report.check(origin, true, DoctorDetailConnected, ""),
             Err(error) => report.check(
                 origin,
                 false,
-                error.to_string(),
+                probe_detail(&error),
                 match error {
                     ProbeFailure::Status(401 | 403) | ProbeFailure::WebSocketStatus(401 | 403) => {
                         "Check provider authentication"
@@ -618,6 +739,7 @@ pub async fn run_with_options(
     hud: overlay::HudOptions,
 ) -> Result<(), super::Error> {
     config.validate()?;
+    let locale = hud.locale;
     let mut report = Report::default();
     let request = CaptureRequest {
         monitor_id: config.control.monitor_id.clone(),
@@ -626,10 +748,21 @@ pub async fn run_with_options(
     if let Err(e) = display(&mut report, hud, request).await {
         let message = e.to_string();
         let fix = desktop_error_fix(&message);
-        report.check("Desktop", false, message, fix);
+        report.check(DoctorCheckDesktop, false, message, fix);
     }
     models(&mut report, config, store, all_routes).await?;
-    report.print(json)?;
+    // Recording is optional. Its availability never changes the route verdict.
+    let detail = match recording::platform_backend().probe(&config.recording) {
+        Ok(encoder) => CheckText::translated(&encoder, DoctorDetailAvailable).with_context(encoder),
+        Err(error) => match error.code {
+            RecordingErrorCode::NoFfmpeg => RecNoFfmpeg.into(),
+            RecordingErrorCode::CleanUnsupported => RecCleanUnsupported.into(),
+            RecordingErrorCode::PermissionDenied => TuiPermissionDenied.into(),
+            _ => CheckText::translated(error.detail, DoctorDetailUnavailable),
+        },
+    };
+    report.check(DoctorCheckRecording, true, detail, "");
+    report.print(json, locale)?;
     Ok(())
 }
 
@@ -663,25 +796,27 @@ pub async fn run(
             .await
             .unwrap_or(false);
             report.check(
-                "realtime_auth",
+                CheckText::translated("realtime_auth", DoctorCheckRealtimeAuth),
                 ok,
                 if ok {
-                    format!("{name} authenticated")
+                    CheckText::translated(format!("{name} authenticated"), CheckPassed)
+                        .with_context(name)
                 } else {
-                    format!("{name} handshake failed")
+                    CheckText::translated(format!("{name} handshake failed"), CheckAuthFailed)
+                        .with_arg("{name}", name)
                 },
                 "Check the realtime model, endpoint and API key",
             );
         }
         if report.0.is_empty() {
             report.check(
-                "realtime_auth",
+                CheckText::translated("realtime_auth", DoctorCheckRealtimeAuth),
                 false,
-                "No realtime route selected",
+                CheckText::translated("No realtime route selected", DoctorDetailMissing),
                 "Select a realtime provider",
             );
         }
-        report.print(json)?;
+        report.print(json, hud.locale)?;
         return Ok(());
     }
     run_with_options(config, &store, all_routes, json, hud).await

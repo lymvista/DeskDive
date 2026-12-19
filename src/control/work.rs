@@ -6,6 +6,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     desktop::Primitive,
     models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
+    overlay::{
+        ConfirmPreview, HudContext, HudPresentation, PillState, ReviewPrompt, Scene,
+        TrustedPresentation,
+    },
 };
 
 use super::owner::session::Location;
@@ -88,6 +92,34 @@ impl Work {
             }
             result = future => result.map_err(Into::into),
         }
+    }
+
+    pub(super) async fn present_review(
+        &self,
+        mut scene: Scene,
+        mut context: HudContext,
+        mut prompt: ReviewPrompt,
+        preview: Option<ConfirmPreview>,
+        timeout: Duration,
+    ) -> Result<(), ControlError> {
+        scene.shapes.clear();
+        self.wait(self.overlay.present_trusted(
+            scene.clone(),
+            context.clone(),
+            TrustedPresentation::DesktopReview {
+                prompt: prompt.clone(),
+                preview: preview.clone(),
+            },
+        ))
+        .await?;
+        // The trusted slot has acknowledged the draw. Synchronize its immutable
+        // countdown with the owner, keeping the same target and presentation ID
+        // so the native 250 ms settle guard is neither bypassed nor restarted.
+        prompt.deadline = Instant::now() + timeout;
+        scene.pill = PillState::Reviewing(prompt.clone());
+        context.presentation =
+            HudPresentation::Trusted(TrustedPresentation::DesktopReview { prompt, preview });
+        self.wait(self.overlay.present_hud(scene, context)).await
     }
 
     pub(super) async fn capture_raw(

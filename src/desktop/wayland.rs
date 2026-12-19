@@ -4,6 +4,9 @@
 //! session-scoped ScreenCast portal stream, also available as a KDE fallback.
 //! No global input capabilities are assumed in a Wayland session.
 
+mod physical;
+pub use physical::monitoring_status;
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::fd::AsFd;
@@ -31,6 +34,7 @@ struct WaylandMonitor {
 #[derive(Clone)]
 pub struct WaylandDesktop {
     core: Arc<DesktopCore>,
+    monitoring: Arc<physical::Monitoring>,
     capture: Arc<Mutex<CaptureSession>>,
 }
 
@@ -1329,6 +1333,7 @@ impl WaylandDesktop {
         };
         Ok(Self {
             core: Arc::default(),
+            monitoring: Arc::default(),
             capture: Arc::new(Mutex::new(session)),
         })
     }
@@ -1488,13 +1493,12 @@ impl Driver for WaylandDesktop {
         Err(unavailable())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        // No physical input monitoring is claimed, so there is nothing to report.
-        // An error here would end the whole session, including observation.
-        Box::pin(futures::stream::pending())
+        self.monitoring.subscribe()
     }
     fn caps(&self) -> Capabilities {
         Capabilities {
             capture: true,
+            physical_input_monitoring: self.monitoring.available(),
             ..Capabilities::default()
         }
     }
@@ -1518,6 +1522,7 @@ mod tests {
         };
         WaylandDesktop {
             core: Arc::default(),
+            monitoring: Arc::new(physical::Monitoring::disabled()),
             capture: Arc::new(Mutex::new(CaptureSession::Single {
                 tool: CaptureTool::Grim,
                 bounds,

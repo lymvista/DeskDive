@@ -299,6 +299,9 @@ pub enum Primitive {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputSource {
+    /// Forwarded pointer activity can pause work, never authorize a review.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    RemappedPointer,
     Physical,
     Synthetic,
 }

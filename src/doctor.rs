@@ -160,6 +160,31 @@ fn extensions(report: &mut Report) {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn wayland_monitoring(report: &mut Report) {
+    let name = "Physical input monitoring";
+    match deskdive::desktop::wayland::monitoring_status() {
+        None => report.check(
+            name,
+            false,
+            "disabled (opt-in)",
+            "set DESKDIVE_WAYLAND_MONITOR=1 to enable read-only evdev takeover and double-Escape",
+        ),
+        Some(Ok(())) => report.check(
+            name,
+            true,
+            "evdev keyboard and pointer readable (exclusive grabs can block events)",
+            "",
+        ),
+        Some(Err(error)) => report.check(
+            name,
+            false,
+            format!("evdev: {error}"),
+            "check read access to /dev/input/event* for the local keyboard and pointer, then restart DeskDive",
+        ),
+    }
+}
+
 /// Probe the overlay independently, even if capture needs additional tools.
 #[cfg(target_os = "linux")]
 async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result<(), super::Error> {
@@ -167,6 +192,7 @@ async fn wayland_display(report: &mut Report, request: CaptureRequest) -> Result
     #[cfg(feature = "wayland")]
     {
         use deskdive::desktop::wayland::CaptureTool;
+        wayland_monitoring(report);
         let shell = deskdive::desktop::wayland::has_layer_shell();
         let detail = match shell {
             Some(true) => {

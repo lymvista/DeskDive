@@ -13,6 +13,8 @@ default = ["tray"]
 tray = ["dep:zbus", "zbus/service"]
 wayland = [
     "dep:bitflags",
+    "dep:evdev",
+    "dep:inotify",
     "dep:libc",
     "dep:wayland-backend",
     "dep:wayland-client",
@@ -52,6 +54,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+evdev = { version = "0.13.2", optional = true, features = ["tokio"] }
+inotify = { version = "0.11", optional = true }
 bitflags = { version = "2", optional = true }
 libc = { version = "0.2", optional = true }
 wayland-backend = { version = "0.3", optional = true }

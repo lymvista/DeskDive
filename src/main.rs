@@ -365,6 +365,7 @@ struct LocalDaemonProcess {
     skin: Option<deskdive::config::SkinId>,
     hud_top_offset: u32,
     hud_scale: Option<f32>,
+    no_capture_exclusion: bool,
     #[cfg(target_os = "linux")]
     session: Option<deskdive::session::Session>,
     hud: overlay::HudOptions,
@@ -382,6 +383,7 @@ impl LocalDaemonProcess {
             skin: cli.skin.clone(),
             hud_top_offset: cli.hud_top_offset,
             hud_scale: cli.hud_scale,
+            no_capture_exclusion: cli.no_capture_exclusion,
             #[cfg(target_os = "linux")]
             session: cli.session,
             hud: cli.hud_options(&app),
@@ -474,6 +476,9 @@ impl DaemonProcess for LocalDaemonProcess {
         }
         if let Some(scale) = self.hud_scale {
             cmd.args(["--hud-scale", &scale.to_string()]);
+        }
+        if self.no_capture_exclusion {
+            cmd.arg("--no-capture-exclusion");
         }
         #[cfg(target_os = "linux")]
         if let Some(session) = self.session {
@@ -942,11 +947,7 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     let app = cli_app_config(&cli)?;
     let command = cli.command.take().ok_or("Missing command")?;
     let observe_only = matches!(command, Command::Bench { gui: false, .. });
-    let attached = if observe_only {
-        None
-    } else {
-        IpcHost::attach(Arc::new(LocalIpcClient::connect_default())).await?
-    };
+    let attached = IpcHost::attach(Arc::new(LocalIpcClient::connect_default())).await?;
     if let Some(host) = &attached
         && !matches!(command, Command::Bench { .. })
     {
@@ -994,6 +995,9 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
             Command::Bench { output, .. } => {
                 let session = match (host, &attached) {
                     (Some(host), _) => bench::BenchSession::Local(host),
+                    (_, Some(remote)) if observe_only => {
+                        bench::BenchSession::Passive(remote, capture)
+                    }
                     (_, Some(remote)) => bench::BenchSession::Attached(remote, capture),
                     _ => bench::BenchSession::Observe(capture),
                 };
@@ -1118,6 +1122,9 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
                 PathBuf::from("--hud-scale"),
                 PathBuf::from(scale.to_string()),
             ]);
+        }
+        if cli.no_capture_exclusion {
+            command.push(PathBuf::from("--no-capture-exclusion"));
         }
         let config = serde_json::json!({"mcp":{"servers":{"deskdive":{
             "type":"local", "command":serde_json::to_value(command)?

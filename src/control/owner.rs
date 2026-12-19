@@ -110,6 +110,7 @@ pub(super) struct Owner {
     models: ModelBundle,
     shapes: Vec<OverlayShape>,
     last_escape: Option<InputEvent>,
+    shift_down: bool,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
     verify_budget: work::VerifyBudget,
@@ -219,6 +220,7 @@ impl Owner {
             models,
             shapes: Vec::new(),
             last_escape: None,
+            shift_down: false,
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
             verify_budget: work::VerifyBudget::default(),
@@ -688,6 +690,28 @@ impl Owner {
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| event.at <= until));
         let takeover = match event.kind {
+            InputKind::Key { ref key, pressed }
+                if matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "shift" | "shift_l" | "shift_r"
+                ) =>
+            {
+                self.shift_down = pressed;
+                return;
+            }
+            InputKind::Key {
+                ref key,
+                pressed: true,
+            } if key.eq_ignore_ascii_case("shift+escape")
+                || key.eq_ignore_ascii_case("shift+esc")
+                || (self.shift_down
+                    && (key.eq_ignore_ascii_case("Escape") || key.eq_ignore_ascii_case("Esc"))) =>
+            {
+                self.last_escape = None;
+                self.shift_down = false;
+                let _ = self.interrupt(Terminated).await;
+                return;
+            }
             InputKind::Key {
                 ref key,
                 pressed: true,

@@ -2234,11 +2234,26 @@ fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
     );
     run(
         &[
-            "provider", "add", "lab", "--kind", "ollama", "--model", "alpha",
+            "provider",
+            "add",
+            "lab",
+            "--kind",
+            "ollama",
+            "--model",
+            "alpha",
+            "--header",
+            "x-opencode-session=ses_fixture",
+            "--header",
+            "X-Title=DeskDive",
         ],
         0,
     );
     run(&["provider", "route", "brain", "lab", "--model", "beta"], 0);
+    let before_edit = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("x-title = \"DeskDive\"", "X-Title = \"DeskDive\"");
+    assert!(before_edit.contains("X-Title = \"DeskDive\""));
+    std::fs::write(&file, before_edit).unwrap();
     run(
         &[
             "provider",
@@ -2248,6 +2263,10 @@ fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
             "desktop",
             "--endpoint",
             "http://127.0.0.1:11434",
+            "--header",
+            "x-extra=value",
+            "--header",
+            "X-Title=Updated",
         ],
         0,
     );
@@ -2257,6 +2276,18 @@ fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
         serde_json::json!({"provider":"desktop","model":"beta"})
     );
     assert_eq!(current["providers"]["desktop"]["model"], "alpha");
+    assert_eq!(
+        current["providers"]["desktop"]["headers"],
+        serde_json::json!({
+            "x-extra": "value",
+            "x-opencode-session": "ses_fixture",
+            "x-title": "Updated",
+        })
+    );
+    assert_eq!(
+        run(&["provider", "edit", "desktop", "--header", "missing"], 3)["error"],
+        "config"
+    );
     assert_eq!(
         run(&["provider", "list"], 0)["providers"],
         current["providers"]

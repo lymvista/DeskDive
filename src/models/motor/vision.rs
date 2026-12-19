@@ -62,7 +62,8 @@ impl Http {
             ""
         };
         Ok(Self {
-            transport: Transport::new(endpoint.as_str(), key, header)?,
+            transport: Transport::new(endpoint.as_str(), key, header)?
+                .with_headers(&profile.headers)?,
             model: profile.model.clone(),
             billing: Billing::default(),
             anthropic: adapter == "anthropic",

@@ -79,6 +79,7 @@ fn profile(listener: &TcpListener, adapter: &str) -> ProfileConfig {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     }
 }
 
@@ -182,6 +183,37 @@ async fn run(brain: &dyn Brain, inputs: Vec<BrainInput>) -> Vec<BrainEvent> {
         .try_collect()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn provider_custom_headers_are_sent_on_chat_requests() {
+    let listener = bind().await;
+    let mut profile = profile(&listener, "openai-compat");
+    profile
+        .headers
+        .insert("x-opencode-session".into(), "ses_fixture".into());
+    let model = brain::build(&profile, Some("test-key")).unwrap();
+    let server = tokio::spawn(async move {
+        let request = Request::read(&listener).await;
+        let head = request.head.to_ascii_lowercase();
+        assert!(
+            head.contains("x-opencode-session: ses_fixture\r\n"),
+            "{}",
+            request.head
+        );
+        assert!(
+            head.contains("authorization: bearer test-key\r\n"),
+            "{}",
+            request.head
+        );
+        request.chat(&[json!({"content":"ok"})], "stop").await;
+    });
+    let events = run(&*model, vec![BrainInput::Text("hello".into())]).await;
+    assert_eq!(
+        events,
+        [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -1265,6 +1297,7 @@ async fn gemini_live_reports_dns_failure_without_private_details() {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     };
     let live = brain::build(&profile, Some("live-test")).unwrap();
     let ctx = Ctx {

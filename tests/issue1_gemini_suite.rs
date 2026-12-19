@@ -57,6 +57,7 @@ async fn adapter() -> (TcpListener, Arc<dyn Brain>) {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     };
     let brain = brain::build(&profile, Some("fixture")).unwrap();
 
@@ -595,6 +596,7 @@ async fn duplex() -> (Arc<support::Harness>, ControlHandle, Socket) {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     };
     let control = start_control(
         support::config(),
@@ -907,6 +909,7 @@ async fn aggregate_distinguishes_typed_withdrawal_from_ordinary_cancellation() {
             thinking: None,
             reasoning_effort: None,
             cache: None,
+            headers: Default::default(),
         },
         Some("fixture"),
     )

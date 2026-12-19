@@ -383,6 +383,8 @@ pub struct ProfileConfig {
     pub api_key_env: Option<String>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

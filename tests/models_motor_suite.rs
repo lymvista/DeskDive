@@ -16,8 +16,13 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tokio_tungstenite::{
-    accept_async,
-    tungstenite::{Message, protocol::CloseFrame, protocol::frame::coding::CloseCode},
+    accept_async, accept_hdr_async,
+    tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+        protocol::CloseFrame,
+        protocol::frame::coding::CloseCode,
+    },
 };
 
 fn move_to(query: &str) -> MotorGoal {
@@ -329,6 +334,41 @@ async fn cancellation_aborts_http_in_flight_and_deadlines_bound_waits_for_input(
         events.next().await,
         Some(Err(ModelError::DeadlineExceeded))
     ));
+}
+
+#[tokio::test]
+async fn dexter_websocket_sends_provider_headers() {
+    let (tcp, url) = ws::listener().await;
+    let (tx, rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = tcp.accept().await.unwrap();
+        let mut tx = Some(tx);
+        let _ = accept_hdr_async(stream, |request: &Request, response: Response| {
+            let value = request
+                .headers()
+                .get("x-opencode-session")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let _ = tx.take().unwrap().send(value);
+            Ok(response)
+        })
+        .await;
+    });
+    let mut profile = profile("vla-msgpack", Some(url));
+    profile
+        .headers
+        .insert("x-opencode-session".into(), "ses_fixture".into());
+    let motor = motor::build(&profile, Some("key")).unwrap();
+    let _ = motor
+        .run(
+            ctx(),
+            move_to("Edit"),
+            stream::iter([observation(1)]).boxed(),
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(rx.await.unwrap().as_deref(), Some("ses_fixture"));
+    server.await.unwrap();
 }
 
 #[tokio::test]

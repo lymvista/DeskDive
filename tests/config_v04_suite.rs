@@ -85,6 +85,62 @@ fn shared_provider_overrides_only_the_model() {
 }
 
 #[test]
+fn provider_headers_are_validated_and_round_trip() {
+    let app = AppConfig::from_toml_str(
+        r#"version = 1
+[routing]
+brain = "gw"
+speech = "disabled"
+[providers.gw]
+kind = "openai-compat"
+endpoint = "https://gateway.example/v1"
+model = "model-a"
+api_key_env = "GATEWAY_API_KEY"
+[providers.gw.headers]
+x-opencode-session = "ses_deskdive"
+"x-title" = "DeskDive"
+"#,
+    )
+    .unwrap();
+    let provider = &app.providers["gw"];
+    assert_eq!(provider.headers["x-opencode-session"], "ses_deskdive");
+    assert_eq!(provider.headers["x-title"], "DeskDive");
+    assert_eq!(provider.profile().headers, provider.headers);
+    let text = toml::to_string(&app).unwrap();
+    assert!(text.contains("x-opencode-session = \"ses_deskdive\""));
+    assert_eq!(AppConfig::from_toml_str(&text).unwrap(), app);
+    for (name, value) in [
+        ("bad header", "value"),
+        ("authorization", "Bearer token"),
+        ("x-api-key", "value"),
+        ("x-session", "bad\nvalue"),
+        ("x-session", ""),
+        ("x-session", "Bearer secret"),
+        ("x-empty", "   "),
+    ] {
+        let mut bad = provider.clone();
+        bad.headers.clear();
+        bad.headers.insert(name.into(), value.into());
+        let mut bad_app = app.clone();
+        bad_app.providers.insert("gw".into(), bad);
+        assert!(toml::to_string(&bad_app).is_err(), "{name}={value:?}");
+    }
+    let mut duplicate = provider.clone();
+    duplicate.headers.clear();
+    duplicate.headers.insert("X-Session".into(), "one".into());
+    duplicate.headers.insert("x-session".into(), "two".into());
+    let mut bad_app = app.clone();
+    bad_app.providers.insert("gw".into(), duplicate);
+    assert!(toml::to_string(&bad_app).is_err());
+    let mut valid = provider.clone();
+    valid.headers.clear();
+    valid.headers.insert("x-session".into(), "one".into());
+    let mut valid_app = app.clone();
+    valid_app.providers.insert("gw".into(), valid);
+    assert!(toml::to_string(&valid_app).is_ok());
+}
+
+#[test]
 fn all_roles_share_a_keyless_custom_endpoint() {
     let app = AppConfig::from_toml_str(
         r#"version=1
@@ -559,6 +615,7 @@ fn env_lookup_permissions_is_v1_decide_and_gemini_probe_url() {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     };
     assert!(gemini.probe_url().unwrap().path().ends_with(
         "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"

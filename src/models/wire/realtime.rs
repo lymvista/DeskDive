@@ -113,7 +113,7 @@ impl OpenAiRealtime {
             route(profile)?
         };
         Ok(Live::with_wire(
-            Transport::realtime(url, key)?,
+            Transport::realtime(url, key)?.with_headers(&profile.headers)?,
             wire,
             motor,
             true,

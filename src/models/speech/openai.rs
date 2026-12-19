@@ -49,7 +49,8 @@ impl Transcriber {
         billing: Billing,
     ) -> Result<Self, ModelError> {
         let endpoint = profile.endpoint_url()?;
-        let transport = Transport::new(endpoint, key, "authorization")?;
+        let transport =
+            Transport::new(endpoint, key, "authorization")?.with_headers(&profile.headers)?;
         if transport.websocket() {
             return Err(ModelError::Config(
                 "Transcription requires an HTTP endpoint".into(),

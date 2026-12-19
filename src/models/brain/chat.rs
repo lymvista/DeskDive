@@ -94,7 +94,8 @@ impl Chat {
                 profile.adapter
             )));
         }
-        let transport = Transport::new(profile.endpoint_url()?, api_key, header)?;
+        let transport = Transport::new(profile.endpoint_url()?, api_key, header)?
+            .with_headers(&profile.headers)?;
         Self::create(protocol, transport, profile, motor, vision)
     }
 }

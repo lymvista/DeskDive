@@ -36,6 +36,7 @@ pub fn profile(adapter: &str, endpoint: Option<String>) -> ProfileConfig {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     }
 }
 

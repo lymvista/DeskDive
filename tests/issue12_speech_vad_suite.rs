@@ -34,6 +34,7 @@ async fn local_base() -> (Arc<dyn Speech>, TcpListener) {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     };
     (speech::build(&profile, None).unwrap(), listener)
 }
@@ -556,6 +557,7 @@ async fn controlled_short_noise_stays_silent_and_wake_never_feeds_a_cloud_recogn
             thinking: None,
             reasoning_effort: None,
             cache: None,
+            headers: Default::default(),
         },
         None,
     )

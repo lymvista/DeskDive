@@ -2633,6 +2633,7 @@ fn fixed_endpoint_defaults_match_catalog_and_pricing() {
         thinking: None,
         reasoning_effort: None,
         cache: None,
+        headers: Default::default(),
     };
     assert!(
         deskdive::models::routing::build_models(&deskdive::models::RoutingConfig {

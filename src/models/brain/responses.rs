@@ -270,7 +270,8 @@ impl Responses {
                 profile.adapter
             )));
         }
-        let transport = Transport::new(profile.endpoint_url()?, key, "authorization")?;
+        let transport = Transport::new(profile.endpoint_url()?, key, "authorization")?
+            .with_headers(&profile.headers)?;
         let codec = ResponsesCodec {
             reasoning_effort: profile.reasoning_effort.clone(),
         };

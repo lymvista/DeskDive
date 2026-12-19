@@ -44,7 +44,8 @@ impl GeminiHttp {
             .model_id()
             .ok_or_else(|| ModelError::Config("Gemini HTTP requires a model".into()))?;
         let url = endpoint(profile.endpoint_url()?, &model);
-        let transport = Transport::new(&url, key, "x-goog-api-key")?;
+        let transport =
+            Transport::new(&url, key, "x-goog-api-key")?.with_headers(&profile.headers)?;
         Self::create(Gemini, transport, profile, motor, vision)
     }
 }

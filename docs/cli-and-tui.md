@@ -44,6 +44,9 @@ deskdive doctor --json
 deskdive provider add local_vllm --kind openai-compat --endpoint http://127.0.0.1:8000/v1 --model my-model
 deskdive provider route brain local_vllm
 
+# Add non-secret custom headers for gateways that require them
+deskdive provider edit local_vllm --header x-session-id=deskdive --header x-title=DeskDive
+
 # Store a secret via stdin without placing it in shell argv
 printf '%s\n' "$MY_API_KEY" | deskdive credential set work
 

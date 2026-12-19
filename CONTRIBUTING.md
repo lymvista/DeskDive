@@ -94,6 +94,7 @@ Untested PRs (whether human- or AI-written), or diffs padded with unrelated defe
 - Keep diffs small and focused; split structural refactors from behavior changes so reviews converge cleanly.
 - Avoid stacking multiple overlapping PRs in review at once; let active review loops converge before opening more large PRs.
 - Reviews aim for clean, verifiable convergence on a small diff. If a PR remains unverified, keeps growing across revisions, or turns into an extended debugging loop without converging, maintainers may close it, ask to split it, or land a minimal implementation directly (crediting the original author via `Co-authored-by`).
+- Large diffs (`size/L`), dependency changes, new backends, or edits to core trait or safety-gate files opened without a linked `accepted` Issue may be labeled `needs-design-alignment` until scope is aligned (maintainers can add `accepted` directly for focused fixes).
 - Real-machine testing on open PRs (especially macOS, Wayland compositors, and multi-monitor Windows) is welcome in PR comments and directly helps unblock merges.
 - PRs with missing verification, failing CI, or merge conflicts may be labeled `needs-info` until updated (auto-closed after **30 days** of inactivity, and always reopenable).
 - Valid work targeting an upcoming milestone may be labeled `deferred` while the current milestone settles.

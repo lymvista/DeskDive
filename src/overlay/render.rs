@@ -385,21 +385,33 @@ impl Renderer {
             return;
         }
         let stride = pixels.width() as usize;
+        let mut spans = Vec::with_capacity(self.displays.len());
         for rect in damage {
             let end = rect.x as usize + rect.width as usize;
             for row in rect.y as usize..rect.y as usize + rect.height as usize {
                 let y = workspace.y + row as i32;
-                let mut x = rect.x as usize;
+                spans.clear();
                 for m in &self.displays {
                     if !m.bounds.contains(m.bounds.x, y) {
                         continue;
                     }
-                    let left = (m.bounds.x - workspace.x).max(0) as usize;
+                    let left = (i64::from(m.bounds.x) - i64::from(workspace.x))
+                        .clamp(0, stride as i64) as usize;
+                    let right = (i64::from(m.bounds.x) + i64::from(m.bounds.width)
+                        - i64::from(workspace.x))
+                    .clamp(0, stride as i64) as usize;
+                    if right > left {
+                        spans.push((left, right));
+                    }
+                }
+                spans.sort_unstable_by_key(|&(left, _)| left);
+                let mut x = rect.x as usize;
+                for &(left, right) in &spans {
                     if left > x {
                         pixels.pixels_mut()[row * stride + x..row * stride + left.min(end)]
                             .fill(tiny_skia::PremultipliedColorU8::TRANSPARENT);
                     }
-                    x = x.max(left + m.bounds.width as usize);
+                    x = x.max(right);
                     if x >= end {
                         break;
                     }
@@ -1411,5 +1423,101 @@ mod tests {
             };
             assert!(paint(first).data() != paint(second).data());
         }
+    }
+
+    #[test]
+    fn clip_outputs_preserves_unsorted_left_display_and_clips_gaps_and_overhang() {
+        let monitor = |id: &str, bounds: Rect, primary: bool| crate::desktop::MonitorInfo {
+            id: id.into(),
+            bounds,
+            scale_factor: 1.0,
+            primary,
+            work_area: None,
+        };
+        let mut renderer = Renderer::new();
+        // Primary monitor listed first at x=0, secondary monitor placed to its left
+        // with a 20px vertical offset creating a top-left dead zone.
+        renderer.displays = vec![
+            monitor(
+                "primary",
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                true,
+            ),
+            monitor(
+                "left",
+                Rect {
+                    x: -100,
+                    y: 20,
+                    width: 100,
+                    height: 80,
+                },
+                false,
+            ),
+        ];
+        let workspace = Rect {
+            x: -100,
+            y: 0,
+            width: 200,
+            height: 100,
+        };
+        let mut pixels = Pixmap::new(workspace.width, workspace.height).unwrap();
+        let opaque = tiny_skia::PremultipliedColorU8::from_rgba(255, 255, 255, 255).unwrap();
+        pixels.pixels_mut().fill(opaque);
+
+        let full = Rect {
+            x: 0,
+            y: 0,
+            width: workspace.width,
+            height: workspace.height,
+        };
+        renderer.clip_outputs(&mut pixels, workspace, &[full]);
+
+        // Gap above left monitor must be cleared.
+        assert_eq!(pixels.pixel(50, 10).unwrap().alpha(), 0);
+        // Active pixels on both left and right monitors must be preserved.
+        assert_eq!(pixels.pixel(50, 50).unwrap().alpha(), 255);
+        assert_eq!(pixels.pixel(150, 10).unwrap().alpha(), 255);
+        assert_eq!(pixels.pixel(150, 50).unwrap().alpha(), 255);
+
+        // A display overhanging the left edge of workspace must only cover its
+        // intersection with workspace, not its full width from local x=0.
+        renderer.displays = vec![
+            monitor(
+                "overhang",
+                Rect {
+                    x: -60,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                },
+                false,
+            ),
+            monitor(
+                "right",
+                Rect {
+                    x: 120,
+                    y: 0,
+                    width: 80,
+                    height: 100,
+                },
+                true,
+            ),
+        ];
+        let cropped_ws = Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 100,
+        };
+        pixels.pixels_mut().fill(opaque);
+        renderer.clip_outputs(&mut pixels, cropped_ws, &[full]);
+        assert_eq!(pixels.pixel(20, 50).unwrap().alpha(), 255);
+        assert_eq!(pixels.pixel(60, 50).unwrap().alpha(), 0);
+        assert_eq!(pixels.pixel(150, 50).unwrap().alpha(), 255);
     }
 }

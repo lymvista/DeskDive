@@ -2,6 +2,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <errno.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -12,6 +13,51 @@ typedef struct {
     uint32_t height;
     CGImageRef image;
 } DDScreenshot;
+
+// ScreenCaptureKit is weak-linked so older systems can use Quartz.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+typedef struct {
+    uint64_t generation;
+    uint32_t display, ids[3];
+} DDFilterKey;
+extern bool dd_filter_covers(DDFilterKey old, DDFilterKey next);
+extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
+
+@interface DDFilterEntry : NSObject {
+    _Atomic(uint64_t) _lastSuccessfulBatch;
+}
+@property DDFilterKey key;
+@property(strong) SCDisplay *display;
+@property(strong) SCContentFilter *filter;
+- (void)recordSuccessForBatch:(uint64_t)batchID;
+- (BOOL)invalidateForFailureOfBatch:(uint64_t)batchID;
+@end
+
+@implementation DDFilterEntry
+- (instancetype)init {
+    if ((self = [super init])) atomic_init(&_lastSuccessfulBatch, 0);
+    return self;
+}
+
+- (void)recordSuccessForBatch:(uint64_t)batchID {
+    uint64_t previous = atomic_load_explicit(&_lastSuccessfulBatch, memory_order_relaxed);
+    while (previous < batchID) {
+        if (atomic_compare_exchange_weak_explicit(&_lastSuccessfulBatch, &previous, batchID,
+            memory_order_relaxed, memory_order_relaxed)) return;
+    }
+}
+
+- (BOOL)invalidateForFailureOfBatch:(uint64_t)batchID {
+    uint64_t previous = atomic_load_explicit(&_lastSuccessfulBatch, memory_order_relaxed);
+    while (previous <= batchID) {
+        // Mark eviction atomically with respect to successful callbacks.
+        if (atomic_compare_exchange_weak_explicit(&_lastSuccessfulBatch, &previous, UINT64_MAX,
+            memory_order_relaxed, memory_order_relaxed)) return YES;
+    }
+    return NO;
+}
+@end
 
 // Callbacks may outlive the deadline. They own the batch, never the caller's
 // array. The lock protects completion state and ownership of the images.
@@ -33,7 +79,8 @@ typedef struct {
                       deadline:(dispatch_time_t)deadline;
 - (BOOL)canSubmit:(BOOL)startingCapture;
 - (void)fail:(int64_t)status display:(uint32_t)display;
-- (void)complete:(size_t)index image:(CGImageRef)image error:(NSError *)error;
+- (void)complete:(size_t)index image:(CGImageRef)image error:(NSError *)error
+    filter:(DDFilterEntry *)filter batchID:(uint64_t)batchID;
 - (int64_t)waitForImagesWithFailure:(uint32_t *)failure submitted:(size_t *)submitted;
 @end
 
@@ -82,7 +129,8 @@ typedef struct {
     if (first) dispatch_semaphore_signal(_done);
 }
 
-- (void)complete:(size_t)index image:(CGImageRef)image error:(NSError *)error {
+- (void)complete:(size_t)index image:(CGImageRef)image error:(NSError *)error
+    filter:(DDFilterEntry *)filter batchID:(uint64_t)batchID {
     os_unfair_lock_lock(&_lock);
     BOOL finished = NO;
     if (_status == 0) {
@@ -91,6 +139,7 @@ typedef struct {
             finished = YES;
         } else if (image && !error) {
             _screens[index].image = CGImageRetain(image);
+            [filter recordSuccessForBatch:batchID];
             finished = --_pending == 0;
         } else {
             int64_t code = error.code;
@@ -116,10 +165,7 @@ typedef struct {
 }
 @end
 
-// ScreenCaptureKit is weak-linked. Check the entry point itself so the
-// Quartz fallback also works with linkers that omit Clang's availability shim.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunguarded-availability-new"
+// Check the entry point so linkers can omit Clang's availability shim.
 bool dd_has_screenshots(void) {
     static dispatch_once_t once;
     static bool available;
@@ -129,21 +175,6 @@ bool dd_has_screenshots(void) {
     });
     return available;
 }
-
-typedef struct {
-    uint64_t generation;
-    uint32_t display, ids[3];
-} DDFilterKey;
-extern bool dd_filter_covers(DDFilterKey old, DDFilterKey next);
-extern bool dd_hud_window_retired(uint64_t generation, uint32_t id);
-
-@interface DDFilterEntry : NSObject
-@property DDFilterKey key;
-@property(strong) SCDisplay *display;
-@property(strong) SCContentFilter *filter;
-@end
-@implementation DDFilterEntry
-@end
 
 static NSArray<SCWindow *> *match_exclusions(SCShareableContent *content,
                                              DDFilterKey *key, size_t count) {
@@ -176,6 +207,7 @@ static NSArray<SCWindow *> *match_exclusions(SCShareableContent *content,
 }
 
 static NSMutableDictionary<NSNumber *, DDFilterEntry *> *filters;
+static uint64_t nextBatchID;
 int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excluded_ids,
                        size_t excluded_count, uint64_t generation, uint32_t *failure) {
     *failure = 0;
@@ -195,7 +227,9 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
         // Snapshot strong references before leaving the lock. No caller-owned
         // arrays escape into a completion that may run after the timeout.
         NSMutableDictionary<NSNumber *, DDFilterEntry *> *cached = [NSMutableDictionary new];
+        uint64_t batchID;
         @synchronized ([DDFilterEntry class]) {
+            batchID = ++nextBatchID;
             for (size_t i = 0; i < count; ++i) {
                 key.display = screens[i].display;
                 NSNumber *number = @(key.display);
@@ -265,7 +299,7 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                 if (![batch canSubmit:YES]) return;
                 [SCScreenshotManager captureImageWithFilter:entry.filter configuration:config
                     completionHandler:^(CGImageRef image, NSError *error) {
-                    [batch complete:i image:image error:error];
+                    [batch complete:i image:image error:error filter:entry batchID:batchID];
                 }];
             }
         };
@@ -285,7 +319,9 @@ int64_t dd_screenshots(DDScreenshot *screens, size_t count, const uint32_t *excl
                     if (failedDisplay ? failedDisplay != display : batch->_screens[i].image != NULL) continue;
                     NSNumber *number = @(display);
                     DDFilterEntry *entry = cached[number];
-                    if (entry && filters[number] == entry) [filters removeObjectForKey:number];
+                    if (entry && filters[number] == entry && [entry invalidateForFailureOfBatch:batchID]) {
+                        [filters removeObjectForKey:number];
+                    }
                 }
             }
         }

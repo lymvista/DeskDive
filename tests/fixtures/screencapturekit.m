@@ -21,11 +21,14 @@ enum {
     CaptureWarmTimeout,
     CaptureWarmReverseTimeout,
     CaptureWarmDisplayTimeout,
+    CaptureOlderTimeoutAfterReuse,
+    CaptureOlderTimeoutAfterPartialReuse,
 };
 
 // Keep in sync with CaptureStats in screen.rs.
 typedef struct {
     uint32_t lookups, starts, excluded[2], completed, late, failure, waitTimedOut, cachedDisplays;
+    int64_t newerStatus;
 } CaptureStats;
 
 typedef struct {
@@ -178,6 +181,8 @@ static void deliver_concurrently(void) {
     dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
 }
 
+static void run_newer_capture(void);
+
 // Both requests must be in flight. A fresh capture budget would admit the late image.
 static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
     if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
@@ -185,6 +190,10 @@ static long fixture_wait(dispatch_semaphore_t done, dispatch_time_t deadline) {
         if (fixture->scenario == CaptureConcurrent) {
             deliver_concurrently();
             if (dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) == 0) return 0;
+        } else if (fixture->delivered >= 2 &&
+            (fixture->scenario == CaptureOlderTimeoutAfterReuse ||
+             fixture->scenario == CaptureOlderTimeoutAfterPartialReuse)) {
+            run_newer_capture();
         } else {
             int lateIndex = fixture->scenario == CaptureLateImage ? 1 : -1;
             if (fixture->delivered >= 2) {
@@ -229,6 +238,39 @@ static bool fixture_window_retired(uint64_t generation, uint32_t id) {
 #define dispatch_semaphore_signal fixture_signal
 #include "../../src/desktop/macos/screenshot.m"
 
+bool dd_test_filter_keeps_latest_success(void) {
+    DDFixtureFilterEntry *entry = [DDFixtureFilterEntry new];
+    [entry recordSuccessForBatch:3];
+    [entry recordSuccessForBatch:1];
+    return ![entry invalidateForFailureOfBatch:2];
+}
+
+static void run_newer_capture(void) {
+    Fixture *older = fixture;
+    Fixture newer = {
+        .stats = older->stats,
+        .images = older->images,
+        .now = start,
+        .scenario = older->scenario == CaptureOlderTimeoutAfterPartialReuse ? CaptureLateImage : CaptureSuccess,
+    };
+    DDScreenshot screens[2] = {0};
+    for (size_t i = 0; i < 2; ++i) {
+        screens[i].display = (uint32_t)i + 1;
+        screens[i].width = (uint32_t)CGImageGetWidth(newer.images[i]);
+        screens[i].height = (uint32_t)CGImageGetHeight(newer.images[i]);
+    }
+    const uint32_t ids[] = {1, 2};
+    uint32_t failure = 0;
+    fixture = &newer;
+    older->stats->newerStatus = dd_fixture_screenshots(screens, 2, ids, 2, 0, &failure);
+    newer.now = start + late;
+    for (size_t i = 0; i < 2; ++i) {
+        deliver(i);
+        if (screens[i].image) CGImageRelease(screens[i].image);
+    }
+    fixture = older;
+}
+
 int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const uint32_t *ids,
                         size_t count, uint32_t scenario, CaptureStats *stats) {
     @synchronized ([FixtureManager class]) {
@@ -245,7 +287,9 @@ int64_t dd_test_capture(DDScreenshot *screens, const CGImageRef *images, const u
             if (scenario == CaptureHidePanel || scenario == CaptureMissingPanel ||
                 scenario == CaptureRetiredPanel || scenario == CaptureStaleCacheLookup ||
                 scenario == CapturePartialLookupTimeout || scenario == CaptureWarmTimeout ||
-                scenario == CaptureWarmReverseTimeout || scenario == CaptureWarmDisplayTimeout) {
+                scenario == CaptureWarmReverseTimeout || scenario == CaptureWarmDisplayTimeout ||
+                scenario == CaptureOlderTimeoutAfterReuse ||
+                scenario == CaptureOlderTimeoutAfterPartialReuse) {
                 const uint32_t visible[] = {1, 2, 3};
                 size_t steps = scenario == CaptureHidePanel || scenario == CaptureStaleCacheLookup ? 2 : 1;
                 for (size_t step = 0; step < steps && !status; ++step) {

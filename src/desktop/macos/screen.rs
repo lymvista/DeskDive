@@ -532,6 +532,7 @@ mod tests {
         failure: u32,
         wait_timed_out: u32,
         cached_displays: u32,
+        newer_status: i64,
     }
 
     #[repr(u32)]
@@ -553,10 +554,13 @@ mod tests {
         WarmTimeout,
         WarmReverseTimeout,
         WarmDisplayTimeout,
+        OlderTimeoutAfterReuse,
+        OlderTimeoutAfterPartialReuse,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
     unsafe extern "C" {
+        fn dd_test_filter_keeps_latest_success() -> bool;
         fn dd_test_capture(
             screens: *mut Screenshot,
             images: *const *mut core_graphics::sys::CGImage,
@@ -765,6 +769,26 @@ mod tests {
             assert_eq!(stats.cached_displays, cached, "{scenario:?}");
             assert!(requests.iter().all(|request| request.image.is_none()));
         }
+    }
+
+    #[test]
+    fn an_older_timeout_keeps_filters_used_successfully_by_a_newer_capture() {
+        for (scenario, newer_status, cached) in [
+            (Scenario::OlderTimeoutAfterReuse, 0, 0b11),
+            (Scenario::OlderTimeoutAfterPartialReuse, 60, 0b01),
+        ] {
+            let (status, stats, requests) = fixture_capture([1, 2, 0], scenario);
+            assert_eq!(status, 60, "{scenario:?}");
+            assert_eq!(stats.newer_status, newer_status, "{scenario:?}");
+            assert_eq!((stats.lookups, stats.starts), (1, 6), "{scenario:?}");
+            assert_eq!(stats.cached_displays, cached, "{scenario:?}");
+            assert!(requests.iter().all(|request| request.image.is_none()));
+        }
+    }
+
+    #[test]
+    fn a_late_older_success_does_not_replace_the_latest_success() {
+        assert!(unsafe { dd_test_filter_keeps_latest_success() });
     }
 
     #[test]

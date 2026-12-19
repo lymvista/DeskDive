@@ -142,10 +142,20 @@ impl Work {
     }
 
     pub async fn capture(&mut self, request: CaptureRequest) -> Result<Observation, ControlError> {
-        let observation = self.capture_raw(request.clone(), None).await?;
+        let observation = self.capture_scoped(request.clone()).await?;
+        // Keep the caller's request: an automatic scope must not pin later turns
+        // to the monitor that happened to be active for this one.
         self.capture_request = request;
         self.last = Some(observation.clone());
         Ok(observation)
+    }
+
+    async fn capture_scoped(&self, request: CaptureRequest) -> Result<Observation, ControlError> {
+        let observation = self.capture_raw(request.clone(), None).await?;
+        let Some(scoped) = scoped_request(&observation, &request) else {
+            return Ok(observation);
+        };
+        self.capture_raw(scoped, None).await
     }
 
     pub async fn before(&mut self) -> Result<Observation, ControlError> {
@@ -592,5 +602,186 @@ pub(super) fn executed(receipt: Receipt, grounding: Option<Duration>) -> ResultM
             execution: receipt.completed_at.duration_since(receipt.started_at),
         },
         receipt,
+    }
+}
+
+/// Longest edge handed to the planner and the motor. Both downscale further on
+/// their own, so this only has to keep a single window legible.
+const CAPTURE_LIMIT: (u32, u32) = (1280, 720);
+
+/// Scope an unscoped capture to the display the user is working on.
+///
+/// A virtual-desktop frame squeezes each window's controls down to a few
+/// pixels, which the planner and the motor cannot ground. Scope only when there
+/// is more than one monitor, keep an explicit monitor request, and preserve an
+/// explicit size. The caller's request stays untouched so later turns can pick
+/// a different active monitor.
+fn scoped_request(observation: &Observation, request: &CaptureRequest) -> Option<CaptureRequest> {
+    if request.monitor_id.is_some() || observation.monitors.len() <= 1 {
+        return None;
+    }
+    let focus = observation
+        .active_window
+        .as_ref()
+        .and_then(|window| window.bounds)
+        .and_then(|rect| {
+            let x = rect.x + (rect.width / 2) as i32;
+            let y = rect.y + (rect.height / 2) as i32;
+            observation
+                .monitors
+                .iter()
+                .find(|monitor| monitor.bounds.contains(x, y))
+        })
+        .or_else(|| observation.monitors.iter().find(|monitor| monitor.primary))
+        .or_else(|| observation.monitors.first())?;
+    Some(CaptureRequest {
+        monitor_id: Some(focus.id.clone()),
+        max_size: request.max_size.or(Some(CAPTURE_LIMIT)),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{MonitorInfo, WindowInfo};
+    use image::RgbaImage;
+
+    fn monitor(id: &str, x: i32, width: u32, primary: bool) -> MonitorInfo {
+        MonitorInfo {
+            id: id.into(),
+            bounds: Rect {
+                x,
+                y: 0,
+                width,
+                height: 1080,
+            },
+            scale_factor: 1.0,
+            primary,
+        }
+    }
+
+    fn window(x: i32, y: i32, width: u32, height: u32) -> WindowInfo {
+        WindowInfo {
+            id: "window".into(),
+            title: "window".into(),
+            app: None,
+            bounds: Some(Rect {
+                x,
+                y,
+                width,
+                height,
+            }),
+        }
+    }
+
+    fn observation(monitors: Vec<MonitorInfo>, active_window: Option<WindowInfo>) -> Observation {
+        Observation {
+            observation_id: 1,
+            captured_at: Instant::now(),
+            bounds: Rect {
+                x: -1920,
+                y: 0,
+                width: 3840,
+                height: 1080,
+            },
+            frame: Arc::new(RgbaImage::new(1, 1)),
+            monitors,
+            active_window,
+            pointer: None,
+        }
+    }
+
+    #[test]
+    fn single_monitor_is_left_unscoped() {
+        let observation = observation(vec![monitor("only", 0, 1920, true)], None);
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn active_window_scopes_to_its_monitor() {
+        let observation = observation(
+            vec![
+                monitor("left", 0, 1920, true),
+                monitor("right", 1920, 1920, false),
+            ],
+            Some(window(2100, 100, 400, 300)),
+        );
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default()),
+            Some(CaptureRequest {
+                monitor_id: Some("right".into()),
+                max_size: Some(CAPTURE_LIMIT),
+            })
+        );
+    }
+
+    #[test]
+    fn negative_origin_active_window_scopes_to_its_monitor() {
+        let observation = observation(
+            vec![
+                monitor("left", -1920, 1920, false),
+                monitor("primary", 0, 1920, true),
+            ],
+            Some(window(-1800, 100, 400, 300)),
+        );
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default())
+                .and_then(|request| request.monitor_id),
+            Some("left".into())
+        );
+    }
+
+    #[test]
+    fn no_active_window_falls_back_to_primary() {
+        let observation = observation(
+            vec![
+                monitor("right", 1920, 1920, false),
+                monitor("primary", 0, 1920, true),
+            ],
+            None,
+        );
+        assert_eq!(
+            scoped_request(&observation, &CaptureRequest::default())
+                .and_then(|request| request.monitor_id),
+            Some("primary".into())
+        );
+    }
+
+    #[test]
+    fn explicit_monitor_is_not_rescoped() {
+        let observation = observation(
+            vec![
+                monitor("left", 0, 1920, true),
+                monitor("right", 1920, 1920, false),
+            ],
+            Some(window(2100, 100, 400, 300)),
+        );
+        let request = CaptureRequest {
+            monitor_id: Some("left".into()),
+            max_size: None,
+        };
+        assert_eq!(scoped_request(&observation, &request), None);
+    }
+
+    #[test]
+    fn explicit_size_is_preserved() {
+        let observation = observation(
+            vec![
+                monitor("left", 0, 1920, true),
+                monitor("right", 1920, 1920, false),
+            ],
+            Some(window(2100, 100, 400, 300)),
+        );
+        let request = CaptureRequest {
+            monitor_id: None,
+            max_size: Some((800, 600)),
+        };
+        assert_eq!(
+            scoped_request(&observation, &request).and_then(|request| request.max_size),
+            Some((800, 600))
+        );
     }
 }

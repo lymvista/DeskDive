@@ -270,9 +270,10 @@ impl TemporaryKeys<'_> {
     async fn finish_batch(&mut self) -> XResult<()> {
         if !self.active.is_empty() {
             // XTest acknowledges server delivery before the receiving client
-            // handles MappingNotify. Allow two 60 Hz event-loop iterations,
-            // once per batch. No blocking sleep on the Tokio worker.
-            tokio::time::sleep(std::time::Duration::from_millis(34)).await;
+            // handles MappingNotify and repaints CJK/emoji text. Allow enough
+            // time for busy X11 clients once per batch. No blocking sleep on
+            // the Tokio worker.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             self.restore()?;
         }
         Ok(())

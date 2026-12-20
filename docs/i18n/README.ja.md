@@ -19,7 +19,8 @@
   日本語 |
   <a href="README.ko.md">한국어</a> |
   <a href="README.es.md">Español</a> |
-  <a href="README.pt-BR.md">Português</a>
+  <a href="README.pt-BR.md">Português</a> |
+  <a href="README.ru.md">Русский</a>
 </p>
 
 <p>
@@ -146,5 +147,5 @@ DeskDive は、入口層（`ui` / `cli` / `mcp` / `uplink` / ネイティブ HUD
 ## ドキュメントとコミュニティ
 
 - **ガイド**: [アーキテクチャ](../architecture.md) · [設定（`v1`・`v0.3` 移行）](../configuration.md) · [CLI・TUI・ACP](../cli-and-tui.md) · [ベンチマークと制限](../benchmarks.md) · [macOS](../macos.md) · [Wayland / X11](../wayland.md)
-- **Web・AI インデックス**: [Website](https://lymvista.github.io/DeskDive/) · [v0.4.0 設計ノート（6 言語）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
+- **Web・AI インデックス**: [Website](https://lymvista.github.io/DeskDive/) · [v0.4.0 設計ノート（7 言語）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/ja/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
 - **コミュニティ**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [コード署名ポリシー](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

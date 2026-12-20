@@ -11,7 +11,7 @@
 
 ## Core Guides
 
-- [Repository & Releases](https://github.com/lymvista/DeskDive) · [Homepage](https://lymvista.github.io/DeskDive/) · [简体中文主页](https://lymvista.github.io/DeskDive/zh/)
+- [Repository & Releases](https://github.com/lymvista/DeskDive) · [Homepage](https://lymvista.github.io/DeskDive/) · [简体中文主页](https://lymvista.github.io/DeskDive/zh/) · [Русский](https://lymvista.github.io/DeskDive/ru/)
 - [Architecture & Extension Guide](https://github.com/lymvista/DeskDive/blob/main/docs/architecture.md): Four-layer design across entry points, resident daemon IPC, 5-role routing, and 4 OS backends
 - [Configuration Guide](https://github.com/lymvista/DeskDive/blob/main/docs/configuration.md): 5-role TOML schema `v1`, stdin-only `0600` credentials, execution modes, and automatic `v0.3` compatibility
 - [CLI, TUI & Local ACP Guide](https://github.com/lymvista/DeskDive/blob/main/docs/cli-and-tui.md): All 19 `--json` commands, `deskdive ui` console, 6 MCP tools, and local ACP uplinks
@@ -26,6 +26,6 @@
 
 ## Engineering Notes & Benchmarks
 
-- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (6 languages)
+- [v0.4.0 Architecture, Upgrade & Next Steps](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/): Re-architecture rationale, inline SVG diagram, `v0.3` migration, verified 4-platform measurements, and roadmap (7 languages)
 - [Benchmarks & Verification Scope](https://github.com/lymvista/DeskDive/blob/main/docs/benchmarks.md): Full binary sizes, X11/Wayland/macOS/Windows numbers, Decider suite, and detailed platform notes
 - [v0.3.0 Protocol Notes](https://lymvista.github.io/DeskDive/notes/v0-3-and-protocol/) · [Third-Party Notices](https://raw.githubusercontent.com/lymvista/DeskDive/main/NOTICE)

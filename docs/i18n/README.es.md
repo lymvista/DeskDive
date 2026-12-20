@@ -19,7 +19,8 @@
   <a href="README.ja.md">日本語</a> |
   <a href="README.ko.md">한국어</a> |
   Español |
-  <a href="README.pt-BR.md">Português</a>
+  <a href="README.pt-BR.md">Português</a> |
+  <a href="README.ru.md">Русский</a>
 </p>
 
 <p>
@@ -146,5 +147,5 @@ Metodología completa y límites conocidos en [docs/benchmarks.md](../benchmarks
 ## Documentación y comunidad
 
 - **Guías**: [Arquitectura](../architecture.md) · [Configuración (`v1` y migración `v0.3`)](../configuration.md) · [CLI, TUI y ACP](../cli-and-tui.md) · [Benchmarks y límites](../benchmarks.md) · [macOS](../macos.md) · [Wayland y X11](../wayland.md)
-- **Web e índice IA**: [Website](https://lymvista.github.io/DeskDive/) · [Nota v0.4.0 (6 idiomas)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
+- **Web e índice IA**: [Website](https://lymvista.github.io/DeskDive/) · [Nota v0.4.0 (7 idiomas)](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/es/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
 - **Comunidad**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [SECURITY.md](../../SECURITY.md) · [Política de firma de código](../../SECURITY.md#code-signing-policy) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)

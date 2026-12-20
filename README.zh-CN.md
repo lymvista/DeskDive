@@ -19,7 +19,8 @@
   <a href="docs/i18n/README.ja.md">日本語</a> |
   <a href="docs/i18n/README.ko.md">한국어</a> |
   <a href="docs/i18n/README.es.md">Español</a> |
-  <a href="docs/i18n/README.pt-BR.md">Português</a>
+  <a href="docs/i18n/README.pt-BR.md">Português</a> |
+  <a href="docs/i18n/README.ru.md">Русский</a>
 </p>
 
 <p>
@@ -153,5 +154,5 @@ DeskDive 分为四层：交互入口层（`ui`、`cli`、`mcp`、`uplink`、原�
 ## 文档与社区
 
 - **专题文档**：[架构与扩展](docs/architecture.md) · [配置指南（`v1` 与 `v0.3` 迁移）](docs/configuration.md) · [CLI、TUI 与 ACP](docs/cli-and-tui.md) · [基准与说明](docs/benchmarks.md) · [macOS](docs/macos.md) · [Wayland 与 X11](docs/wayland.md)
-- **站点与 AI 索引**：[官网](https://lymvista.github.io/DeskDive/zh/) · [v0.4.0 架构说明（6 语种）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](skills/deskdive/SKILL.md)
+- **站点与 AI 索引**：[官网](https://lymvista.github.io/DeskDive/zh/) · [v0.4.0 架构说明（7 语种）](https://lymvista.github.io/DeskDive/notes/v0-4-architecture/zh-cn/) · [`llms.txt`](https://lymvista.github.io/DeskDive/llms.txt) · [`SKILL.md`](skills/deskdive/SKILL.md)
 - **社区与治理**：[Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](CONTRIBUTING.md) · [GOVERNANCE.md](GOVERNANCE.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SECURITY.md](SECURITY.md) · [代码签名策略](SECURITY.md#code-signing-policy) · [NOTICE](NOTICE) · [`MIT`](LICENSE-MIT) OR [`Apache-2.0`](LICENSE-APACHE)

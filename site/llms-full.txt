@@ -95,7 +95,8 @@ Yes. Existing `v0.3` `[profiles.*]` configs load automatically, and `deskdive ru
 - Repository: https://github.com/lymvista/DeskDive
 - Homepage: https://lymvista.github.io/DeskDive/
 - Chinese Homepage: https://lymvista.github.io/DeskDive/zh/
-- v0.4.0 Architecture Note (6 languages): https://lymvista.github.io/DeskDive/notes/v0-4-architecture/
+- Russian Homepage: https://lymvista.github.io/DeskDive/ru/
+- v0.4.0 Architecture Note (7 languages): https://lymvista.github.io/DeskDive/notes/v0-4-architecture/
 - Guides: `docs/architecture.md`, `docs/configuration.md`, `docs/cli-and-tui.md`, `docs/benchmarks.md`, `docs/macos.md`, `docs/wayland.md`
 - Agent Skill: https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md
 - Example Config: https://raw.githubusercontent.com/lymvista/DeskDive/main/deskdive.example.toml

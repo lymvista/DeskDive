@@ -127,10 +127,23 @@ impl AudioTap {
         let Some(Subscription { tx, available }) = guard.as_ref() else {
             return;
         };
-        if available
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_err()
-        {
+        // Avoid `fetch_update` (deprecated on newer stable) and `try_update` (post-1.89 MSRV).
+        let mut current = available.load(Ordering::Relaxed);
+        let acquired = loop {
+            let Some(next) = current.checked_sub(1) else {
+                break false;
+            };
+            match available.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(actual) => current = actual,
+            }
+        };
+        if !acquired {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }

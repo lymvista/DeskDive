@@ -484,8 +484,7 @@ mod tests {
             .arg("--exact")
             .arg(&test_name)
             .arg("--nocapture")
-            .env(CHILD, "1")
-            .env("ALL_PROXY", format!("http://127.0.0.1:{port}"))
+            .env_remove("ALL_PROXY")
             .env_remove("all_proxy")
             .env_remove("HTTP_PROXY")
             .env_remove("http_proxy")
@@ -493,7 +492,10 @@ mod tests {
             .env_remove("https_proxy")
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
-            .env_remove("REQUEST_METHOD");
+            .env_remove("REQUEST_METHOD")
+            // Set after env_remove: Windows environment names are case-insensitive.
+            .env(CHILD, "1")
+            .env("ALL_PROXY", format!("http://127.0.0.1:{port}"));
         let output = timeout(Duration::from_secs(10), command.output())
             .await
             .expect("environment proxy child timed out")

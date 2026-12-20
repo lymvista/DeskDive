@@ -397,11 +397,7 @@ impl PillLayout {
             };
             let live_w = (reserved + longest).min(available);
             let w = if editing { 448.min(available) } else { live_w };
-            let h = if !editing
-                && *state != PillState::Listening
-                && live_w < reserved + longest
-                && host.height >= px(64)
-            {
+            let h = if !editing && live_w < reserved + longest && host.height >= px(64) {
                 64
             } else {
                 44

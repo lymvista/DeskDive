@@ -1410,9 +1410,16 @@ mod tests {
             for t in [0.25, 0.5, 0.75, 1.] {
                 layout.speech_width(t);
                 let b = layout.bounds;
-                assert_eq!((b.y, b.height), (rest.bounds.y, (44. * scale) as u32));
+                assert_eq!((b.y, b.height), (rest.bounds.y, rest.bounds.height));
+                if width >= 320 {
+                    assert_eq!(b.height, (44. * scale).round() as u32);
+                }
                 assert!(b.x >= host.x && b.width >= previous);
                 assert_eq!(b.x + layout.stop.unwrap().x, anchor);
+                assert_eq!(
+                    b.y + layout.stop.unwrap().y,
+                    rest.bounds.y + rest.stop.unwrap().y
+                );
                 previous = b.width;
             }
             assert_eq!(

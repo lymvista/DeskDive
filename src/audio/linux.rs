@@ -341,9 +341,24 @@ mod tests {
         let tap = AudioTap::new();
         let frames = tap.subscribe(1);
         let mut child = Command::new("true").stdin(Stdio::piped()).spawn().unwrap();
-        let pipe = child.stdin.take();
+        let mut pipe = child.stdin.take().unwrap();
         child.wait().await.unwrap();
-        child.stdin = pipe;
+        // A sibling test between fork() and exec() can briefly keep the
+        // O_CLOEXEC read end alive; wait until the kernel reports EPIPE before
+        // calling write_frames().
+        let mut broken = false;
+        for _ in 0..50 {
+            match pipe.write_all(&[0]).await {
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+                    broken = true;
+                    break;
+                }
+                Ok(()) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(err) => panic!("unexpected probe error: {err}"),
+            }
+        }
+        assert!(broken, "pipe read end did not close after child exit");
+        child.stdin = Some(pipe);
         let (_, rx) = mpsc::channel(1);
         let error = write_frames(&mut child, vec![123; 480], rx, Some(&tap))
             .await

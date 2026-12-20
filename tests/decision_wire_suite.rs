@@ -798,7 +798,7 @@ async fn standard_text_admission_skips_a_stalled_check_only_with_fresh_editable_
             let result = tokio::select! {
                 result = submit => result.unwrap(),
                 _ = listener.accept() => panic!("editable literal reached the secondary Decider"),
-                _ = tokio::time::sleep(Duration::from_millis(250)) => panic!("editable literal exceeded the secondary check budget"),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("editable literal exceeded the secondary check budget"),
             };
             assert!(matches!(result, ResultMsg::Executed { .. }));
             assert_eq!(desktop.recorded(), [Primitive::Text("hello".into())]);

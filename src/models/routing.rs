@@ -181,6 +181,13 @@ impl ProfileConfig {
             {
                 "OPENAI_API_KEY"
             }
+            "ollama"
+                if self.endpoint.as_deref().is_some_and(|url| {
+                    Url::parse(url).is_ok_and(|u| u.host_str() == Some("ollama.com"))
+                }) =>
+            {
+                "OLLAMA_API_KEY"
+            }
             _ => return None,
         })
     }

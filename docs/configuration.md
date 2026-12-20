@@ -60,7 +60,7 @@ If `model` is omitted on these kinds, DeskDive returns a configuration error. Of
 
 ## Storing API keys privately
 
-Use either standard environment variables (`DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) or DeskDive's owner-only credentials store (`~/.config/deskdive/env`, `chmod 600`):
+Use either standard environment variables (`DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OLLAMA_API_KEY`) or DeskDive's owner-only credentials store (`~/.config/deskdive/env`, `chmod 600`):
 
 ```sh
 # Preferred: reads one secret from stdin (never appears in process argv)
@@ -70,7 +70,7 @@ printf '%s\n' "$DEEPSEEK_API_KEY" | deskdive credential set work
 deskdive credential list
 ```
 
-Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you explicitly set `api_key_env` or `credential_name`.
+Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you explicitly set `api_key_env` or `credential_name`. An Ollama endpoint on `ollama.com` uses `OLLAMA_API_KEY` by default, as Ollama Cloud does.
 
 ## Execution modes, pacing, and HUD settings
 

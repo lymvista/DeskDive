@@ -904,7 +904,8 @@ fn default_env_var(
     endpoint: &Endpoint,
 ) -> Result<Option<&'static str>, ModelError> {
     let url = endpoint.parse_url()?;
-    if engine.is_known_local_engine() || is_local_host(&url) && protocol != WireProtocol::Aggregate
+    if (engine.is_known_local_engine() && engine != EnginePresetId::Ollama)
+        || (is_local_host(&url) && protocol != WireProtocol::Aggregate)
     {
         return Ok(None);
     }
@@ -925,6 +926,9 @@ fn default_env_var(
             Some("DESKDIVE_ROUTER_KEY")
         }
         (EnginePresetId::OpenCodeSystemOne, _) => Some("OPENCODE_API_KEY"),
+        (EnginePresetId::Ollama, _) if host.eq_ignore_ascii_case("ollama.com") => {
+            Some("OLLAMA_API_KEY")
+        }
         (
             _,
             WireProtocol::OpenAiChat

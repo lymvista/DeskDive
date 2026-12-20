@@ -222,6 +222,46 @@ fn openai_credentials_follow_the_endpoint_host() {
     }
 }
 
+#[test]
+fn ollama_credentials_follow_the_endpoint_host() {
+    use deskdive::config::ProviderConfig;
+    use deskdive::models::{CapabilityRole, Catalog, CredentialRef};
+
+    let mut profile: ProfileConfig = toml::from_str("adapter='ollama'").unwrap();
+    for endpoint in [
+        None,
+        Some("http://127.0.0.1:11434"),
+        Some("https://ollama.com.example.test"),
+    ] {
+        profile.endpoint = endpoint.map(str::to_owned);
+        assert_eq!(profile.credential_env(), None, "{endpoint:?}");
+    }
+    for endpoint in ["https://ollama.com", "https://ollama.com/api"] {
+        profile.endpoint = Some(endpoint.into());
+        assert_eq!(
+            profile.credential_env(),
+            Some("OLLAMA_API_KEY"),
+            "{endpoint}"
+        );
+    }
+    profile.api_key_env = Some("CUSTOM_KEY".into());
+    assert_eq!(profile.credential_env(), Some("CUSTOM_KEY"));
+
+    let provider = ProviderConfig {
+        kind: "ollama".into(),
+        endpoint: Some("https://ollama.com".into()),
+        model: Some("cloud-model".into()),
+        ..Default::default()
+    };
+    let route = Catalog::builtin()
+        .resolve_provider("peer", &provider, CapabilityRole::Brain)
+        .unwrap();
+    assert_eq!(
+        route.credential,
+        CredentialRef::EnvVar("OLLAMA_API_KEY".into())
+    );
+}
+
 #[tokio::test]
 async fn local_openai_speech_aliases_transcribe_without_authorization() {
     for adapter in ["openai-transcribe", "openai-transcription", "openai-stt"] {

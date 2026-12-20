@@ -12,7 +12,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    connect_async_with_config,
+    client_async_tls,
     tungstenite::{client::IntoClientRequest, http::HeaderValue},
 };
 use url::Url;
@@ -107,8 +107,9 @@ impl Dexter {
         if let Some(auth) = &self.auth {
             request.headers_mut().insert("authorization", auth.clone());
         }
+        let socket = crate::models::brain::transport::connect_websocket(&self.endpoint).await?;
         // Don't hold a short instruction or acknowledgement behind a video frame.
-        let (ws, _) = connect_async_with_config(request, None, true)
+        let (ws, _) = client_async_tls(request, socket)
             .await
             .map_err(|_| ModelError::Transport("Cannot connect to VLA".into()))?;
         let mut socket = Socket(ws);

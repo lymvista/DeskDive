@@ -106,7 +106,7 @@ These preferences can be changed persistently in `deskdive ui` (`4 System`) or b
 
 ## Network proxies
 
-Model HTTP requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`, including `http://`, `https://` and `socks5://` / `socks5h://` proxies. WebSocket model connections connect directly without env proxies. Connectivity probes used by `doctor` and `provider test` stay direct.
+Model HTTP and WebSocket requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and lowercase variants) plus `NO_PROXY`. HTTP model requests support `http://`, `https://` and `socks5://` / `socks5h://` proxies; WebSocket model connections support `http://`, `socks5://` and `socks5h://` proxies (`https://` proxy URLs and `socks4` remain HTTP-only). Unauthenticated connectivity probes used by `doctor` and `provider test` stay direct; `doctor --auth` realtime handshakes follow model transport proxy settings.
 
 ## Upgrading from v0.3
 

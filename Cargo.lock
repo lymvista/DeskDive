@@ -626,6 +626,7 @@ dependencies = [
  "csv",
  "foreign-types",
  "futures",
+ "hyper-util",
  "image",
  "libc",
  "ratatui",

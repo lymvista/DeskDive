@@ -23,6 +23,8 @@ use url::Url;
 
 use crate::models::{Ctx, ModelError, Output};
 
+mod proxy;
+
 pub(in crate::models) const RETRY_LIMIT: usize = super::MAX_RETRIES;
 
 pub(in crate::models) fn ollama_endpoint(base: &str) -> String {
@@ -90,6 +92,22 @@ pub(in crate::models) async fn connect_tcp(url: &Url) -> io::Result<TcpStream> {
     connect_addresses(&preferred, &other).await
 }
 
+/// Connect the WebSocket transport, honoring the proxy environment variables
+/// used by model HTTP requests. Local probes keep using `connect_tcp`.
+pub(in crate::models) async fn connect_websocket(url: &Url) -> Result<TcpStream, ModelError> {
+    if let Some(proxy) = proxy::intercept(url) {
+        return proxy::connect(url, &proxy).await;
+    }
+    let (preferred, other) = resolve_tcp(url)
+        .await
+        .map_err(|_| ModelError::Transport("DNS lookup failed for WebSocket endpoint".into()))?;
+    let socket = connect_addresses(&preferred, &other)
+        .await
+        .map_err(|_| ModelError::Transport("Cannot reach WebSocket endpoint".into()))?;
+    let _ = socket.set_nodelay(true);
+    Ok(socket)
+}
+
 async fn resolve_tcp(url: &Url) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
     let host = url
         .host_str()
@@ -98,6 +116,10 @@ async fn resolve_tcp(url: &Url) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)
     let port = url
         .port_or_known_default()
         .ok_or(io::ErrorKind::InvalidInput)?;
+    resolve_host(host, port).await
+}
+
+async fn resolve_host(host: &str, port: u16) -> io::Result<(Vec<SocketAddr>, Vec<SocketAddr>)> {
     let mut addrs = tokio::net::lookup_host((host, port)).await?.peekable();
     let first = addrs
         .peek()
@@ -246,13 +268,7 @@ impl Transport {
                 .into_client_request()
                 .map_err(|_| ModelError::Config("Invalid WebSocket endpoint".into()))?;
             request.headers_mut().extend(self.headers.clone());
-            let (preferred, other) = resolve_tcp(&self.base).await.map_err(|_| {
-                ModelError::Transport("DNS lookup failed for WebSocket endpoint".into())
-            })?;
-            let socket = connect_addresses(&preferred, &other)
-                .await
-                .map_err(|_| ModelError::Transport("Cannot reach WebSocket endpoint".into()))?;
-            let _ = socket.set_nodelay(true);
+            let socket = connect_websocket(&self.base).await?;
             let error = match client_async_tls(request, socket).await {
                 Ok((socket, _)) => return Ok(socket),
                 Err(error) => error,

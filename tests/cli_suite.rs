@@ -135,6 +135,84 @@ fn printed_mcp_config_preserves_explicit_hud_overrides() {
 }
 
 #[test]
+fn hud_monitor_precedence_and_validation() {
+    use clap::Parser;
+    use deskdive::{cli::Cli, config::AppConfig};
+
+    let parse = |extra: &[&str]| {
+        Cli::try_parse_from(std::iter::once("deskdive").chain(extra.iter().copied()))
+    };
+
+    let bare = parse(&[]).unwrap();
+    assert_eq!(bare.hud_options(&AppConfig::default()).monitor_id, None);
+
+    let control_only =
+        AppConfig::from_toml_str("version = 1\n[routing]\n[control]\nmonitor_id = 'ctrl-1'\n")
+            .unwrap();
+    assert_eq!(
+        bare.hud_options(&control_only).monitor_id.as_deref(),
+        Some("ctrl-1")
+    );
+
+    let ui_and_control = AppConfig::from_toml_str(
+        "version = 1\n[routing]\n[control]\nmonitor_id = 'ctrl-1'\n[ui]\nhud_monitor = 'ui-2'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        bare.hud_options(&ui_and_control).monitor_id.as_deref(),
+        Some("ui-2")
+    );
+
+    let cli_override = parse(&[r"--hud-monitor=\\.\DISPLAY3"]).unwrap();
+    assert_eq!(
+        cli_override
+            .hud_options(&ui_and_control)
+            .monitor_id
+            .as_deref(),
+        Some(r"\\.\DISPLAY3")
+    );
+
+    let dash_prefixed = parse(&["--hud-monitor=-left"]).unwrap();
+    assert_eq!(dash_prefixed.hud_monitor.as_deref(), Some("-left"));
+
+    for bad in ["", "   ", "DP-1\n", "DP-1\r"] {
+        assert!(
+            parse(&[&format!("--hud-monitor={bad}")]).is_err(),
+            "expected error for --hud-monitor={bad:?}"
+        );
+    }
+}
+
+#[test]
+fn printed_mcp_config_preserves_hud_monitor() {
+    use clap::Parser;
+    use deskdive::cli::Cli;
+
+    for monitor in [r"\\.\DISPLAY2", "-left"] {
+        let output = Command::new(BIN)
+            .args([&format!("--hud-monitor={monitor}"), "mcp", "--print-config"])
+            .env_remove("DESKDIVE_SESSION")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let config: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let command: Vec<String> =
+            serde_json::from_value(config["mcp"]["servers"]["deskdive"]["command"].clone())
+                .unwrap();
+        assert!(
+            command.contains(&format!("--hud-monitor={monitor}")),
+            "missing --hud-monitor={monitor} in {command:?}"
+        );
+        let cli = Cli::try_parse_from(command).unwrap();
+        assert_eq!(cli.hud_monitor.as_deref(), Some(monitor));
+    }
+}
+
+#[test]
 fn printed_mcp_config_keeps_the_hud_top_offset() {
     let dir = tempfile::tempdir().unwrap();
     let output = Command::new(BIN)

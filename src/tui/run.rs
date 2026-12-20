@@ -975,6 +975,10 @@ fn command(path: Option<&Path>, hud: &HudOptions, session: Option<&str>) -> io::
     if let Some(scale) = hud.scale {
         cmd.args(["--hud-scale", &scale.to_string()]);
     }
+    if let Some(monitor) = &hud.monitor_id {
+        // Monitor IDs can start with a dash. Keep the value attached to its flag.
+        cmd.arg(format!("--hud-monitor={monitor}"));
+    }
     if let Some(session) = session {
         cmd.args(["--session", session]);
     }
@@ -1304,6 +1308,37 @@ pub async fn run_with_session(
                 }
             },
         }
+    }
+}
+
+#[test]
+fn tui_subprocess_forwards_hud_monitor_when_configured() {
+    use clap::Parser;
+    let base = command(None, &HudOptions::default(), None).unwrap();
+    let base_args: Vec<String> = base
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    assert!(!base_args.iter().any(|arg| arg.starts_with("--hud-monitor")));
+
+    for monitor in [r"\\.\DISPLAY2", "-left"] {
+        let hud = HudOptions {
+            monitor_id: Some(monitor.into()),
+            ..Default::default()
+        };
+        let cmd = command(None, &hud, None).unwrap();
+        let mut argv = vec!["deskdive".to_owned()];
+        argv.extend(
+            cmd.as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+        argv.push("self-check".into());
+        let expected = format!("--hud-monitor={monitor}");
+        assert!(argv.contains(&expected), "missing {expected} in {argv:?}");
+        let cli = crate::cli::Cli::try_parse_from(argv).unwrap();
+        assert_eq!(cli.hud_monitor.as_deref(), Some(monitor));
     }
 }
 

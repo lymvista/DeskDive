@@ -296,6 +296,8 @@ pub struct UiSettings {
     pub motion_trail: bool,
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_monitor: Option<String>,
     pub onboarding_completed: bool,
 }
 
@@ -692,6 +694,7 @@ impl AppConfig {
             ));
         }
         if self.control.monitor_id.as_deref().is_some_and(looks_secret)
+            || self.ui.hud_monitor.as_deref().is_some_and(looks_secret)
             || self.ui.locale.as_deref().is_some_and(looks_secret)
             || self
                 .control
@@ -700,6 +703,14 @@ impl AppConfig {
                 .any(|word| looks_secret(word))
         {
             return Err(invalid("Remove literal credentials from settings"));
+        }
+        if self
+            .ui
+            .hud_monitor
+            .as_deref()
+            .is_some_and(|m| m.trim().is_empty() || m.contains(char::is_control))
+        {
+            return Err(invalid("HUD monitor ID must be non-empty"));
         }
         if self.control.wake_enabled && self.control.wake_words.is_empty()
             || self

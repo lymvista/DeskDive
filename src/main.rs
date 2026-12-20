@@ -419,6 +419,10 @@ fn hud_override_args(cli: &Cli) -> Vec<String> {
     if let Some(scale) = cli.hud_scale {
         args.extend(["--hud-scale".into(), scale.to_string()]);
     }
+    if let Some(monitor) = &cli.hud_monitor {
+        // Monitor IDs can start with a dash. Keep the value attached to its flag.
+        args.push(format!("--hud-monitor={monitor}"));
+    }
     args
 }
 

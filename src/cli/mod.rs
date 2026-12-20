@@ -57,6 +57,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "FACTOR", value_parser = hud_scale)]
     pub hud_scale: Option<f32>,
 
+    /// Dock the HUD on this monitor ID (from `deskdive doctor`).
+    #[arg(long, global = true, value_name = "ID", value_parser = hud_monitor)]
+    pub hud_monitor: Option<String>,
+
     /// Display server to use. Normally detected automatically.
     #[cfg(target_os = "linux")]
     #[arg(long, global = true, value_name = "wayland|x11")]
@@ -196,6 +200,13 @@ fn hud_scale(value: &str) -> Result<f32, &'static str> {
         .ok_or("expected a finite HUD scale from 0.5 to 3.0")
 }
 
+fn hud_monitor(value: &str) -> Result<String, &'static str> {
+    if value.trim().is_empty() || value.contains(char::is_control) {
+        return Err("expected a non-empty monitor ID without control characters");
+    }
+    Ok(value.to_owned())
+}
+
 impl Cli {
     pub fn hud_options(&self, config: &AppConfig) -> overlay::HudOptions {
         let ui = &config.ui;
@@ -209,7 +220,11 @@ impl Cli {
                 .locale
                 .or_else(|| ui.locale.as_deref().and_then(Locale::from_tag))
                 .unwrap_or_else(Locale::detect_system),
-            monitor_id: config.control.monitor_id.clone(),
+            monitor_id: self
+                .hud_monitor
+                .clone()
+                .or_else(|| ui.hud_monitor.clone())
+                .or_else(|| config.control.monitor_id.clone()),
         }
     }
 }

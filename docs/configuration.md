@@ -89,8 +89,9 @@ Under `[ui]`:
 - `hud_style`: `"pill"`, `"companion"`, `"tray_only"`
 - `hud_anchor`: `"top_left"`, `"top_right"`, `"middle_left"`, `"middle_right"`, `"bottom_left"`, `"bottom_right"`
 - `hud_scale`: `0.5` to `3.0`
+- `hud_monitor`: optional monitor ID from `deskdive doctor` (for example `\\.\DISPLAY2`, `DP-1`, or `1`); docks the HUD on that display without scoping capture, overriding `[control] monitor_id` for HUD placement and falling back to the primary display if absent.
 
-These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, and `--skin`.
+These preferences can be changed persistently in `deskdive ui` (`4 System`) or by editing `deskdive.toml`, and temporarily overridden per command via `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--hud-monitor`, and `--skin`.
 
 ## Optional local recording, watch, EOT, and provider timeouts
 

@@ -20,7 +20,7 @@ Run `deskdive ui` in any terminal (works locally and over SSH):
 
 ## 2. Full CLI reference (19 commands)
 
-Every command accepts `--json` for scripting and agent callers, plus `--config <TOML>`, `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--skin`, and `--session <wayland|x11>`.
+Every command accepts `--json` for scripting and agent callers, plus `--config <TOML>`, `--locale`, `--hud-style`, `--hud-anchor`, `--hud-scale`, `--hud-monitor`, `--skin`, and `--session <wayland|x11>`.
 
 | Group | Commands | Purpose |
 | --- | --- | --- |

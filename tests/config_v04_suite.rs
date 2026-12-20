@@ -691,3 +691,50 @@ fn generic_protocols_require_explicit_model_while_legacy_v03_migrates() {
     let app = AppConfig::from_toml_str(&migrated.toml).unwrap();
     assert_eq!(app.providers["local"].model.as_deref(), Some("qwen3:8b"));
 }
+
+#[test]
+fn ui_hud_monitor_parses_persists_and_validates() {
+    use deskdive::{
+        config::{HudAnchor, persist::save_runtime_settings_patch},
+        daemon::RuntimeSettingsPatch,
+    };
+
+    let default_cfg = AppConfig::from_toml_str("version = 1\n[routing]\n").unwrap();
+    assert_eq!(default_cfg.ui.hud_monitor, None);
+    let default_json = serde_json::to_value(&default_cfg).unwrap();
+    assert!(default_json["ui"].get("hud_monitor").is_none());
+
+    let cfg =
+        AppConfig::from_toml_str("version = 1\n[routing]\n[ui]\nhud_monitor = '\\\\.\\DISPLAY2'\n")
+            .unwrap();
+    assert_eq!(cfg.ui.hud_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+    let json = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(json["ui"]["hud_monitor"], r"\\.\DISPLAY2");
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("deskdive.toml");
+    fs::write(
+        &path,
+        "version = 1\n[routing]\n[ui]\nhud_monitor = '\\\\.\\DISPLAY2'\n",
+    )
+    .unwrap();
+    save_runtime_settings_patch(
+        &path,
+        &RuntimeSettingsPatch {
+            hud_anchor: Some(HudAnchor::BottomLeft),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let reloaded = AppConfig::from_file(&path).unwrap();
+    assert_eq!(reloaded.ui.hud_anchor, HudAnchor::BottomLeft);
+    assert_eq!(reloaded.ui.hud_monitor.as_deref(), Some(r"\\.\DISPLAY2"));
+
+    for bad in ["", "   ", "DP-1\n", "DP-1\0", "sk-proj-secret"] {
+        let toml = format!("version = 1\n[routing]\n[ui]\nhud_monitor = {bad:?}\n");
+        assert!(
+            AppConfig::from_toml_str(&toml).is_err(),
+            "expected error for hud_monitor={bad:?}"
+        );
+    }
+}

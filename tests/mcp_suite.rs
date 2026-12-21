@@ -1616,3 +1616,71 @@ async fn mcp_rejects_return_observation_after_cropped_observe_until_full_observe
     assert_eq!(meta["status"], "executed");
     assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn guide_mcp_keeps_annotations_on_the_drawn_monitor() {
+    use deskdive::overlay::OverlayShape;
+    let display = |id: &str, x, y, width, height| MonitorInfo {
+        id: id.into(),
+        bounds: Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        scale_factor: 1.0,
+        primary: x == 0,
+        work_area: None,
+    };
+    let left = display("left", -1920, 237, 1920, 1200);
+    let main = display("main", 0, 0, 2560, 1440);
+    let desktop = FakeDesktop::with_monitors(vec![left.clone(), main]).unwrap();
+    let io = Arc::new(Recorder::default());
+    let control = io.start_with(Arc::new(desktop), io.io.clone()).await;
+    control
+        .set_execution_mode(ExecutionMode::Guide)
+        .await
+        .unwrap();
+    let draw = |id| {
+        call(
+            id,
+            "overlay_annotate",
+            json!({"shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":12.0}}]}),
+        )
+    };
+    let centers = || {
+        let (scene, _) = io.last();
+        scene
+            .shapes
+            .iter()
+            .map(|shape| {
+                let OverlayShape::Circle { center, .. } = shape else {
+                    panic!("expected circle")
+                };
+                center.to_pixel(scene.bounds).unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({"monitor_id":"left"})),
+            draw(2),
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert_eq!(io.last().0.bounds, left.bounds, "settled scene");
+    exchange(
+        &control,
+        &[call(3, "desktop_observe", json!({"monitor_id":"main"}))],
+    )
+    .await;
+    control.set_muted(true).await.unwrap();
+    assert_eq!(centers(), [(-960, 837)]);
+    exchange(&control, &[draw(4)]).await;
+    assert_eq!(centers(), [(-960, 837), (1280, 720)]);
+}

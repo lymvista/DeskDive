@@ -65,7 +65,7 @@ enum Completion {
     Observed(Reply<Observation>, Result<Observation, ControlError>),
     Annotated(
         Destination,
-        Result<Vec<OverlayShape>, ControlError>,
+        Result<Option<canvas::Annotations>, ControlError>,
         Option<ResultMsg>,
     ),
 }
@@ -123,7 +123,7 @@ pub(super) struct Owner {
     overlay: Arc<dyn Overlay>,
     audio: Option<Arc<dyn AudioBackend>>,
     models: ModelBundle,
-    shapes: Vec<OverlayShape>,
+    annotations: Option<canvas::Annotations>,
     last_escape: Option<InputEvent>,
     takeover_until: Option<Instant>,
     progress: gate::ProgressGuard,
@@ -237,7 +237,7 @@ impl Owner {
             overlay,
             audio,
             models,
-            shapes: Vec::new(),
+            annotations: None,
             last_escape: None,
             takeover_until: None,
             progress: gate::ProgressGuard::default(),
@@ -841,16 +841,30 @@ impl Owner {
             Terminated => PillState::Terminated,
         };
         // The reference rectangle is only used by canvas shapes after a capture.
-        let bounds = self.last.as_ref().map(|o| o.bounds).unwrap_or(Rect {
-            x: 0,
-            y: 0,
-            width: 1,
-            height: 1,
-        });
+        let bounds = self
+            .annotations
+            .as_ref()
+            .map(|a| a.bounds)
+            .or_else(|| {
+                self.last
+                    .as_ref()
+                    .or(self.client_observation.as_ref())
+                    .map(|o| o.bounds)
+            })
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
         Scene {
             revision: self.status.scene_revision,
             bounds,
-            shapes: self.shapes.clone(),
+            shapes: self
+                .annotations
+                .as_ref()
+                .map(|a| a.shapes.clone())
+                .unwrap_or_default(),
             pill,
         }
     }
@@ -924,7 +938,9 @@ impl Owner {
                         preview.clone().into_iter().collect()
                     };
                     let mut scene = self.scene();
-                    scene.bounds = frame.bounds;
+                    if scene.shapes.is_empty() {
+                        scene.bounds = frame.bounds;
+                    }
                     let context = self.hud_context();
                     self.active_command = reply.active_tool();
                     self.job = Some(Box::pin(async move {
@@ -1033,8 +1049,8 @@ impl Owner {
                 let _ = reply.send(result);
             }
             Completion::Annotated(reply, result, receipt) => {
-                let result = result.map(|shapes| {
-                    self.shapes = shapes;
+                let result = result.map(|annotations| {
+                    self.annotations = annotations;
                     self.status.scene_revision += 1;
                     receipt.unwrap_or_else(|| self.ack())
                 });
@@ -1608,20 +1624,21 @@ impl Owner {
         let mut scene = self.scene();
         let context = self.hud_context();
         scene.revision += 1;
-        if changes.is_empty() {
-            scene.shapes.clear();
-        }
-        scene.shapes.extend(changes);
         let mut work = self.work_for(&reply);
         self.active_command = reply.active_tool();
         self.job = Some(Box::pin(async move {
             let result = async {
-                if !scene.shapes.is_empty() {
-                    scene.bounds = work.before().await?.bounds;
+                if changes.is_empty() {
+                    scene.shapes.clear();
+                } else {
+                    canvas::append(&mut scene, changes, &work.before().await?)?;
                 }
                 work.wait(work.overlay.present_hud(scene.clone(), context))
                     .await?;
-                Ok(scene.shapes)
+                Ok((!scene.shapes.is_empty()).then_some(canvas::Annotations {
+                    bounds: scene.bounds,
+                    shapes: scene.shapes,
+                }))
             }
             .await;
             (work, Completion::Annotated(reply, result, receipt))

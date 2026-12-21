@@ -15,11 +15,17 @@ cargo install --locked --features wayland --git https://github.com/lymvista/Desk
 In rare ambiguous cases (such as nested compositors), an interactive terminal asks once and remembers your choice. In non-interactive contexts (pipes or `deskdive mcp`), DeskDive follows the declared session automatically.
 
 ```sh
-deskdive run --session wayland                  # choose explicitly (also: --session x11)
+deskdive run --session wayland                  # choose explicitly (also: --session x11, --session hybrid)
 DESKDIVE_SESSION=x11 deskdive run               # override from environment
 deskdive run --forget-session                   # clear a remembered choice
 deskdive mcp --print-config --session wayland   # keep --session in the printed MCP command
 ```
+
+## Hybrid mode (`--session hybrid`)
+
+On Wayland desktops that also run XWayland (such as KDE Plasma), `--session x11` masks native Wayland windows as black during X11 root capture, while `--session wayland` is capture-only. Opt-in `--session hybrid` (requires `--features wayland`, a reachable `WAYLAND_DISPLAY`, and a local XWayland `DISPLAY`) pairs native Wayland screen capture (e.g. KWin `ScreenShot2`) with XWayland `XTEST` input injection and the native Wayland overlay. Pointer injection projects Wayland physical capture pixels onto the compositor's `xdg-output` logical layout (falling back to X11 RANDR), while `QueryPointer` reads project X11 RANDR root coordinates back onto Wayland capture pixels. Unmatched multi-monitor connector IDs fail closed.
+
+> **Safety boundary**: Hybrid mode reports Wayland safety boundaries fail-closed: `physical_input_monitoring` is `false` (`intervention: None`, because XWayland XI2 does not reliably observe physical input while a native Wayland window has focus), `active_window` returns `None`, `capture_exclusion` is `false`, and the native Wayland overlay keeps `Confirm` / ACP approval cards fail-closed (`Unavailable`). Input injection still goes through XWayland `XTEST`, so delivery to native Wayland surfaces depends on compositor XWayland permissions.
 
 ## Compositor matrix (`v0.4.0`)
 

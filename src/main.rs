@@ -833,10 +833,7 @@ fn record_error(cli: &Cli, code: &str, message: &str) -> Result<(), Error> {
 
 async fn execute(mut cli: Cli) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
-    let requested_session = cli.session.map(|s| match s {
-        deskdive::session::Session::X11 => "x11".to_owned(),
-        deskdive::session::Session::Wayland => "wayland".to_owned(),
-    });
+    let requested_session = cli.session.map(|s| s.id().to_owned());
     #[cfg(not(target_os = "linux"))]
     let requested_session: Option<String> = None;
     #[cfg(target_os = "linux")]
@@ -1031,6 +1028,14 @@ async fn execute(mut cli: Cli) -> Result<(), Error> {
     } else {
         IpcHost::attach(Arc::new(LocalIpcClient::connect_default())).await?
     };
+    #[cfg(target_os = "linux")]
+    if attached.is_some() && requested_session.as_deref() == Some("hybrid") {
+        return Err(
+            "--session hybrid cannot attach to an existing resident daemon; \
+             stop the daemon first (`deskdive daemon stop`) or start it with `--session hybrid`"
+                .into(),
+        );
+    }
     if let Some(host) = &attached
         && !matches!(command, Command::Bench { .. })
     {

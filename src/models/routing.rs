@@ -170,6 +170,7 @@ impl ProfileConfig {
         Some(match self.adapter.as_str() {
             "deepseek-chat" => "DEEPSEEK_API_KEY",
             "gemini-live" | "gemini-http" => "GEMINI_API_KEY",
+            "vertex-live" | "vertex-http" => "GOOGLE_APPLICATION_CREDENTIALS",
             "qwen-omni-realtime" => "DASHSCOPE_API_KEY",
             "anthropic" => "ANTHROPIC_API_KEY",
             "cerebras" => "CEREBRAS_API_KEY",
@@ -209,6 +210,8 @@ impl ProfileConfig {
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
                 "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "vertex-live" => Some("wss://us-central1-aiplatform.googleapis.com"),
+                "vertex-http" => Some("https://us-central1-aiplatform.googleapis.com"),
                 "openai-compat"
                 | "openai-responses"
                 | "openai-decisions"
@@ -230,6 +233,8 @@ impl ProfileConfig {
         let raw = self.endpoint_url()?;
         if self.adapter == "gemini-live" {
             brain::gemini_live::endpoint(raw)
+        } else if self.adapter == "vertex-live" {
+            brain::vertex::live_endpoint(raw)
         } else if self.adapter == "openai-realtime" {
             wire::realtime::route(self)
         } else if self.adapter == "qwen-omni-realtime" {
@@ -256,6 +261,19 @@ pub async fn authenticate_realtime(
                     .connect("")
                     .await?;
                 send(&mut socket,serde_json::json!({"setup":{"model":format!("models/{model}"),"generationConfig":{"responseModalities":["AUDIO"]}}})).await?;
+                receive(&mut socket)
+                    .await?
+                    .filter(|ack| ack["setupComplete"].is_object())
+                    .map(|_| ())
+                    .ok_or_else(invalid_response)
+            }
+            "vertex-live" => {
+                let auth = Arc::new(brain::vertex::VertexAuth::from_credential(key)?);
+                let (url, model_resource) = brain::vertex::live_route(profile, auth.project_id())?;
+                socket = Transport::with_vertex_auth(url.as_str(), auth)?
+                    .connect("")
+                    .await?;
+                send(&mut socket,serde_json::json!({"setup":{"model":model_resource,"generationConfig":{"responseModalities":["AUDIO"]}}})).await?;
                 receive(&mut socket)
                     .await?
                     .filter(|ack| ack["setupComplete"].is_object())
@@ -739,12 +757,15 @@ fn assemble_bundle(
         None if speech_profile.adapter == brain_profile.adapter
             && matches!(
                 speech_profile.adapter.as_str(),
-                "gemini-live" | "openai-realtime"
+                "gemini-live" | "vertex-live" | "openai-realtime"
             ) =>
         {
             let same_route = if speech_profile.adapter == "gemini-live" {
                 brain::gemini_live::route(&speech_profile)?
                     == brain::gemini_live::route(&brain_profile)?
+            } else if speech_profile.adapter == "vertex-live" {
+                brain::vertex::live_route_key(&speech_profile)?
+                    == brain::vertex::live_route_key(&brain_profile)?
             } else {
                 wire::realtime::route(&speech_profile)? == wire::realtime::route(&brain_profile)?
             };
@@ -772,6 +793,7 @@ fn assemble_bundle(
         protocol,
         Some(
             WireProtocol::GeminiLive
+                | WireProtocol::VertexLive
                 | WireProtocol::DashScopeRealtime
                 | WireProtocol::OpenAiRealtime
                 | WireProtocol::Aggregate
@@ -795,8 +817,17 @@ fn assemble_bundle(
             brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode, vision)?
                 .routed(billing, blocks),
         ),
+        Some(WireProtocol::VertexLive) => Arc::new(
+            brain::vertex::live_client(&brain_profile, key, motor_mode, vision)?
+                .routed(billing, blocks),
+        ),
         Some(WireProtocol::GeminiHttp) => brain_route.http_brain(
             brain::gemini_http::GeminiHttp::wire(&brain_profile, key)?,
+            motor_mode,
+            blocks,
+        )?,
+        Some(WireProtocol::VertexHttp) => brain_route.http_brain(
+            brain::vertex::http_wire(&brain_profile, key)?,
             motor_mode,
             blocks,
         )?,

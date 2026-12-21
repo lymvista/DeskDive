@@ -75,6 +75,27 @@ impl Http {
         })
     }
 
+    pub fn vertex(
+        profile: &ProfileConfig,
+        url: &str,
+        auth: std::sync::Arc<crate::models::brain::vertex::VertexAuth>,
+    ) -> Result<Self, ModelError> {
+        let endpoint = transport::parse_endpoint(url)?;
+        if !matches!(endpoint.scheme(), "http" | "https") {
+            return Err(ModelError::Config("Invalid HTTP vision endpoint".into()));
+        }
+        Ok(Self {
+            transport: Transport::with_vertex_auth(endpoint.as_str(), auth)?,
+            model: profile.model.clone(),
+            billing: Billing::default(),
+            timeout_secs: profile.timeout_secs,
+            vision_max_edge: profile.vision_max_edge,
+            anthropic: false,
+            chat_path: "",
+            chat_options: json!({"stream":false}),
+        })
+    }
+
     pub fn with_billing(mut self, billing: Billing) -> Self {
         if let Some(route) = billing.route() {
             self.vision_max_edge = route.vision_max_edge;
@@ -100,7 +121,7 @@ impl Http {
     }
 
     async fn send(&self, path: &str, body: Value) -> Result<Value, ModelError> {
-        let mut request = self.transport.post(path);
+        let mut request = self.transport.authorize(self.transport.post(path)).await?;
         if self.anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }

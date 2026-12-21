@@ -87,6 +87,24 @@ share_annotations = false
 # model = "<your-model-id>"
 # api_key_env = "GEMINI_API_KEY"
 
+# Google Cloud Vertex AI Gemini Live (Service Account JSON via GOOGLE_APPLICATION_CREDENTIALS):
+# Set speech = "passthrough", brain = "vertex_live".
+# `project_id` is optional when present in the service account JSON; `location` defaults to "us-central1".
+# [providers.vertex_live]
+# kind = "vertex-live"
+# location = "us-central1"
+# project_id = "<your-gcp-project-id>"
+# model = "gemini-live-2.5-flash-native-audio"
+# api_key_env = "GOOGLE_APPLICATION_CREDENTIALS"
+
+# Google Cloud Vertex AI Gemini HTTP (brain, decide, or verify):
+# [providers.vertex_http]
+# kind = "vertex-http"
+# location = "us-central1"
+# project_id = "<your-gcp-project-id>"
+# model = "gemini-2.5-flash"
+# api_key_env = "GOOGLE_APPLICATION_CREDENTIALS"
+
 # Local Ollama (explicit local model tag required, no API key needed):
 # For models that support disabling thinking, `thinking = false` sends
 # `think: false`; some models may instead use their lowest thinking level.

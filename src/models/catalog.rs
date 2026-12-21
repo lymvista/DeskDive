@@ -17,6 +17,7 @@ pub enum EnginePresetId {
     DeepSeek,
     Cerebras,
     Gemini,
+    Vertex,
     Qwen,
     Ollama,
     Vllm,
@@ -48,6 +49,7 @@ impl EnginePresetId {
             "deepseek" | "deepseek-chat" => Self::DeepSeek,
             "cerebras" => Self::Cerebras,
             "gemini" | "gemini-live" | "gemini-http" => Self::Gemini,
+            "vertex" | "vertex-live" | "vertex-http" => Self::Vertex,
             "qwen" | "qwen-omni-realtime" => Self::Qwen,
             "ollama" => Self::Ollama,
             "vllm" => Self::Vllm,
@@ -73,6 +75,7 @@ impl EnginePresetId {
             Self::DeepSeek => "deepseek",
             Self::Cerebras => "cerebras",
             Self::Gemini => "gemini",
+            Self::Vertex => "vertex",
             Self::Qwen => "qwen",
             Self::Ollama => "ollama",
             Self::Vllm => "vllm",
@@ -117,6 +120,8 @@ pub enum WireProtocol {
     AnthropicMessages,
     GeminiHttp,
     GeminiLive,
+    VertexHttp,
+    VertexLive,
     DashScopeRealtime,
     OllamaChat,
     SystemOne,
@@ -145,6 +150,8 @@ impl WireProtocol {
             "anthropic" | "anthropic-messages" => Some(Self::AnthropicMessages),
             "gemini-http" => Some(Self::GeminiHttp),
             "gemini-live" => Some(Self::GeminiLive),
+            "vertex-http" => Some(Self::VertexHttp),
+            "vertex-live" => Some(Self::VertexLive),
             "dashscope-realtime" | "qwen-omni-realtime" => Some(Self::DashScopeRealtime),
             "ollama" | "ollama-chat" => Some(Self::OllamaChat),
             "systemone" => Some(Self::SystemOne),
@@ -165,6 +172,8 @@ impl WireProtocol {
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiHttp => "gemini-http",
             Self::GeminiLive => "gemini-live",
+            Self::VertexHttp => "vertex-http",
+            Self::VertexLive => "vertex-live",
             Self::DashScopeRealtime => "dashscope-realtime",
             Self::OllamaChat => "ollama-chat",
             Self::SystemOne => "systemone",
@@ -184,6 +193,8 @@ impl WireProtocol {
             Self::AnthropicMessages => "anthropic",
             Self::GeminiHttp => "gemini-http",
             Self::GeminiLive => "gemini-live",
+            Self::VertexHttp => "vertex-http",
+            Self::VertexLive => "vertex-live",
             Self::DashScopeRealtime => "qwen-omni-realtime",
             Self::OllamaChat => "ollama",
             Self::SystemOne => "systemone",
@@ -197,6 +208,7 @@ impl WireProtocol {
         match self {
             Self::OpenAiRealtime
             | Self::GeminiLive
+            | Self::VertexLive
             | Self::DashScopeRealtime
             | Self::VlaMsgpack => ExchangeKind::Interactive,
             _ => ExchangeKind::Bounded,
@@ -421,7 +433,9 @@ impl Catalog {
 
     pub fn is_operational(&self, protocol: WireProtocol) -> bool {
         match protocol {
-            WireProtocol::GeminiHttp => crate::models::brain::gemini_http_operational(),
+            WireProtocol::GeminiHttp | WireProtocol::VertexHttp => {
+                crate::models::brain::gemini_http_operational()
+            }
             _ => true,
         }
     }
@@ -461,6 +475,20 @@ impl Catalog {
             }
             "gemini-http" => WireProtocol::GeminiHttp,
             "gemini-live" => WireProtocol::GeminiLive,
+            "vertex" => {
+                if provider
+                    .endpoint
+                    .as_deref()
+                    .and_then(|url| Url::parse(url).ok())
+                    .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+                {
+                    WireProtocol::VertexHttp
+                } else {
+                    WireProtocol::VertexLive
+                }
+            }
+            "vertex-http" => WireProtocol::VertexHttp,
+            "vertex-live" => WireProtocol::VertexLive,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
             "ollama" => WireProtocol::OllamaChat,
             "opencode" | "opencode-systemone" => WireProtocol::SystemOne,
@@ -532,7 +560,8 @@ impl Catalog {
                 }
                 WireProtocol::OpenAiResponses
                 | WireProtocol::AnthropicMessages
-                | WireProtocol::GeminiHttp => {
+                | WireProtocol::GeminiHttp
+                | WireProtocol::VertexHttp => {
                     matches!(
                         role,
                         CapabilityRole::Brain | CapabilityRole::Decide | CapabilityRole::Verify
@@ -547,7 +576,7 @@ impl Catalog {
                     matches!(role, CapabilityRole::Decide | CapabilityRole::Verify)
                 }
                 WireProtocol::OpenAiTranscribe => role == CapabilityRole::Speech,
-                WireProtocol::GeminiLive => {
+                WireProtocol::GeminiLive | WireProtocol::VertexLive => {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
                 WireProtocol::DashScopeRealtime => role == CapabilityRole::Brain,
@@ -573,6 +602,8 @@ impl Catalog {
                     kind,
                     "gemini"
                         | "gemini-live"
+                        | "vertex"
+                        | "vertex-live"
                         | "openai-realtime"
                         | "openai-transcription"
                         | "openai-transcribe"
@@ -585,7 +616,10 @@ impl Catalog {
                         | "strata"
                         | "seppia"
                         | "aggregate"
-                ) && protocol != WireProtocol::GeminiHttp
+                ) && !matches!(
+                    protocol,
+                    WireProtocol::GeminiHttp | WireProtocol::VertexHttp
+                )
             }
             CapabilityRole::Brain => matches!(
                 kind,
@@ -601,6 +635,9 @@ impl Catalog {
                     | "gemini"
                     | "gemini-live"
                     | "gemini-http"
+                    | "vertex"
+                    | "vertex-live"
+                    | "vertex-http"
                     | "qwen"
                     | "qwen-omni-realtime"
                     | "ollama"
@@ -634,6 +671,8 @@ impl Catalog {
                         | "deepseek-chat"
                         | "gemini"
                         | "gemini-http"
+                        | "vertex"
+                        | "vertex-http"
                         | "vllm"
                         | "vllm-omni"
                         | "sglang"
@@ -644,7 +683,10 @@ impl Catalog {
                         | "llama-cpp"
                         | "llamacpp"
                         | "cloud-verify"
-                ) && protocol != WireProtocol::GeminiLive
+                ) && !matches!(
+                    protocol,
+                    WireProtocol::GeminiLive | WireProtocol::VertexLive
+                )
             }
             CapabilityRole::Motor => matches!(
                 kind,
@@ -679,6 +721,8 @@ impl Catalog {
                         | "deepseek-chat"
                         | "gemini"
                         | "gemini-http"
+                        | "vertex"
+                        | "vertex-http"
                         | "vllm"
                         | "vllm-omni"
                         | "sglang"
@@ -689,7 +733,10 @@ impl Catalog {
                         | "llama-cpp"
                         | "llamacpp"
                         | "aggregate"
-                ) && protocol != WireProtocol::GeminiLive
+                ) && !matches!(
+                    protocol,
+                    WireProtocol::GeminiLive | WireProtocol::VertexLive
+                )
             }
         }
     }
@@ -715,6 +762,8 @@ impl Catalog {
                 WireProtocol::OpenAiResponses
                     | WireProtocol::AnthropicMessages
                     | WireProtocol::GeminiHttp
+                    | WireProtocol::VertexHttp
+                    | WireProtocol::VertexLive
                     | WireProtocol::OllamaChat
                     | WireProtocol::OpenAiTranscribe
                     | WireProtocol::OpenAiRealtime
@@ -788,6 +837,17 @@ pub(crate) fn resolve_endpoint(
             ));
         }
         return Ok(Endpoint(format!("wss://{legacy}")));
+    }
+    if matches!(
+        protocol,
+        WireProtocol::VertexLive | WireProtocol::VertexHttp
+    ) && !engine.is_known_local_engine()
+    {
+        return crate::models::brain::vertex::default_endpoint(
+            provider,
+            protocol == WireProtocol::VertexLive,
+        )
+        .map(Endpoint);
     }
     if let Some(ep) = &provider.endpoint {
         return Ok(Endpoint(ep.clone()));
@@ -928,6 +988,9 @@ fn default_env_var(
         (EnginePresetId::Gemini, _) | (_, WireProtocol::GeminiLive | WireProtocol::GeminiHttp) => {
             Some("GEMINI_API_KEY")
         }
+        (EnginePresetId::Vertex, _) | (_, WireProtocol::VertexLive | WireProtocol::VertexHttp) => {
+            Some("GOOGLE_APPLICATION_CREDENTIALS")
+        }
         (EnginePresetId::Qwen, _) | (_, WireProtocol::DashScopeRealtime) => {
             Some("DASHSCOPE_API_KEY")
         }
@@ -965,18 +1028,23 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             prompt_caching: false,
             thinking_toggle: false,
         },
-        WireProtocol::GeminiLive | WireProtocol::DashScopeRealtime => Capabilities {
-            speech_input: protocol == WireProtocol::GeminiLive,
-            duplex_audio: true,
-            vision_input: true,
-            structured_tools: true,
-            grounding: false,
-            continuous_motor: false,
-            decision_text: false,
-            decision_vision: false,
-            prompt_caching: true,
-            thinking_toggle: false,
-        },
+        WireProtocol::GeminiLive | WireProtocol::VertexLive | WireProtocol::DashScopeRealtime => {
+            Capabilities {
+                speech_input: matches!(
+                    protocol,
+                    WireProtocol::GeminiLive | WireProtocol::VertexLive
+                ),
+                duplex_audio: true,
+                vision_input: true,
+                structured_tools: true,
+                grounding: false,
+                continuous_motor: false,
+                decision_text: false,
+                decision_vision: false,
+                prompt_caching: true,
+                thinking_toggle: false,
+            }
+        }
         WireProtocol::OpenAiTranscribe => Capabilities {
             speech_input: true,
             ..Capabilities::default()
@@ -1012,7 +1080,8 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
         WireProtocol::OpenAiChat
         | WireProtocol::OpenAiResponses
         | WireProtocol::AnthropicMessages
-        | WireProtocol::GeminiHttp => Capabilities {
+        | WireProtocol::GeminiHttp
+        | WireProtocol::VertexHttp => Capabilities {
             vision_input: true,
             structured_tools: true,
             grounding: matches!(

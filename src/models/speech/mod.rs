@@ -70,6 +70,15 @@ pub(super) fn bind(
         "gemini-live" => Ok(Arc::new(
             super::brain::gemini_live::Live::new(profile, api_key)?.routed(billing, false),
         )),
+        "vertex-live" => Ok(Arc::new(
+            super::brain::vertex::live_client(
+                profile,
+                api_key,
+                super::brain::MotorMode::Unspecified,
+                super::brain::media::Vision::default(),
+            )?
+            .routed(billing, false),
+        )),
         "openai-realtime" => Ok(Arc::new(
             super::wire::realtime::OpenAiRealtime::client(
                 profile,

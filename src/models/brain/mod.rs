@@ -14,6 +14,7 @@ pub(crate) mod responses;
 pub(super) mod tools;
 pub(super) mod trace;
 pub(super) mod transport;
+pub(crate) mod vertex;
 
 use std::sync::{Arc, LazyLock};
 
@@ -117,8 +118,18 @@ pub fn build_with_vision(
             profile, api_key, motor, vision,
         )?));
     }
+    if profile.adapter == "vertex-live" {
+        return Ok(Arc::new(vertex::live_client(
+            profile, api_key, motor, vision,
+        )?));
+    }
     if profile.adapter == "gemini-http" {
         return Ok(Arc::new(gemini_http::GeminiHttp::new(
+            profile, api_key, motor, vision,
+        )?));
+    }
+    if profile.adapter == "vertex-http" {
+        return Ok(Arc::new(vertex::http_client(
             profile, api_key, motor, vision,
         )?));
     }

@@ -32,6 +32,7 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["client
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"] }
+ring = "0.17"
 rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"

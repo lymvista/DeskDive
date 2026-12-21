@@ -7,7 +7,7 @@ use image::RgbaImage;
 
 use super::{
     Ctx, GroundingCandidate, ModelError, ProfileConfig, Verdict, WireProtocol,
-    brain::{gemini_http, transport},
+    brain::{gemini_http, transport, vertex},
     exchange::usage::Billing,
     motor::{cancellable, telemetry, vision},
     wire::{decisions, systemone},
@@ -223,6 +223,14 @@ pub(in crate::models) fn bind(
         }
         WireProtocol::GeminiHttp => {
             vision::Http::new(profile, key, &gemini_http::endpoint(endpoint, model()?))?
+        }
+        WireProtocol::VertexHttp => {
+            let raw = key.ok_or_else(|| {
+                ModelError::Config("Vertex AI requires a service account JSON credential".into())
+            })?;
+            let auth = Arc::new(vertex::VertexAuth::from_credential(raw)?);
+            let url = vertex::http_route(profile, auth.project_id())?;
+            vision::Http::vertex(profile, &url, auth)?
         }
         WireProtocol::LegacyVlx => {
             let base = endpoint

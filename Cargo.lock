@@ -631,6 +631,7 @@ dependencies = [
  "libc",
  "ratatui",
  "reqwest",
+ "ring",
  "rmp-serde",
  "serde",
  "serde_bytes",

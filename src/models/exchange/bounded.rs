@@ -347,6 +347,14 @@ impl<C: Codec> Client<C> {
             tools::allow_finish_on_success(&mut tools);
         }
 
+        let request = self.codec.request(cfg, tools, epoch, prior, turn);
+        let auth_deadline = Instant::now()
+            .checked_add(request_timeout(&cfg.billing, cfg.timeout_secs))
+            .unwrap_or(ctx.deadline);
+        let request = timeout_at(auth_deadline, cfg.transport.authorize(request))
+            .await
+            .map_err(|_| ModelError::DeadlineExceeded)??;
+
         let mut wire = BoundedWire::start(
             ctx,
             &cfg.billing,
@@ -357,7 +365,7 @@ impl<C: Codec> Client<C> {
                     cfg.usage.record_retry();
                 }
                 epoch.count_upload(&cfg.usage);
-                self.codec.request(cfg, tools, epoch, prior, turn)
+                request
             },
         )
         .await?;

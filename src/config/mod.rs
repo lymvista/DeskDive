@@ -269,6 +269,10 @@ pub struct ProviderConfig {
     pub protocol: Option<String>,
     pub region: Option<QwenRegion>,
     pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub api_key_env: Option<String>,
@@ -673,6 +677,18 @@ impl ProviderConfig {
                         "gemini-live"
                     }
                 }
+                "vertex" => {
+                    if self
+                        .endpoint
+                        .as_deref()
+                        .and_then(|url| url::Url::parse(url).ok())
+                        .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
+                    {
+                        "vertex-http"
+                    } else {
+                        "vertex-live"
+                    }
+                }
                 "whisper" => "openai-transcribe",
                 "dexter" => "vla-msgpack",
                 "vlx" | "opencode" | "opencode-systemone" => "systemone",
@@ -682,7 +698,11 @@ impl ProviderConfig {
         let engine = crate::models::EnginePresetId::from_kind(self.kind.trim());
         ProfileConfig {
             adapter: adapter.into(),
-            model: self.model.clone(),
+            model: if matches!(adapter, "vertex-live" | "vertex-http") {
+                crate::models::brain::vertex::profile_model(self)
+            } else {
+                self.model.clone()
+            },
             cache: self.cache.clone(),
             endpoint: if self.endpoint.is_none() && engine.is_known_local_engine() {
                 crate::models::Catalog::builtin()
@@ -694,6 +714,8 @@ impl ProviderConfig {
                     .map(|endpoint| endpoint.0)
             } else if adapter == "qwen-omni-realtime" {
                 crate::models::brain::qwen_omni_realtime::endpoint(self)
+            } else if matches!(adapter, "vertex-live" | "vertex-http") {
+                crate::models::brain::vertex::default_endpoint(self, adapter == "vertex-live").ok()
             } else {
                 self.endpoint.clone()
             },
@@ -721,6 +743,8 @@ impl ProviderConfig {
             Some(self.kind.as_str()),
             self.protocol.as_deref(),
             self.workspace_id.as_deref(),
+            self.project_id.as_deref(),
+            self.location.as_deref(),
             self.model.as_deref(),
             self.endpoint.as_deref(),
             self.reasoning_effort.as_deref(),
@@ -736,6 +760,16 @@ impl ProviderConfig {
             return Err(invalid("Remove literal credentials from provider settings"));
         }
         self.validate_references()?;
+        if let Some(project_id) = &self.project_id
+            && !crate::models::brain::vertex::valid_project_id(project_id)
+        {
+            return Err(invalid("Invalid Vertex AI project_id"));
+        }
+        if let Some(location) = &self.location
+            && !crate::models::brain::vertex::valid_location(location)
+        {
+            return Err(invalid("Invalid Vertex AI location"));
+        }
         if let Some(tag) = &self.transcription_language {
             let mut parts = tag.split('-');
             let language = parts.next().unwrap_or_default();

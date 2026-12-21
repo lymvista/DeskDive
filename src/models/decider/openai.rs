@@ -59,7 +59,7 @@ pub(super) async fn send(
             }
             text(&response["content"])
         }
-        WireProtocol::GeminiHttp => {
+        WireProtocol::GeminiHttp | WireProtocol::VertexHttp => {
             let mut parts = vec![json!({"text":prompt})];
             parts.extend(images.iter().map(|image| {
                 json!({"inlineData":{

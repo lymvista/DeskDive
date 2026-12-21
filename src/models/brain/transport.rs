@@ -153,6 +153,7 @@ pub struct Transport {
     client: Client,
     base: Url,
     headers: HeaderMap,
+    bearer: Option<std::sync::Arc<super::vertex::VertexAuth>>,
     pub(in crate::models) public_http_headers: PublicHttpHeaders,
 }
 
@@ -205,8 +206,32 @@ impl Transport {
             client,
             base,
             headers,
+            bearer: None,
             public_http_headers: PublicHttpHeaders::default(),
         })
+    }
+
+    pub(in crate::models) fn with_vertex_auth(
+        endpoint: &str,
+        auth: std::sync::Arc<super::vertex::VertexAuth>,
+    ) -> Result<Self, ModelError> {
+        let mut transport = Self::new(endpoint, None, "authorization")?;
+        transport.bearer = Some(auth);
+        Ok(transport)
+    }
+
+    pub(in crate::models) async fn authorize(
+        &self,
+        request: RequestBuilder,
+    ) -> Result<RequestBuilder, ModelError> {
+        let Some(auth) = &self.bearer else {
+            return Ok(request);
+        };
+        let token = auth.access_token().await?;
+        let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            .map_err(|_| ModelError::Config("Invalid Vertex AI access token format".into()))?;
+        value.set_sensitive(true);
+        Ok(request.header("authorization", value))
     }
 
     pub(in crate::models) fn realtime(url: Url, key: Option<&str>) -> Result<Self, ModelError> {
@@ -254,12 +279,20 @@ impl Transport {
         meter: Option<&super::UsageMeter>,
     ) -> Result<Socket, ModelError> {
         let url = self.url(path);
+        let mut headers = self.headers.clone();
+        if let Some(auth) = &self.bearer {
+            let token = auth.access_token().await?;
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+                .map_err(|_| ModelError::Config("Invalid Vertex AI access token format".into()))?;
+            value.set_sensitive(true);
+            headers.insert("authorization", value);
+        }
         let request = || {
             let mut request = url
                 .as_str()
                 .into_client_request()
                 .map_err(|_| ModelError::Config("Invalid WebSocket endpoint".into()))?;
-            request.headers_mut().extend(self.headers.clone());
+            request.headers_mut().extend(headers.clone());
             Ok::<_, ModelError>(request)
         };
         if retry_once {

@@ -875,7 +875,7 @@ pub async fn run(
         for (name, provider) in selected {
             if !matches!(
                 provider.profile().adapter.as_str(),
-                "gemini-live" | "qwen-omni-realtime" | "openai-realtime"
+                "gemini-live" | "vertex-live" | "qwen-omni-realtime" | "openai-realtime"
             ) {
                 continue;
             }

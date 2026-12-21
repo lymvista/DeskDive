@@ -94,21 +94,31 @@ impl Live {
     ) -> Result<Self, ModelError> {
         let (url, model) = route(profile)?;
         let transport = Transport::new(url.as_str(), key, "x-goog-api-key")?;
+        Ok(Self::from_transport(
+            transport,
+            format!("models/{model}"),
+            profile,
+            motor,
+            vision,
+        ))
+    }
+
+    pub(in crate::models) fn from_transport(
+        transport: Transport,
+        model: String,
+        profile: &ProfileConfig,
+        motor: MotorMode,
+        vision: media::Vision,
+    ) -> Self {
         let wire = GeminiLive {
-            model: format!("models/{model}"),
+            model,
             stable_prefix: profile
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
             media_resolution: media_resolution(&vision.image_detail),
         };
-        Ok(Self::with_wire(
-            transport,
-            wire,
-            motor,
-            false,
-            profile.vision_max_edge,
-        ))
+        Self::with_wire(transport, wire, motor, false, profile.vision_max_edge)
     }
 }
 

@@ -82,9 +82,12 @@ pub fn to_routing_config(
             return Ok(name.into());
         };
         let mut profile = provider.profile();
-        // v0.3 retains implicit defaults. Qwen's regional origin cannot be
-        // reconstructed from ProfileConfig after workspace and region are gone.
-        if profile.adapter != "qwen-omni-realtime" {
+        // v0.3 retains implicit defaults. Regional origins cannot be
+        // reconstructed from ProfileConfig after workspace/region/location are gone.
+        if !matches!(
+            profile.adapter.as_str(),
+            "qwen-omni-realtime" | "vertex-live" | "vertex-http"
+        ) {
             profile.endpoint.clone_from(&app.providers[name].endpoint);
         }
         if let Some(store) = store {

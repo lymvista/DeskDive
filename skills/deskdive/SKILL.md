@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Install DeskDive v0.4.2 from checksum-verified release archives, run readiness checks with doctor --json, connect MCP tools into Claude Code, Codex, OpenCode, Cursor, or Antigravity after user confirmation, and configure model providers without modifying existing host settings.
+description: Install DeskDive v0.4.2 from checksum-verified release archives, run readiness checks with doctor --json, connect MCP tools into Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI after user confirmation, and configure model providers without modifying existing host settings.
 ---
 
 # DeskDive Setup and Integration
@@ -70,7 +70,7 @@ If any check fails, review the single-line `fix` guidance in that entry with the
 
 ## 3. Connect DeskDive to a coding agent (non-destructive)
 
-Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`.mcp.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.codex/config.toml`, or OpenCode config).
+Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`.mcp.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.copilot/mcp-config.json`, `~/.codex/config.toml`, or OpenCode config).
 
 When the user wants to review the configuration first or apply it manually, print the read-only stdio snippet:
 
@@ -81,12 +81,15 @@ deskdive mcp --print-config
 After user confirmation, run the built-in `connect` command so DeskDive writes only its own entry:
 
 ```sh
-deskdive connect claude-code   # or: codex | opencode | cursor | antigravity
+deskdive connect claude-code   # or: codex | opencode | cursor | antigravity | github-copilot
 ```
+
+`github-copilot` (alias `copilot`) is available from `main` and in builds newer than v0.4.2; the pinned v0.4.2 release archives do not include it yet.
 
 Manual config targets:
 - **OpenCode**: add the printed `deskdive` block under `"mcp": { "servers": ... }`
 - **Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`) / Antigravity (`~/.gemini/config/mcp_config.json`)**: `"mcpServers": { "deskdive": { "command": "<printed_binary_path>", "args": ["mcp"] } }`
+- **GitHub Copilot CLI (`~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json`)**: `"mcpServers": { "deskdive": { "type": "local", "command": "<printed_binary_path>", "args": ["mcp"], "tools": ["*"] } }`
 - **Codex (`~/.codex/config.toml`)**: `[mcp_servers.deskdive]` with `command = "<printed_binary_path>"` and `args = ["mcp"]`
 
 To remove the registration later: `deskdive disconnect <host>`.

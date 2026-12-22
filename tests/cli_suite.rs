@@ -2594,8 +2594,11 @@ mod terminal_contracts {
             "daemon status",
             "connect codex",
             "connect antigravity",
+            "connect github-copilot",
+            "connect copilot",
             "disconnect cursor",
             "disconnect agy",
+            "disconnect copilot",
             "bench --output local",
         ] {
             let cli = Cli::try_parse_from(
@@ -2670,6 +2673,7 @@ mod terminal_contracts {
             HostKind::Cursor,
             HostKind::OpenCode,
             HostKind::Antigravity,
+            HostKind::GitHubCopilot,
         ] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("config");
@@ -2709,10 +2713,12 @@ mod terminal_contracts {
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             } else {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
-                assert_eq!(
-                    cfg[section]["deskdive"],
+                let expected = if host == HostKind::GitHubCopilot {
+                    serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["*"]})
+                } else {
                     serde_json::json!({"command":program,"args":["mcp"]})
-                );
+                };
+                assert_eq!(cfg[section]["deskdive"], expected);
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             }
             assert_eq!(change(true), AlreadyConnected);
@@ -2734,6 +2740,9 @@ mod terminal_contracts {
                 "[mcp_servers.deskdive]\ncommand = \"custom\"\nargs = [\"mcp\"]\n".to_owned()
             } else if host == HostKind::OpenCode {
                 serde_json::json!({"mcp":{"servers":{"deskdive":{"type":"local","command":["custom","mcp"]}}}}).to_string()
+            } else if host == HostKind::GitHubCopilot {
+                serde_json::json!({section:{"deskdive":{"type":"local","command":"custom","args":["mcp"],"tools":["*"]}}})
+                    .to_string()
             } else {
                 serde_json::json!({section:{"deskdive":{"command":"custom","args":["mcp"]}}})
                     .to_string()
@@ -2755,6 +2764,80 @@ mod terminal_contracts {
                 .unwrap()
                 .ends_with(Path::new(".gemini").join("config").join("mcp_config.json"))
         );
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("mcp-config.json");
+        let exe = std::env::current_exe().unwrap();
+        let program = exe.to_str().unwrap();
+        for customized in [
+            serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["desktop_observe"]}),
+            serde_json::json!({"type":"local","command":program,"args":["mcp","--headless"],"tools":["*"]}),
+            serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["*"],"env":{"FOO":"bar"}}),
+        ] {
+            let raw = serde_json::json!({"mcpServers":{"deskdive":customized}}).to_string();
+            fs::write(&path, &raw).unwrap();
+            assert_eq!(
+                dispatch_connect(HostKind::GitHubCopilot, None, Some(&path)).unwrap(),
+                AlreadyDisconnected
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn copilot_home_selects_the_config_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let copilot_home = temp.path().join("copilot");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let run = |args: &[&str], copilot_home: &str| {
+            std::process::Command::new(crate::BIN)
+                .args(args)
+                .env("HOME", &home)
+                .env("USERPROFILE", &home)
+                .env("COPILOT_HOME", copilot_home)
+                .output()
+                .unwrap()
+        };
+        let output = run(
+            &["connect", "github-copilot", "--json"],
+            copilot_home.to_str().unwrap(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let path = copilot_home.join("mcp-config.json");
+        let cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            cfg["mcpServers"]["deskdive"],
+            serde_json::json!({"type":"local","command":crate::BIN,"args":["mcp"],"tools":["*"]})
+        );
+        assert!(!home.join(".copilot").exists());
+        let output = run(
+            &["disconnect", "copilot", "--json"],
+            copilot_home.to_str().unwrap(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("removed"));
+        let cfg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(cfg.get("mcpServers").is_none());
+        let output = run(&["connect", "github-copilot", "--json"], "   ");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(home.join(".copilot").join("mcp-config.json").exists());
+        let output = run(&["connect", "github-copilot", "--json"], "relative/copilot");
+        assert_eq!(output.status.code(), Some(3));
+        assert!(!temp.path().join("relative").exists());
     }
     #[derive(Default)]
     struct Recorder(Mutex<Vec<IpcRequest>>);

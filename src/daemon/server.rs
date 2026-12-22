@@ -904,6 +904,19 @@ impl DaemonServer {
     }
 }
 
+/// Terminal emulators tried in order when opening the console on Linux.
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+const LINUX_TERMINAL_LAUNCHERS: &[(&str, &[&str])] = &[
+    ("x-terminal-emulator", &["-e"]),
+    ("kitty", &["-e"]),
+    ("alacritty", &["-e"]),
+    ("wezterm", &["start", "--"]),
+    ("gnome-terminal", &["--"]),
+    ("konsole", &["-e"]),
+    ("ghostty", &["-e"]),
+    ("xterm", &["-e"]),
+];
+
 fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
     use std::process::{Command, Stdio};
     let mut ui_args: Vec<std::ffi::OsString> = Vec::new();
@@ -939,16 +952,7 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
-        let launchers: &[(&str, &[&str])] = &[
-            ("x-terminal-emulator", &["-e"]),
-            ("kitty", &["-e"]),
-            ("alacritty", &["-e"]),
-            ("wezterm", &["start", "--"]),
-            ("gnome-terminal", &["--"]),
-            ("konsole", &["-e"]),
-            ("xterm", &["-e"]),
-        ];
-        for (term, prefix) in launchers {
+        for (term, prefix) in LINUX_TERMINAL_LAUNCHERS {
             if Command::new(term)
                 .args(*prefix)
                 .arg(exe)
@@ -963,5 +967,24 @@ fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
             }
         }
         false
+    }
+}
+
+#[cfg(all(test, not(target_os = "windows"), not(target_os = "macos")))]
+mod tests {
+    use super::LINUX_TERMINAL_LAUNCHERS;
+
+    #[test]
+    fn open_console_supports_ghostty() {
+        // Regression: on machines whose only installed terminal is Ghostty,
+        // "Open console" failed with console_unavailable because the Linux
+        // launcher list did not include it.
+        let expected: &[&str] = &["-e"];
+        assert!(
+            LINUX_TERMINAL_LAUNCHERS
+                .iter()
+                .any(|entry| entry.0 == "ghostty" && entry.1 == expected),
+            "Open console must try ghostty on Linux"
+        );
     }
 }

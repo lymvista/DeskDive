@@ -2351,6 +2351,28 @@ async fn attached_run_rejects_dev_trace_after_read_only_status() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn uplink_prompt_reports_the_launch_error_detail() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    let output = ipc_command(
+        "uplink",
+        &["prompt", "codex-acp", "hello"],
+        IpcRequest::UplinkPrompt {
+            name: "codex-acp".into(),
+            text: "hello".into(),
+        },
+        IpcResponse::Error {
+            code: "not_found".into(),
+            message: "failed to launch codex-acp: No such file or directory (os error 2)".into(),
+        },
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("failed to launch codex-acp"), "{text}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn uplink_steer_timeout_reports_uncertain_delivery() {
     use deskdive::daemon::{IpcRequest, IpcResponse, JobRef};
     let job_ref = JobRef(uuid::Uuid::new_v4());

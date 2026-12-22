@@ -235,7 +235,13 @@ impl UplinkAdaptor for ProcessAdaptor {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
-                .spawn()?;
+                .spawn()
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("failed to launch {}: {e}", self.config.executable),
+                    )
+                })?;
             let job_ref = JobRef(uuid::Uuid::new_v4());
             let (tx, controls) = mpsc::channel(16);
             *active = Some((job_ref, tx));

@@ -97,8 +97,9 @@ pub fn ipc_output(result: io::Result<IpcResponse>) -> Result<Value, ExitStatusCo
             | crate::control::SessionResetOutcome::AgentPermissionActive,
         ) => Err(ExitStatusCode::Blocked),
         IpcResponse::Error { code, message } => {
-            if code == "steer_timeout" {
-                eprintln!("{}", message.replace(char::is_control, " "));
+            let detail = message.replace(char::is_control, " ");
+            if !detail.is_empty() && (code == "steer_timeout" || detail != code.replace('_', " ")) {
+                eprintln!("{detail}");
             }
             Err(ipc_error_exit(&code))
         }

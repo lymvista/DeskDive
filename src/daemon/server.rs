@@ -87,6 +87,15 @@ type Response = Result<IpcResponse, Failure>;
 enum Failure {
     Busy(GrantOwner),
     Invalid(&'static str),
+    Detail(&'static str, String),
+}
+
+fn sanitize_detail(message: &str) -> String {
+    message
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(1024)
+        .collect()
 }
 impl From<ControlError> for Failure {
     fn from(error: ControlError) -> Self {
@@ -102,12 +111,13 @@ impl From<ControlError> for Failure {
 }
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
-        Self::Invalid(match e.kind() {
+        let code = match e.kind() {
             io::ErrorKind::NotFound => "not_found",
             io::ErrorKind::AlreadyExists => "revision_conflict",
             io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => "invalid_data",
             _ => "io_error",
-        })
+        };
+        Self::Detail(code, sanitize_detail(&e.to_string()))
     }
 }
 impl From<Failure> for IpcResponse {
@@ -117,6 +127,10 @@ impl From<Failure> for IpcResponse {
             Failure::Invalid(code) => Self::Error {
                 code: code.into(),
                 message: code.replace('_', " "),
+            },
+            Failure::Detail(code, message) => Self::Error {
+                code: code.into(),
+                message,
             },
         }
     }

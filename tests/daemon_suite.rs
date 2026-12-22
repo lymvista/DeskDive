@@ -1640,6 +1640,44 @@ open(__file__+".cancelled","w").close()
 }
 
 #[tokio::test]
+async fn missing_uplink_executable_reports_the_launch_error() {
+    use deskdive::config::{UplinkConfig, UplinkKind};
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = AppConfig::default();
+    config.uplinks.insert(
+        "agent".into(),
+        UplinkConfig {
+            enabled: true,
+            kind: UplinkKind::LocalStream,
+            executable: "deskdive-missing-agent-for-test".into(),
+            argv: vec![],
+        },
+    );
+    let server = DaemonServer::new(
+        Arc::new(support::Harness::default()).start().await,
+        Arc::new(FakeOverlay::new()),
+        dir.path().join("config.toml"),
+        &config,
+        JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+    )
+    .unwrap();
+    let reply = server
+        .request(IpcRequest::UplinkPrompt {
+            name: "agent".into(),
+            text: "go".into(),
+        })
+        .await;
+    let IpcResponse::Error { code, message } = reply else {
+        panic!("expected an error, got {reply:?}");
+    };
+    assert_eq!(code, "not_found");
+    assert!(
+        message.contains("failed to launch deskdive-missing-agent-for-test"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
 async fn panel_mute_blocks_voice_without_persisting_it() {
     let dir = tempfile::tempdir().unwrap();
     let server = resident(dir.path()).await;

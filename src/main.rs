@@ -1221,7 +1221,6 @@ fn dispatch(mut cli: Cli) -> Result<(), Error> {
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(false)
-                .without_time()
                 .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
                     meta.target().starts_with("deskdive")
                 })),

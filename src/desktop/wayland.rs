@@ -20,6 +20,7 @@ use super::kwin::{self, LogicalOutput};
 use super::*;
 
 mod hyprland;
+mod input;
 mod physical;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1483,16 +1484,31 @@ impl DesktopBackend for WaylandDesktop {
     }
 
     fn capabilities(&self) -> Capabilities {
-        capture_only()
+        wayland_caps()
     }
 
     fn apply(
         &self,
-        _: u64,
-        _: Primitive,
-        _: CancellationToken,
+        observation_id: u64,
+        primitive: Primitive,
+        token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-        Box::pin(async { Err(unavailable()) })
+        Box::pin(async move {
+            if !input::available() {
+                return Err(unavailable());
+            }
+            let tool = self.tool;
+            let restore_token = self.restore_token;
+            let driver = self
+                .driver
+                .get_or_try_init(|| async move {
+                    tokio::task::spawn_blocking(move || CaptureDriver::open(tool, restore_token))
+                        .await
+                        .map_err(|e| DesktopError::Backend(e.to_string()))?
+                })
+                .await?;
+            driver.apply(observation_id, primitive, token).await
+        })
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -1503,13 +1519,21 @@ impl DesktopBackend for WaylandDesktop {
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if input::available()
+                && let Some(driver) = self.driver.get()
+            {
+                return driver.release_all_inputs().await;
+            }
+            Ok(())
+        })
     }
 }
 
-fn capture_only() -> Capabilities {
+fn wayland_caps() -> Capabilities {
     Capabilities {
         capture: true,
+        input_injection: input::available(),
         ..Capabilities::default()
     }
 }
@@ -1701,22 +1725,37 @@ impl Driver for CaptureDriver {
         Ok(hyprland::active_window(monitors))
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-        Ok(None)
+        Ok(input::pointer())
     }
-    fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+        if !input::available() {
+            return Err(unavailable());
+        }
+        input::move_to(x, y)
     }
-    fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+        if !input::available() {
+            return Err(unavailable());
+        }
+        input::button(button, pressed)
     }
-    fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn wheel(&self, delta: i32) -> Result<(), DesktopError> {
+        if !input::available() {
+            return Err(unavailable());
+        }
+        input::wheel(delta)
     }
-    fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-        Err(unavailable())
+    fn key(&self, key: &str, pressed: bool) -> Result<(), DesktopError> {
+        if !input::available() {
+            return Err(unavailable());
+        }
+        input::key(key, pressed)
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-        Err(unavailable())
+    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        if !input::available() {
+            return Err(unavailable());
+        }
+        input::type_text(text).await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
         // No physical input monitoring is claimed, so there is nothing to report.
@@ -1724,7 +1763,7 @@ impl Driver for CaptureDriver {
         Box::pin(futures::stream::pending())
     }
     fn caps(&self) -> Capabilities {
-        capture_only()
+        wayland_caps()
     }
 }
 
@@ -3524,7 +3563,7 @@ esac"#,
             let observe = async {
                 let desktop = client.await.unwrap().unwrap();
                 assert_eq!(desktop.capture_backend(), Some(CaptureTool::Portal.name()));
-                assert_eq!(desktop.capabilities(), capture_only());
+                assert_eq!(desktop.capabilities(), wayland_caps());
                 requested.store(true, Ordering::SeqCst);
                 let first = desktop.observe(CaptureRequest::default()).await;
                 if reject {

@@ -3173,3 +3173,71 @@ fn standalone_mcp_discovers_tools_without_model_keys_and_sigint_exits_130() {
     assert_eq!(child.wait().unwrap().code(), Some(130));
     drop(stdin);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_mcp_exits_cleanly_and_releases_runtime_lock_on_session_stop() {
+    use deskdive::control::{ClaimError, DesktopClaim};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let run_dir = dir.path().join(".config").join("deskdive").join("run");
+    let mut child = Command::new(BIN)
+        .args(["mcp", "--headless"])
+        .env("HOME", dir.path())
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    stdin
+        .write_all(b"{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"tools/list\"}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let list: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert!(list["result"]["tools"].as_array().unwrap().len() >= 6);
+    assert!(matches!(
+        DesktopClaim::try_acquire(&run_dir),
+        Err(ClaimError::Busy(_))
+    ));
+
+    // Send session_stop while keeping stdin open (no EOF).
+    stdin
+        .write_all(
+            b"{\"id\":2,\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"session_stop\",\"arguments\":{}}}\n",
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    stdout.read_line(&mut line).unwrap();
+    let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 2);
+    assert_eq!(reply["result"]["structuredContent"]["state"], "terminated");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "standalone `deskdive mcp` hung after session_stop without stdin EOF"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(0));
+    DesktopClaim::try_acquire(&run_dir)
+        .expect("runtime.lock must be released after standalone `deskdive mcp` exits");
+    drop(stdin);
+}

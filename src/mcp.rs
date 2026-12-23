@@ -6,11 +6,15 @@ use image::{ImageFormat, ImageReader};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::broadcast,
+};
 
 use crate::{
     control::{
-        self, Action, ControlError, ControlHandle, ControlStatus, Envelope, SessionState, Update,
+        self, Action, ControlError, ControlHandle, ControlStatus, Envelope, SessionEvent,
+        SessionState, Update,
     },
     daemon::{DaemonIpc, GrantOwner},
     desktop::{CaptureRequest, DesktopError, Rect},
@@ -39,11 +43,11 @@ pub enum McpError {
 
 /// All desktop requests go through the owner. Stdout is reserved for JSON-RPC.
 pub async fn serve_stdio(host: &LocalHost) -> Result<(), McpError> {
-    serve_loop(host, BufReader::new(io::stdin()), io::stdout()).await
+    serve_standalone(host, BufReader::new(io::stdin()), io::stdout()).await
 }
 
 pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
-    serve_loop(host, BufReader::new(io::stdin()), io::stdout()).await
+    serve_loop(host, BufReader::new(io::stdin()), io::stdout(), None).await
 }
 
 enum Packet {
@@ -64,7 +68,17 @@ pub async fn serve_rw(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_loop(&LocalHost::new(control), reader, writer).await
+    serve_loop(&LocalHost::new(control), reader, writer, None).await
+}
+
+/// Run the standalone stdio protocol on any pair of asynchronous streams,
+/// flushing pending replies and exiting once the session terminates.
+pub async fn serve_rw_standalone(
+    control: ControlHandle,
+    reader: impl AsyncBufRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+) -> Result<(), McpError> {
+    serve_standalone(&LocalHost::new(control), reader, writer).await
 }
 
 pub use serve_rw as serve_rw_attached;
@@ -74,27 +88,94 @@ pub async fn serve_rw_over_ipc(
     reader: impl AsyncBufRead + Unpin,
     writer: impl AsyncWrite + Unpin,
 ) -> Result<(), McpError> {
-    serve_loop(&IpcHost::new(ipc), reader, writer).await
+    serve_loop(&IpcHost::new(ipc), reader, writer, None).await
+}
+
+struct StopWatcher<'a> {
+    control: &'a ControlHandle,
+    events: broadcast::Receiver<SessionEvent>,
+    terminated: bool,
+    check_status: bool,
+}
+
+impl<'a> StopWatcher<'a> {
+    async fn new(control: &'a ControlHandle) -> Result<Self, McpError> {
+        let events = control.events().await?;
+        let terminated = control.status().await?.state == SessionState::Terminated;
+        Ok(Self {
+            control,
+            events,
+            terminated,
+            check_status: false,
+        })
+    }
+
+    async fn wait(&mut self) {
+        if self.terminated {
+            return;
+        }
+        loop {
+            if self.check_status {
+                match self.control.status().await {
+                    Ok(status) if status.state != SessionState::Terminated => {
+                        self.check_status = false;
+                    }
+                    Ok(_) | Err(_) => {
+                        self.terminated = true;
+                        return;
+                    }
+                }
+            }
+            match self.events.recv().await {
+                Ok(SessionEvent::State(SessionState::Terminated))
+                | Err(broadcast::error::RecvError::Closed) => {
+                    self.terminated = true;
+                    return;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.check_status = true;
+                }
+            }
+        }
+    }
+}
+
+async fn serve_standalone(
+    host: &LocalHost,
+    reader: impl AsyncBufRead + Unpin,
+    writer: impl AsyncWrite + Unpin,
+) -> Result<(), McpError> {
+    let stop = StopWatcher::new(host.control()).await?;
+    serve_loop(host, reader, writer, Some(stop)).await
 }
 
 async fn serve_loop(
     host: &dyn Host,
     mut reader: impl AsyncBufRead + Unpin,
     mut writer: impl AsyncWrite + Unpin,
+    mut stop: Option<StopWatcher<'_>>,
 ) -> Result<(), McpError> {
     let mut line = Vec::new();
     let mut last_view = None;
     let mut queued = VecDeque::<Packet>::new();
     let mut eof = false;
     loop {
+        let terminated = stop.as_ref().is_some_and(|watch| watch.terminated);
         let packet = match queued.pop_front() {
             Some(packet) => packet,
-            None if eof => break,
+            None if eof || terminated => break,
             None => {
-                if reader.read_until(b'\n', &mut line).await? == 0 {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = async { stop.as_mut().unwrap().wait().await }, if stop.is_some() => break,
+                    read = reader.read_until(b'\n', &mut line) => {
+                        if read? == 0 {
+                            break;
+                        }
+                        decode(&mut line)
+                    }
                 }
-                decode(&mut line)
             }
         };
         // Keep ordinary requests and responses ordered. A stop must still reach
@@ -102,10 +183,13 @@ async fn serve_loop(
         let active = frame(host, packet, &mut last_view);
         tokio::pin!(active);
         let response = loop {
+            let watching = stop.as_ref().is_some_and(|watch| !watch.terminated);
+            let stopped = stop.as_ref().is_some_and(|watch| watch.terminated);
             tokio::select! {
                 biased;
                 response = &mut active => break response,
-                read = reader.read_until(b'\n', &mut line), if !eof && queued.len() < 32 => {
+                _ = async { stop.as_mut().unwrap().wait().await }, if watching => {}
+                read = reader.read_until(b'\n', &mut line), if !eof && !stopped && queued.len() < 32 => {
                     if read? == 0 { eof = true; continue; }
                     let mut next = decode(&mut line);
                     if next.calls("session_stop") {

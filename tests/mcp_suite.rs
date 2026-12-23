@@ -1684,3 +1684,217 @@ async fn guide_mcp_keeps_annotations_on_the_drawn_monitor() {
     exchange(&control, &[draw(4)]).await;
     assert_eq!(centers(), [(-960, 837), (1280, 720)]);
 }
+
+type StandalonePipe = (
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    tokio::task::JoinHandle<Result<(), deskdive::mcp::McpError>>,
+);
+
+fn spawn_standalone_pipe(control: ControlHandle) -> StandalonePipe {
+    use deskdive::mcp::serve_rw_standalone;
+    use tokio::io::{AsyncBufReadExt, BufReader, duplex};
+
+    let (client, server_io) = duplex(4096);
+    let (srv_r, srv_w) = tokio::io::split(server_io);
+    let (cli_r, cli_w) = tokio::io::split(client);
+    let mcp = tokio::spawn(serve_rw_standalone(control, BufReader::new(srv_r), srv_w));
+    (cli_w, BufReader::new(cli_r).lines(), mcp)
+}
+
+async fn send_rpc(writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, req: Value) {
+    use tokio::io::AsyncWriteExt;
+    writer
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .unwrap();
+}
+
+async fn recv_rpc(
+    lines: &mut tokio::io::Lines<
+        tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    >,
+) -> Value {
+    let line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("expected complete JSON-RPC reply before standalone exit");
+    serde_json::from_str(&line).unwrap()
+}
+
+fn claimed_server(
+    dir: &std::path::Path,
+    control: ControlHandle,
+) -> (std::path::PathBuf, DaemonServer) {
+    use deskdive::control::{ClaimError, DesktopClaim};
+    let run_dir = dir.join("run");
+    let claim = DesktopClaim::try_acquire(&run_dir).unwrap();
+    let server = DaemonServer::new_with_options(
+        control,
+        Arc::new(FakeOverlay::new()),
+        dir.join("app.toml"),
+        &AppConfig::default(),
+        Arc::new(JsonlLedger::new(dir.join("logs")).unwrap()),
+        None,
+        None,
+        Some(claim),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        DesktopClaim::try_acquire(&run_dir),
+        Err(ClaimError::Busy(_))
+    ));
+    (run_dir, server)
+}
+
+#[tokio::test]
+async fn standalone_mcp_flushes_session_stop_reply_and_releases_runtime_lock_without_eof() {
+    use deskdive::control::DesktopClaim;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let control = Arc::new(Harness::default()).start().await;
+    let (run_dir, server) = claimed_server(dir.path(), control);
+    let panel = server.run_background();
+    let cancel = server.cancellation_token();
+    let (mut cli_w, mut lines, mcp) = spawn_standalone_pipe(server.control().clone());
+
+    // Keep stdin open (no EOF) across session_stop.
+    send_rpc(&mut cli_w, call(1, "session_stop", json!({}))).await;
+    let reply = recv_rpc(&mut lines).await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["structuredContent"]["state"], "terminated");
+
+    tokio::time::timeout(Duration::from_secs(2), mcp)
+        .await
+        .expect("standalone MCP must exit promptly without waiting for stdin EOF")
+        .unwrap()
+        .unwrap();
+
+    // Mirror main.rs teardown after serve_stdio returns.
+    cancel.cancel();
+    panel.await.unwrap();
+    drop(server);
+
+    DesktopClaim::try_acquire(&run_dir)
+        .expect("runtime.lock must be released once standalone MCP exits");
+    drop((cli_w, lines));
+}
+
+#[tokio::test]
+async fn standalone_mcp_exits_and_releases_runtime_lock_on_external_hud_stop_while_idle() {
+    use deskdive::{control::DesktopClaim, overlay::OverlayEvent};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let io = Arc::new(Harness::default());
+    let (run_dir, server) = claimed_server(dir.path(), io.start().await);
+    let panel = server.run_background();
+    let cancel = server.cancellation_token();
+    let (mut cli_w, mut lines, mcp) = spawn_standalone_pipe(server.control().clone());
+
+    send_rpc(&mut cli_w, call(1, "session_status", json!({}))).await;
+    assert_eq!(
+        recv_rpc(&mut lines).await["result"]["structuredContent"]["state"],
+        "ready"
+    );
+
+    // Simulate clicking HUD Stop while stdin stays idle and open (no EOF).
+    io.hud.push(OverlayEvent::StopClicked);
+
+    tokio::time::timeout(Duration::from_secs(2), mcp)
+        .await
+        .expect("standalone MCP must exit on HUD Stop without waiting for stdin EOF")
+        .unwrap()
+        .unwrap();
+
+    cancel.cancel();
+    panel.await.unwrap();
+    drop(server);
+
+    DesktopClaim::try_acquire(&run_dir)
+        .expect("runtime.lock must be released after external HUD Stop");
+    drop((cli_w, lines));
+}
+
+#[tokio::test]
+async fn standalone_mcp_flushes_in_flight_and_pipelined_replies_before_exiting_on_stop() {
+    use deskdive::overlay::OverlayEvent;
+    use std::time::Duration;
+
+    for external_stop in [true, false] {
+        let io = Arc::new(Harness::default());
+        let (mut cli_w, mut lines, mcp) = spawn_standalone_pipe(io.start().await);
+        send_rpc(
+            &mut cli_w,
+            call(1, "desktop_act", json!({"action":{"text":"slow"}})),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !io.trace.lock().unwrap().contains(&"holding") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        if external_stop {
+            io.hud.push(OverlayEvent::StopClicked);
+        } else {
+            send_rpc(&mut cli_w, call(2, "session_stop", json!({}))).await;
+        }
+
+        let first = recv_rpc(&mut lines).await;
+        assert_eq!(first["id"], 1);
+        assert_blocked(&first, "terminated");
+        if !external_stop {
+            let second = recv_rpc(&mut lines).await;
+            assert_eq!(second["id"], 2);
+            assert_eq!(second["result"]["structuredContent"]["state"], "terminated");
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), mcp)
+            .await
+            .expect("standalone MCP must exit after flushing pending replies")
+            .unwrap()
+            .unwrap();
+        drop((cli_w, lines));
+    }
+}
+
+#[tokio::test]
+async fn standalone_mcp_stays_alive_on_pause_until_stop_or_eof() {
+    use std::time::Duration;
+
+    let control = Arc::new(Harness::default()).start().await;
+    let (mut cli_w, mut lines, mcp) = spawn_standalone_pipe(control.clone());
+
+    control.pause().await.unwrap();
+    send_rpc(&mut cli_w, call(1, "session_status", json!({}))).await;
+    assert_eq!(
+        recv_rpc(&mut lines).await["result"]["structuredContent"]["state"],
+        "paused"
+    );
+    assert!(!mcp.is_finished());
+
+    control.resume().await.unwrap();
+    send_rpc(
+        &mut cli_w,
+        call(2, "desktop_act", json!({"action":{"text":"resumed"}})),
+    )
+    .await;
+    assert_eq!(
+        recv_rpc(&mut lines).await["result"]["structuredContent"]["status"],
+        "executed"
+    );
+
+    control.stop().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), mcp)
+        .await
+        .expect("standalone MCP must exit on Stop after staying alive through Pause/Resume")
+        .unwrap()
+        .unwrap();
+    drop((cli_w, lines));
+}

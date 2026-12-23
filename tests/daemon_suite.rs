@@ -2774,3 +2774,111 @@ async fn status_reports_live_voice_device_recovery_and_degraded_states() {
         assert_eq!(status.voice_device, expected);
     }
 }
+
+#[tokio::test]
+async fn resident_daemon_stays_alive_on_stop_and_resumes_for_local_operator() {
+    use deskdive::control::{Action, SessionState, Update};
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    struct ServerIpc(DaemonServer);
+    impl DaemonIpc for ServerIpc {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            let server = self.0.clone();
+            Box::pin(async move { Ok(server.request(request).await) })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = resident(dir.path()).await;
+    let background = server.run_background();
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let (srv_r, srv_w) = tokio::io::split(server_io);
+    let (cli_r, mut cli_w) = tokio::io::split(client_io);
+    let mcp = tokio::spawn(deskdive::mcp::serve_rw_over_ipc(
+        Arc::new(ServerIpc(server.clone())),
+        BufReader::new(srv_r),
+        srv_w,
+    ));
+    let mut lines = BufReader::new(cli_r).lines();
+    let rpc = |id: u64, name: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":{}}})
+        )
+    };
+
+    cli_w
+        .write_all(rpc(1, "session_stop").as_bytes())
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(
+        &timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply["result"]["structuredContent"]["state"], "terminated");
+
+    // Resident daemon must stay alive and keep its cancellation token uncancelled.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!server.cancellation_token().is_cancelled());
+    assert!(!background.is_finished() && !mcp.is_finished());
+
+    // Attached MCP session_resume remains a read-only blocked check.
+    cli_w
+        .write_all(rpc(2, "session_resume").as_bytes())
+        .await
+        .unwrap();
+    let reply: serde_json::Value = serde_json::from_str(
+        &timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply["error"]["code"], -32001);
+    assert_eq!(reply["error"]["data"]["state"], "terminated");
+    assert_eq!(
+        server.control().status().await.unwrap().state,
+        SessionState::Terminated
+    );
+
+    // Local operator can explicitly resume the stopped resident daemon.
+    assert_eq!(
+        server.request(IpcRequest::Resume).await,
+        IpcResponse::Accepted
+    );
+    let status = server.control().status().await.unwrap();
+    assert_eq!(status.state, SessionState::Ready);
+    assert!(matches!(
+        server
+            .request(IpcRequest::Submit {
+                envelope: support::envelope(&status),
+                owner: Some(GrantOwner::Mcp),
+                update: Update::Ready(Action::Text("after-resume".into())),
+            })
+            .await,
+        IpcResponse::Submitted(deskdive::host::SubmissionOutcome::Applied { .. })
+    ));
+
+    cli_w.shutdown().await.unwrap();
+    drop((cli_w, lines));
+    timeout(Duration::from_secs(2), mcp)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.cancellation_token().cancel();
+    timeout(Duration::from_secs(2), background)
+        .await
+        .unwrap()
+        .unwrap();
+}

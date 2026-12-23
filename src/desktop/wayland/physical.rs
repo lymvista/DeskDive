@@ -303,6 +303,43 @@ struct Monitor {
     groups: HashMap<Arc<str>, Dedup>,
 }
 
+fn event_nodes(dir: &Path) -> io::Result<HashMap<PathBuf, u64>> {
+    let mut nodes = HashMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(id) = name.as_encoded_bytes().strip_prefix(b"event")
+            && !id.is_empty()
+            && id.iter().all(u8::is_ascii_digit)
+        {
+            nodes.insert(entry.path(), entry.ino());
+        }
+    }
+    Ok(nodes)
+}
+
+#[allow(dead_code)] // Included directly by tests/native_linux_suite.rs.
+fn probe_in(dir: &Path, open: OpenDevice) -> io::Result<usize> {
+    let mut count = 0usize;
+    let mut has_escape = false;
+    for path in event_nodes(dir)?.into_keys() {
+        let Some(device) = open(&path)? else {
+            continue;
+        };
+        count += 1;
+        has_escape |= device.escape;
+    }
+    if !has_escape {
+        return Err(io::Error::other("no verified evdev Escape key"));
+    }
+    Ok(count)
+}
+
+#[allow(dead_code)] // Included directly by tests/native_linux_suite.rs.
+pub(super) fn probe() -> io::Result<usize> {
+    probe_in(Path::new("/dev/input"), evdev)
+}
+
 impl Monitor {
     fn start(dir: &Path, open: OpenDevice) -> io::Result<Self> {
         let mut monitor = Self {
@@ -318,17 +355,7 @@ impl Monitor {
     }
 
     fn scan(&mut self) -> io::Result<()> {
-        let mut nodes = HashMap::new();
-        for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(id) = name.as_encoded_bytes().strip_prefix(b"event")
-                && !id.is_empty()
-                && id.iter().all(u8::is_ascii_digit)
-            {
-                nodes.insert(entry.path(), entry.ino());
-            }
-        }
+        let nodes = event_nodes(&self.dir)?;
         // Even replacement at the same path requires new proof and resume.
         if self
             .active
@@ -579,6 +606,47 @@ mod tests {
             read_event(reader),
             Err(e) if e.raw_os_error() == Some(libc::EISDIR)
         ));
+    }
+
+    #[test]
+    fn probe_in_counts_readable_devices_and_requires_escape_or_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        File::create(dir.path().join("event0")).unwrap();
+        File::create(dir.path().join("event1")).unwrap();
+        File::create(dir.path().join("mouse0")).unwrap();
+
+        let opened = probe_in(dir.path(), |path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let file = File::open(path)?;
+            Ok(Some(Device {
+                file,
+                group: name.into(),
+                escape: name == "event0",
+            }))
+        })
+        .unwrap();
+        assert_eq!(opened, 2);
+
+        let no_escape = probe_in(dir.path(), |path| {
+            let file = File::open(path)?;
+            Ok(Some(Device {
+                file,
+                group: "mouse".into(),
+                escape: false,
+            }))
+        })
+        .unwrap_err();
+        assert!(
+            no_escape
+                .to_string()
+                .contains("no verified evdev Escape key")
+        );
+
+        let denied = probe_in(dir.path(), |_| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(denied.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[tokio::test(start_paused = true)]

@@ -286,6 +286,14 @@ fn doctor_distinguishes_layer_shell_from_capture_and_input() {
         }));
         assert_eq!(check("Input injection")["ok"], false);
         assert_eq!(check("Wayland capture")["ok"], false);
+        let monitor = check("Wayland input monitor");
+        assert_eq!(monitor["ok"], true);
+        assert!(
+            monitor["detail"]
+                .as_str()
+                .unwrap()
+                .contains("wayland_monitor = true")
+        );
     }
 }
 

@@ -1410,6 +1410,12 @@ pub fn has_layer_shell() -> Option<bool> {
     crate::overlay::wayland::has_layer_shell()
 }
 
+/// Read-only check for opt-in `[control] wayland_monitor = true` device access.
+/// Callers must only invoke this when the user opted in.
+pub fn probe_evdev_monitor() -> std::io::Result<usize> {
+    physical::probe()
+}
+
 impl WaylandDesktop {
     /// Only warn in diagnostics. A genuinely black screen is a valid frame.
     pub fn blank_capture_diagnostic(frame: &RgbaImage) -> Option<&'static str> {

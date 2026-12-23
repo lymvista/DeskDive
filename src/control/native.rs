@@ -178,6 +178,19 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     let mut command;
     #[cfg(target_os = "linux")]
     {
+        // gtk-launch needs a desktop entry id, not the name users see.
+        let resolved;
+        let target = if intent == "launch_app" {
+            let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            resolved = crate::desktop::xdg::resolve_app_id(
+                target,
+                &crate::desktop::xdg::application_dirs(),
+                &desktops,
+            );
+            resolved.as_str()
+        } else {
+            target
+        };
         command = match intent {
             "open_url" => Command::new("xdg-open"),
             "launch_app" => Command::new("gtk-launch"),

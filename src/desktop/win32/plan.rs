@@ -1,7 +1,9 @@
 //! Windows input and app selection rules, independent of the calling thread's DPI and layout.
 use std::path::PathBuf;
 
-use super::{DesktopError, FocusCandidate, FocusMatch, Rect, focus::executable_basename};
+use super::{
+    DesktopError, FocusCandidate, FocusMatch, MouseButton, Rect, focus::executable_basename,
+};
 
 pub fn pill_hit(region: Option<Rect>, x: i32, y: i32) -> bool {
     region.is_some_and(|r| r.contains(x, y))
@@ -167,6 +169,16 @@ pub fn absolute(pixel: i32, origin: i32, extent: u32) -> Result<i32, DesktopErro
     let first = (offset << 16).div_ceil(extent);
     let center = ((2 * offset + 1) << 15) / extent;
     Ok(center.max(first) as i32)
+}
+
+/// SendInput and GetAsyncKeyState address physical buttons, while hooks and
+/// window messages report them after the user's primary button swap.
+pub fn physical_button(button: MouseButton, swapped: bool) -> MouseButton {
+    match (button, swapped) {
+        (MouseButton::Left, true) => MouseButton::Right,
+        (MouseButton::Right, true) => MouseButton::Left,
+        _ => button,
+    }
 }
 
 // WinUser.h defines VK_PRIOR through VK_DOWN consecutively, followed by

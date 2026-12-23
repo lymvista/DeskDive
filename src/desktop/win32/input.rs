@@ -167,7 +167,7 @@ mod native {
     use win32_plan::{
         absolute, is_extended_key,
         overlay_presses::{self, OverlayPress},
-        symbol_keys,
+        physical_button, symbol_keys,
     };
 
     // A later mouse-down must not overwrite an earlier Stop or Cancel
@@ -313,8 +313,12 @@ mod native {
         )
     }
 
+    pub(crate) fn buttons_swapped() -> bool {
+        unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+    }
+
     pub(crate) fn button(button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
-        let flags = match (button, pressed) {
+        let flags = match (physical_button(button, buttons_swapped()), pressed) {
             (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
             (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
             (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
@@ -755,6 +759,102 @@ mod native {
             assert!(!is_extended_key(VK_ESCAPE, 0x0001));
             assert!(!is_extended_key(VK_F1, 0x003b));
             assert!(!is_extended_key(VK_SPACE, 0x0039));
+        }
+
+        #[tokio::test]
+        #[ignore = "requires an interactive Windows desktop and briefly swaps the mouse buttons"]
+        async fn clicks_and_pointer_state_follow_the_primary_button_setting() {
+            use futures::StreamExt;
+
+            struct Restore {
+                swapped: bool,
+                hwnd: HWND,
+            }
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    for held in [MouseButton::Left, MouseButton::Right] {
+                        let _ = button(held, false);
+                    }
+                    unsafe {
+                        SwapMouseButton(self.swapped.into());
+                        DestroyWindow(self.hwnd);
+                    }
+                }
+            }
+            // The hook runs before Windows updates the asynchronous button state.
+            async fn settles(desktop: &Win32Desktop, expected: (bool, bool)) -> bool {
+                for _ in 0..100 {
+                    let (.., left, right) = desktop.pointer().unwrap().unwrap();
+                    if (left, right) == expected {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                false
+            }
+
+            let desktop = Win32Desktop::new().unwrap();
+            let (x, y, ..) = desktop.pointer().unwrap().unwrap();
+            // Catch the clicks in a private window instead of the user's desktop.
+            let hwnd = {
+                let _pixels = PhysicalPixels::enter().unwrap();
+                unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        w!("BUTTON"),
+                        null(),
+                        WS_POPUP | WS_VISIBLE,
+                        x - 40,
+                        y - 40,
+                        80,
+                        80,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null(),
+                    )
+                }
+            };
+            let _restore = Restore {
+                swapped: buttons_swapped(),
+                hwnd,
+            };
+            assert!(!hwnd.is_null());
+            let mut events = desktop.input_events();
+            for swapped in [false, true] {
+                unsafe { SwapMouseButton(swapped.into()) };
+                for expected in [MouseButton::Left, MouseButton::Right] {
+                    for pressed in [true, false] {
+                        desktop.button(expected, pressed).unwrap();
+                        let seen = loop {
+                            let event = tokio::time::timeout(
+                                std::time::Duration::from_secs(2),
+                                events.next(),
+                            )
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap();
+                            if let InputKind::Button {
+                                button, pressed, ..
+                            } = event.kind
+                                && event.source == InputSource::Synthetic
+                            {
+                                break (button, pressed);
+                            }
+                        };
+                        assert_eq!(seen, (expected, pressed), "swapped={swapped}");
+                        let state = (
+                            pressed && expected == MouseButton::Left,
+                            pressed && expected == MouseButton::Right,
+                        );
+                        assert!(
+                            settles(&desktop, state).await,
+                            "{expected:?} pressed={pressed} swapped={swapped}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]

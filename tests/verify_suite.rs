@@ -191,7 +191,9 @@ mod launch {
             _ => "Google Chrome",
         };
         if env::var_os(LOG).is_none() {
-            // Isolate PATH so the real control path cannot start a browser.
+            // Isolate PATH so the real control path cannot start a browser, and
+            // the XDG data dirs so launch_app does not resolve against
+            // whatever desktop entries the host has installed.
             let dir = tempfile::tempdir().unwrap();
             let launcher = dir.path().join("gtk-launch");
             fs::write(
@@ -207,6 +209,8 @@ mod launch {
                     "--nocapture",
                 ])
                 .env("PATH", dir.path())
+                .env("XDG_DATA_HOME", dir.path())
+                .env("XDG_DATA_DIRS", dir.path())
                 .env(LOG, dir.path().join("launches"))
                 .output()
                 .await

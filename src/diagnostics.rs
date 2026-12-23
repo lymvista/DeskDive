@@ -294,8 +294,14 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
             .path_segments()
             .and_then(|segments| {
                 let mut segments: Vec<_> = segments.filter(|s| !s.is_empty()).collect();
-                segments.pop()?;
-                if segments.last().copied() == Some("chat") {
+                let last = segments.pop()?;
+                // A versioned base URL such as `/v1` lists models beneath itself.
+                if last
+                    .strip_prefix('v')
+                    .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    segments.push(last);
+                } else if segments.last().copied() == Some("chat") {
                     segments.pop();
                 }
                 segments.push("models");

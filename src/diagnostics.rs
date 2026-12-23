@@ -290,7 +290,17 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
     }
     // Holo and VLX expose POST-only inference routes. Check liveness
     // without submitting a synthetic inference or resending credentials.
+    // Ollama behind a path prefix lists models at `<prefix>/api/tags`.
     if matches!(status.as_u16(), 404 | 405) {
+        let tags = url
+            .path()
+            .trim_end_matches('/')
+            .strip_suffix("/api")
+            .map(|prefix| {
+                let mut candidate = url.clone();
+                candidate.set_path(&format!("{prefix}/api/tags"));
+                candidate
+            });
         let sibling = url
             .path_segments()
             .and_then(|segments| {
@@ -311,6 +321,7 @@ pub async fn probe(url: &Url) -> Result<(), ProbeFailure> {
         health.set_path("/healthz");
         for candidate in sibling
             .into_iter()
+            .chain(tags)
             .chain((health != *url).then_some(health))
             .filter(|candidate| candidate != url)
         {

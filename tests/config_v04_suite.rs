@@ -1394,6 +1394,54 @@ async fn public_probes_fall_back_to_sibling_models_without_inference() {
     result.unwrap();
 }
 
+#[tokio::test]
+async fn public_probes_fall_back_to_prefixed_ollama_tags_without_inference() {
+    for (endpoint, paths) in [
+        (
+            "/proxy/api/",
+            ["/proxy/api/", "/proxy/models", "/proxy/api/tags"],
+        ),
+        ("/api/", ["/api/", "/models", "/api/tags"]),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}{endpoint}",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let serve = async {
+            for path in paths {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with(&format!("GET {path} ")), "{request}");
+                assert!(!request.to_ascii_lowercase().contains("authorization:"));
+                let status = if path.ends_with("/tags") {
+                    "200 OK"
+                } else {
+                    "404 Not Found"
+                };
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(doctor::probe(&url), serve)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+}
+
 #[test]
 fn generic_protocols_require_explicit_model_while_legacy_v03_migrates() {
     for kind in [

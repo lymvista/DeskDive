@@ -18,7 +18,7 @@ Run `deskdive ui` in any terminal (local or over SSH):
 
 On narrow terminals (including 79 columns), the layout switches to a single-column view with compact tabs and printable ASCII fallbacks for Windows Console compatibility.
 
-![DeskDive v0.4 terminal console Models view](../assets/deskdive-tui-models.png)
+![DeskDive v0.5 terminal console Models view](../assets/deskdive-tui-models.png)
 
 ## 2. Full CLI reference
 

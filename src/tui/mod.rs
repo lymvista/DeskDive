@@ -95,6 +95,10 @@ fn state_key(state: SessionState) -> K {
         SessionState::Terminated => K::StatusStopped,
     }
 }
+/// Stop ends the session, not the daemon, so Resume must stay reachable.
+fn resumable(state: SessionState) -> bool {
+    matches!(state, SessionState::Paused | SessionState::Terminated)
+}
 fn index<T: PartialEq>(values: &[T], current: &T) -> usize {
     values.iter().position(|v| v == current).unwrap_or_default()
 }
@@ -927,7 +931,7 @@ impl Console {
             }
             body.blank();
             for (k, label) in [
-                if paused {
+                if resumable(status.session.state) {
                     ("r", K::BtnResume)
                 } else {
                     ("p", K::BtnPause)

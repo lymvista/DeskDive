@@ -429,6 +429,34 @@ fn live_pause_reasons_follow_the_current_session_only() {
 }
 
 #[test]
+fn a_stopped_session_offers_resume_instead_of_pause() {
+    use MsgKey::*;
+    let (_dir, _path, mut app) = fixture("");
+    connected(&mut app, uuid::Uuid::new_v4(), 1, Locale::En);
+    let en = I18nCatalog::new(Locale::En);
+    let resume = format!("[r] {}", en.text(BtnResume));
+    let pause = format!("[p] {}", en.text(BtnPause));
+    let mut data = app.status.clone().unwrap();
+
+    data.session.state = SessionState::Terminated;
+    app.receive(&StatusCurrent, Ok(Status(data.clone())));
+    let text = draw(&app, 79, 24);
+    assert!(text.contains(en.text(StatusStopped)), "{text}");
+    assert!(text.contains(&resume), "{text}");
+    assert!(!text.contains(&pause), "{text}");
+    assert_eq!(app.handle(Char('r')), Action::Request(IpcRequest::Resume));
+    assert_eq!(app.handle(Char('p')), Action::None);
+
+    data.session.state = SessionState::Listening;
+    app.receive(&StatusCurrent, Ok(Status(data)));
+    let text = draw(&app, 79, 24);
+    assert!(text.contains(&pause), "{text}");
+    assert!(!text.contains(&resume), "{text}");
+    assert_eq!(app.handle(Char('r')), Action::None);
+    assert_eq!(app.handle(Char('p')), Action::Request(IpcRequest::Pause));
+}
+
+#[test]
 fn still_notices_are_passive_localized_and_end_with_the_snapshot() {
     use MsgKey::*;
     use deskdive::control::StillExportNotice as Notice;

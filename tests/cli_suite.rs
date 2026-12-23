@@ -2594,6 +2594,10 @@ mod terminal_contracts {
             "daemon status",
             "connect codex",
             "connect antigravity",
+            "connect github-copilot",
+            "connect copilot",
+            "disconnect github-copilot",
+            "disconnect copilot",
             "disconnect cursor",
             "disconnect agy",
             "bench --output local",
@@ -2670,6 +2674,7 @@ mod terminal_contracts {
             HostKind::Cursor,
             HostKind::OpenCode,
             HostKind::Antigravity,
+            HostKind::GithubCopilot,
         ] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("config");
@@ -2705,6 +2710,18 @@ mod terminal_contracts {
                 assert_eq!(
                     cfg["mcp"]["servers"]["deskdive"],
                     serde_json::json!({"type":"local","command":[program,"mcp"]})
+                );
+                assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
+            } else if host == HostKind::GithubCopilot {
+                let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
+                assert!(exe.is_absolute());
+                assert_eq!(
+                    cfg["mcpServers"]["deskdive"],
+                    serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["*"]})
+                );
+                assert_eq!(
+                    cfg["mcpServers"]["other"],
+                    serde_json::json!({"command":"keep"})
                 );
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             } else {
@@ -2755,6 +2772,108 @@ mod terminal_contracts {
                 .unwrap()
                 .ends_with(Path::new(".gemini").join("config").join("mcp_config.json"))
         );
+    }
+    #[test]
+    fn copilot_host_names_parse_to_the_same_host_for_connect_and_disconnect() {
+        for name in ["github-copilot", "copilot"] {
+            for verb in ["connect", "disconnect"] {
+                let cli = Cli::try_parse_from(["deskdive", verb, name]).unwrap();
+                match cli.command {
+                    Some(Command::Connect { host, .. } | Command::Disconnect { host, .. }) => {
+                        assert_eq!(host, HostKind::GithubCopilot, "{verb} {name}");
+                    }
+                    _ => panic!("{verb} {name}: not a host command"),
+                }
+            }
+        }
+    }
+    #[test]
+    fn disconnect_removes_only_the_exact_managed_entry() {
+        let exe = std::env::current_exe().unwrap();
+        let program = exe.to_str().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.json");
+        let disconnect = |host| dispatch_connect(host, None, Some(&path)).unwrap();
+        let managed =
+            serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["*"]});
+        let elsewhere = std::env::temp_dir()
+            .join("elsewhere")
+            .join(exe.file_name().unwrap());
+        let variants = [
+            (
+                "tools read",
+                serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["read"]}),
+            ),
+            (
+                "tools extra",
+                serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["*","x"]}),
+            ),
+            (
+                "env",
+                serde_json::json!({"type":"local","command":program,"args":["mcp"],"tools":["*"],"env":{"K":"v"}}),
+            ),
+            (
+                "args",
+                serde_json::json!({"type":"local","command":program,"args":["mcp","--headless"],"tools":["*"]}),
+            ),
+            (
+                "command",
+                serde_json::json!({"type":"local","command":"/elsewhere/deskdive","args":["mcp"],"tools":["*"]}),
+            ),
+            (
+                "standard shape",
+                serde_json::json!({"command":program,"args":["mcp"]}),
+            ),
+            (
+                "same file name, other directory",
+                serde_json::json!({"type":"local","command":elsewhere.to_str().unwrap(),"args":["mcp"],"tools":["*"]}),
+            ),
+        ];
+        for (label, entry) in variants {
+            // Odd formatting proves the file is not rewritten at all.
+            let raw = format!(
+                "{{ \"mcpServers\" :  {{\"other\":{{\"command\":\"keep\"}},\"deskdive\": {entry} }} }}\n"
+            );
+            fs::write(&path, &raw).unwrap();
+            assert_eq!(
+                disconnect(HostKind::GithubCopilot),
+                AlreadyDisconnected,
+                "{label}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw, "{label}");
+            // Connect must not overwrite a customized existing entry either.
+            assert_eq!(
+                dispatch_connect(HostKind::GithubCopilot, Some(&exe), Some(&path)).unwrap(),
+                AlreadyConnected,
+                "{label}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw, "{label}");
+        }
+        let raw = serde_json::json!({"mcpServers":{
+            "a":{"command":"keep"},"deskdive":managed,"b":{"type":"local","command":"x","args":[],"tools":["read"]}}});
+        fs::write(&path, raw.to_string()).unwrap();
+        assert_eq!(disconnect(HostKind::GithubCopilot), Removed);
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            after,
+            serde_json::json!({"mcpServers":{"a":raw["mcpServers"]["a"],"b":raw["mcpServers"]["b"]}})
+        );
+    }
+    #[test]
+    fn standard_hosts_keep_a_deskdive_entry_with_extra_fields() {
+        let exe = std::env::current_exe().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.json");
+        let raw = serde_json::json!({"mcpServers":{"deskdive":{
+            "command":exe.to_str().unwrap(),"args":["mcp"],"env":{"K":"v"}}}})
+        .to_string();
+        fs::write(&path, &raw).unwrap();
+        assert_eq!(
+            dispatch_connect(HostKind::ClaudeCode, None, Some(&path)).unwrap(),
+            AlreadyDisconnected
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
     }
     #[derive(Default)]
     struct Recorder(Mutex<Vec<IpcRequest>>);
@@ -3172,6 +3291,157 @@ fn standalone_mcp_discovers_tools_without_model_keys_and_sigint_exits_130() {
     );
     assert_eq!(child.wait().unwrap().code(), Some(130));
     drop(stdin);
+}
+
+fn copilot(
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    copilot_home: Option<&str>,
+    args: &[&str],
+) -> std::process::Output {
+    let mut cmd = management(home, args);
+    cmd.current_dir(cwd).env_remove("COPILOT_HOME");
+    if let Some(value) = copilot_home {
+        cmd.env("COPILOT_HOME", value);
+    }
+    cmd.output().unwrap()
+}
+
+fn copilot_entry_of(path: &std::path::Path) -> serde_json::Value {
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    config["mcpServers"]["deskdive"].clone()
+}
+
+fn is_empty_dir(path: &std::path::Path) -> bool {
+    std::fs::read_dir(path).unwrap().next().is_none()
+}
+
+#[test]
+fn copilot_home_selects_the_config_for_connect_repeat_and_disconnect() {
+    let (home, cwd, ch) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let chs = ch.path().to_str().unwrap();
+    let file = ch.path().join("mcp-config.json");
+    let run = |args: &[&str]| copilot(home.path(), cwd.path(), Some(chs), args);
+
+    let out = run(&["connect", "github-copilot"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let entry = copilot_entry_of(&file);
+    assert_eq!(entry["type"], "local");
+    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
+    assert_eq!(entry["tools"], serde_json::json!(["*"]));
+    assert_eq!(entry.as_object().unwrap().len(), 4);
+    assert!(std::path::Path::new(entry["command"].as_str().unwrap()).is_absolute());
+    let written = std::fs::read_to_string(&file).unwrap();
+
+    let out = run(&["connect", "copilot"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+
+    let out = run(&["disconnect", "copilot"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(copilot_entry_of(&file).is_null());
+    let out = run(&["disconnect", "github-copilot"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+
+    assert!(!home.path().join(".copilot").exists() && is_empty_dir(cwd.path()));
+}
+
+#[test]
+fn host_config_beats_copilot_home_even_when_it_is_relative() {
+    for copilot_home in [Some("relative/dir"), None, Some("")] {
+        let (home, cwd, other) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let file = other.path().join("explicit.json");
+        let fs = file.to_str().unwrap();
+        let run = |args: &[&str]| copilot(home.path(), cwd.path(), copilot_home, args);
+        let out = run(&["connect", "copilot", "--host-config", fs]);
+        assert_eq!(out.status.code(), Some(0), "{copilot_home:?} {out:?}");
+        assert_eq!(copilot_entry_of(&file)["type"], "local");
+        let out = run(&["disconnect", "copilot", "--host-config", fs]);
+        assert_eq!(out.status.code(), Some(0), "{copilot_home:?} {out:?}");
+        assert!(copilot_entry_of(&file).is_null());
+        assert!(!home.path().join(".copilot").exists() && is_empty_dir(cwd.path()));
+    }
+    // An absolute COPILOT_HOME is also ignored when --host-config is given.
+    let (home, cwd, ch, other) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let file = other.path().join("explicit.json");
+    let out = copilot(
+        home.path(),
+        cwd.path(),
+        ch.path().to_str(),
+        &[
+            "connect",
+            "copilot",
+            "--host-config",
+            file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(file.exists() && is_empty_dir(ch.path()) && !home.path().join(".copilot").exists());
+}
+
+#[test]
+fn blank_copilot_home_falls_back_to_the_default_under_home() {
+    for blank in ["", " ", " \t  "] {
+        let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = home.path().join(".copilot").join("mcp-config.json");
+        let run = |args: &[&str]| copilot(home.path(), cwd.path(), Some(blank), args);
+        let out = run(&["connect", "github-copilot"]);
+        assert_eq!(out.status.code(), Some(0), "{blank:?} {out:?}");
+        assert_eq!(copilot_entry_of(&file)["type"], "local", "{blank:?}");
+        let out = run(&["disconnect", "github-copilot"]);
+        assert_eq!(out.status.code(), Some(0), "{blank:?} {out:?}");
+        assert!(copilot_entry_of(&file).is_null(), "{blank:?}");
+        assert!(is_empty_dir(cwd.path()), "{blank:?}");
+    }
+}
+
+#[test]
+fn relative_copilot_home_is_rejected_and_nothing_is_written() {
+    let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let default = home.path().join(".copilot").join("mcp-config.json");
+    // A connected default config that a mistaken fallback would modify.
+    let out = copilot(home.path(), cwd.path(), None, &["connect", "copilot"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let connected = std::fs::read_to_string(&default).unwrap();
+
+    for value in ["relative/dir", ".", "./.copilot", "  relative  "] {
+        for verb in ["connect", "disconnect"] {
+            let out = copilot(home.path(), cwd.path(), Some(value), &[verb, "copilot"]);
+            assert!(!out.status.success(), "{verb} {value:?} {out:?}");
+            assert!(out.status.code().is_some(), "{verb} {value:?} {out:?}");
+            assert_eq!(std::fs::read_to_string(&default).unwrap(), connected);
+            assert!(is_empty_dir(cwd.path()), "{verb} {value:?}");
+        }
+    }
+    // Nothing exists yet: rejection must not create anything either.
+    let (home, cwd) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for verb in ["connect", "disconnect"] {
+        let out = copilot(
+            home.path(),
+            cwd.path(),
+            Some("relative/dir"),
+            &[verb, "copilot"],
+        );
+        assert!(!out.status.success(), "{verb} {out:?}");
+        assert!(
+            !home.path().join(".copilot").exists() && is_empty_dir(cwd.path()),
+            "{verb}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

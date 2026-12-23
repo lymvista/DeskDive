@@ -7686,3 +7686,428 @@ async fn slow_capture_and_card_presentation_leave_the_full_physical_review_windo
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(io.applied.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn stale_observation_recovery_allows_only_live_brain_bare_inspect_and_wait() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control.command("open firefox".into()).await.unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+
+    let initial = control.status().await.unwrap();
+    assert_eq!(initial.observation_id, Some(1));
+    let mut seq = initial.next_seq;
+    let send_brain = |obs: Option<u64>, seq: &mut u64, update: Update| {
+        let header = Envelope {
+            session_id: initial.session_id.clone(),
+            generation_id: initial.generation_id,
+            scene_revision: initial.scene_revision,
+            observation_id: obs,
+            seq: *seq,
+            command_id: format!("cmd-{}", *seq),
+        };
+        *seq += 1;
+        let id = header.command_id.clone();
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: header,
+                update,
+            })
+            .unwrap();
+        id
+    };
+
+    // Fail post-input capture so Owner.last and status.observation_id become None.
+    let offset = io.brain_inputs.lock().unwrap().len();
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let move_id = send_brain(
+        Some(1),
+        &mut seq,
+        Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x: 0.25, y: 0.25 }),
+        }),
+    );
+    until_inputs(&io, offset + 1).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[offset],
+        BrainInput::ToolResult {
+            command_id,
+            result: ResultMsg::AppliedUnverified { .. },
+        } if command_id == &move_id
+    ));
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    io.fail_capture.store(false, Ordering::Relaxed);
+
+    let point = Target::Point(NormPoint { x: 0.5, y: 0.5 });
+    let query = Target::Query("Address bar".into());
+    // While expected visible observation is None, all non-recovery updates carrying
+    // the stale observation ID must remain rejected.
+    for update in [
+        Update::Ready(Action::Click {
+            target: point.clone(),
+            button: MouseButton::Left,
+            count: 1,
+        }),
+        Update::Ready(Action::Move {
+            target: point.clone(),
+        }),
+        Update::Ready(Action::Drag {
+            from: point.clone(),
+            to: query.clone(),
+        }),
+        Update::Ready(Action::Scroll {
+            target: point.clone(),
+            delta: -3,
+        }),
+        Update::Ready(Action::Key {
+            chord: vec!["Enter".into()],
+        }),
+        Update::Ready(Action::Text("https://example.org".into())),
+        Update::SemanticAction {
+            intent: "focus_window".into(),
+            target: "Firefox".into(),
+            expected_effect: "Firefox focused".into(),
+        },
+        Update::Ready(Action::Inspect {
+            target: Some(query.clone()),
+        }),
+        Update::Ready(Action::Inspect {
+            target: Some(point.clone()),
+        }),
+        Update::Block(ActionBlock::new(vec![ActionBlockStep::Wait { ms: 1 }]).unwrap()),
+        Update::Ready(Action::Clear),
+    ] {
+        let offset = io.brain_inputs.lock().unwrap().len();
+        let id = send_brain(Some(1), &mut seq, update);
+        until_inputs(&io, offset + 1).await;
+        assert!(matches!(
+            &io.brain_inputs.lock().unwrap()[offset],
+            BrainInput::ToolResult {
+                command_id,
+                result: ResultMsg::Nack { reason, .. },
+            } if command_id == &id && reason == "Stale observation"
+        ));
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+
+    // Local / MCP clients must NOT get the Brain recovery exemption.
+    for update in [
+        Update::Ready(Action::Inspect { target: None }),
+        Update::Ready(Action::Wait(Duration::from_millis(1))),
+    ] {
+        let mut header = envelope(&control.status().await.unwrap());
+        header.observation_id = Some(1);
+        let result = control.submit(header, update).await.unwrap();
+        assert!(
+            matches!(&result, ResultMsg::Nack { reason, .. } if reason == "Stale observation"),
+            "local client must remain strict: {result:?}"
+        );
+    }
+
+    // Generation and scene revision checks still reject bare inspect / wait when expected is None.
+    {
+        let mut bad_gen = envelope(&control.status().await.unwrap());
+        bad_gen.generation_id += 1;
+        bad_gen.observation_id = Some(1);
+        let offset = io.brain_inputs.lock().unwrap().len();
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: bad_gen,
+                update: Update::Ready(Action::Inspect { target: None }),
+            })
+            .unwrap();
+        until_inputs(&io, offset + 1).await;
+        assert!(matches!(
+            &io.brain_inputs.lock().unwrap()[offset],
+            BrainInput::ToolResult {
+                result: ResultMsg::Nack { reason, .. },
+                ..
+            } if reason == "Stale session or generation"
+        ));
+
+        let mut bad_rev = envelope(&control.status().await.unwrap());
+        bad_rev.scene_revision += 1;
+        bad_rev.observation_id = Some(1);
+        let offset = io.brain_inputs.lock().unwrap().len();
+        brain
+            .unbounded_send(BrainEvent::Update {
+                envelope: bad_rev,
+                update: Update::Ready(Action::Wait(Duration::from_millis(1))),
+            })
+            .unwrap();
+        until_inputs(&io, offset + 1).await;
+        assert!(matches!(
+            &io.brain_inputs.lock().unwrap()[offset],
+            BrainInput::ToolResult {
+                result: ResultMsg::Nack { reason, .. },
+                ..
+            } if reason == "Stale scene revision"
+        ));
+    }
+
+    // Live Brain bare inspect recovers while expected is None, capturing obs 2 and restoring delivery.
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let inspect_id = send_brain(
+        Some(1),
+        &mut seq,
+        Update::Ready(Action::Inspect { target: None }),
+    );
+    until_inputs(&io, offset + 2).await;
+    let obs_after_inspect = {
+        let inputs = io.brain_inputs.lock().unwrap();
+        assert!(matches!(
+            &inputs[offset],
+            BrainInput::ToolResult {
+                command_id,
+                result: ResultMsg::Executed { .. },
+            } if command_id == &inspect_id
+        ));
+        let BrainInput::Observation { observation, .. } = &inputs[offset + 1] else {
+            panic!("expected fresh observation after bare inspect recovery");
+        };
+        observation.observation_id
+    };
+    assert!(obs_after_inspect > 1);
+    assert_eq!(
+        control.status().await.unwrap().observation_id,
+        Some(obs_after_inspect)
+    );
+
+    // Once expected visible observation IS Some(obs_after_inspect), stale IDs on bare inspect
+    // and wait must still be rejected.
+    for update in [
+        Update::Ready(Action::Inspect { target: None }),
+        Update::Ready(Action::Wait(Duration::from_millis(1))),
+    ] {
+        let offset = io.brain_inputs.lock().unwrap().len();
+        let id = send_brain(Some(1), &mut seq, update);
+        until_inputs(&io, offset + 1).await;
+        assert!(matches!(
+            &io.brain_inputs.lock().unwrap()[offset],
+            BrainInput::ToolResult {
+                command_id,
+                result: ResultMsg::Nack { reason, .. },
+            } if command_id == &id && reason == "Stale observation"
+        ));
+    }
+
+    // Subsequent action with the refreshed observation ID succeeds, and we fail its
+    // post-input capture to test recovery after a second consecutive capture failure.
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let second_move = send_brain(
+        Some(obs_after_inspect),
+        &mut seq,
+        Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x: 0.75, y: 0.25 }),
+        }),
+    );
+    until_inputs(&io, offset + 1).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[offset],
+        BrainInput::ToolResult {
+            command_id,
+            result: ResultMsg::AppliedUnverified { receipt, .. },
+        } if command_id == &second_move && receipt.observation_id == obs_after_inspect
+    ));
+    assert_eq!(control.status().await.unwrap().observation_id, None);
+    assert_eq!(io.applied.lock().unwrap().len(), 2);
+    io.fail_capture.store(false, Ordering::Relaxed);
+
+    // Live Brain wait also recovers while expected is None after the second capture failure.
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let wait_id = send_brain(
+        Some(obs_after_inspect),
+        &mut seq,
+        Update::Ready(Action::Wait(Duration::from_millis(1))),
+    );
+    until_inputs(&io, offset + 2).await;
+    let obs_after_wait = {
+        let inputs = io.brain_inputs.lock().unwrap();
+        assert!(matches!(
+            &inputs[offset],
+            BrainInput::ToolResult {
+                command_id,
+                result: ResultMsg::Executed { .. },
+            } if command_id == &wait_id
+        ));
+        let BrainInput::Observation { observation, .. } = &inputs[offset + 1] else {
+            panic!("expected fresh observation after wait recovery");
+        };
+        observation.observation_id
+    };
+    assert!(obs_after_wait > obs_after_inspect);
+    assert_eq!(
+        control.status().await.unwrap().observation_id,
+        Some(obs_after_wait)
+    );
+
+    // Subsequent action with the post-wait observation ID succeeds cleanly.
+    io.pixel.store(77, Ordering::Relaxed);
+    let offset = io.brain_inputs.lock().unwrap().len();
+    let third_move = send_brain(
+        Some(obs_after_wait),
+        &mut seq,
+        Update::Ready(Action::Move {
+            target: Target::Point(NormPoint { x: 0.4, y: 0.6 }),
+        }),
+    );
+    until_inputs(&io, offset + 2).await;
+    assert!(matches!(
+        &io.brain_inputs.lock().unwrap()[offset],
+        BrainInput::ToolResult {
+            command_id,
+            result: ResultMsg::Executed { receipt, .. },
+        } if command_id == &third_move && receipt.observation_id == obs_after_wait
+    ));
+    assert_eq!(io.applied.lock().unwrap().len(), 3);
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_observation_rejection_emits_sanitized_control_debug_log() {
+    use deskdive::models::{ConnectionId, brain::history::EpochId};
+    use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt};
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let buffer = LogBuffer::default();
+    let writer = buffer.clone();
+    let subscriber = tracing_subscriber::registry()
+        .with(EnvFilter::new("deskdive::control=debug"))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                    meta.target().starts_with("deskdive")
+                })),
+        );
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    control
+        .command("PRIVATE PROMPT secret-password-123".into())
+        .await
+        .unwrap();
+    until_inputs(&io, 2).await;
+    let (_, brain) = io.brains.lock().unwrap()[0].clone();
+    let initial = control.status().await.unwrap();
+
+    // Case 1: local frame exists, but new epoch has no acknowledged visible ID.
+    brain
+        .unbounded_send(BrainEvent::EpochStarted {
+            connection_id: ConnectionId(1),
+            prompt_epoch: EpochId(1),
+        })
+        .unwrap();
+    let offset = io.brain_inputs.lock().unwrap().len();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: Envelope {
+                session_id: initial.session_id.clone(),
+                generation_id: initial.generation_id,
+                scene_revision: initial.scene_revision,
+                observation_id: initial.observation_id,
+                seq: initial.next_seq,
+                command_id: "cmd-local-frame".into(),
+            },
+            update: Update::Ready(Action::Click {
+                target: Target::Query("PRIVATE TARGET secret-button".into()),
+                button: MouseButton::Left,
+                count: 1,
+            }),
+        })
+        .unwrap();
+    until_inputs(&io, offset + 1).await;
+
+    // Case 2: capture fails so no local frame exists and no eligible ID exists.
+    brain
+        .unbounded_send(BrainEvent::FrameDelivery {
+            epoch: deskdive::models::brain::PromptEpoch {
+                connection_id: ConnectionId(1),
+                prompt_epoch: EpochId(1),
+            },
+            delivery: deskdive::frame::FrameDelivery::Sent(initial.observation_id.unwrap()),
+        })
+        .unwrap();
+    io.fail_capture.store(true, Ordering::Relaxed);
+    let offset = io.brain_inputs.lock().unwrap().len();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: Envelope {
+                session_id: initial.session_id.clone(),
+                generation_id: initial.generation_id,
+                scene_revision: initial.scene_revision,
+                observation_id: initial.observation_id,
+                seq: initial.next_seq + 1,
+                command_id: "cmd-fail-post".into(),
+            },
+            update: Update::Ready(Action::Move {
+                target: Target::Point(NormPoint { x: 0.2, y: 0.2 }),
+            }),
+        })
+        .unwrap();
+    until_inputs(&io, offset + 1).await;
+    io.fail_capture.store(false, Ordering::Relaxed);
+
+    let offset = io.brain_inputs.lock().unwrap().len();
+    brain
+        .unbounded_send(BrainEvent::Update {
+            envelope: Envelope {
+                session_id: initial.session_id.clone(),
+                generation_id: initial.generation_id,
+                scene_revision: initial.scene_revision,
+                observation_id: initial.observation_id,
+                seq: initial.next_seq + 2,
+                command_id: "cmd-no-local-frame".into(),
+            },
+            update: Update::Ready(Action::Text("PRIVATE TEXT secret-input".into())),
+        })
+        .unwrap();
+    until_inputs(&io, offset + 1).await;
+
+    control.stop().await.unwrap();
+
+    let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let has_line = |local_frame: bool| {
+        output.lines().any(|line| {
+            line.contains("DEBUG")
+                && line.contains("stage=\"reject\"")
+                && line.contains("reason=\"stale_observation\"")
+                && line.contains("supplied_observation_id=true")
+                && line.contains("eligible_observation_id=false")
+                && line.contains(&format!("local_frame_captured={local_frame}"))
+        })
+    };
+    assert!(
+        has_line(true) && has_line(false),
+        "unexpected control debug log:\n{output}"
+    );
+    for secret in [
+        "PRIVATE",
+        "secret-password",
+        "secret-button",
+        "secret-input",
+    ] {
+        assert!(
+            !output.contains(secret),
+            "sensitive token {secret:?} leaked into control debug log:\n{output}"
+        );
+    }
+}

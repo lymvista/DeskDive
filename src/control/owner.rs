@@ -1156,14 +1156,41 @@ impl Owner {
         from_brain: bool,
     ) -> Option<Result<ResultMsg, ControlError>> {
         let status = &self.status;
+        let expected = if from_brain && let Some(dialogue) = &self.dialogue {
+            self.last.as_ref().and_then(|frame| {
+                dialogue
+                    .frames
+                    .visible_id(frame.observation_id, status.scene_revision)
+            })
+        } else {
+            self.local_observation_id()
+        };
+        let local_frame = if from_brain {
+            self.last.is_some()
+        } else {
+            self.client_observation.is_some() || self.last.is_some()
+        };
+        let log_reject = |reason: &'static str| {
+            tracing::debug!(
+                stage = "reject",
+                reason,
+                from_brain,
+                supplied_observation_id = envelope.observation_id.is_some(),
+                eligible_observation_id = expected.is_some(),
+                local_frame_captured = local_frame,
+                "Rejected control update"
+            );
+        };
         if envelope.session_id != status.session_id
             || envelope.generation_id != status.generation_id
         {
+            log_reject("stale_session_or_generation");
             return Some(Ok(self.nack("Stale session or generation")));
         }
         if envelope.scene_revision != status.scene_revision
             || matches!(update, Update::SceneDelta { base_revision, .. } if *base_revision != status.scene_revision)
         {
+            log_reject("stale_scene_revision");
             return Some(Ok(self.nack("Stale scene revision")));
         }
         // Confirmation captures a fresh frame; multi-step blocks can also advance
@@ -1179,23 +1206,25 @@ impl Owner {
                     .block
                     .as_ref()
                     .is_some_and(|block| block.observation_id() == envelope.observation_id));
-        let expected = if from_brain && let Some(dialogue) = &self.dialogue {
-            self.last.as_ref().and_then(|frame| {
-                dialogue
-                    .frames
-                    .visible_id(frame.observation_id, status.scene_revision)
-            })
-        } else {
-            self.local_observation_id()
-        };
+        // A failed post-input capture clears the visible frame. Allow a live
+        // Brain's read-only refresh calls through so observation delivery can
+        // recover without weakening stale-frame checks for any other update.
+        let brain_refresh = from_brain
+            && expected.is_none()
+            && matches!(
+                update,
+                Update::Ready(Action::Inspect { target: None } | Action::Wait(_))
+            );
         let stale = match envelope.observation_id {
-            Some(id) => Some(id) != expected && !cancels_reviewed,
+            Some(id) => Some(id) != expected && !cancels_reviewed && !brain_refresh,
             None => from_brain && admission::uses_frame_coordinates(update),
         };
         if stale {
+            log_reject("stale_observation");
             return Some(Ok(self.nack("Stale observation")));
         }
         if blocked(status.state) && !matches!(update, Update::Ready(Action::Stop)) {
+            log_reject("blocked");
             return Some(Err(ControlError::Blocked(status.state)));
         }
         None

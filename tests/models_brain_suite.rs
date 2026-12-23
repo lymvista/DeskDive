@@ -6252,3 +6252,252 @@ async fn live_pointing_dispatches_mark_and_clear_on_static_pixels_only_in_the_cu
     assert_eq!(original.get_pixel(40, 30).0, [229, 229, 229, 255]);
     client.abort();
 }
+
+#[tokio::test]
+async fn ollama_brain_recovers_via_bare_inspect_and_wait_after_failed_post_input_captures() {
+    use deskdive::{
+        control::{CommandOrigin, CommandOutcome, start_control},
+        desktop::{
+            Capabilities, CaptureRequest, DesktopBackend, DesktopError, InputEvent, Observation,
+            Primitive, Receipt,
+        },
+    };
+    use futures::{future::BoxFuture, stream::BoxStream};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    struct FlakyCaptureDesktop {
+        inner: Arc<support::Harness>,
+        calls: AtomicU64,
+        fail_on: &'static [u64],
+    }
+
+    impl DesktopBackend for FlakyCaptureDesktop {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+            Box::pin(async move {
+                if self.fail_on.contains(&call) {
+                    return Err(DesktopError::Unavailable("capture unavailable".into()));
+                }
+                self.inner.pixel.fetch_add(17, Ordering::Relaxed);
+                self.inner.observe(request).await
+            })
+        }
+        fn apply(
+            &self,
+            observation_id: u64,
+            primitive: Primitive,
+            token: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.inner.apply(observation_id, primitive, token)
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.inner.release_all_inputs()
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.inner.events()
+        }
+    }
+
+    let listener = bind().await;
+    let mut p = profile(&listener, "ollama");
+    p.endpoint = Some(format!("http://{}", listener.local_addr().unwrap()));
+
+    let io = Arc::new(support::Harness::default());
+    // Capture #1: initial prompt capture (obs 1)
+    // Capture #2: post-input capture after first move -> FAILS (AppliedUnverified)
+    // Capture #3: bare inspect recovery -> SUCCEEDS (obs 2)
+    // Capture #4: post-input capture after second move -> FAILS (2nd capture failure)
+    // Capture #5: wait recovery -> SUCCEEDS (obs 3)
+    // Capture #6: post-input capture after third move -> SUCCEEDS (obs 4)
+    let desktop = Arc::new(FlakyCaptureDesktop {
+        inner: io.clone(),
+        calls: AtomicU64::new(0),
+        fail_on: &[2, 4],
+    });
+    let mut models = deskdive::models::routing::build_models(&Default::default()).unwrap();
+    models.brain = brain::build(&p, None).unwrap();
+    let control = start_control(support::config(), desktop, io.clone(), None, models)
+        .await
+        .unwrap();
+
+    let tool_reply = |name: &str, args: Value| {
+        json!({
+            "message": {
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": name, "arguments": args}}]
+            },
+            "done": true
+        })
+        .to_string()
+    };
+
+    let server = async {
+        // 1. Initial turn receives observation 1 image; model issues a move whose post-capture fails.
+        let req1 = Request::read(&listener).await;
+        assert!(req1.head.starts_with("POST /api/chat "));
+        assert!(req1.json()["messages"][0]["images"][0].is_string());
+        req1.respond(
+            "application/x-ndjson",
+            &tool_reply("move", json!({"target": {"point": {"x": 0.2, "y": 0.2}}})),
+        )
+        .await;
+
+        // 2. Model receives applied_unverified with NO image; tries click (adapter still attaches obs 1).
+        let req2 = Request::read(&listener).await;
+        let last2 = req2.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last2["tool_name"], "move");
+        assert!(last2.get("images").is_none());
+        let payload2: Value = serde_json::from_str(last2["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload2["status"], "applied_unverified");
+        req2.respond(
+            "application/x-ndjson",
+            &tool_reply("click", json!({"target": {"point": {"x": 0.5, "y": 0.5}}})),
+        )
+        .await;
+
+        // 3. Click must still be rejected as Stale observation with NO image; model calls bare inspect.
+        let req3 = Request::read(&listener).await;
+        let last3 = req3.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last3["tool_name"], "click");
+        assert!(last3.get("images").is_none());
+        let payload3: Value = serde_json::from_str(last3["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload3["status"], "nack");
+        assert_eq!(payload3["reason"], "Stale observation");
+        req3.respond("application/x-ndjson", &tool_reply("inspect", json!({})))
+            .await;
+
+        // 4. Bare inspect succeeds and delivers fresh obs 2 image; model calls move (uses obs 2; post-capture fails).
+        let req4 = Request::read(&listener).await;
+        let last4 = req4.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last4["tool_name"], "inspect");
+        assert!(last4["images"][0].is_string());
+        let payload4: Value = serde_json::from_str(last4["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload4["status"], "executed");
+        assert_eq!(payload4["observation_id"], 2);
+        req4.respond(
+            "application/x-ndjson",
+            &tool_reply("move", json!({"target": {"point": {"x": 0.4, "y": 0.4}}})),
+        )
+        .await;
+
+        // 5. Second capture failure -> applied_unverified with NO image; click is still rejected.
+        let req5 = Request::read(&listener).await;
+        let last5 = req5.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last5["tool_name"], "move");
+        assert!(last5.get("images").is_none());
+        let payload5: Value = serde_json::from_str(last5["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload5["status"], "applied_unverified");
+        assert_eq!(payload5["observation_id"], 2);
+        req5.respond(
+            "application/x-ndjson",
+            &tool_reply("click", json!({"target": {"point": {"x": 0.6, "y": 0.6}}})),
+        )
+        .await;
+
+        // 6. Click rejected as Stale observation; model recovers via wait.
+        let req6 = Request::read(&listener).await;
+        let last6 = req6.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last6["tool_name"], "click");
+        assert!(last6.get("images").is_none());
+        let payload6: Value = serde_json::from_str(last6["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload6["status"], "nack");
+        assert_eq!(payload6["reason"], "Stale observation");
+        req6.respond(
+            "application/x-ndjson",
+            &tool_reply("wait", json!({"ms": 1})),
+        )
+        .await;
+
+        // 7. Wait succeeds and delivers fresh obs 3 image; model calls move (uses obs 3; succeeds).
+        let req7 = Request::read(&listener).await;
+        let last7 = req7.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last7["tool_name"], "wait");
+        assert!(last7["images"][0].is_string());
+        let payload7: Value = serde_json::from_str(last7["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload7["status"], "executed");
+        req7.respond(
+            "application/x-ndjson",
+            &tool_reply("move", json!({"target": {"point": {"x": 0.8, "y": 0.3}}})),
+        )
+        .await;
+
+        // 8. Final move succeeds with obs 3 and fresh obs 4 image; model finishes cleanly.
+        let req8 = Request::read(&listener).await;
+        let last8 = req8.json()["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(last8["tool_name"], "move");
+        assert!(last8["images"][0].is_string());
+        let payload8: Value = serde_json::from_str(last8["content"].as_str().unwrap()).unwrap();
+        assert_eq!(payload8["status"], "executed");
+        assert_eq!(payload8["observation_id"], 3);
+        req8.respond(
+            "application/x-ndjson",
+            r#"{"message":{"role":"assistant","content":"done"},"done":true}"#,
+        )
+        .await;
+    };
+
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            control.command_with_origin(
+                CommandOrigin::LocalText,
+                "recover after capture fail".into()
+            ),
+            server
+        )
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.unwrap(), CommandOutcome::AppliedUnverified);
+    let applied_ids: Vec<u64> = io
+        .applied
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, _)| *id)
+        .collect();
+    assert_eq!(applied_ids, vec![1, 2, 3]);
+    control.stop().await.unwrap();
+}

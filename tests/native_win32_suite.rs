@@ -205,6 +205,15 @@ async fn cropped_mixed_dpi_actions_land_on_the_observed_monitor_after_sendinput_
 }
 
 #[test]
+fn primary_button_swap_exchanges_only_left_and_right() {
+    use deskdive::desktop::MouseButton::*;
+    for (button, swapped) in [(Left, Right), (Right, Left), (Middle, Middle)] {
+        assert_eq!(win32_plan::physical_button(button, false), button);
+        assert_eq!(win32_plan::physical_button(button, true), swapped);
+    }
+}
+
+#[test]
 fn dirty_union_clips_before_merging_and_upload_skips_gaps() {
     let damage = [
         rect(-1, -2, 3, 3),

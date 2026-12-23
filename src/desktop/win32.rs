@@ -347,14 +347,20 @@ impl Driver for Win32Desktop {
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         let pixels = PhysicalPixels::enter().map_err(backend)?;
         let point = pixels.cursor().map_err(backend)?;
-        unsafe {
-            Ok(Some((
-                point.x,
-                point.y,
-                GetAsyncKeyState(VK_LBUTTON.into()) < 0,
-                GetAsyncKeyState(VK_RBUTTON.into()) < 0,
-            )))
-        }
+        let swapped = input::buttons_swapped();
+        let held = |button| {
+            let vk = match win32_plan::physical_button(button, swapped) {
+                MouseButton::Right => VK_RBUTTON,
+                _ => VK_LBUTTON,
+            };
+            unsafe { GetAsyncKeyState(vk.into()) < 0 }
+        };
+        Ok(Some((
+            point.x,
+            point.y,
+            held(MouseButton::Left),
+            held(MouseButton::Right),
+        )))
     }
 
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {

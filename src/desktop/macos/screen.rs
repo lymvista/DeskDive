@@ -239,6 +239,22 @@ pub(crate) fn capture_capabilities() -> (bool, bool) {
 }
 
 pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
+    capture_inner(screens, bounds, None)
+}
+
+pub(super) fn capture_scaled(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: (u32, u32),
+) -> Result<RgbaImage, DesktopError> {
+    capture_inner(screens, bounds, Some(target_size))
+}
+
+fn capture_inner(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Result<RgbaImage, DesktopError> {
     let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
     check_access()?;
     let before =
@@ -246,11 +262,12 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
-    let frame = capture_displays(screens, bounds, excluded, generation).or_else(|error| {
-        // Access can be revoked while the native batch is in flight.
-        check_access()?;
-        Err(error)
-    })?;
+    let frame =
+        capture_displays(screens, bounds, target_size, excluded, generation).or_else(|error| {
+            // Access can be revoked while the native batch is in flight.
+            check_access()?;
+            Err(error)
+        })?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
@@ -262,6 +279,7 @@ pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, Des
 fn capture_displays(
     screens: &[Screen],
     bounds: Rect,
+    target_size: Option<(u32, u32)>,
     excluded: [u32; 3],
     generation: u64,
 ) -> Result<RgbaImage, DesktopError> {
@@ -269,6 +287,16 @@ fn capture_displays(
         .iter()
         .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
     if unsafe { dd_has_screenshots() } {
+        if let Some((single, mut request)) =
+            single_display_scaled_request(screens, bounds, target_size)
+        {
+            screenshots(std::slice::from_mut(&mut request), excluded, generation)?;
+            return compose_scaled_screenshot(
+                single.id,
+                (request.width, request.height),
+                &mut request,
+            );
+        }
         let mut targets = selected.clone().map(Screenshot::new);
         let mut first = targets.next();
         let mut batch;
@@ -311,6 +339,61 @@ fn capture_displays(
             Ok((s.pixels, image))
         }),
     )
+}
+
+fn single_display_scaled_request(
+    screens: &[Screen],
+    bounds: Rect,
+    target_size: Option<(u32, u32)>,
+) -> Option<(&Screen, Screenshot)> {
+    let (tw, th) = target_size?;
+    if tw == 0
+        || th == 0
+        || tw > bounds.width
+        || th > bounds.height
+        || (tw == bounds.width && th == bounds.height)
+    {
+        return None;
+    }
+    let mut selected = screens
+        .iter()
+        .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
+    let single = selected.next()?;
+    if selected.next().is_some() || single.pixels != bounds {
+        return None;
+    }
+    Some((
+        single,
+        Screenshot {
+            display: single.id,
+            width: tw,
+            height: th,
+            image: None,
+        },
+    ))
+}
+
+fn compose_scaled_screenshot(
+    display: u32,
+    target_size: (u32, u32),
+    request: &mut Screenshot,
+) -> Result<RgbaImage, DesktopError> {
+    let (tw, th) = target_size;
+    let image = request.take_image().ok_or_else(|| {
+        DesktopError::Backend(format!("Missing ScreenCaptureKit display {display}"))
+    })?;
+    if image.width() != tw as usize || image.height() != th as usize {
+        return Err(DesktopError::Backend(format!(
+            "ScreenCaptureKit display {display} changed size during capture"
+        )));
+    }
+    let out_bounds = Rect {
+        x: 0,
+        y: 0,
+        width: tw,
+        height: th,
+    };
+    compose(out_bounds, [Ok((out_bounds, image))])
 }
 
 fn compose_screenshots<'a>(
@@ -1221,5 +1304,129 @@ mod tests {
             let last = (b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
             assert_eq!(screen.to_pixels(screen.to_point(last.0, last.1)), last);
         }
+    }
+
+    #[test]
+    fn single_display_scaled_request_handles_odd_ratios_negative_origins_and_fallbacks() {
+        let displays = fixture_screens();
+        // Overlapping displays (left contains right's origin) must fall back safely.
+        assert!(
+            single_display_scaled_request(&displays, displays[0].pixels, Some((2, 1))).is_none()
+        );
+
+        // Non-overlapping negative-origin single display downscale succeeds with exact target dimensions.
+        let mut disjoint = fixture_screens();
+        disjoint[0].pixels.x = -3;
+        let left = disjoint[0].pixels;
+        let (screen, req) = single_display_scaled_request(&disjoint, left, Some((2, 1))).unwrap();
+        assert_eq!(screen.id, 1);
+        assert_eq!((req.display, req.width, req.height), (1, 2, 1));
+
+        // Odd aspect ratio Retina / ultrawide display with negative origin.
+        let ultrawide = [Screen {
+            id: 7,
+            primary: false,
+            scale: 2.0,
+            points: CGRect::default(),
+            pixels: Rect {
+                x: -5120,
+                y: -360,
+                width: 5120,
+                height: 1440,
+            },
+        }];
+        let (_, uw_req) =
+            single_display_scaled_request(&ultrawide, ultrawide[0].pixels, Some((1440, 405)))
+                .unwrap();
+        assert_eq!(
+            (uw_req.display, uw_req.width, uw_req.height),
+            (7, 1440, 405)
+        );
+
+        // Multi-display combined bounds must fall back to full-res batch capture.
+        assert!(single_display_scaled_request(&displays, FIXTURE_BOUNDS, Some((3, 2))).is_none());
+
+        // Partial sub-rect of a single display must fall back.
+        let subrect = Rect {
+            x: left.x,
+            y: left.y,
+            width: left.width - 1,
+            height: left.height,
+        };
+        assert!(single_display_scaled_request(&displays, subrect, Some((1, 1))).is_none());
+
+        // No-op, zero, or upscaling on either axis must fall back.
+        for target in [
+            None,
+            Some((0, 1)),
+            Some((2, 0)),
+            Some((left.width, left.height)),
+            Some((left.width + 1, 1)),
+            Some((2, left.height + 1)),
+        ] {
+            assert!(
+                single_display_scaled_request(&displays, left, target).is_none(),
+                "expected fallback for {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_single_display_fixture_excludes_hud_and_composes_negative_origin_pixels() {
+        let mut displays = fixture_screens();
+        displays[0].pixels.x = -3; // non-overlapping negative origin (-3, -1), size 3x2
+        let left = displays[0].pixels;
+        let (single, req) = single_display_scaled_request(&displays, left, Some((2, 1))).unwrap();
+        assert_eq!(single.id, 1);
+
+        let solid_tile = |width: usize, height: usize, red: f64, green: f64, blue: f64| {
+            let context = CGContext::create_bitmap_context(
+                None,
+                width,
+                height,
+                8,
+                width * 4,
+                &CGColorSpace::create_device_rgb(),
+                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
+            );
+            context.set_rgb_fill_color(red, green, blue, 1.);
+            context.fill_rect(CGRect::new(
+                &CGPoint::default(),
+                &CGSize::new(width as f64, height as f64),
+            ));
+            context.create_image().unwrap()
+        };
+
+        let images = [solid_tile(2, 1, 1., 0., 0.), solid_tile(3, 3, 0., 0., 1.)];
+        let mut requests = [req, Screenshot::new(&displays[1])];
+        let (ids, count) = active_ids([1, 2, 0]);
+        let mut stats = CaptureStats::default();
+        let status = unsafe {
+            dd_test_capture(
+                requests.as_mut_ptr(),
+                images.each_ref().map(CGImage::as_ptr).as_ptr(),
+                ids.as_ptr(),
+                count,
+                Scenario::SingleDisplay,
+                &mut stats,
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!((stats.lookups, stats.starts, stats.completed), (1, 1, 1));
+        // Both HUD windows (canvas=1, pill=2) must be excluded on the scaled capture.
+        assert_eq!(stats.excluded[0], 0b011);
+
+        let frame = compose_scaled_screenshot(single.id, (2, 1), &mut requests[0]).unwrap();
+        assert_eq!(frame.dimensions(), (2, 1));
+        assert_eq!(frame.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(frame.get_pixel(1, 0).0, [255, 0, 0, 255]);
+
+        // Mismatched returned image size must fail closed without stretching.
+        let (full_status, _, mut wrong) = fixture_capture([1, 2, 0], Scenario::SingleDisplay);
+        assert_eq!(full_status, 0);
+        assert!(matches!(
+            compose_scaled_screenshot(single.id, (2, 1), &mut wrong[0]),
+            Err(DesktopError::Backend(msg)) if msg.contains("display 1 changed size")
+        ));
     }
 }

@@ -90,6 +90,17 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     }
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
+    /// Optional GPU-scaled capture. Backends that can scale before CPU readback
+    /// may return an image of exact target_size instead of full bounds.
+    fn capture_scaled(
+        &self,
+        bounds: Rect,
+        target_size: (u32, u32),
+    ) -> Result<RgbaImage, DesktopError> {
+        let _ = target_size;
+        self.capture(bounds)
+    }
+
     fn probe_app_exclusion(&self, _source: Rect, _excluded_apps: &[String]) -> AppCoverage {
         AppCoverage::Uncertain
     }
@@ -293,6 +304,17 @@ fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation,
     observe_inner(driver, request, true)
 }
 
+fn scaled_dimensions(bounds: Rect, max_width: u32, max_height: u32) -> (u32, u32) {
+    if bounds.width > max_width || bounds.height > max_height {
+        let scale = (f64::from(max_width) / f64::from(bounds.width))
+            .min(f64::from(max_height) / f64::from(bounds.height));
+        let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+        (scaled(bounds.width), scaled(bounds.height))
+    } else {
+        (bounds.width, bounds.height)
+    }
+}
+
 fn observe_inner(
     driver: &impl Driver,
     request: CaptureRequest,
@@ -320,13 +342,21 @@ fn observe_inner(
         Ok(())
     };
     coverage()?;
-    let frame = driver.capture(bounds)?;
+    let target_size = scaled_dimensions(bounds, w, h);
+    let frame = if target_size != (bounds.width, bounds.height) {
+        driver.capture_scaled(bounds, target_size)?
+    } else {
+        driver.capture(bounds)?
+    };
     let captured_at = Instant::now();
     let (active_window, identity) = driver
         .active_window(apps)?
         .filter(|(w, _)| !semantic::app_excluded(apps, || w.app.as_deref()))
         .unzip();
-    if frame.dimensions() != (bounds.width, bounds.height) || monitors != driver.monitors()? {
+    let dims = frame.dimensions();
+    if (dims != (bounds.width, bounds.height) && dims != target_size)
+        || monitors != driver.monitors()?
+    {
         return Err(DesktopError::Backend("capture geometry".into()));
     }
     let pointer = driver.pointer()?.and_then(|(x, y, left, right)| {
@@ -341,14 +371,11 @@ fn observe_inner(
             },
         })
     });
-    let frame = if frame.width() > w || frame.height() > h {
-        let scale =
-            (f64::from(w) / f64::from(frame.width())).min(f64::from(h) / f64::from(frame.height()));
-        let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+    let frame = if dims != target_size {
         image::imageops::resize(
             &frame,
-            scaled(frame.width()),
-            scaled(frame.height()),
+            target_size.0,
+            target_size.1,
             image::imageops::FilterType::Triangle,
         )
     } else {
@@ -1245,5 +1272,155 @@ mod tests {
                 ("button_at", MouseButton::Left, false, Some(to)),
             ]
         );
+    }
+
+    #[test]
+    fn scaled_dimensions_handles_exact_bounds_and_odd_aspect_ratios() {
+        let rect = |width, height| Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        assert_eq!(scaled_dimensions(rect(1280, 720), 1440, 900), (1280, 720));
+        assert_eq!(scaled_dimensions(rect(1440, 900), 1440, 900), (1440, 900));
+        // Retina 2x MacBook display
+        assert_eq!(scaled_dimensions(rect(3024, 1964), 1440, 900), (1386, 900));
+        // Ultrawide and tall portrait odd aspect ratios
+        assert_eq!(scaled_dimensions(rect(5120, 1440), 1440, 900), (1440, 405));
+        assert_eq!(scaled_dimensions(rect(1080, 2560), 1440, 900), (380, 900));
+        assert_eq!(scaled_dimensions(rect(1921, 1081), 1440, 900), (1440, 810));
+        // Extreme sliver clamps minimum axis to 1 px
+        assert_eq!(scaled_dimensions(rect(5000, 3), 1440, 900), (1440, 1));
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScaledMode {
+        Exact,
+        FallbackFull,
+        BadSize,
+    }
+
+    type ScaledCall = (Rect, (u32, u32));
+
+    #[derive(Clone)]
+    struct ScaledCaptureDriver {
+        desktop: FakeDesktop,
+        mode: ScaledMode,
+        scaled_calls: Arc<Mutex<Vec<ScaledCall>>>,
+        full_calls: Arc<Mutex<Vec<Rect>>>,
+    }
+
+    impl ScaledCaptureDriver {
+        fn new(mode: ScaledMode) -> Self {
+            Self {
+                desktop: FakeDesktop::new(),
+                mode,
+                scaled_calls: Arc::new(Mutex::new(Vec::new())),
+                full_calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Driver for ScaledCaptureDriver {
+        fn core(&self) -> &DesktopCore {
+            self.desktop.core()
+        }
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.desktop.monitors()
+        }
+        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+            self.full_calls.lock().unwrap().push(bounds);
+            self.desktop.capture(bounds)
+        }
+        fn capture_scaled(
+            &self,
+            bounds: Rect,
+            target_size: (u32, u32),
+        ) -> Result<RgbaImage, DesktopError> {
+            self.scaled_calls
+                .lock()
+                .unwrap()
+                .push((bounds, target_size));
+            match self.mode {
+                ScaledMode::Exact => Ok(RgbaImage::from_pixel(
+                    target_size.0,
+                    target_size.1,
+                    image::Rgba([12, 34, 56, 255]),
+                )),
+                ScaledMode::FallbackFull => self.desktop.capture(bounds),
+                ScaledMode::BadSize => Ok(RgbaImage::new(target_size.0 + 1, target_size.1)),
+            }
+        }
+        fn active_window(
+            &self,
+            _: &[String],
+        ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+            Ok(None)
+        }
+        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+            Ok(None)
+        }
+        fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+        fn caps(&self) -> Capabilities {
+            self.desktop.caps()
+        }
+    }
+
+    #[tokio::test]
+    async fn observe_routes_downscaling_through_capture_scaled_and_validates_geometry() {
+        let exact = ScaledCaptureDriver::new(ScaledMode::Exact);
+        let req = CaptureRequest {
+            max_size: Some((640, 360)),
+            ..CaptureRequest::default()
+        };
+        let obs = exact.observe(req.clone()).await.unwrap();
+        assert_eq!(obs.frame.dimensions(), (640, 360));
+        assert_eq!(obs.frame.get_pixel(0, 0).0, [12, 34, 56, 255]);
+        assert_eq!(exact.scaled_calls.lock().unwrap().len(), 1);
+        assert_eq!(exact.scaled_calls.lock().unwrap()[0].1, (640, 360));
+        assert!(exact.full_calls.lock().unwrap().is_empty());
+
+        // No downscaling needed: must use capture() directly, never capture_scaled().
+        let no_scale = ScaledCaptureDriver::new(ScaledMode::Exact);
+        let full_req = CaptureRequest {
+            max_size: Some((4096, 4096)),
+            ..CaptureRequest::default()
+        };
+        let full_obs = no_scale.observe(full_req).await.unwrap();
+        assert_eq!(
+            full_obs.frame.dimensions(),
+            (full_obs.bounds.width, full_obs.bounds.height)
+        );
+        assert!(no_scale.scaled_calls.lock().unwrap().is_empty());
+        assert_eq!(no_scale.full_calls.lock().unwrap().len(), 1);
+
+        // Backend falling back to full bounds still succeeds via CPU resize.
+        let fallback = ScaledCaptureDriver::new(ScaledMode::FallbackFull);
+        let fb_obs = fallback.observe(req.clone()).await.unwrap();
+        assert_eq!(fb_obs.frame.dimensions(), (640, 360));
+        assert_eq!(fallback.scaled_calls.lock().unwrap().len(), 1);
+
+        // Backend returning neither bounds nor target_size fails closed.
+        let bad = ScaledCaptureDriver::new(ScaledMode::BadSize);
+        let err = bad.observe(req).await.unwrap_err();
+        assert!(matches!(err, DesktopError::Backend(msg) if msg == "capture geometry"));
     }
 }

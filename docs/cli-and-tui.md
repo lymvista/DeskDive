@@ -152,6 +152,17 @@ DeskDive keeps the 6-tool MCP surface while enforcing `ExternalHost` registratio
 
 Use `--headless` to hide the HUD or `--hud auto` to tolerate a missing overlay. A headless Owner cannot confirm actions. With no usable display, Linux MCP can still offer tool discovery. See the [runtime matrix](./configuration.md#runtime-matrix).
 
+### Single-acting lock (`runtime.lock`) and multi-directory hosts
+
+DeskDive allows at most one acting process per [runtime scope](./wayland.md#display-scoped-runtime) via a non-blocking advisory file lock at `~/.config/deskdive/run/runtime.lock` (or `run/x11-<display>/runtime.lock` on display-scoped local X11; `DesktopClaim`) so a single owner controls OS pointer/keyboard actuation and local safety gates. Non-acting execution modes (`dry_run` and `guide`) skip acquiring `runtime.lock`.
+
+- **Standalone collision in multi-directory hosts**: When no resident `deskdive daemon` is running, `deskdive mcp` runs standalone without binding the local IPC listener and acquires `runtime.lock` directly. Multi-directory hosts that spawn separate stdio `deskdive mcp` processes per open workspace (for example, hosts without connection pooling or manual configs without `"pool": true`) will collide on `runtime.lock`: the first acting process acquires the lock and extra instances fail fast with exit code `5` (`blocked`) and `DeskDive: Another acting DeskDive process already holds <path>/runtime.lock`.
+- **MCP `2026-07-28` pooling & legacy fallback**: `deskdive mcp` supports stateless `2026-07-28` (`server/discover`, opaque per-client `state_handle` returned by `desktop_observe`) alongside legacy `initialize` (`2024-11-05`, `2025-03-26`, `2025-06-18`, defaulting to `2025-11-25`). `deskdive connect opencode` writes `"pool": true` so pooling-capable hosts can share one stdio process across project directories.
+- **Recommended setups**:
+  - **Use the resident daemon (`deskdive daemon start`)**: Start the daemon before opening multiple workspaces. If an acting standalone client is already open, close it first (otherwise `deskdive daemon start` fails busy at `desktop_init` with exit code `5`); do not delete `runtime.lock` manually, as closing the client releases the advisory lock. The daemon holds `runtime.lock` and listens on local IPC v2, so each `deskdive mcp` process attaches over IPC instead of contending for `runtime.lock`, while the single-writer `Owner` continues to serialize active turns and desktop mutations.
+  - **Shared daemon session**: All attached stdio MCP clients share that daemon's single session (the same session ID and local pause/resume state). The daemon keeps its own configured execution mode (a per-client `--config` execution mode does not override it) and stays running after attached MCP clients disconnect. After a local pause, attached stdio clients exit (`0`) and must be reconnected; reconnecting does not resume the session.
+  - **Standalone mode**: Without a resident daemon or host-side `2026-07-28` pooling, keep one active standalone MCP workspace/process at a time, or configure `deskdive mcp` per project instead of globally across concurrent directories.
+
 ## DSH official manual recipes
 
 Use one of these two methods for DeepSeek Harness (DSH). Ensure `deskdive` is on the DSH host's `PATH`. Both methods start `deskdive mcp` over stdio. An existing DeskDive daemon retains its review policy. The configuration contract is documented upstream. End-to-end verification of DeskDive with DSH on Windows, macOS and Linux is still pending.

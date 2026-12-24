@@ -47,7 +47,7 @@ def create_app(model: Decider | Assessor) -> FastAPI:
         try:
             with lock:
                 answers = model.decide(inputs)
-        except (ValueError, RuntimeError, OSError) as exc:
+        except Exception as exc:
             raise HTTPException(503, "Verification failed") from exc
         elapsed_ms = (perf_counter_ns() - started) / 1_000_000
         try:

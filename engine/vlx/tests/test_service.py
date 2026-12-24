@@ -185,14 +185,15 @@ def test_invalid_model_output_never_becomes_a_verdict(payload, value):
     assert "answers" not in response.json()
 
 
-def test_backend_failure_is_distinct_from_bad_input(payload):
+@pytest.mark.parametrize("failure", [RuntimeError, KeyError, TypeError, IndexError])
+def test_backend_failure_is_distinct_from_bad_input(payload, failure):
     class FailingDecider:
         def decide(self, record):
-            raise RuntimeError("internal model details")
+            raise failure("internal model details")
 
     response = request(FailingDecider(), "POST", "/v1/systemone", json=payload)
     assert response.status_code == 503
-    assert "internal model details" not in response.text
+    assert response.json() == {"detail": "Verification failed"}
 
 
 def test_decider_assesses_ordered_rgb_frames(payload):

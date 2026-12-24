@@ -1,8 +1,8 @@
 //! Optional, capture-only Wayland path. Compositors differ in how they expose
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
-//! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME uses a
-//! session-scoped ScreenCast portal stream, also available as a KDE fallback.
-//! No global input capabilities are assumed in a Wayland session.
+//! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME and COSMIC
+//! use a session-scoped ScreenCast portal stream, also available as a KDE
+//! fallback. No global input capabilities are assumed in a Wayland session.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -82,7 +82,7 @@ pub enum CaptureTool {
 impl CaptureTool {
     /// KWin does not implement wlr-screencopy, so KDE sessions call KWin's
     /// ScreenShot2 D-Bus interface directly, then the portal or Spectacle.
-    /// GNOME uses the portal. wlroots compositors use grim.
+    /// GNOME and COSMIC use the portal. wlroots compositors use grim.
     pub fn detect() -> Self {
         Self::detect_from(
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
@@ -124,6 +124,14 @@ impl CaptureTool {
                 part.contains("gnome") || part == "ubuntu"
             })
         };
+        // COSMIC's smithay compositor deliberately does not implement
+        // wlr-screencopy (pop-os/cosmic-comp#560), so grim cannot capture
+        // there; use the ScreenCast portal like GNOME.
+        let mentions_cosmic = |value: &str| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("cosmic"))
+        };
         // XDG_CURRENT_DESKTOP describes the compositor this client is actually
         // running in. DESKTOP_SESSION and KDE_FULL_SESSION can leak in from a
         // parent Plasma session when a nested compositor starts, so they are
@@ -134,13 +142,13 @@ impl CaptureTool {
         {
             return if mentions_kde(current) {
                 Self::KWin
-            } else if mentions_gnome(current) {
+            } else if mentions_gnome(current) || mentions_cosmic(current) {
                 Self::Portal
             } else {
                 Self::Grim
             };
         }
-        if desktop_session.is_some_and(mentions_gnome) {
+        if desktop_session.is_some_and(|value| mentions_gnome(value) || mentions_cosmic(value)) {
             return Self::Portal;
         }
         if desktop_session.is_some_and(mentions_kde)

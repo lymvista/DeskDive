@@ -40,6 +40,25 @@ fn gnome_sessions_use_the_portal_unless_nested_in_wlroots() {
 }
 
 #[test]
+fn cosmic_sessions_use_the_portal_because_smithay_lacks_wlr_screencopy() {
+    for current in ["COSMIC", "COSMIC:GNOME", "cosmic"] {
+        assert_eq!(
+            CaptureTool::from_session(Some(current), None, None),
+            CaptureTool::Portal
+        );
+    }
+    assert_eq!(
+        CaptureTool::from_session(None, Some("cosmic"), None),
+        CaptureTool::Portal
+    );
+    // A nested wlroots compositor still wins over the desktop declaration.
+    assert_eq!(
+        CaptureTool::detect_from(Some("COSMIC"), None, None, Some("nested"), None),
+        CaptureTool::Grim
+    );
+}
+
+#[test]
 fn kde_sessions_use_kwin_and_wlroots_uses_grim() {
     use CaptureTool::{Grim, KWin};
     for (current, session, full) in [

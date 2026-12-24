@@ -2068,13 +2068,12 @@ async fn standalone_dev_trace_goes_only_to_stderr() {
     run_text_prompt(true).await;
 }
 
+/// Writes a config in `home` for a loopback Brain that answers one "hello".
 #[cfg(target_os = "linux")]
-async fn run_text_prompt(dev: bool) {
-    use std::{process::Stdio, time::Duration};
+async fn ready_brain(home: &std::path::Path) -> (std::path::PathBuf, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let home = tempfile::tempdir().unwrap();
-    let file = home.path().join("routes.toml");
+    let file = home.join("routes.toml");
     std::fs::write(
         &file,
         format!(
@@ -2121,6 +2120,14 @@ endpoint = "http://{}/v1"
         );
         client.write_all(stream.as_bytes()).await.unwrap();
     });
+    (file, server)
+}
+
+#[cfg(target_os = "linux")]
+async fn run_text_prompt(dev: bool) {
+    use std::{process::Stdio, time::Duration};
+    let home = tempfile::tempdir().unwrap();
+    let (file, server) = ready_brain(home.path()).await;
     let child = tokio::process::Command::new(BIN)
         .kill_on_drop(true)
         .args([
@@ -2170,6 +2177,55 @@ endpoint = "http://{}/v1"
         String::from_utf8(output.stdout).unwrap().trim(),
         "I am ready."
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn standalone_run_survives_a_closed_stderr() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let home = tempfile::tempdir().unwrap();
+    let (file, server) = ready_brain(home.path()).await;
+    let mut child = tokio::process::Command::new(BIN)
+        .kill_on_drop(true)
+        .args(["run", "--text-only", "--headless", "--locale", "en"])
+        .arg("--config")
+        .arg(file)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("MISSING_MIC_KEY")
+        .env("HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        while !stderr
+            .next_line()
+            .await
+            .unwrap()
+            .expect("the session must start")
+            .starts_with("Type a command")
+        {}
+        // The initial state line follows the hint.
+        stderr.next_line().await.unwrap().unwrap();
+        drop(stderr);
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"hello\n").await.unwrap();
+        drop(input);
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "I am ready."
+    );
+    server.await.unwrap();
 }
 
 #[test]
@@ -2412,6 +2468,18 @@ async fn ipc_session(
     exchanges: impl IntoIterator<Item = (deskdive::daemon::IpcRequest, deskdive::daemon::IpcResponse)>,
     stdin: &[u8],
 ) -> std::process::Output {
+    let stderr = std::process::Stdio::piped();
+    ipc_session_with_stderr(noun, args, exchanges, stdin, stderr).await
+}
+
+#[cfg(unix)]
+async fn ipc_session_with_stderr(
+    noun: &str,
+    args: &[&str],
+    exchanges: impl IntoIterator<Item = (deskdive::daemon::IpcRequest, deskdive::daemon::IpcResponse)>,
+    stdin: &[u8],
+    stderr: std::process::Stdio,
+) -> std::process::Output {
     use deskdive::daemon::{IPC_PROTOCOL_VERSION, ipc::IpcWireRequest};
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2431,7 +2499,7 @@ async fn ipc_session(
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(stderr);
     let serve = async {
         for (expected, reply) in exchanges {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -2639,6 +2707,33 @@ async fn attached_run_rejects_dev_trace_after_read_only_status() {
     );
     assert!(!stderr.contains("[dev]"));
     assert!(output.stdout.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_run_survives_a_closed_stderr() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    let status: deskdive::daemon::DaemonStatus = serde_json::from_value(serde_json::json!({
+        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+    })).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = ipc_session_with_stderr(
+        "run",
+        &["--headless"],
+        [
+            (
+                IpcRequest::StatusCurrent,
+                IpcResponse::Status(status.clone()),
+            ),
+            (IpcRequest::StatusCurrent, IpcResponse::Status(status)),
+        ],
+        b"quit\n",
+        writer.into(),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0));
 }
 
 #[cfg(unix)]

@@ -235,7 +235,8 @@ def test_model_dtype_and_memory_stats():
     assert memory_stats(cpu_torch, cpu_dev) == {"device": "cpu"}
 
 
-def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
+@pytest.mark.parametrize("encoder_decoder", [False, True])
+def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch, encoder_decoder):
     import sys
 
     seen = {}
@@ -284,11 +285,12 @@ def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
             return Inputs({"input_ids": SimpleNamespace(shape=(1, 3))})
 
         def decode(self, tokens, **kwargs):
-            assert tokens == ["ok"]
+            assert kwargs["skip_special_tokens"]
+            assert tokens == (["<start>", "ok"] if encoder_decoder else ["ok"])
             return '{"x":10,"y":20}'
 
     class FakeModel:
-        config = SimpleNamespace(eos_token_id=None)
+        config = SimpleNamespace(eos_token_id=None, is_encoder_decoder=encoder_decoder)
         generation_config = SimpleNamespace(eos_token_id=None)
 
         def eval(self):
@@ -299,7 +301,8 @@ def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
                 def __getitem__(self, item):
                     row, cols = item
                     assert row == 0
-                    return ["p0", "p1", "p2", "ok"][cols]
+                    prefix = ["<start>"] if encoder_decoder else ["p0", "p1", "p2"]
+                    return (prefix + ["ok"])[cols]
 
             return Batch()
 

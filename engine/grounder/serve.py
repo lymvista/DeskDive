@@ -185,7 +185,9 @@ def load(model_id, max_new_tokens, device="cuda:0"):
     def generate(messages):
         inputs = chat_inputs(processor, messages).to(device=target_device, dtype=dtype)
         output = model.generate(**inputs, **generation_options)
-        new_tokens = output[0, inputs["input_ids"].shape[1]:]
+        # Encoder-decoder output does not include the source prompt.
+        start = 0 if getattr(model.config, "is_encoder_decoder", False) else inputs["input_ids"].shape[1]
+        new_tokens = output[0, start:]
         return processor.decode(new_tokens, skip_special_tokens=True)
 
     return create_app(model_id, generate, lambda: memory_stats(torch, target_device))

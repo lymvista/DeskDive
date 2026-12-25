@@ -36,7 +36,7 @@ mod observation {
     #[test]
     fn odd_observation_includes_last_column_and_row_without_pitch_padding() {
         let mut mapped = [0xee; 3 * 32];
-        for (index, row) in mapped.chunks_exact_mut(32).enumerate() {
+        for (index, row) in mapped.as_chunks_mut::<32>().0.iter_mut().enumerate() {
             for (x, pixel) in row.as_chunks_mut::<4>().0[..5].iter_mut().enumerate() {
                 *pixel = [x as u8, index as u8, 3, 255];
             }

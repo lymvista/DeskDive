@@ -46,7 +46,7 @@ jobs:
           sudo apt-get install -y xvfb xauth alsa-utils
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features wayland -- -D warnings
-      - run: xvfb-run -a cargo test --locked
+      - run: xvfb-run -a cargo test --locked -- --test-threads=1
       - name: Test native system CA trust
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
@@ -63,7 +63,7 @@ jobs:
             exec setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
               "$4" --exact "$5" --ignored
           ' sh "$PWD/tests/fixtures/tls/ca.pem.fixture" "$(id -u)" "$(id -g)" "$test_bin" "$test_name"
-      - run: xvfb-run -a cargo test --locked --features wayland
+      - run: xvfb-run -a cargo test --locked --features wayland -- --test-threads=1
 
   macos:
     name: CI / macOS
@@ -77,7 +77,7 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked -- --test-threads=1
 
   windows:
     name: CI / Windows
@@ -91,4 +91,4 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo test --locked -- --test-threads=1

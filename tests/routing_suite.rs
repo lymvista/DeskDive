@@ -1978,7 +1978,9 @@ async fn shared_live_profile_sends_mic_pcm_to_one_duplex_brain() {
 
 #[test]
 fn example_profiles_resolve_offline_without_provider_credentials() {
-    let example = deskdive::config::AppConfig::from_file("deskdive.example.toml").unwrap();
+    let example =
+        deskdive::config::AppConfig::from_toml_str(include_str!("../deskdive.example.toml"))
+            .unwrap();
     assert_eq!(example.version, Some(1));
     assert_eq!(
         example.routing.brain,

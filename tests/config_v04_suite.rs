@@ -744,7 +744,7 @@ fn screenshots_only_v1_preserves_the_directory_across_serialization_and_edits() 
 
 #[test]
 fn shared_provider_overrides_only_the_model() {
-    let config = AppConfig::from_file("deskdive.example.toml").unwrap();
+    let config = AppConfig::from_toml_str(include_str!("../deskdive.example.toml")).unwrap();
     let mut app = config.clone();
     app.providers.get_mut("shared").unwrap().api_key_env =
         Some("DESKDIVE_V04_UNSET_TEST_KEY".into());
@@ -1296,7 +1296,7 @@ fn reject_bad_references_and_never_serialize_literals() {
         "ghp_secret",
         "sk_live_example",
     ] {
-        let mut app = AppConfig::from_file("deskdive.example.toml").unwrap();
+        let mut app = AppConfig::from_toml_str(include_str!("../deskdive.example.toml")).unwrap();
         app.providers.get_mut("shared").unwrap().credential_name = Some(raw.into());
         assert!(toml::to_string(&app).is_err());
         let err = app.validate().unwrap_err();

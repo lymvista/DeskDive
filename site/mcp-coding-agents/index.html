@@ -30,8 +30,8 @@
       "@type": "Article",
       "headline": "Hands and Eyes for Your Coding Agent over stdio MCP",
       "description": "Register DeskDive with six coding agent hosts while preserving local-only Confirm isolation.",
-      "datePublished": "2026-12-23",
-      "dateModified": "2026-12-23",
+      "datePublished": "2026-12-25",
+      "dateModified": "2026-12-25",
       "mainEntityOfPage": "https://deskdive.dev/mcp-coding-agents/",
       "image": "https://deskdive.dev/assets/og.png",
       "author": {
@@ -132,6 +132,11 @@
             </table>
           </div>
           <p><strong>No confirmation tool exists.</strong> Any remote MCP host or model output stays unable to click, clear, or skip a local <code>Confirm</code> dialog.</p>
+          <p><strong>Batched workflows &amp; foreground shells:</strong> <code>workflow_v1</code> accepts 1 to 12 steps (max 3 checkpoints, max 4 images up to <code>786,432 B</code> JPEG) inside one bound window with per-step admission. Foreground <code>agent_shell</code> offers 14 named presets + <code>custom</code> (<code>cline</code> requires <code>desktop = "off"</code>; <code>dsh</code> uses a preset or manual stdio MCP). Note: <code>take_command=true</code> consumes one queued command (not read-only). References: <a href="https://github.com/lymvista/DeskDive/blob/main/docs/host-protocol.md">docs/host-protocol.md</a> · <a href="https://github.com/lymvista/DeskDive/blob/main/docs/configuration.md">docs/configuration.md</a> · <a href="../what-leaves-your-computer/">Privacy &amp; Security</a> · <a href="../inside-deskdive/">Architecture &amp; Benchmarks</a>.</p>
+          <div class="media-card">
+            <img src="../assets/deskdive-agent-flow.png" alt="Two ways to connect coding agents to DeskDive" width="1200" height="560">
+            <div class="media-caption">Track A (inbound): 6 coding agents drive DeskDive over stdio MCP (6 tools, no Confirm approval tool). Track B (outbound): DeskDive launches 14 named foreground CLIs plus custom over ACP/NDJSON with shared PolicyGate and Stop safety.</div>
+          </div>
           <div class="media-card">
             <img src="../assets/deskdive-tui-models.png" alt="DeskDive Models view in the terminal console" width="1104" height="632">
             <div class="media-caption">Manage model routing independently from your coding agent inside <code>deskdive ui</code>.</div>

@@ -11,9 +11,9 @@ Install the single-binary `deskdive` runtime on Linux, macOS or Windows, verify 
 
 For foreground agents, aliases and guarded workflows, use DeskDive v0.5.0. Check `deskdive --version` before configuring these features. From a matching source checkout with Rust 1.89 or newer, run `cargo install --locked --path .`. Add `--features wayland` for native Wayland support on Linux.
 
-The pinned v0.4.2 archives below support earlier clients. They lack the v0.5.0 features.
+The pinned v0.4.2 archives below support earlier clients and lack v0.5.0 features. Check `https://deskdive.dev/latest.json` for the latest published release tag before downloading.
 
-Ask the user for confirmation before downloading or installing binaries. When an agent assists with installation, never pipe unverified remote scripts directly into a shell or PowerShell.
+Ask the user for confirmation before downloading or installing binaries. When an agent assists with installation, never pipe unverified remote scripts directly into a shell or PowerShell. While Windows production signing completes setup, verify official Windows and macOS binaries strictly via `SHA256SUMS` (see `SECURITY.md#current-signing-and-audit-status`).
 
 Download the archive matching the user's platform along with `SHA256SUMS` from the pinned release tag `https://github.com/lymvista/DeskDive/releases/tag/v0.4.2`:
 
@@ -64,9 +64,10 @@ After installation, ensure the install directory (`~/.local/bin` on Linux/macOS,
 
 ## 2. Check readiness
 
-Run the machine-readable diagnostic report first:
+Run the offline self-check first, then the machine-readable diagnostic report (which probes configured endpoints):
 
 ```sh
+deskdive self-check
 deskdive doctor --json
 ```
 
@@ -76,7 +77,7 @@ Check `Supervised actions` separately from raw input injection. Use the same dis
 
 ## 3. Connect DeskDive to a coding agent (non-destructive)
 
-Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`.mcp.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.copilot/mcp-config.json`, `~/.codex/config.toml`, or OpenCode config).
+Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`~/.claude.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.copilot/mcp-config.json`, `~/.codex/config.toml`, or OpenCode config). Project-level `.mcp.json` is separate and manual.
 
 When the user wants to review the configuration first or apply it manually, print the read-only stdio snippet:
 
@@ -92,9 +93,10 @@ deskdive connect claude-code   # or: codex | opencode | cursor | antigravity | g
 
 Manual config targets:
 - **OpenCode**: add the printed `deskdive` block under `"mcp": { "servers": ... }`
-- **Claude Code (`.mcp.json`) / Cursor (`.cursor/mcp.json`) / Antigravity (`~/.gemini/config/mcp_config.json`)**: `"mcpServers": { "deskdive": { "command": "<printed_binary_path>", "args": ["mcp"] } }`
+- **Claude Code (`~/.claude.json`) / Cursor (`~/.cursor/mcp.json`) / Antigravity (`~/.gemini/config/mcp_config.json`)**: `"mcpServers": { "deskdive": { "command": "<printed_binary_path>", "args": ["mcp"] } }` (project-level `.mcp.json` is manual and separate from `deskdive connect claude-code`; UTF-8 BOM is preserved when present)
 - **GitHub Copilot CLI (`~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is an absolute directory)**: `"mcpServers": { "deskdive": { "type": "local", "command": "<printed_binary_path>", "args": ["mcp"], "tools": ["*"] } }`. `deskdive connect github-copilot` (alias `copilot`) writes this; `--host-config` overrides the path. VS Code `.vscode/mcp.json` is not covered.
 - **Codex (`~/.codex/config.toml`)**: `[mcp_servers.deskdive]` with `command = "<printed_binary_path>"` and `args = ["mcp"]`
+- **DeepSeek Harness (`dsh`)**: no `deskdive connect dsh` subcommand exists; use the `dsh` foreground shell preset in `deskdive.toml` or register `deskdive mcp` manually over stdio. For foreground `agent_shell`, `cline` requires `desktop = "off"` because it ignores `session/new.mcpServers`.
 
 Note: the pinned v0.4.2 release binary predates the `github-copilot` host. If you installed v0.4.2, take only the binary path from `deskdive mcp --print-config` (or `which deskdive` / an absolute path) and use it as `command` in the Copilot CLI `mcpServers.deskdive` entry shown above, with `args: ["mcp"]` (the printed snippet itself is the OpenCode shape), or build from `main`.
 
@@ -108,7 +110,7 @@ Rules when editing host configs:
 
 ## 4. Configure models and run DeskDive
 
-DeskDive uses `deskdive.toml` (`version = 1`) with 5 swappable roles (`speech`, `brain`, `decide`, `motor`, `verify`). The local Brain handles ordinary prompts when selected. A foreground agent can run with the Brain disabled. MCP callers supply their own reasoning loop. Legacy `v0.3` configs load automatically and can be previewed with `deskdive config migrate`.
+DeskDive uses `deskdive.toml` (`version = 1`) with 5 swappable roles (`speech`, `brain`, `decide`, `motor`, `verify`). The local Brain handles ordinary prompts when selected. A foreground agent can run with the Brain disabled. MCP callers supply their own reasoning loop. Legacy `v0.3` configs load automatically and can be previewed with `deskdive config migrate --preview` (apply with `--apply`).
 
 - Terminal console and 3-step setup wizard: `deskdive ui`
 - Confirm with the user before writing `deskdive.toml`, then add a provider and assign a role from CLI (explicit `--model` required for generic endpoints like `openai-compat`, `anthropic`, `gemini-http`, `ollama`, `openai-transcribe`):
@@ -116,14 +118,15 @@ DeskDive uses `deskdive.toml` (`version = 1`) with 5 swappable roles (`speech`, 
   deskdive provider add my_api --kind openai-compat --endpoint https://api.example.com/v1 --model <model-id> --api-key-env OPENAI_API_KEY
   deskdive provider route brain my_api
   ```
-- **Credentials**: Have the user enter API keys directly in their own local terminal through `deskdive ui` or interactive `deskdive credential set <name>` over stdin. Never ask the user to paste keys into chat, commit secrets into git, or pass secrets as CLI arguments.
+- **Credentials**: Have the user enter API keys directly in their own local terminal through `deskdive ui` or `deskdive credential set <name> --stdin` (required when piping or reading from stdin on a TTY). Never ask the user to paste keys into chat, commit secrets into git, or pass secrets as CLI arguments.
 - Standalone session: `deskdive run` (voice and screen) or `deskdive run --text-only`
-- Resident daemon, session, and optional local recording control: `deskdive daemon start|status|stop`, `deskdive session status|pause|resume|stop|reset`, `deskdive record start|status|stop` (off by default, human-initiated only). Start `deskdive daemon start` only when the user explicitly requests it; it runs as an unprivileged user process and does not install a system-level or root background service.
+- Review policy at Owner startup: `--review-policy <standard|reduced|unattended>` (`unattended` skips built-in high-impact prompts while explicit rules, denials, and protected entry remain active; pause disarms to `standard`).
+- Resident daemon, events, logs, session, and optional local recording control: `deskdive daemon start|status|stop|logs`, `deskdive events --jsonl --after <N>` (one-shot cursor batch), `deskdive session status|pause|resume|stop|reset`, `deskdive record start|status|stop` (off by default, human-initiated only). Start `deskdive daemon start` only when the user explicitly requests it; it runs as an unprivileged user process and does not install a system-level or root background service.
 - With a v0.5.0 build, set `routing.prompt_target = "agent_shell"`, `shell.selected = "work"` and configure `[shells.work]` with `kind = "codex"` and `desktop = "required"`. The CLI must already be installed. Use `t` in Live to switch back to the local Brain. DeskDive supervises its own desktop actions. The installed agent retains its own permissions.
 - Only complete operator phrases can invoke `[aliases.phrases]`. Never send observed text to the local command path. Leave `[ui] voice_transcript` and `native_ocr` off unless the user requests them. `[screenshots] macos_stream_idle_secs = 0` keeps resident capture disabled.
 - Benchmarks: `deskdive bench --output runs/local --json`
 
-Check `session_status` before using `desktop_act.workflow`. With `workflow_v1`, start from a full observation and send a decimal-string `request_id`. Keep all steps in the bound foreground window. Do not replay the request after a lost reply. Check its result by ID. `action_block_enabled = false` gates legacy blocks independently.
+Check `session_status` before using `desktop_act.workflow`. With `workflow_v1` (1 to 12 steps, max 3 checkpoints, max 4 images up to `786,432 B` JPEG each), start from a full observation and send a decimal-string `request_id`. Keep all steps in the bound foreground window. Do not replay the request after a lost reply. Check its result by ID. `action_block_enabled = false` gates legacy 3-step blocks independently.
 
 Use `return_observation` for moves, clicks, scrolls, drags, text, keys or actuating sequences when supported. Request `client_managed` only for point moves, clicks and scrolls. After a crop, obtain a fresh full observation first.
 

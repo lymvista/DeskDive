@@ -68,7 +68,7 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 ## App-exclusion coverage, AT-SPI2, and Hold disclosure
 
-- On X11 and Wayland, optional semantic snapshots (`snapshot` and `focused_entry`) use an in-process bounded async `zbus` AT-SPI2 client (compiled out under `--no-default-features`).
+- On X11 and Wayland, optional semantic snapshots (`snapshot` and `focused_entry`) use an in-process bounded async `zbus` AT-SPI2 client (compiled out only when neither `tray` nor `wayland` features are enabled).
 - On X11 use the exact `WM_CLASS` for [window rules](./configuration.md#policy-rules-in-toml-v1) and the desktop ID for `launch_app`. `[privacy] excluded_apps` checks identity before semantic reads and publication, across the full source before cropping.
 - **Native Wayland fails closed with a nonempty exclusion list when it cannot verify every window in the source.** Focused-window metadata alone is insufficient. DeskDive can refuse the configuration before opening a portal. Changing review policy or choosing a smaller crop cannot supply missing coverage.
 - Wayland reports Hold and clean-exclusion capabilities honestly per compositor, refusing gestures or frame sharing whenever exclusion or hold-release safety cannot be proven.
@@ -77,6 +77,7 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 - `[control] wayland_restore_token = true` (default `false`) stores only the ScreenCast selection token in private user storage so repeated captures can skip re-selecting the screen. Turning it off performs zero token file I/O. Restoring a selection grants zero input or approval authority.
 - `[control] wayland_monitor = true` (default `false`) enables opt-in read-only evdev monitoring for physical interruption detection and deduplication. Without verified hardware `/dev/input/event*` monitoring on a live native compositor, Wayland stays strictly capture-only.
+- `[control] wayland_input = true` (default `false`) enables opt-in RemoteDesktop portal input experiments; hold-release and confirmation stay gated unless the compositor verifies both input injection and physical origin.
 
 ## KDE Plasma registration
 

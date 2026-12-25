@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DeskDive | Control de escritorio nativo en Rust para cualquier modelo</title>
-  <meta name="description" content="Binario único de 13.5-17.0 MiB en Rust para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, pantalla, stdio MCP, pausa al tomar el control y Confirm local.">
+  <meta name="description" content="Binario único de <= 21 MiB en Rust para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, pantalla, stdio MCP, pausa al tomar el control y Confirm local.">
   <link rel="canonical" href="https://deskdive.dev/es/">
   <link rel="icon" type="image/png" href="../assets/favicon.png">
   <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
   <meta property="og:title" content="DeskDive | Control de escritorio nativo en Rust para cualquier modelo">
-  <meta property="og:description" content="Binario único de 13.5-17.0 MiB en Rust para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, pantalla, stdio MCP, pausa al tomar el control y Confirm local.">
+  <meta property="og:description" content="Binario único de <= 21 MiB en Rust para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, pantalla, stdio MCP, pausa al tomar el control y Confirm local.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://deskdive.dev/es/">
   <meta property="og:image" content="https://deskdive.dev/assets/og.png">
@@ -20,7 +20,7 @@
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="DeskDive | Control de escritorio nativo en Rust para cualquier modelo">
-  <meta name="twitter:description" content="Binario único de 13.5-17.0 MiB en Rust para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, pantalla, stdio MCP, pausa al tomar el control y Confirm local.">
+  <meta name="twitter:description" content="Binario único de <= 21 MiB en Rust para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, pantalla, stdio MCP, pausa al tomar el control y Confirm local.">
   <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
   <link rel="alternate" hreflang="en" href="https://deskdive.dev/">
   <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/">
@@ -47,11 +47,14 @@
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Linux, macOS, Windows",
       "softwareVersion": "0.5.0",
-      "license": "https://opensource.org/licenses/MIT",
+      "license": [
+        "https://opensource.org/licenses/MIT",
+        "https://opensource.org/licenses/Apache-2.0"
+      ],
       "url": "https://deskdive.dev/",
       "downloadUrl": "https://github.com/lymvista/DeskDive/releases",
       "codeRepository": "https://github.com/lymvista/DeskDive",
-      "description": "Single native Rust binary (~13.5-17.0 MiB, ceiling <= 21 MiB) for real-time voice, screen observation, and stdio MCP desktop control with any model.",
+      "description": "Single native Rust binary (<= 21 MiB ceiling) for real-time voice, screen observation, foreground agent shells, and stdio MCP desktop control with any model.",
       "offers": {
         "@type": "Offer",
         "price": "0",
@@ -81,7 +84,7 @@
       <div class="wrap hero-grid">
         <div>
           <h1 class="hero-title">Control de escritorio nativo en Rust para cualquier modelo.</h1>
-          <p class="hero-lead">Binario único de 13.5-17.0 MiB para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, observación de pantalla y stdio MCP con pausa inmediata por entrada física y confirmación local.</p>
+          <p class="hero-lead">Binario único de 14.3-18.1 MiB para Linux (X11 y Wayland), macOS y Windows. Voz en tiempo real, observación de pantalla y stdio MCP con pausa inmediata por entrada física y confirmación local.</p>
         <div class="install-box" data-install-tabs>
           <div class="install-tabs" role="tablist" aria-label="Install commands">
             <button class="install-tab" type="button" role="tab" aria-selected="true" aria-controls="es-hero-agent" id="es-hero-tab-agent">Agente (1 clic)</button>
@@ -223,7 +226,7 @@
             <div class="metric-note">Ninguna herramienta MCP puede aprobar ni omitir revisiones.</div>
           </div>
           <div class="metric-card">
-            <div class="metric-value">245</div>
+            <div class="metric-value"></div>
             <div class="metric-label">Pruebas de seguridad</div>
             <div class="metric-note">En 10 suites de logs, autoridad, MCP e instalador.</div>
           </div>
@@ -319,7 +322,7 @@
             </div>
             <div class="footprint-stack">
               <div class="footprint-card">
-                <div class="footprint-num">13.5-17.0 MiB</div>
+                <div class="footprint-num">14.3-18.1 MiB</div>
                 <div class="footprint-desc">Binario único Rust (&lt;= 21 MiB máximo, sin Electron, sin CUDA obligatorio)</div>
               </div>
               <div class="footprint-card">

@@ -65,6 +65,32 @@ pub(in crate::models) fn generation_config(vision: media::Vision) -> Result<Valu
     Ok(config)
 }
 
+pub(in crate::models) fn generation_config_for(
+    profile: &ProfileConfig,
+    vision: media::Vision,
+) -> Result<Value, ModelError> {
+    let mut config = generation_config(vision)?;
+    if let Some(voice) = profile.voice.as_deref() {
+        let voice = voice.trim();
+        if voice.is_empty() {
+            return Err(ModelError::Config(
+                "Gemini voice name cannot be empty".into(),
+            ));
+        }
+        config["speechConfig"] = json!({
+            "voiceConfig": {
+                "prebuiltVoiceConfig": {
+                    "voiceName": voice,
+                }
+            }
+        });
+    }
+    if let Some(thinking) = super::gemini_http::thinking_config(profile)? {
+        config["thinkingConfig"] = thinking;
+    }
+    Ok(config)
+}
+
 impl GeminiLive {
     fn request(
         &self,
@@ -117,7 +143,7 @@ impl Live {
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
-            generation_config: generation_config(vision)?,
+            generation_config: generation_config_for(profile, vision)?,
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -541,5 +567,38 @@ mod tests {
             json!({"responseModalities":["AUDIO"]})
         );
         assert!(matches!(config("invalid"), Err(ModelError::Config(_))));
+    }
+
+    #[test]
+    fn voice_and_thinking_config_wire_into_generation_config() {
+        let profile = ProfileConfig {
+            adapter: "gemini-live".into(),
+            voice: Some("Aoede".into()),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let cfg = generation_config_for(&profile, media::Vision::default()).unwrap();
+        assert_eq!(
+            cfg["speechConfig"],
+            json!({"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Aoede"}}})
+        );
+        assert_eq!(cfg["thinkingConfig"], json!({"thinkingLevel":"LOW"}));
+
+        let disabled = ProfileConfig {
+            thinking: Some(false),
+            reasoning_effort: Some("high".into()),
+            ..profile.clone()
+        };
+        let cfg = generation_config_for(&disabled, media::Vision::default()).unwrap();
+        assert_eq!(cfg["thinkingConfig"], json!({"thinkingBudget":0}));
+
+        let empty_voice = ProfileConfig {
+            voice: Some("   ".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            generation_config_for(&empty_voice, media::Vision::default()),
+            Err(ModelError::Config(_))
+        ));
     }
 }

@@ -377,6 +377,8 @@ pub struct ProviderConfig {
     pub lifecycle: Option<crate::models::LifecycleCapabilities>,
     pub thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
     pub cache: Option<ProviderCacheConfig>,
@@ -904,6 +906,7 @@ impl ProviderConfig {
             strict_confirmed_playback: self.strict_confirmed_playback,
             lifecycle: self.lifecycle,
             reasoning_effort: self.reasoning_effort.clone(),
+            voice: self.voice.clone(),
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
         }
@@ -928,6 +931,7 @@ impl ProviderConfig {
             self.model.as_deref(),
             self.endpoint.as_deref(),
             self.reasoning_effort.as_deref(),
+            self.voice.as_deref(),
             self.vision_detail.as_deref(),
             self.transcription_language.as_deref(),
             cache.and_then(|c| c.prompt_cache_key.as_deref()),
@@ -938,6 +942,9 @@ impl ProviderConfig {
         .any(looks_secret)
         {
             return Err(invalid("Remove literal credentials from provider settings"));
+        }
+        if self.voice.as_deref().is_some_and(|v| v.trim().is_empty()) {
+            return Err(invalid("Voice name cannot be empty"));
         }
         self.validate_references()?;
         if let Some(tag) = &self.transcription_language {

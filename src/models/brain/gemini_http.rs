@@ -17,7 +17,39 @@ pub(crate) const OPERATIONAL: bool = true;
 
 pub(in crate::models) type GeminiHttp = Client<Gemini>;
 #[derive(Clone)]
-pub(in crate::models) struct Gemini;
+pub(in crate::models) struct Gemini {
+    thinking_config: Option<Value>,
+}
+
+/// Maps `thinking` / `reasoning_effort` to Gemini's `thinkingConfig`.
+/// `thinking = false` wins over `reasoning_effort` to minimize latency and cost.
+pub(in crate::models) fn thinking_config(
+    profile: &ProfileConfig,
+) -> Result<Option<Value>, ModelError> {
+    if profile.thinking == Some(false) {
+        return Ok(Some(json!({"thinkingBudget": 0})));
+    }
+    if let Some(effort) = profile
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match effort.to_ascii_lowercase().as_str() {
+            "none" => Ok(Some(json!({"thinkingBudget": 0}))),
+            "minimal" | "low" | "medium" | "high" => Ok(Some(json!({
+                "thinkingLevel": effort.to_ascii_uppercase()
+            }))),
+            _ => Err(ModelError::Config(
+                "Gemini reasoning_effort must be one of minimal, low, medium, high, none".into(),
+            )),
+        };
+    }
+    if profile.thinking == Some(true) {
+        return Ok(Some(json!({"includeThoughts": true})));
+    }
+    Ok(None)
+}
 
 pub(in crate::models) fn endpoint(base: &str, model: &str) -> String {
     let base = base.trim_end_matches('/');
@@ -53,7 +85,8 @@ impl GeminiHttp {
             .ok_or_else(|| ModelError::Config("Gemini HTTP requires a model".into()))?;
         let url = endpoint(profile.endpoint_url()?, &model);
         let transport = Transport::new(&url, key, "x-goog-api-key")?;
-        Ok((Gemini, transport))
+        let thinking_config = thinking_config(profile)?;
+        Ok((Gemini { thinking_config }, transport))
     }
 }
 
@@ -104,6 +137,9 @@ impl Codec for Gemini {
         body["contents"] = Value::Array(messages);
         if !epoch.prefix.is_empty() {
             body["systemInstruction"] = json!({"parts":[{"text":epoch.prefix}]});
+        }
+        if let Some(thinking) = &self.thinking_config {
+            body["generationConfig"] = json!({"thinkingConfig": thinking});
         }
         Ok(cfg.transport.post("").json(&body))
     }
@@ -173,4 +209,49 @@ async fn replay_keeps_signed_parts_in_order_and_one_inline_image() {
     assert_eq!(contents[0]["parts"], json!([{"text":"first"}]));
     assert_eq!(contents[1]["parts"], parts);
     assert!(contents[2]["parts"][1]["inlineData"]["data"].is_string());
+}
+
+#[test]
+fn thinking_config_maps_effort_and_disables_when_false() {
+    assert_eq!(thinking_config(&ProfileConfig::default()).unwrap(), None);
+    assert_eq!(
+        thinking_config(&ProfileConfig {
+            thinking: Some(false),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        })
+        .unwrap(),
+        Some(json!({"thinkingBudget": 0}))
+    );
+    assert_eq!(
+        thinking_config(&ProfileConfig {
+            reasoning_effort: Some("none".into()),
+            ..Default::default()
+        })
+        .unwrap(),
+        Some(json!({"thinkingBudget": 0}))
+    );
+    assert_eq!(
+        thinking_config(&ProfileConfig {
+            reasoning_effort: Some("minimal".into()),
+            ..Default::default()
+        })
+        .unwrap(),
+        Some(json!({"thinkingLevel": "MINIMAL"}))
+    );
+    assert_eq!(
+        thinking_config(&ProfileConfig {
+            thinking: Some(true),
+            ..Default::default()
+        })
+        .unwrap(),
+        Some(json!({"includeThoughts": true}))
+    );
+    assert!(matches!(
+        thinking_config(&ProfileConfig {
+            reasoning_effort: Some("turbo".into()),
+            ..Default::default()
+        }),
+        Err(ModelError::Config(_))
+    ));
 }

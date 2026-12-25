@@ -2,6 +2,10 @@
 
 DeskDive observes desktop screens, optionally listens to microphone input, and dispatches mouse and keyboard actions on your computer under user supervision. Because desktop control carries real local consequences, a bug that lets DeskDive act more broadly than intended or disclose private content is a security issue even when no attacker is involved.
 
+## Official website and downloads
+
+Official website and downloads are published ONLY at `https://deskdive.dev/` and `https://github.com/lymvista/DeskDive/releases`. `deskdive.org` is an unofficial, unaffiliated third-party website and is not affiliated with DeskDive. Verify release archives against the published `SHA256SUMS` file before running them.
+
 ## Reporting a vulnerability
 
 Report suspected vulnerabilities privately through GitHub Security Advisories:

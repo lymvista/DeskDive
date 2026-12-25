@@ -1,9 +1,10 @@
-# DeskDive Full Reference (v0.5.0 on main, December 25, 2026)
+# DeskDive Full Reference (v0.5.1 on main, December 25, 2026)
 
 Website: https://deskdive.dev/ (8 languages: en, zh-CN, de, ja, ko, es, pt-BR, ru)
 Repository: https://github.com/lymvista/DeskDive
+Official sources: Official website and downloads are published ONLY at https://deskdive.dev/ and https://github.com/lymvista/DeskDive/releases. Disambiguation: deskdive.org is an unofficial, unaffiliated third-party website (NOT the official DeskDive site).
 License: MIT OR Apache-2.0
-Latest release manifest: https://deskdive.dev/latest.json (currently v0.4.2 during pre-tag sync; v0.5.0 Beat 1 ships Actions builds with SHA256SUMS)
+Latest release manifest: https://deskdive.dev/latest.json (active: v0.5.1)
 Toolchain: Rust 1.89+, edition 2024, 392 packages in Cargo.lock (zero analytics or telemetry SDKs).
 
 ## Summary

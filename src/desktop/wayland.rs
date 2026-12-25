@@ -22,6 +22,7 @@ use super::{driver::Action, *};
 mod hyprland;
 mod physical;
 mod remote;
+mod window;
 use physical::MonitorHealth;
 use portal::PortalPurpose;
 use tokio_util::task::TaskTracker;
@@ -72,6 +73,8 @@ struct Plasma {
     outputs: Vec<LogicalOutput>,
     monitors: Vec<WaylandMonitor>,
     source: OutputCapture,
+    /// Only KWin answers window lookups.
+    windows: Option<window::Windows>,
 }
 
 enum OutputCapture {
@@ -972,6 +975,20 @@ fn monitor_union(monitors: &[WaylandMonitor]) -> Result<Rect, DesktopError> {
     sum_rects(monitors.iter().map(|m| &m.info.bounds), "monitor bounds")
 }
 
+/// Centre of a capture pixel in the compositor's logical layout.
+fn logical_point(monitors: &[WaylandMonitor], (x, y): (i32, i32)) -> Option<(f64, f64)> {
+    let monitor = monitors.iter().find(|m| m.info.bounds.contains(x, y))?;
+    let (bounds, logical) = (monitor.info.bounds, monitor.logical);
+    let axis = |at: i32, start: i32, pixels: u32, origin: i32, units: u32| {
+        let offset = (f64::from(at) - f64::from(start) + 0.5) / f64::from(pixels);
+        f64::from(origin) + offset * f64::from(units)
+    };
+    Some((
+        axis(x, bounds.x, bounds.width, logical.x, logical.width),
+        axis(y, bounds.y, bounds.height, logical.y, logical.height),
+    ))
+}
+
 fn logical_union(monitors: &[WaylandMonitor]) -> Result<Rect, DesktopError> {
     sum_rects(
         monitors.iter().map(|m| &m.logical),
@@ -1628,8 +1645,20 @@ impl DesktopBackend for WaylandDesktop {
             .or(Some(self.tool.name()))
     }
 
-    // Hyprland activewindow is observation metadata only. No per-step
-    // compositor query can attest foreground lifetime and pointer hit.
+    fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
+        self.epoch().driver.get()?.window_identity(frame)
+    }
+
+    fn hit_window(
+        &self,
+        anchor: (i32, i32),
+        foreground: &WindowIdentity,
+    ) -> Option<WindowIdentity> {
+        self.epoch().driver.get()?.hit_window(anchor, foreground)
+    }
+
+    // Window lookups on Hyprland and KWin are observation metadata only. No
+    // per-step compositor query attests the foreground lifetime.
     fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
         Box::pin(std::future::ready(CheckResult::Unavailable))
     }
@@ -1754,6 +1783,7 @@ impl CaptureDriver {
                 outputs,
                 monitors,
                 source: OutputCapture::Grim,
+                windows: None,
             })));
         }
         if hyprland::detected()
@@ -1786,6 +1816,7 @@ impl CaptureDriver {
                 outputs,
                 monitors,
                 source: OutputCapture::KWin(worker),
+                windows: window::Windows::start().ok(),
             }))),
             Err(error) if kwin_error_is_unavailable(&error) => {
                 drop(worker);
@@ -1823,6 +1854,7 @@ impl CaptureDriver {
                 outputs,
                 monitors,
                 source: OutputCapture::Spectacle,
+                windows: None,
             })))
         } else {
             Ok(CaptureSession::Single {
@@ -1918,10 +1950,19 @@ impl Driver for CaptureDriver {
         &self,
         _: &[String],
     ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        let session = self.capture.lock().unwrap();
+        if let CaptureSession::Plasma(plasma) = &*session
+            && let Some(windows) = &plasma.windows
+        {
+            let active = windows.sample(None).and_then(|sample| sample.active);
+            return Ok(active.map(|window| {
+                let identity = window.identity();
+                (window.info(&plasma.monitors), identity)
+            }));
+        }
         if !hyprland::detected() {
             return Ok(None);
         }
-        let session = self.capture.lock().unwrap();
         let monitors = match &*session {
             CaptureSession::Hyprland(monitors) => monitors.as_slice(),
             CaptureSession::Plasma(session) if matches!(session.source, OutputCapture::Grim) => {
@@ -1937,6 +1978,15 @@ impl Driver for CaptureDriver {
             let identity = WindowIdentity::from(&w);
             (w, identity)
         }))
+    }
+    fn hit_test(&self, point: (i32, i32), _: &WindowIdentity) -> Option<WindowIdentity> {
+        let session = self.capture.lock().unwrap();
+        let CaptureSession::Plasma(plasma) = &*session else {
+            return None;
+        };
+        let point = logical_point(&plasma.monitors, point)?;
+        let sample = plasma.windows.as_ref()?.sample(Some(point))?;
+        sample.hit.as_ref().map(window::Window::identity)
     }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         Ok(None)

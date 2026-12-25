@@ -91,7 +91,7 @@
       <div class="wrap">
         <div class="breadcrumb"><a href="../">DeskDive</a> / Verify Downloads</div>
         <h1 class="page-title">Official DeskDive downloads, SHA256SUMS, and verification</h1>
-        <p class="page-lead">Verify every DeskDive release archive against official GitHub Releases checksums before running the binary, including current unsigned Beat 1.1 build provenance and mismatch recovery steps.</p>
+        <p class="page-lead">Verify every DeskDive release archive against official GitHub Releases checksums before running the binary, including per-target build provenance and mismatch recovery steps.</p>
       </div>
     </section>
 
@@ -111,11 +111,11 @@
                 <tr><th>Platform / Target</th><th>Archive file</th><th>Build provenance (v0.5.1)</th><th>Signing status</th></tr>
               </thead>
               <tbody>
-                <tr><td><strong>Windows x64</strong> (<code>x86_64-pc-windows-msvc</code>)</td><td><code>deskdive-x86_64-pc-windows-msvc.zip</code></td><td>GitHub Actions run <code>51810157336</code> (<code>9a5fb901</code>); 19,671,040 B unpacked (18.760 MiB)</td><td>Unsigned (SignPath certificate issuance pending)</td></tr>
-                <tr><td><strong>Linux x64</strong> (<code>x86_64-unknown-linux-gnu</code>)</td><td><code>deskdive-x86_64-unknown-linux-gnu.tar.gz</code></td><td>GitHub Actions run <code>51810157336</code> (<code>9a5fb901</code>); 18,736,048 B unpacked (17.868 MiB)</td><td>Checksum-verified tarball</td></tr>
-                <tr><td><strong>Linux ARM64</strong> (<code>aarch64-unknown-linux-gnu</code>)</td><td><code>deskdive-aarch64-unknown-linux-gnu.tar.gz</code></td><td>GitHub Actions run <code>51810157336</code> (<code>9a5fb901</code>); 16,785,912 B unpacked (16.008 MiB)</td><td>Checksum-verified tarball</td></tr>
-                <tr><td><strong>macOS Apple Silicon</strong> (<code>aarch64-apple-darwin</code>)</td><td><code>deskdive-aarch64-apple-darwin.tar.gz</code></td><td>Native Apple Silicon build at tag <code>v0.5.1</code> (<code>9a5fb901</code>, deployment target 11.0, rustc 1.100.1); 15,055,504 B unpacked (14.358 MiB)</td><td>Unsigned, not notarized</td></tr>
-                <tr><td><strong>macOS Intel</strong> (<code>x86_64-apple-darwin</code>)</td><td><code>deskdive-x86_64-apple-darwin.tar.gz</code></td><td>Native Apple Silicon cross-target build at tag <code>v0.5.1</code> (<code>9a5fb901</code>, deployment target 11.0, rustc 1.100.1); 16,177,272 B unpacked (15.428 MiB)</td><td>Unsigned, not notarized</td></tr>
+                <tr><td><strong>Windows x64</strong> (<code>x86_64-pc-windows-msvc</code>)</td><td><code>deskdive-x86_64-pc-windows-msvc.zip</code></td><td>GitHub Actions run 51810157336 (9a5fb901); 19,671,040 B unpacked (18.760 MiB)</td><td>Unsigned (SignPath certificate issuance pending)</td></tr>
+                <tr><td><strong>Linux x64</strong> (<code>x86_64-unknown-linux-gnu</code>)</td><td><code>deskdive-x86_64-unknown-linux-gnu.tar.gz</code></td><td>GitHub Actions run 51810157336 (9a5fb901); 18,736,048 B unpacked (17.868 MiB)</td><td>Checksum-verified tarball</td></tr>
+                <tr><td><strong>Linux ARM64</strong> (<code>aarch64-unknown-linux-gnu</code>)</td><td><code>deskdive-aarch64-unknown-linux-gnu.tar.gz</code></td><td>GitHub Actions run 51810157336 (9a5fb901); 16,785,912 B unpacked (16.008 MiB)</td><td>Checksum-verified tarball</td></tr>
+                <tr><td><strong>macOS Apple Silicon</strong> (<code>aarch64-apple-darwin</code>)</td><td><code>deskdive-aarch64-apple-darwin.tar.gz</code></td><td>Native Apple Silicon build at tag v0.5.1 (9a5fb901, deployment target 11.0, rustc 1.100.1); 15,055,504 B unpacked (14.358 MiB)</td><td>Unsigned, not notarized</td></tr>
+                <tr><td><strong>macOS Intel</strong> (<code>x86_64-apple-darwin</code>)</td><td><code>deskdive-x86_64-apple-darwin.tar.gz</code></td><td>Native Apple Silicon cross-target build at tag v0.5.1 (9a5fb901, deployment target 11.0, rustc 1.100.1); 16,177,272 B unpacked (15.428 MiB)</td><td>Unsigned, not notarized</td></tr>
               </tbody>
             </table>
           </div>

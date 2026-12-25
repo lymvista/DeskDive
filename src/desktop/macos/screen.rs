@@ -392,6 +392,76 @@ pub(super) fn bundle_id(pid: i32) -> Option<String> {
     }
 }
 
+// Same naming as front_window: the bundle ID once exclusions are configured, so
+// app policy compares a background target like a foreground one.
+pub(super) fn app_identity(pid: i32, apps: &[String]) -> Option<WindowIdentity> {
+    let _pool = Pool::new();
+    let app = if apps.is_empty() {
+        owners()?.into_iter().find(|(id, _)| *id == pid)?.1
+    } else {
+        bundle_id(pid)?
+    };
+    Some(WindowIdentity {
+        id: pid.to_string(),
+        app: Some(app),
+        process_id: Some(pid as u32),
+        lifetime: None,
+    })
+}
+
+// Processes that own an ordinary window, on any Space. NSWorkspace's list is
+// only refreshed by a main run loop, which a headless MCP server does not have.
+fn owners() -> Option<std::collections::BTreeMap<i32, String>> {
+    let list = window::copy_window_info(
+        window::kCGWindowListOptionAll | window::kCGWindowListExcludeDesktopElements,
+        0,
+    )?;
+    let mut owners = std::collections::BTreeMap::new();
+    for dict in &list {
+        unsafe {
+            let value = |key| CFDictionaryGetValue(*dict, key);
+            if msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0 {
+                continue;
+            }
+            let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+            let name = msg!(
+                value(window::kCGWindowOwnerName.cast()),
+                c"UTF8String",
+                *const c_char
+            );
+            if pid > 0 && !name.is_null() {
+                owners.insert(pid, CStr::from_ptr(name).to_string_lossy().into_owned());
+            }
+        }
+    }
+    Some(owners)
+}
+
+pub(super) fn running_app(query: &str, apps: &[String]) -> Result<WindowIdentity, DesktopError> {
+    let _pool = Pool::new();
+    let name = query.to_lowercase();
+    let mut matches = owners()
+        .ok_or_else(|| DesktopError::Unavailable("Window list unavailable".into()))?
+        .into_iter()
+        .filter(|(pid, owner)| {
+            owner.to_lowercase() == name || bundle_id(*pid).as_deref() == Some(query)
+        })
+        .map(|(pid, _)| pid);
+    let pid = matches.next().ok_or_else(|| {
+        DesktopError::InvalidInput(format!("No running application with a window is {query:?}"))
+    })?;
+    if matches.next().is_some() {
+        return Err(DesktopError::InvalidInput(format!(
+            "Several running applications match {query:?}"
+        )));
+    }
+    if semantic::app_excluded(apps, || bundle_id(pid)) {
+        return Err(DesktopError::Unavailable("Application excluded".into()));
+    }
+    app_identity(pid, apps)
+        .ok_or_else(|| DesktopError::Unavailable("Application identity unavailable".into()))
+}
+
 fn window_rect(dict: CFRef) -> Option<CGRect> {
     unsafe {
         let value = CFDictionaryGetValue(dict, window::kCGWindowBounds.cast());

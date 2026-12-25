@@ -49,7 +49,7 @@ pub use validation::ControlValidation;
 use crate::audio::{AudioBackend, AudioError};
 use crate::desktop::{
     CaptureRequest, DesktopBackend, DesktopError, MouseButton, NormPoint, Observation, Receipt,
-    Rect,
+    Rect, WindowIdentity,
 };
 use crate::host::{PostAction, SubmitOptions};
 use crate::models::{ModelBundle, ModelError, Target, Verdict};
@@ -448,6 +448,11 @@ pub enum ResolvedStep {
     LaunchApp(String),
     OpenUrl(String),
     FocusWindow(String),
+    /// Accessibility press in one running application, foreground or not.
+    PressButton {
+        app: WindowIdentity,
+        label: String,
+    },
 }
 
 impl std::fmt::Debug for ResolvedStep {
@@ -464,6 +469,7 @@ impl std::fmt::Debug for ResolvedStep {
             Self::LaunchApp { .. } => "ResolvedStep::LaunchApp",
             Self::OpenUrl { .. } => "ResolvedStep::OpenUrl",
             Self::FocusWindow { .. } => "ResolvedStep::FocusWindow",
+            Self::PressButton { .. } => "ResolvedStep::PressButton",
         })
     }
 }

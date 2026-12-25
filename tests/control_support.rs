@@ -9,7 +9,8 @@ use std::time::Duration;
 use deskdive::{
     audio::{AudioBackend, AudioError},
     control::{
-        Action, ControlConfig, ControlHandle, ControlStatus, Envelope, Update, start_control,
+        Action, ControlConfig, ControlHandle, ControlStatus, DispatchDisposition, Envelope, Update,
+        start_control,
     },
     desktop::*,
     models::*,
@@ -71,6 +72,8 @@ pub struct Harness {
     pub locations: Mutex<VecDeque<HudTarget>>,
     pub checks: Mutex<Vec<Check>>,
     pub capabilities: ModelCapabilities,
+    pub presses: Mutex<Vec<(String, String)>>,
+    pub press_outcome: Mutex<Option<Result<DispatchDisposition, DesktopError>>>,
     pub microphones: Mutex<Vec<UnboundedSender<Pcm>>>,
     pub speech_tokens: Mutex<Vec<CancellationToken>>,
     pub captures: AtomicU64,
@@ -185,6 +188,32 @@ pub fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl DesktopBackend for Harness {
+    fn running_app<'a>(
+        &'a self,
+        app: &'a str,
+    ) -> BoxFuture<'a, Result<WindowIdentity, DesktopError>> {
+        Box::pin(async move {
+            Ok(WindowIdentity {
+                id: format!("window of {app}"),
+                app: Some(app.into()),
+                process_id: Some(7),
+                lifetime: None,
+            })
+        })
+    }
+
+    fn press_button<'a>(
+        &'a self,
+        app: &'a WindowIdentity,
+        label: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<DispatchDisposition, DesktopError>> {
+        let press = (app.app.clone().unwrap(), label.to_owned());
+        self.presses.lock().unwrap().push(press);
+        let outcome = self.press_outcome.lock().unwrap().take();
+        Box::pin(async move { outcome.unwrap_or(Ok(DispatchDisposition::Dispatched)) })
+    }
+
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
         Box::pin(async { Ok(self.entry.clone().unwrap_or(TextEntryEvidence::Clear)) })
     }

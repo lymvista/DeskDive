@@ -327,6 +327,7 @@ async fn a_capture_only_desktop_can_be_watched_but_never_driven() {
         semantic("launch_app", "deskdive-no-such-app"),
         semantic("focus_window", "Editor"),
         semantic("clipboard_paste", "hello"),
+        semantic("press_button", "Editor/OK"),
         semantic("click", "OK"),
         // Even one that would otherwise be held for review first.
         Update::SemanticAction {
@@ -761,6 +762,50 @@ async fn begin_edit_releases_before_focus_and_locks_execution_until_submit_or_re
     submit(&control, Update::Begin(Kind::Action)).await.unwrap();
     io.physical(key("a"));
     until_state(&control, SessionState::Paused).await;
+}
+
+#[tokio::test]
+async fn press_button_reports_what_the_application_acknowledged() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let press = || submit(&control, semantic("press_button", "Calculator/7"));
+
+    assert!(matches!(press().await, Ok(ResultMsg::Executed { .. })));
+    *io.press_outcome.lock().unwrap() = Some(Ok(DispatchDisposition::Uncertain));
+    assert!(matches!(
+        press().await,
+        Ok(ResultMsg::AppliedUnverified { .. })
+    ));
+    // An unacknowledged press holds further input until the next observation.
+    assert!(press().await.is_err());
+    control.observe(CaptureRequest::default()).await.unwrap();
+    *io.press_outcome.lock().unwrap() = Some(Err(DesktopError::InvalidInput("no button".into())));
+    assert_eq!(
+        press().await.unwrap(),
+        ResultMsg::Failed("no button".into())
+    );
+    assert_eq!(
+        *io.presses.lock().unwrap(),
+        vec![("Calculator".to_owned(), "7".to_owned()); 3]
+    );
+    // The pointer and keyboard were never involved.
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn press_button_with_a_destructive_label_waits_for_local_confirmation() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let id = review(&control, semantic("press_button", "Editor/Delete")).await;
+    assert!(io.presses.lock().unwrap().is_empty());
+    assert!(matches!(
+        click_confirm(&io, &control, id).await,
+        Ok(ResultMsg::Executed { .. })
+    ));
+    assert_eq!(
+        *io.presses.lock().unwrap(),
+        [("Editor".to_owned(), "Delete".to_owned())]
+    );
 }
 
 fn delete() -> Update {
@@ -9557,6 +9602,25 @@ mod m1 {
             supervision.messages().next(),
             Some(deskdive::i18n::MsgKey::PolicyReviewEvaluatorRequested)
         );
+    }
+
+    #[tokio::test]
+    async fn press_button_is_judged_by_the_application_it_presses() {
+        let io = Arc::new(Harness::default());
+        let mut cfg = settings();
+        cfg.policy.allowed_apps = vec!["Allowed".into()];
+        let c = io.start_with_config(cfg).await;
+        assert_eq!(
+            submit(&c, semantic("press_button", "Other/OK"))
+                .await
+                .unwrap(),
+            ResultMsg::Failed("policy_denied".into())
+        );
+        assert!(io.presses.lock().unwrap().is_empty());
+        assert!(matches!(
+            submit(&c, semantic("press_button", "Allowed/OK")).await,
+            Ok(ResultMsg::Executed { .. })
+        ));
     }
 
     #[tokio::test]

@@ -339,6 +339,28 @@ pub trait DesktopBackend: Send + Sync {
             ))
         })
     }
+    /// Identify one running application by bundle ID or name for `press_button`.
+    fn running_app<'a>(
+        &'a self,
+        _app: &'a str,
+    ) -> BoxFuture<'a, Result<WindowIdentity, DesktopError>> {
+        Box::pin(async { Err(press_unavailable()) })
+    }
+    /// Press one uniquely named, pressable button without moving the pointer or
+    /// activating its application. Recheck cancellation immediately before the
+    /// native call. `Uncertain` means the application never acknowledged it.
+    fn press_button<'a>(
+        &'a self,
+        _app: &'a WindowIdentity,
+        _label: &'a str,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
+        Box::pin(async { Err(press_unavailable()) })
+    }
+}
+
+fn press_unavailable() -> DesktopError {
+    DesktopError::Unavailable("Accessibility button press unavailable".into())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -33,6 +33,20 @@ pub(super) fn validate_focus_target(target: &str) -> Result<(), ControlError> {
     Ok(())
 }
 
+/// Split a `press_button` target into its application and exact button label.
+/// Application names cannot contain a slash, labels can.
+pub(super) fn button_target(target: &str) -> Result<(&str, &str), ControlError> {
+    target
+        .split_once('/')
+        .map(|(app, label)| (app.trim(), label.trim()))
+        .filter(|(app, label)| {
+            !app.is_empty() && !label.is_empty() && !target.contains(char::is_control)
+        })
+        .ok_or_else(|| {
+            ControlError::InvalidRequest("Expected a button target as application/label".into())
+        })
+}
+
 /// Verify that post-activation focus actually landed on the exact resolved
 /// window ID, rejecting wrong windows even when their title matches or
 /// contains the requested name.
@@ -318,6 +332,20 @@ mod tests {
         ] {
             assert!(matches!(
                 launcher(intent, target),
+                Err(ControlError::InvalidRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn button_targets_split_on_the_first_slash_and_reject_blanks() {
+        assert_eq!(
+            button_target("com.example.App / Read/Write").unwrap(),
+            ("com.example.App", "Read/Write")
+        );
+        for bad in ["com.example.App", "/OK", "com.example.App/ ", "App/O\nK"] {
+            assert!(matches!(
+                button_target(bad),
                 Err(ControlError::InvalidRequest(_))
             ));
         }

@@ -5,7 +5,7 @@ use std::{
 };
 
 use crate::{
-    desktop::{Capabilities, Primitive},
+    desktop::{Capabilities, Primitive, WindowIdentity},
     models::{Input, Motor, MotorEvent, MotorGoal},
     overlay::HudTarget,
 };
@@ -296,6 +296,22 @@ impl DesktopBackend for ActionFeedback {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<DispatchDisposition, DesktopError>> {
         self.desktop.open_url(url, cancel)
+    }
+
+    fn running_app<'a>(
+        &'a self,
+        app: &'a str,
+    ) -> BoxFuture<'a, Result<WindowIdentity, DesktopError>> {
+        self.desktop.running_app(app)
+    }
+
+    fn press_button<'a>(
+        &'a self,
+        app: &'a WindowIdentity,
+        label: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<DispatchDisposition, DesktopError>> {
+        self.desktop.press_button(app, label, cancel)
     }
 
     fn source_revision(&self, id: u64) -> u64 {

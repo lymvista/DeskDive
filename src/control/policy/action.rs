@@ -101,7 +101,9 @@ impl PolicyAction {
             Self::ReadOnly | Self::Native(Step::Wait(_)) => (Effect::ReadOnly, Class::ReadOnly),
             Self::Native(Step::StillExport) => (Effect::StillExport, Class::StillExport),
             Self::Native(Step::Move(_)) => (Effect::DesktopInput, Class::Move),
-            Self::Native(Step::Click { .. }) => (Effect::DesktopInput, Class::Click),
+            Self::Native(Step::Click { .. } | Step::PressButton { .. }) => {
+                (Effect::DesktopInput, Class::Click)
+            }
             Self::Native(Step::Drag { .. }) => (Effect::DesktopInput, Class::Drag),
             Self::Native(Step::Scroll { .. }) => (Effect::DesktopInput, Class::Scroll),
             Self::Native(Step::Key { .. }) => (Effect::DesktopInput, Class::Key),

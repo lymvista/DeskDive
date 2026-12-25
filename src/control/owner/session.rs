@@ -947,6 +947,7 @@ impl Step {
                 "open_url" | "launch_app" => A::Launch,
                 "focus_window" => A::Focus,
                 "clipboard_paste" => A::Text,
+                "press_button" => A::Click,
                 name if name == "click" || gate::destructive(name) => A::Click,
                 _ => return None,
             },

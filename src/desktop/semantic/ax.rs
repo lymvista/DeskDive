@@ -1,7 +1,7 @@
 //! macOS Accessibility acquisition outside the capture path.
 use super::*;
 use crate::{
-    control::EntryEvidenceRef,
+    control::{DispatchDisposition, EntryEvidenceRef},
     desktop::{
         TextEntryEvidence,
         macos::{
@@ -14,6 +14,7 @@ use crate::{
 };
 use std::{collections::VecDeque, ffi::CStr, sync::LazyLock};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn provider(clock_origin: Instant) -> Option<Arc<dyn SemanticProvider>> {
     accessibility::trusted().then(|| Arc::new(Ax(clock_origin)) as Arc<dyn SemanticProvider>)
@@ -73,6 +74,26 @@ pub(in crate::desktop) async fn text_entry(apps: &[String]) -> TextEntryEvidence
         return TextEntryEvidence::Unavailable;
     }
     evidence
+}
+
+/// A cancelled or abandoned call must never press later, so the worker checks
+/// both the token and the deadline until the native call itself.
+pub(in crate::desktop) async fn press(
+    app: WindowIdentity,
+    label: String,
+    excluded_apps: Vec<String>,
+    cancel: CancellationToken,
+) -> Result<DispatchDisposition, DesktopError> {
+    static PRESS: Mutex<()> = Mutex::const_new(());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let stop = cancel.child_token();
+    let _abandoned = stop.clone().drop_guard();
+    native(&PRESS, HelperKind::SemanticSnapshot, move || {
+        accessibility::press(&app, &label, &excluded_apps, || {
+            !stop.is_cancelled() && Instant::now() < deadline
+        })
+    })
+    .await
 }
 
 fn evidence(
@@ -158,12 +179,91 @@ impl SemanticProvider for Ax {
 
 pub(in crate::desktop) trait Element: Sized {
     fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason>;
+    /// Enabled and advertising a press action.
+    fn pressable(&self) -> bool;
     fn bounds(&self, can_continue: impl FnOnce() -> bool) -> Option<Rect>;
     fn children(
         &self,
         limit: usize,
         can_continue: impl FnMut() -> bool,
     ) -> Result<Vec<Self>, ProtectedEntryReason>;
+}
+
+/// Find the only pressable button with this exact label. A partial walk could miss
+/// a second match, so running out of time or nodes is an error, not a result.
+pub(in crate::desktop) fn unique_button<E: Element>(
+    root: E,
+    label: &str,
+    can_continue: impl Fn() -> bool,
+) -> Result<E, DesktopError> {
+    const NODES: usize = 5000;
+    const ROLES: [&str; 5] = [
+        "AXButton",
+        "AXCheckBox",
+        "AXMenuButton",
+        "AXPopUpButton",
+        "AXRadioButton",
+    ];
+    let text = |element: &E, name| {
+        element
+            .string(name)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let title = text(&root, c"AXTitle").unwrap_or_default();
+    let mut queue = VecDeque::from([root]);
+    let mut visited = 0;
+    let mut found = None;
+    let mut labels = Vec::new();
+    while let Some(element) = queue.pop_front() {
+        visited += 1;
+        let remaining = NODES.saturating_sub(visited + queue.len());
+        if remaining == 0 || !can_continue() {
+            return Err(DesktopError::Unavailable(
+                "The window has too many controls to search".into(),
+            ));
+        }
+        // As in traverse, never look inside a protected or unverified control.
+        let role = text(&element, c"AXRole");
+        let subrole = element.string(c"AXSubrole");
+        if protected::check_roles(
+            role.as_deref(),
+            subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
+        )
+        .is_err()
+        {
+            continue;
+        }
+        if let Ok(children) = element.children(remaining, &can_continue) {
+            queue.extend(children);
+        }
+        if !role.is_some_and(|role| ROLES.contains(&role.as_str())) || !element.pressable() {
+            continue;
+        }
+        let Some(name) = [c"AXTitle", c"AXDescription", c"AXIdentifier"]
+            .into_iter()
+            .find_map(|name| text(&element, name))
+        else {
+            continue;
+        };
+        if name != label {
+            if labels.len() < 60 && !labels.contains(&name) {
+                labels.push(name);
+            }
+        } else if found.replace(element).is_some() {
+            return Err(DesktopError::InvalidInput(format!(
+                "Several buttons are named {label:?}"
+            )));
+        }
+    }
+    found.ok_or_else(|| {
+        DesktopError::InvalidInput(format!(
+            "No pressable button is named {label:?} in window \"{title}\". Available: {}",
+            labels.join(" | ")
+        ))
+    })
 }
 
 fn traverse(mut tree: SnapshotBuilder, root: impl Element) -> SemanticSnapshot {
@@ -306,6 +406,10 @@ mod tests {
             Ok(Some(value.into()))
         }
 
+        fn pressable(&self) -> bool {
+            true
+        }
+
         fn bounds(&self, _: impl FnOnce() -> bool) -> Option<Rect> {
             None
         }
@@ -335,6 +439,84 @@ mod tests {
         assert!(sample.nodes[1].name.is_none());
         assert_eq!(sample.nodes[2].parent, Some(sample.nodes[0].id));
         assert_eq!(sample.nodes[2].name.as_deref(), Some("Address"));
+    }
+
+    #[test]
+    fn a_button_press_searches_past_protected_controls() {
+        let error = unique_button(Item::Window, "Address", || true)
+            .err()
+            .unwrap();
+        // Only buttons are candidates, and Password and Broken were not entered.
+        assert!(matches!(error, DesktopError::InvalidInput(_)));
+    }
+
+    /// Role, title, description, identifier, enabled.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Control(&'static str, [&'static str; 3], bool, Vec<Control>);
+
+    impl Element for Control {
+        fn string(&self, name: &CStr) -> Result<Option<String>, ProtectedEntryReason> {
+            Ok(match name.to_bytes() {
+                b"AXRole" => Some(self.0.into()),
+                b"AXSubrole" => None,
+                b"AXTitle" => Some(self.1[0].into()),
+                b"AXDescription" => Some(self.1[1].into()),
+                b"AXIdentifier" => Some(self.1[2].into()),
+                _ => panic!("unexpected attribute {name:?}"),
+            })
+        }
+
+        fn pressable(&self) -> bool {
+            self.2
+        }
+
+        fn bounds(&self, _: impl FnOnce() -> bool) -> Option<Rect> {
+            None
+        }
+
+        fn children(
+            &self,
+            limit: usize,
+            _: impl FnMut() -> bool,
+        ) -> Result<Vec<Self>, ProtectedEntryReason> {
+            Ok(self.3.iter().take(limit).cloned().collect())
+        }
+    }
+
+    #[test]
+    fn a_button_press_needs_one_enabled_exact_match_and_a_complete_walk() {
+        let button = |names, enabled| Control("AXButton", names, enabled, vec![]);
+        let group = Control(
+            "AXGroup",
+            ["Save", "", ""],
+            true,
+            vec![
+                button(["Save", "", ""], true),
+                button(["", "Seven", "7"], true),
+                button(["", "", "Clear"], true),
+                button(["Undo", "", ""], false),
+                button(["OK", "", ""], true),
+                button(["OK", "", "second"], true),
+            ],
+        );
+        let window = Control("AXWindow", ["Editor", "", ""], true, vec![group]);
+        let find = |label| unique_button(window.clone(), label, || true);
+        assert_eq!(find("Save").unwrap().0, "AXButton");
+        assert_eq!(find("Seven").unwrap().1[2], "7");
+        assert_eq!(find("Clear").unwrap().1[2], "Clear");
+        for (label, reason) in [
+            ("OK", "Several buttons"),
+            ("Undo", "Available: Save | Seven | Clear | OK"),
+            ("save", "in window \"Editor\""),
+        ] {
+            let error = find(label).err().unwrap();
+            assert!(matches!(error, DesktopError::InvalidInput(_)));
+            assert!(error.to_string().contains(reason), "{label}: {error}");
+        }
+        // A duplicate could be in the part that was never visited.
+        let steps = std::cell::Cell::new(3);
+        let partial = unique_button(window, "Save", || steps.replace(steps.get() - 1) > 0);
+        assert!(matches!(partial, Err(DesktopError::Unavailable(_))));
     }
 
     #[tokio::test(start_paused = true)]

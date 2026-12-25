@@ -30,6 +30,29 @@ DeskDive ships prebuilt archives for macOS Apple Silicon (`aarch64-apple-darwin`
 - **UnknownFocus confirmation**: By default (`[control] unknown_text_focus = "block"`), ambiguous focus blocks typing, printable keys, and paste. Opting into `"confirm"` offers a named single-operation local confirmation card only when both queries return `-25212` for the same stable foreground application and window, rechecking focus before each character and dismissing idle reviews on focus drift or protection.
 - **Inline IME composition**: `NSTextInputClient` preedit, underline, selection range, replacement range, UTF-16 surrogate pairs, single commit, Escape cancellation, and hide/restore preservation use dual-architecture (`x86_64` `objc_msgSend_stret`, `arm64` `objc_msgSend`) calling conventions.
 
+## Press a named button in the background
+
+`desktop_act` accepts the semantic intent `press_button` with the target `application/label`, for example `com.apple.calculator/7`. DeskDive presses the button through Accessibility (`AXPress`), so the pointer does not move and the application stays in the background.
+
+- **Application**: a bundle ID or an application name. It must match exactly one running application that has a window. `excluded_apps` and the policy application lists apply to the application being pressed, not to the one in front.
+- **Label**: the exact title, description or identifier of an enabled button, checkbox, radio button, pop-up or menu button in the application's main window. Labels follow the system language. A missing or ambiguous label fails without pressing and lists the labels that are available, so `application/?` is a quick way to read them.
+- **Review**: destructive labels still wait for the local `Confirm`, and moving the mouse or typing still pauses the session.
+- **Result**: `executed` means the application accepted the press, not that the intended effect happened. Observe again when the effect matters.
+- **Limits**: only controls that advertise `AXPress` are offered. It does not type, scroll or drag, and page content in browsers is often missing until the browser turns its Accessibility tree on.
+
+For websites, run a browser MCP server next to DeskDive instead. [Playwright MCP](https://github.com/microsoft/playwright-mcp) with `--headless --isolated` drives its own invisible browser and never touches your pointer, windows or signed-in profile:
+
+```json
+{
+  "mcpServers": {
+    "deskdive": { "command": "deskdive", "args": ["mcp"] },
+    "playwright": { "command": "npx", "args": ["@playwright/mcp@latest", "--headless", "--isolated"] }
+  }
+}
+```
+
+Playwright MCP is a separate Node.js program. DeskDive does not install, start or need it, and DeskDive's policy, review and takeover do not cover what it does in its browser.
+
 ## Verified on Apple Silicon (`v0.5.0`)
 
 Tested on bare-metal Apple M4 (`macOS 27.0 (26A428)`, `4K 3840x2160` 2x Retina, `1920x1080` logical):

@@ -174,7 +174,7 @@ pub struct PolicyRequest {
     pub step: StepRef,
     pub action: PolicyAction,
     pub target: TargetBinding,
-    /// Resolved focus_window target or open_url handler, never a window title.
+    /// Resolved focus_window or press_button target or open_url handler, never a window title.
     pub destination: Option<WindowIdentity>,
     pub entry: Option<EntryEvidence>,
     pub expires_at: Instant,
@@ -187,9 +187,11 @@ impl PolicyRequest {
             PolicyAction::Native(ResolvedStep::LaunchApp(app)) => {
                 return (!app.trim().is_empty()).then_some(app);
             }
-            PolicyAction::Native(ResolvedStep::FocusWindow(_) | ResolvedStep::OpenUrl(_)) => {
-                self.destination.as_ref()
-            }
+            PolicyAction::Native(
+                ResolvedStep::FocusWindow(_)
+                | ResolvedStep::OpenUrl(_)
+                | ResolvedStep::PressButton { .. },
+            ) => self.destination.as_ref(),
             _ if self.action.targets_point() => evidence.hit.as_ref(),
             _ => evidence.foreground.as_ref(),
         }?;

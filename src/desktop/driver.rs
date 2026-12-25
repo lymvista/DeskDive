@@ -122,6 +122,21 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
             ))
         })
     }
+    fn find_app(
+        &self,
+        _app: &str,
+    ) -> impl Future<Output = Result<WindowIdentity, DesktopError>> + Send {
+        async { Err(press_unavailable()) }
+    }
+    fn press_named(
+        &self,
+        _app: &WindowIdentity,
+        _label: &str,
+        _cancel: CancellationToken,
+    ) -> impl Future<Output = Result<crate::control::DispatchDisposition, DesktopError>> + Send
+    {
+        async { Err(press_unavailable()) }
+    }
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError>;
     fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError>;
@@ -883,6 +898,22 @@ impl<D: Driver> DesktopBackend for D {
         cancel: CancellationToken,
     ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
         self.dispatch_url(url, cancel)
+    }
+
+    fn running_app<'a>(
+        &'a self,
+        app: &'a str,
+    ) -> BoxFuture<'a, Result<WindowIdentity, DesktopError>> {
+        Box::pin(self.find_app(app))
+    }
+
+    fn press_button<'a>(
+        &'a self,
+        app: &'a WindowIdentity,
+        label: &'a str,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<crate::control::DispatchDisposition, DesktopError>> {
+        Box::pin(self.press_named(app, label, cancel))
     }
 
     fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {

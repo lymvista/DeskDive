@@ -679,6 +679,27 @@ impl Driver for MacDesktop {
         })
     }
 
+    async fn find_app(&self, app: &str) -> Result<WindowIdentity, DesktopError> {
+        match screen::running_app(app, self.exclusions()) {
+            // Seen twice live, cause unknown: one lookup missed a running
+            // application that the next one found. Nothing is pressed yet.
+            Err(DesktopError::InvalidInput(_)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                screen::running_app(app, self.exclusions())
+            }
+            found => found,
+        }
+    }
+
+    async fn press_named(
+        &self,
+        app: &WindowIdentity,
+        label: &str,
+        cancel: CancellationToken,
+    ) -> Result<crate::control::DispatchDisposition, DesktopError> {
+        semantic::ax::press(app.clone(), label.into(), self.exclusions().into(), cancel).await
+    }
+
     fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
         let p = cursor()?;
         Ok(self

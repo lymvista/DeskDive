@@ -537,6 +537,13 @@ impl Work {
                     }
                     "launch_app" => ResolvedStep::LaunchApp(target.clone()),
                     "focus_window" => ResolvedStep::FocusWindow(target.clone()),
+                    "press_button" => {
+                        let (app, label) = native::button_target(target)?;
+                        ResolvedStep::PressButton {
+                            app: self.wait(self.desktop.running_app(app)).await?,
+                            label: label.to_owned(),
+                        }
+                    }
                     "clipboard_paste" if target.is_empty() => ResolvedStep::Key {
                         chord: self.desktop.paste_chord(),
                     },
@@ -1014,6 +1021,43 @@ impl Work {
                             completed_at: Instant::now(),
                         };
                         (receipt, None)
+                    }
+                    "press_button" => {
+                        // Press in the process that policy and review have seen.
+                        let pin = pin.or_else(|| self.attempt.as_ref()?.resolved.get());
+                        let Some(ResolvedStep::PressButton { app, label }) = pin.map(|p| &p.step)
+                        else {
+                            return Ok(ResultMsg::Failed("Unresolved button".into()));
+                        };
+                        self.before_native(&before, Some(&app.id), None).await?;
+                        let token = self.ctx.cancellation_token.clone();
+                        let pressed = self
+                            .wait(self.desktop.press_button(app, label, token))
+                            .await;
+                        let attempt = self.attempt.as_ref().unwrap();
+                        let dispatch = match pressed {
+                            Ok(dispatch) => dispatch,
+                            Err(ControlError::Desktop(DesktopError::InvalidInput(reason))) => {
+                                attempt.mark(id, DispatchDisposition::NotDispatched);
+                                return Ok(ResultMsg::Failed(reason));
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        attempt.mark(id, dispatch);
+                        let receipt = Receipt {
+                            observation_id: id,
+                            started_at,
+                            completed_at: Instant::now(),
+                        };
+                        // A background window can be covered, so a screenshot
+                        // proves nothing. Report only what the application said.
+                        return Ok(match dispatch {
+                            DispatchDisposition::Dispatched => executed(receipt, None),
+                            _ => ResultMsg::AppliedUnverified {
+                                receipt,
+                                reason: "The application did not confirm the press".into(),
+                            },
+                        });
                     }
                     name @ ("open_url" | "launch_app") => {
                         let resolved_target = match name {

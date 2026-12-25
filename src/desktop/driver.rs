@@ -96,7 +96,17 @@ impl TargetBinding {
     }
 
     async fn drag_destination_lost(&self, desktop: &dyn DesktopBackend, arrival: Instant) {
-        let times = Self::drag_checkpoints(arrival).map(|at| (at, arrival));
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut times = Self::drag_checkpoints(arrival).map(|at| (at, arrival));
+        #[cfg(windows)]
+        {
+            // Default Windows timer granularity (~15.6 ms) can wake a 16 ms
+            // lead past arrival; give the final approach check enough lead
+            // without weakening the pre-arrival deadline.
+            let span = arrival.saturating_duration_since(times[0].0);
+            let lead = (span / 2).min(Duration::from_millis(40));
+            times[2].0 = arrival.checked_sub(lead).unwrap_or(times[0].0);
+        }
         let checks = self.check_drag_destination(desktop, times);
         if let Ok(Ok(())) = tokio::time::timeout_at(arrival, checks).await {
             std::future::pending::<()>().await;

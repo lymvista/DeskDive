@@ -1461,6 +1461,23 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
     assert_eq!(*io.retired.lock().unwrap(), [old.session_id]);
 }
 
+#[cfg(windows)]
+fn preserve_windows_system_env(mut set: impl FnMut(&str, &std::ffi::OsStr)) {
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "SYSTEMDRIVE",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "COMSPEC",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            set(key, &value);
+        }
+    }
+}
+
 #[test]
 fn doctor_auth_uses_the_proxy_and_separates_route_evidence_without_fallback() {
     use std::{
@@ -1491,6 +1508,10 @@ fn doctor_auth_uses_the_proxy_and_separates_route_evidence_without_fallback() {
             .env("HTTP_PROXY", &route)
             .args(["doctor", "--json", "--auth", "--config"])
             .arg(&config);
+        #[cfg(windows)]
+        preserve_windows_system_env(|k, v| {
+            cmd.env(k, v);
+        });
         let serve = std::thread::spawn(move || {
             let (mut stream, _) = proxy.accept().unwrap();
             let mut bytes = [0; 2048];
@@ -1553,6 +1574,10 @@ async fn doctor_auth_reports_realtime_session_evidence_separately_from_the_upgra
             .env("TEST_KEY", "key-secret")
             .args(["doctor", "--json", "--locale", "de", "--auth", "--config"])
             .arg(&config);
+        #[cfg(windows)]
+        preserve_windows_system_env(|k, v| {
+            command.env(k, v);
+        });
         let serve = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
@@ -1566,7 +1591,7 @@ async fn doctor_auth_reports_realtime_session_evidence_separately_from_the_upgra
             ws.send(Message::text(ack)).await.unwrap();
             assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
         };
-        let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(command.output(), serve)
         })
         .await

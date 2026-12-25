@@ -45,7 +45,7 @@
   <a href="../../docs/configuration.md"><img alt="Gemini" src="https://img.shields.io/badge/Gemini-1F242D?style=flat-square&amp;logo=googlegemini&amp;logoColor=white"></a>
 </p>
 
-<p><sub><strong>Offizielle Website &amp; Downloads NUR:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> und <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>. <code>deskdive.org</code> ist eine inoffizielle Drittanbieter-Website ohne Verbindung zu DeskDive.</sub></p>
+<p><sub><strong>Offizielle Website &amp; Downloads:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> und <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub></p>
 
 <img alt="DeskDive steuert Google Chrome und Excalidraw mit HUD-Ausschluss, lokalem Confirm-Gate und Sofortstopp" src="../../assets/deskdive-demo.gif" width="880">
 

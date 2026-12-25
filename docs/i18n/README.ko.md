@@ -45,7 +45,7 @@
   <a href="../../docs/configuration.md"><img alt="Gemini" src="https://img.shields.io/badge/Gemini-1F242D?style=flat-square&amp;logo=googlegemini&amp;logoColor=white"></a>
 </p>
 
-<p><sub><strong>공식 웹사이트 및 다운로드:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> 와 <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a> 뿐입니다. <code>deskdive.org</code> 은 DeskDive와 무관한 비공식 제3자 사이트입니다.</sub></p>
+<p><sub><strong>공식 웹사이트 및 다운로드:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> 및 <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub></p>
 
 <img alt="Google Chrome과 Excalidraw를 제어하는 DeskDive: HUD 제외, 로컬 Confirm, 즉시 중지" src="../../assets/deskdive-demo.gif" width="880">
 

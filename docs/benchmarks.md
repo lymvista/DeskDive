@@ -17,6 +17,18 @@ All platforms share a single **`<= 21 MiB` (`22,020,096 B`)** unpacked stripped 
 
 Official CI-only targets (`aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) are enforced against the same `22,020,096 B` unpacked ceiling in Release CI before artifact publication.
 
+### Official `v0.5.0` Release artifacts (GitHub Actions run `51790473863`, commit `fd314687`)
+
+| Target | Archive | Archive Bytes | Unpacked Bytes | Unpacked MiB | Headroom Below `21 MiB` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Windows x64** (`x86_64-pc-windows-msvc`) | `deskdive-x86_64-pc-windows-msvc.zip` | `8,096,396` | `19,670,016` | `18.759` | `2,350,080` (`2.241 MiB`) |
+| **Linux x86_64** (`--features wayland`) | `deskdive-x86_64-unknown-linux-gnu.tar.gz` | `8,474,171` | `18,735,792` | `17.868` | `3,284,304` (`3.132 MiB`) |
+| **Linux ARM64** (`--features wayland`) | `deskdive-aarch64-unknown-linux-gnu.tar.gz` | `7,962,565` | `16,785,912` | `16.008` | `5,234,184` (`4.992 MiB`) |
+| **macOS Intel** (`x86_64-apple-darwin`) | `deskdive-x86_64-apple-darwin.tar.gz` | `7,473,507` | `16,099,832` | `15.354` | `5,920,264` (`5.646 MiB`) |
+| **macOS Apple Silicon** (`aarch64-apple-darwin`) | `deskdive-aarch64-apple-darwin.tar.gz` | `6,996,129` | `14,940,144` | `14.248` | `7,079,952` (`6.752 MiB`) |
+
+`SHA256SUMS` (`522 B`) verifies all five archives on `https://github.com/lymvista/DeskDive/releases/tag/v0.5.0`. Windows `x86_64-pc-windows-msvc` PE metadata verified as `DeskDive / deskdive.exe / 0.5.0.0`.
+
 Growth attribution (`acc5e6b`): all six targets stay below the `19 MiB` watch line (`2.943` to `6.658 MiB` headroom) due to the unified `v0.5.0` adapters, foreground `agent_shell` presets, guarded `workflow_v1`, `PolicyGate`, `ExternalSurface`, `SessionEventStream`, bounded operational logging, native Win32 ACL `private_fs`, `zeroize`, semantic snapshot providers, 8-locale UI copy, system proxy resolution, and safety audit fixes (`392` packages in `Cargo.lock`, `0` forbidden crates, `0` D-Bus crates under `--no-default-features`).
 
 ## Startup and peak RSS (CLI and helpers)

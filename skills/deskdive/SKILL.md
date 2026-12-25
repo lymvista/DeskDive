@@ -11,11 +11,11 @@ Install the single-binary `deskdive` runtime on Linux, macOS or Windows, verify 
 
 For foreground agents, aliases and guarded workflows, use DeskDive v0.5.0. Check `deskdive --version` before configuring these features. From a matching source checkout with Rust 1.89 or newer, run `cargo install --locked --path .`. Add `--features wayland` for native Wayland support on Linux.
 
-The pinned v0.4.2 archives below support earlier clients and lack v0.5.0 features. Check `https://deskdive.dev/latest.json` for the latest published release tag before downloading.
+The pinned v0.5.0 archives below match the current published release tag. Check `https://deskdive.dev/latest.json` for the latest published release tag before downloading.
 
 Ask the user for confirmation before downloading or installing binaries. When an agent assists with installation, never pipe unverified remote scripts directly into a shell or PowerShell. While Windows production signing completes setup, verify official Windows and macOS binaries strictly via `SHA256SUMS` (see `SECURITY.md#current-signing-and-audit-status`).
 
-Download the archive matching the user's platform along with `SHA256SUMS` from the pinned release tag `https://github.com/lymvista/DeskDive/releases/tag/v0.4.2`:
+Download the archive matching the user's platform along with `SHA256SUMS` from the pinned release tag `https://github.com/lymvista/DeskDive/releases/tag/v0.5.0`:
 
 - `deskdive-x86_64-unknown-linux-gnu.tar.gz` (Linux x86_64, includes `--features wayland`)
 - `deskdive-aarch64-unknown-linux-gnu.tar.gz` (Linux ARM64, includes `--features wayland`)
@@ -27,8 +27,8 @@ Verify the SHA-256 checksum against `SHA256SUMS` before extracting, and abort if
 
 - **Linux**:
   ```sh
-  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.4.2/<archive>
-  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS
+  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.5.0/<archive>
+  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.5.0/SHA256SUMS
   grep '<archive>' SHA256SUMS | sha256sum -c -
   mkdir -p ~/.local/bin
   tar -xzf '<archive>' -C ~/.local/bin deskdive
@@ -36,8 +36,8 @@ Verify the SHA-256 checksum against `SHA256SUMS` before extracting, and abort if
   ```
 - **macOS**:
   ```sh
-  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.4.2/<archive>
-  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS
+  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.5.0/<archive>
+  curl -fLO https://github.com/lymvista/DeskDive/releases/download/v0.5.0/SHA256SUMS
   grep '<archive>' SHA256SUMS | shasum -a 256 -c -
   mkdir -p ~/.local/bin
   tar -xzf '<archive>' -C ~/.local/bin deskdive
@@ -46,8 +46,8 @@ Verify the SHA-256 checksum against `SHA256SUMS` before extracting, and abort if
 - **Windows (PowerShell)**:
   ```powershell
   $archive = 'deskdive-x86_64-pc-windows-msvc.zip'
-  Invoke-WebRequest "https://github.com/lymvista/DeskDive/releases/download/v0.4.2/$archive" -OutFile $archive
-  Invoke-WebRequest "https://github.com/lymvista/DeskDive/releases/download/v0.4.2/SHA256SUMS" -OutFile SHA256SUMS
+  Invoke-WebRequest "https://github.com/lymvista/DeskDive/releases/download/v0.5.0/$archive" -OutFile $archive
+  Invoke-WebRequest "https://github.com/lymvista/DeskDive/releases/download/v0.5.0/SHA256SUMS" -OutFile SHA256SUMS
   $expected = (Select-String -Path SHA256SUMS -SimpleMatch $archive | Select-Object -First 1).Line.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)[0].ToLower()
   $actual = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
   if ($actual -ne $expected) { throw "SHA-256 mismatch for $archive" }
@@ -57,7 +57,7 @@ Verify the SHA-256 checksum against `SHA256SUMS` before extracting, and abort if
   ```
 - **From source with Cargo** (Rust 1.89+; add `--features wayland` on Linux if needed), pinned to a release tag:
   ```sh
-  cargo install --locked --git https://github.com/lymvista/DeskDive --tag v0.4.2
+  cargo install --locked --git https://github.com/lymvista/DeskDive --tag v0.5.0
   ```
 
 After installation, ensure the install directory (`~/.local/bin` on Linux/macOS, `%LOCALAPPDATA%\DeskDive\bin` on Windows) is on `PATH`. On KDE Plasma Wayland, run `deskdive register` once so KWin authorizes `ScreenShot2`.
@@ -97,8 +97,6 @@ Manual config targets:
 - **GitHub Copilot CLI (`~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is an absolute directory)**: `"mcpServers": { "deskdive": { "type": "local", "command": "<printed_binary_path>", "args": ["mcp"], "tools": ["*"] } }`. `deskdive connect github-copilot` (alias `copilot`) writes this; `--host-config` overrides the path. VS Code `.vscode/mcp.json` is not covered.
 - **Codex (`~/.codex/config.toml`)**: `[mcp_servers.deskdive]` with `command = "<printed_binary_path>"` and `args = ["mcp"]`
 - **DeepSeek Harness (`dsh`)**: no `deskdive connect dsh` subcommand exists; use the `dsh` foreground shell preset in `deskdive.toml` or register `deskdive mcp` manually over stdio. For foreground `agent_shell`, `cline` requires `desktop = "off"` because it ignores `session/new.mcpServers`.
-
-Note: the pinned v0.4.2 release binary predates the `github-copilot` host. If you installed v0.4.2, take only the binary path from `deskdive mcp --print-config` (or `which deskdive` / an absolute path) and use it as `command` in the Copilot CLI `mcpServers.deskdive` entry shown above, with `args: ["mcp"]` (the printed snippet itself is the OpenCode shape), or build from `main`.
 
 To remove the registration later: `deskdive disconnect <host>`.
 

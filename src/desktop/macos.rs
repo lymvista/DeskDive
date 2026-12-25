@@ -639,6 +639,15 @@ impl Driver for MacDesktop {
         screen::capture(&current, bounds)
     }
 
+    fn capture_scaled(
+        &self,
+        bounds: Rect,
+        target_size: (u32, u32),
+    ) -> Result<RgbaImage, DesktopError> {
+        let current = self.screens.read().unwrap().clone();
+        screen::capture_scaled(&current, bounds, target_size)
+    }
+
     fn probe_app_exclusion(&self, source: Rect, apps: &[String]) -> AppCoverage {
         if apps.is_empty() {
             return AppCoverage::Covered;

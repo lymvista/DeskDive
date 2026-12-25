@@ -103,7 +103,7 @@
       <div class="wrap hero-grid">
         <div>
           <h1 class="hero-title">接任意模型的原生 Rust 桌面控制引擎。</h1>
-          <p class="hero-lead">单个 14.3-18.1 MiB 二进制文件，覆盖 Linux（X11 与 Wayland）、macOS 与 Windows。支持实时语音、屏幕观察与 stdio MCP，物理接管即暂停，高风险操作仅限本机确认。</p>
+          <p class="hero-lead">单个剥离符号 Rust 二进制文件（硬上限 &lt;= 21 MiB），覆盖 Linux（X11 与 Wayland）、macOS 与 Windows。支持实时语音、屏幕观察与 stdio MCP，物理接管即暂停，高风险操作仅限本机确认。</p>
         <div class="install-box" data-install-tabs>
           <div class="install-tabs" role="tablist" aria-label="Install commands">
             <button class="install-tab" type="button" role="tab" aria-selected="true" aria-controls="zh-hero-agent" id="zh-hero-tab-agent">让你的 Agent 一键安装</button>
@@ -341,7 +341,7 @@
             </div>
             <div class="footprint-stack">
               <div class="footprint-card">
-                <div class="footprint-num">14.3-18.1 MiB</div>
+                <div class="footprint-num">&lt;= 21 MiB</div>
                 <div class="footprint-desc">三端剥离符号单文件 Rust 二进制（硬上限 &lt;= 21 MiB，无 Electron，默认无需 CUDA）</div>
               </div>
               <div class="footprint-card">

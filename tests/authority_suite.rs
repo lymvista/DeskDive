@@ -1296,7 +1296,10 @@ async fn external_turn_settles_ready_or_listening_and_records_monitor_local_geom
                 .submit_with_owner(GrantOwner::Mcp, envelope(&status), update)
                 .await
                 .unwrap();
-            assert!(matches!(result, ResultMsg::Verified(_)));
+            assert!(
+                matches!(result, ResultMsg::Verified(_)),
+                "expected Verified, got {result:?}"
+            );
             let after = owner.status().await.unwrap();
             assert_eq!(after.state, idle);
             assert_eq!(after.grant_owner, None);

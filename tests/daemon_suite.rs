@@ -1096,6 +1096,9 @@ async fn priced_turns_persist_individual_costs_and_replayable_click_history() {
         .unwrap();
         tx.unbounded_send(BrainEvent::Finished).unwrap();
         assert!(cmd.await.unwrap().is_success());
+        if turn_idx == 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     let (usage_rows, history_rows) =

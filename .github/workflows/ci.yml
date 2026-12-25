@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: rustfmt
       - run: cargo fmt --all --check
@@ -36,9 +36,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-${{ runner.os }}
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: nextest
       - name: Install test dependencies
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
@@ -46,7 +52,8 @@ jobs:
           sudo apt-get install -y xvfb xauth alsa-utils
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --features wayland -- -D warnings
-      - run: xvfb-run -a cargo test --locked -- --test-threads=1
+      - run: xvfb-run -a cargo nextest run --locked --profile ci
+      - run: cargo test --locked --doc
       - name: Test native system CA trust
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
@@ -63,7 +70,7 @@ jobs:
             exec setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
               "$4" --exact "$5" --ignored
           ' sh "$PWD/tests/fixtures/tls/ca.pem.fixture" "$(id -u)" "$(id -g)" "$test_bin" "$test_name"
-      - run: xvfb-run -a cargo test --locked --features wayland -- --test-threads=1
+      - run: xvfb-run -a cargo nextest run --locked --features wayland --profile ci
 
   macos:
     name: CI / macOS
@@ -73,11 +80,18 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-${{ runner.os }}
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: nextest
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked -- --test-threads=1
+      - run: cargo nextest run --locked --profile ci
+      - run: cargo test --locked --doc
 
   windows:
     name: CI / Windows
@@ -87,8 +101,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@4c1076c8ca0c844a9e464ff36e47574445b0b40a # 1.101.0
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ci-${{ runner.os }}
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: nextest
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked -- --test-threads=1
+      - run: cargo nextest run --locked --profile ci
+      - run: cargo test --locked --doc

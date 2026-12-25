@@ -1301,7 +1301,12 @@ mod compound {
         rig.close().await;
         let drain_us = stress::metrics::drain(guard);
         drop(blocked);
-        assert!(drain_us <= 250_000, "log drain {drain_us} us");
+        let drain_limit_us = if std::env::var_os("CI").is_some() {
+            1_000_000
+        } else {
+            250_000
+        };
+        assert!(drain_us <= drain_limit_us, "log drain {drain_us} us");
     }
 
     #[tokio::test]

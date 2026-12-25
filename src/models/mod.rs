@@ -261,6 +261,35 @@ tokio::task_local! {
     pub(crate) static SPEECH_STOP: tokio::sync::mpsc::Sender<Result<SpeechEvent, ModelError>>;
 }
 
+/// Read-only source for a Brain view. Route-specific sizing belongs downstream
+/// of this boundary and cannot change the owner's observation or capture request.
+pub(crate) struct BrainVisual<'a> {
+    pub source: &'a Observation,
+    pub scene_revision: u64,
+}
+
+impl BrainVisual<'_> {
+    pub(crate) fn observation(self) -> BrainInput {
+        BrainInput::Observation {
+            observation: self.source.clone(),
+            scene_revision: self.scene_revision,
+        }
+    }
+
+    pub(crate) fn pointing(
+        self,
+        epoch: brain::PromptEpoch,
+        cue: crate::control::PointingCue,
+    ) -> BrainInput {
+        BrainInput::Pointing {
+            epoch,
+            observation: self.source.clone(),
+            scene_revision: self.scene_revision,
+            cue,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum BrainInput {
     /// Owner requests a drain for a mode or memory change. The adapter may
@@ -497,6 +526,8 @@ pub enum ModelError {
     Rpc { code: i32, message: String },
     #[error("Invalid model response: {0}")]
     Protocol(String),
+    #[error("{0}")]
+    NoProgress(String),
     #[error("Model deadline exceeded")]
     DeadlineExceeded,
     #[error("Model request cancelled")]

@@ -1,6 +1,7 @@
 //! Bounded proposals. Each elementary step still needs its own admission decision.
 
-use std::{ops::ControlFlow, time::Duration};
+use std::{ops::ControlFlow, sync::Arc, time::Duration};
+use tokio::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +11,29 @@ use crate::{desktop::MouseButton, models::Target, overlay::PreviewGeometry};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Vec<ActionBlockStep>")]
 pub struct ActionBlock(Vec<ActionBlockStep>);
+
+pub const MAX_WORKFLOW_STEPS: usize = 12;
+pub const MAX_WORKFLOW_IMAGES: usize = 4;
+pub const MAX_WORKFLOW_CHECKPOINTS: usize = MAX_WORKFLOW_IMAGES - 1;
+pub const MAX_WORKFLOW_JPEG_BYTES: usize = 786_432;
+pub const WORKFLOW_ENCODE_TIMEOUT: Duration = Duration::from_millis(100);
+pub const MAX_WORKFLOW_BYTES: usize = 16_384;
+pub const MAX_WORKFLOW_WAIT_MS: u64 = 1_000;
+pub const MAX_WORKFLOW_TOTAL_WAIT_MS: u64 = 2_000;
+pub const MAX_WORKFLOW_TEXT_SCALARS: usize = 256;
+pub const MAX_WORKFLOW_CHORD_KEYS: usize = 8;
+pub const MAX_WORKFLOW_CLICK_COUNT: u8 = 3;
+pub const WORKFLOW_DEADLINE_SECS: u64 = 12;
+
+pub type WorkflowStep = ActionBlockStep;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workflow {
+    pub steps: Vec<WorkflowStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<u8>,
+}
 
 impl ActionBlock {
     pub const MAX_STEPS: usize = 3;
@@ -111,9 +135,46 @@ pub enum BlockOutcome {
     },
 }
 
+/// Immutable desktop evidence from the client's delivered source. Later
+/// captures can refresh individual step pins, never the workflow's scope.
+pub(super) struct WorkflowScope {
+    pub deadline: Instant,
+    pub binding: super::SurfaceBindingRef,
+    pub topology: u64,
+    pub layout: u64,
+    pub window: crate::desktop::WindowIdentity,
+    pub outer: crate::desktop::Rect,
+    pub bounds: crate::desktop::Rect,
+    pub monitors: Vec<crate::desktop::MonitorInfo>,
+    pub excluded_apps: Vec<String>,
+}
+
+impl WorkflowScope {
+    pub fn check_target(
+        &self,
+        target: &crate::desktop::TargetBinding,
+    ) -> crate::desktop::CheckResult {
+        let evidence = &target.evidence;
+        if evidence.binding != self.binding
+            || evidence.topology_revision != self.topology
+            || evidence.layout_revision != self.layout
+            || evidence.foreground.as_ref() != Some(&self.window)
+            || evidence.geometry.map(|g| g.outer_bounds) != Some(self.outer)
+        {
+            return crate::desktop::CheckResult::Changed;
+        }
+        target.same_window()
+    }
+}
+
 /// The owner holds exactly one cursor while an elementary job is in flight.
 /// Removing it discards the tail, including when a step enters review.
 pub(super) struct BlockRun {
+    pub proposal_id: u64,
+    pub workflow: Option<Arc<WorkflowScope>>,
+    dry_run: bool,
+    checkpoints: Vec<u8>,
+    ordinal: u8,
     remaining: std::vec::IntoIter<ActionBlockStep>,
     observation_id: Option<u64>,
     total: usize,
@@ -122,12 +183,46 @@ pub(super) struct BlockRun {
 }
 
 impl BlockRun {
-    pub fn start(block: ActionBlock, observation_id: Option<u64>) -> (Self, super::Update) {
-        let mut remaining = block.into_steps().into_iter();
+    pub fn start(
+        block: ActionBlock,
+        observation_id: Option<u64>,
+        proposal_id: u64,
+        dry_run: bool,
+    ) -> (Self, super::Update) {
+        Self::from_steps(block.into_steps(), observation_id, proposal_id, dry_run)
+    }
+
+    /// Owner calls this only for a canonical, validated ExternalAction::Workflow.
+    pub fn workflow(
+        workflow: Workflow,
+        observation_id: u64,
+        proposal_id: u64,
+        scope: WorkflowScope,
+        dry_run: bool,
+    ) -> (Self, super::Update) {
+        let (mut run, first) =
+            Self::from_steps(workflow.steps, Some(observation_id), proposal_id, dry_run);
+        run.workflow = Some(Arc::new(scope));
+        run.checkpoints = workflow.checkpoints;
+        (run, first)
+    }
+
+    fn from_steps(
+        steps: Vec<ActionBlockStep>,
+        observation_id: Option<u64>,
+        proposal_id: u64,
+        dry_run: bool,
+    ) -> (Self, super::Update) {
+        let mut remaining = steps.into_iter();
         let total = remaining.len();
         let first = remaining.next().expect("validated nonempty block");
         (
             Self {
+                proposal_id,
+                workflow: None,
+                dry_run,
+                checkpoints: Vec::new(),
+                ordinal: 0,
                 remaining,
                 observation_id,
                 total,
@@ -138,8 +233,28 @@ impl BlockRun {
         )
     }
 
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    pub fn checkpoint(&self) -> Option<u8> {
+        let ordinal = self.ordinal + 1;
+        self.checkpoints.contains(&ordinal).then_some(ordinal)
+    }
+
+    pub fn last_step(&self) -> bool {
+        usize::from(self.ordinal) + 1 == self.total
+    }
+
     pub fn index(&self) -> u8 {
-        (self.total - self.remaining.len() - 1) as u8
+        self.ordinal
+    }
+
+    pub fn progress(&self) -> crate::host::ReviewProgress {
+        crate::host::ReviewProgress {
+            completed_steps: self.completed,
+            planned_steps: self.total - self.completed,
+        }
     }
 
     pub fn observation_id(&self) -> Option<u64> {
@@ -147,9 +262,9 @@ impl BlockRun {
     }
 
     pub fn next(&mut self) -> Option<super::Update> {
-        self.remaining
-            .next()
-            .map(|step| super::Update::Ready(step.into()))
+        let step = self.remaining.next()?;
+        self.ordinal += 1;
+        Some(super::Update::Ready(step.into()))
     }
 
     pub fn preview(
@@ -177,7 +292,7 @@ impl BlockRun {
                     preview.geometry = PreviewGeometry::Drag { from, to };
                 }
             }
-            preview.step_index = std::num::NonZeroUsize::new(self.total - self.remaining.len());
+            preview.step_index = std::num::NonZeroUsize::new(usize::from(self.ordinal) + 1);
             self.previews.push(preview);
         }
     }
@@ -188,9 +303,10 @@ impl BlockRun {
 
     pub fn discard_tail(&mut self) {
         self.remaining = Default::default();
+        self.checkpoints.clear();
     }
 
-    fn abort(&self, state: SessionState, reason: Reason) -> ResultMsg {
+    pub fn abort(&self, state: SessionState, reason: Reason) -> ResultMsg {
         ResultMsg::Block(BlockOutcome::Aborted {
             completed_steps: self.completed,
             planned_steps: self.total - self.completed,

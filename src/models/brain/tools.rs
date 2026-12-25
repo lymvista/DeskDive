@@ -24,9 +24,10 @@ pub(in crate::models) enum FinishOnSuccess {
 impl FinishOnSuccess {
     fn for_tool(name: &str) -> Self {
         match name {
-            "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "key" | "text"
-            | "move" => Self::OnExecuted,
-            "click" | "drag" | "scroll" => Self::OnConfirmed,
+            "annotate" | "circle" | "box" | "arrow" | "label" | "clear" | "move" => {
+                Self::OnExecuted
+            }
+            "key" | "text" | "click" | "drag" | "scroll" => Self::OnConfirmed,
             _ => Self::Never,
         }
     }

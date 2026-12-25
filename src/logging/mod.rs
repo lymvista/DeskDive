@@ -112,7 +112,7 @@ pub struct LogOverrides {
     pub file: Option<PathBuf>,
     /// Directory containing the TOML file.
     pub base_dir: Option<PathBuf>,
-    /// Private runtime directory used for bare filenames and daemon.log.
+    /// Explicit scoped directory for bare filenames and daemon.log.
     pub run_dir: Option<PathBuf>,
 }
 
@@ -166,11 +166,11 @@ pub fn resolve_target_path(
         return Ok(None);
     }
     let config_dir = || crate::config::default_config_dir().ok_or(io::ErrorKind::NotFound);
-    let run_dir = || {
-        overrides
-            .run_dir
-            .clone()
-            .map_or_else(|| config_dir().map(|p| p.join("run")), Ok)
+    let run_dir = || -> io::Result<&Path> {
+        match &overrides.run_dir {
+            Some(dir) => Ok(dir),
+            None => Ok(&crate::runtime_scope::RuntimePaths::resolve()?.scoped),
+        }
     };
     let Some(file) = overrides
         .file

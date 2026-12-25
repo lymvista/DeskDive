@@ -129,13 +129,15 @@ impl Owner {
         if self.binding.kind != SurfaceKind::Native && effect.is_actuation() {
             effect = Effect::ExternalInput;
         }
-        let step_index = self.block.as_ref().map_or(0, block::BlockRun::index);
-        if step_index == 0 {
+        let (proposal_id, step_index) = if let Some(run) = &self.block {
+            (run.proposal_id, run.index())
+        } else {
             self.next_proposal += 1;
-        }
+            (self.next_proposal, 0)
+        };
         let step = StepRef {
             origin: reply.origin.clone(),
-            proposal_id: self.next_proposal,
+            proposal_id,
             step_index,
         };
         let evidence = EvidenceRefs {
@@ -148,6 +150,9 @@ impl Owner {
             ..Default::default()
         };
         let mut deadline = self.turn.as_ref().unwrap().deadline;
+        if let Some(scope) = self.workflow() {
+            deadline = deadline.min(scope.deadline);
+        }
         if let Some(expiry) = self.authority.expires_at() {
             deadline = deadline.min(expiry.into());
         }
@@ -210,9 +215,13 @@ impl Owner {
         };
         let protected = refusal == Some(RefusalCode::ProtectedEntry)
             || decision == Some(PolicyDecision::Deny(PolicyReason::ProtectedEntry));
-        if protected || decision.is_some() {
-            self.protected_input = protected;
-            self.stream.set_protected_input(protected);
+        if protected {
+            self.begin_handoff();
+            return;
+        }
+        if decision.is_some() {
+            self.protected_input = false;
+            self.stream.set_protected_input(false);
         }
         if proposed && decision.is_some() {
             self.emit(SessionFact::ActionProposed {
@@ -325,6 +334,7 @@ impl Owner {
             self.input_state(held);
         }
         let refusal = p.refusal.or(match result {
+            Err(ControlError::Desktop(DesktopError::Preflight(code))) => Some(*code),
             Ok(ResultMsg::Failed(s)) if s == crate::ui_copy::ERR_REVIEW_UNAVAILABLE => {
                 Some(RefusalCode::ConfirmationUnavailable)
             }
@@ -332,7 +342,16 @@ impl Owner {
             _ => None,
         });
         if let Some(mutation) = &mut self.remote.inflight {
-            mutation.refusal = refusal;
+            // Keep the submitted receipt (or the more specific failure detail)
+            // when a plain refusal would discard evidence from the input edge.
+            mutation.incomplete = matches!(
+                p.dispatch,
+                DispatchDisposition::Partial | DispatchDisposition::Uncertain
+            );
+            mutation.refusal = refusal.filter(|&code| {
+                self.block.is_some()
+                    || (!mutation.incomplete && a.refusal_detail(code) == code.label())
+            });
         }
         let step = a.step.clone();
         let receipt = ActuationSettled {
@@ -367,9 +386,29 @@ impl Owner {
             actuation: receipt,
             verification,
         };
-        let needs_observation = pending.needs_observation();
+        let completed = match result {
+            Ok(ResultMsg::AppliedUnverified { receipt, .. })
+                if p.dispatch == DispatchDisposition::Dispatched =>
+            {
+                Some(receipt.completed_at)
+            }
+            _ => None,
+        };
+        let refreshed = self.held.clear()
+            && self.holding.is_none()
+            && self.desktop.binding() == self.binding
+            && completed.is_some_and(|at| {
+                self.client_observation
+                    .as_ref()
+                    .or(self.last.as_ref())
+                    .is_some_and(|frame| {
+                        frame.captured_at >= at
+                            && self.reference(frame.observation_id) != evidence.dispatched_against
+                    })
+            });
+        let needs_observation = pending.needs_observation() && !refreshed;
         if needs_observation {
-            self.reconcile_after = Some(Instant::now());
+            self.reconcile_after = Some(completed.unwrap_or_else(Instant::now));
         }
         if needs_observation || !pending.actuation.held_inputs.clear() {
             self.unresolved.push(pending);

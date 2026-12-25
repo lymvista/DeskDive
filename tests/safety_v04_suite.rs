@@ -30,19 +30,34 @@ struct Desktop {
     requests: Mutex<Vec<CaptureRequest>>,
     bounds_queue: Mutex<std::collections::VecDeque<Rect>>,
     display_layout: Mutex<Vec<MonitorInfo>>,
+    geometry: Option<WindowGeometry>,
     focus: Option<(&'static str, &'static str, Option<bool>)>,
     entry: Mutex<Option<TextEntryEvidence>>,
     entry_samples: Mutex<std::collections::VecDeque<TextEntryEvidence>>,
     entry_source: Option<InterventionSource>,
+    unavailable_window: Option<WindowIdentity>,
+    finish_press: Option<tokio::sync::Notify>,
     keyboard: bool,
     hit_started: Option<tokio::sync::Notify>,
+    hit_delay: Option<Duration>,
+    capture_idle: tokio::sync::Mutex<()>,
+    modifier_down: std::sync::atomic::AtomicBool,
+    release_modifier: std::sync::atomic::AtomicBool,
 }
 
 impl DesktopBackend for Desktop {
+    fn supports_hold(&self) -> bool {
+        true
+    }
+
+    fn window_geometry(&self, _: u64) -> Option<WindowGeometry> {
+        self.geometry
+    }
+
     fn hit_window(&self, _: (i32, i32), window: &WindowIdentity) -> Option<WindowIdentity> {
         if let Some(started) = &self.hit_started {
             started.notify_one();
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(self.hit_delay.unwrap_or(Duration::from_millis(400)));
             return Some(window.clone());
         }
         None
@@ -71,7 +86,7 @@ impl DesktopBackend for Desktop {
     }
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
         Box::pin(async {
-            Ok(self
+            let value = self
                 .entry_samples
                 .lock()
                 .unwrap()
@@ -82,7 +97,11 @@ impl DesktopBackend for Desktop {
                         .unwrap()
                         .clone()
                         .unwrap_or(TextEntryEvidence::Clear)
-                }))
+                });
+            if value == TextEntryEvidence::Unavailable && self.unavailable_window.is_some() {
+                return Ok(value.sampled_in(self.unavailable_window.clone()));
+            }
+            Ok(value)
         })
     }
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
@@ -110,7 +129,48 @@ impl DesktopBackend for Desktop {
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         self.io.apply(id, p, token)
     }
+    fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async { drop(self.capture_idle.lock().await) })
+    }
+
+    fn press_group(
+        &self,
+        inputs: HeldGroup,
+        _: TargetBinding,
+        _: CancellationToken,
+    ) -> BoxFuture<'_, Result<(), DesktopError>> {
+        Box::pin(async move {
+            assert!(matches!(
+                inputs,
+                HeldGroup::Keys {
+                    modifier: Some(Modifier::Shift),
+                    ..
+                }
+            ));
+            self.modifier_down.store(true, Ordering::Relaxed);
+            if let Some(gate) = &self.finish_press {
+                gate.notified().await;
+            }
+            Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+        })
+    }
+
+    fn held_inputs(&self) -> Option<HeldInputs> {
+        self.modifier_down
+            .load(Ordering::Relaxed)
+            .then(|| HeldInputs {
+                modifiers: vec![Modifier::Shift],
+                ..Default::default()
+            })
+    }
+
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+        if self.modifier_down.load(Ordering::Relaxed) {
+            if !self.release_modifier.load(Ordering::Relaxed) {
+                return Box::pin(async { Err(DesktopError::Backend("modifier up failed".into())) });
+            }
+            self.modifier_down.store(false, Ordering::Relaxed);
+        }
         self.io.release_all_inputs()
     }
 }
@@ -380,6 +440,56 @@ async fn reviewed_text_rechecks_each_character_and_revokes_on_first_change() {
 }
 
 #[tokio::test]
+async fn step_confirm_invalidates_ready_admission_before_a_pin_can_act() {
+    let desktop = Arc::new(Desktop {
+        hit_started: Some(Default::default()),
+        hit_delay: Some(Duration::from_millis(80)),
+        ..Default::default()
+    });
+    let mut cfg = config();
+    cfg.policy.allowed_apps.push("Editor".into());
+    let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+    let active = control.clone();
+    let action = tokio::spawn(async move {
+        active
+            .submit(
+                envelope(&active.status().await.unwrap()),
+                Update::Ready(Action::Click {
+                    target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+                    button: MouseButton::Left,
+                    count: 1,
+                }),
+            )
+            .await
+    });
+    timeout(
+        Duration::from_secs(2),
+        desktop.hit_started.as_ref().unwrap().notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(control.status().await.unwrap().state, SessionState::Ready);
+    control
+        .set_execution_mode(ExecutionMode::StepConfirm)
+        .await
+        .unwrap();
+    let _ = action.await.unwrap();
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    control.resume_local().await.unwrap();
+    let id = review(&control, press("Left")).await;
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+    desktop.io.confirm(id);
+    timeout(Duration::from_secs(1), async {
+        while desktop.io.applied.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn blocked_native_hit_test_yields_to_takeover() {
     let desktop = Arc::new(Desktop {
         hit_started: Some(Default::default()),
@@ -430,11 +540,208 @@ async fn protected_entry_does_not_publish_proposal_or_admission_capture() {
     assert!(
         matches!(submit(&control,shift_insert()).await,ResultMsg::Failed(s) if s=="protected_entry")
     );
-    assert!(desktop.io.captures.load(Ordering::Relaxed) > 0);
+    assert_eq!(desktop.io.captures.load(Ordering::Relaxed), 0);
     assert!(!reader.read_after(0).iter().any(|event| matches!(
         event.fact,
         SessionFact::ActionProposed { .. } | SessionFact::ObservationPublished { .. }
     )));
+}
+
+async fn correlated_action(
+    control: &ControlHandle,
+    action: deskdive::host::ExternalAction,
+) -> (deskdive::host::ClientId, deskdive::host::RequestState) {
+    use deskdive::host::{
+        ActRequest, ExternalReply, ExternalRequest as R, RequestId, RequestState,
+    };
+    let local = LocalHost::new(control.clone());
+    let host = local.external().unwrap();
+    let ExternalReply::Registered(caps) = host.request(R::RegisterClient).await.unwrap() else {
+        panic!()
+    };
+    let client = caps.client_scope;
+    assert!(matches!(
+        host.request(R::BeginTurn {
+            client,
+            request_id: RequestId(1)
+        })
+        .await
+        .unwrap(),
+        ExternalReply::Result(RequestState::Begun(_))
+    ));
+    let ExternalReply::Image { viewport, .. } = host
+        .request(R::Observe {
+            client,
+            include_image: true,
+            monitor_id: None,
+            roi: None,
+            max_size: None,
+            since_observation_id: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let ExternalReply::Result(state) = host
+        .request(R::Act {
+            client,
+            request_id: RequestId(2),
+            action: ActRequest {
+                observation: viewport.source,
+                coordinates: Default::default(),
+                options: Default::default(),
+                action,
+            },
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    (client, state)
+}
+
+#[tokio::test]
+async fn correlated_block_preserves_only_progress_and_refusal_after_a_landed_step() {
+    use deskdive::host::{
+        ExternalAction, ExternalReply, ExternalRequest as R, RequestId, RequestState,
+        SubmissionOutcome,
+    };
+    for protected in [true, false] {
+        let desktop = Arc::new(Desktop::default());
+        let mut cfg = config();
+        cfg.action_block_enabled = true;
+        let reason = if protected {
+            *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Protected);
+            "protected_entry"
+        } else {
+            cfg.policy.denied_actions.push(policy::ActionClass::Text);
+            "policy_denied"
+        };
+        let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+        let block = ActionBlock::new(vec![
+            ActionBlockStep::PressKey {
+                chord: vec!["Tab".into()],
+            },
+            ActionBlockStep::TypeText {
+                text: "private-block-canary".into(),
+            },
+        ])
+        .unwrap();
+        let (client, state) =
+            correlated_action(&control, ExternalAction::Update(Update::Block(block))).await;
+        assert_eq!(desktop.io.applied.lock().unwrap().len(), 1, "{state:?}");
+        let RequestState::Submitted(receipt) = state else {
+            panic!("{state:?}")
+        };
+        assert!(receipt.observation.is_none());
+        assert!(
+            matches!(&receipt.outcome, SubmissionOutcome::Block(BlockOutcome::Aborted {
+                completed_steps: 1, planned_steps: 1, reason: r, ..
+            }) if r == reason),
+            "{receipt:?}"
+        );
+        if protected {
+            assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+            let local = LocalHost::new(control);
+            assert_eq!(
+                local
+                    .external()
+                    .unwrap()
+                    .request(R::GetResult {
+                        client,
+                        request_id: RequestId(2)
+                    })
+                    .await
+                    .unwrap(),
+                ExternalReply::Result(RequestState::Refused(RefusalCode::ResultUnavailable))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn correlated_block_aborts_before_protected_review_consumes_the_request() {
+    use deskdive::host::{
+        ExternalAction, ExternalReply, ExternalRequest, RequestId, RequestState, SubmissionOutcome,
+    };
+    let desktop = Arc::new(Desktop::default());
+    desktop
+        .entry_samples
+        .lock()
+        .unwrap()
+        .extend([TextEntryEvidence::Clear, TextEntryEvidence::Protected]);
+    let control = desktop
+        .start_with(
+            ControlConfig {
+                action_block_enabled: true,
+                execution_mode: ExecutionMode::StepConfirm,
+                ..config()
+            },
+            Arc::new(NoopDecider),
+        )
+        .await;
+    let block = ActionBlock::new(vec![
+        ActionBlockStep::TypeText {
+            text: "private-block-canary".into(),
+        },
+        ActionBlockStep::PressKey {
+            chord: vec!["Tab".into()],
+        },
+    ])
+    .unwrap();
+    let (client, state) =
+        correlated_action(&control, ExternalAction::Update(Update::Block(block))).await;
+    let RequestState::Submitted(receipt) = state else {
+        panic!("{state:?}")
+    };
+    assert!(receipt.observation.is_none());
+    assert!(
+        matches!(&receipt.outcome, SubmissionOutcome::Block(BlockOutcome::Aborted {
+        completed_steps: 0, planned_steps: 2, state: SessionState::Paused, reason,
+    }) if reason == "protected_entry"),
+        "{receipt:?}"
+    );
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+    assert_eq!(
+        LocalHost::new(control)
+            .external()
+            .unwrap()
+            .request(ExternalRequest::GetResult {
+                client,
+                request_id: RequestId(2),
+            })
+            .await
+            .unwrap(),
+        ExternalReply::Result(RequestState::Refused(RefusalCode::ResultUnavailable))
+    );
+}
+
+#[tokio::test]
+async fn editable_backspace_hold_still_requires_review() {
+    use deskdive::host::{ExternalAction, RequestState, SubmissionOutcome};
+    let desktop = Arc::new(Desktop::default());
+    let control = desktop.start(Arc::new(NoopDecider)).await;
+    let (_, state) = correlated_action(
+        &control,
+        ExternalAction::Hold(HoldSpec {
+            inputs: HeldGroup::Keys {
+                keys: HeldKeys::One(["Backspace".into()]),
+                modifier: None,
+            },
+            duration_ms: 20.try_into().unwrap(),
+        }),
+    )
+    .await;
+    assert!(
+        matches!(&state, RequestState::Submitted(reply) if matches!(reply.outcome, SubmissionOutcome::Reviewing(_))),
+        "{state:?}"
+    );
+    assert_eq!(
+        control.status().await.unwrap().state,
+        SessionState::Reviewing
+    );
 }
 
 #[tokio::test]
@@ -512,6 +819,284 @@ async fn protected_confirmation_erases_canonical_payload_but_retires_id() {
     assert!(desktop.io.applied.lock().unwrap().is_empty());
 }
 
+async fn wait_for_handoff(control: &ControlHandle) {
+    timeout(Duration::from_secs(2), async {
+        while control
+            .status()
+            .await
+            .unwrap()
+            .supervision
+            .unwrap()
+            .review
+            .unwrap()
+            .handoff_ready
+            != Some(true)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn standalone_handoff_releases_before_waiting_for_capture_idle() {
+    let desktop = Arc::new(Desktop::default());
+    let worker = desktop.capture_idle.lock().await;
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Protected);
+    let control = desktop.start(Arc::new(NoopDecider)).await;
+    assert!(matches!(
+        submit(&control, shift_insert()).await,
+        ResultMsg::Failed(_)
+    ));
+    assert!(desktop.io.trace.lock().unwrap().contains(&"release"));
+    assert!(control.resume_local().await.is_err());
+    drop(worker);
+    wait_for_handoff(&control).await;
+    control.resume_local().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_protected_hold_retires_original_request_before_release_reconciles() {
+    for early_release in [false, true] {
+        let (desktop, control, client) = pending_protected_hold(early_release).await;
+        check_protected_handoff(&desktop, &control, client).await;
+    }
+}
+
+async fn pending_protected_hold(
+    early_release: bool,
+) -> (Arc<Desktop>, ControlHandle, deskdive::host::ClientId) {
+    use deskdive::host::ExternalAction;
+    let desktop = Arc::new(Desktop {
+        finish_press: Some(Default::default()),
+        ..Default::default()
+    });
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    cfg.review_policy = ReviewPolicy::Unattended;
+    let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+    let action = correlated_action(
+        &control,
+        ExternalAction::Hold(HoldSpec {
+            inputs: HeldGroup::Keys {
+                keys: HeldKeys::One(["Insert".into()]),
+                modifier: Some(Modifier::Shift),
+            },
+            duration_ms: if early_release { 200 } else { 50 }.try_into().unwrap(),
+        }),
+    );
+    let ((client, _), ()) = tokio::join!(action, async {
+        if early_release {
+            timeout(Duration::from_secs(1), async {
+                while !desktop.modifier_down.load(Ordering::Relaxed) {
+                    tokio::task::yield_now().await;
+                }
+                control.release_all().await.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    });
+    assert!(desktop.modifier_down.load(Ordering::Relaxed));
+    (desktop, control, client)
+}
+
+async fn check_protected_handoff(
+    desktop: &Desktop,
+    control: &ControlHandle,
+    client: deskdive::host::ClientId,
+) {
+    desktop.finish_press.as_ref().unwrap().notify_one();
+    timeout(Duration::from_secs(1), async {
+        loop {
+            let status = control.status().await.unwrap();
+            let review = status.supervision.unwrap().review.unwrap();
+            if review.handoff_ready == Some(false) {
+                assert_eq!(status.state, SessionState::Paused);
+                assert_eq!(review.review_policy, ReviewPolicy::Standard);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(control.resume_local().await.is_err());
+    assert_hold_retired(control, client).await;
+    desktop.release_modifier.store(true, Ordering::Relaxed);
+    wait_for_handoff(control).await;
+    assert!(!desktop.modifier_down.load(Ordering::Relaxed));
+}
+
+async fn assert_hold_retired(control: &ControlHandle, client: deskdive::host::ClientId) {
+    use deskdive::host::{ExternalReply, ExternalRequest, RequestId, RequestState};
+    let local = LocalHost::new(control.clone());
+    assert_eq!(
+        local
+            .external()
+            .unwrap()
+            .request(ExternalRequest::GetResult {
+                client,
+                request_id: RequestId(2)
+            })
+            .await
+            .unwrap(),
+        ExternalReply::Result(RequestState::Refused(RefusalCode::ResultUnavailable))
+    );
+}
+
+async fn finish_late_press(desktop: &Desktop) {
+    desktop.release_modifier.store(true, Ordering::Relaxed);
+    desktop.finish_press.as_ref().unwrap().notify_one();
+    // The compensating release runs only after the protection report is sent.
+    timeout(Duration::from_secs(1), async {
+        while desktop.modifier_down.load(Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_protected_hold_after_stop_retires_request_without_reopening_session() {
+    let (desktop, control, client) = pending_protected_hold(false).await;
+    control.stop().await.unwrap();
+    finish_late_press(&desktop).await;
+    assert_hold_retired(&control, client).await;
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Terminated);
+    assert_eq!(
+        status.supervision.unwrap().review.unwrap().handoff_ready,
+        None
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_protected_hold_after_pause_isolates_without_a_second_pause() {
+    let (desktop, control, client) = pending_protected_hold(false).await;
+    let events = control.session_events().await.unwrap();
+    control.pause().await.unwrap();
+    let paused = control.status().await.unwrap();
+    assert_eq!(paused.state, SessionState::Paused);
+    assert_eq!(
+        paused.supervision.unwrap().review.unwrap().handoff_ready,
+        None
+    );
+    check_protected_handoff(&desktop, &control, client).await;
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(status.execution_epoch, paused.execution_epoch);
+    let pauses: Vec<_> = events
+        .read_after(0)
+        .into_iter()
+        .filter_map(|event| match event.fact {
+            SessionFact::Intervention {
+                kind: InterventionKind::Paused { pause_id, .. },
+                ..
+            } => Some(pause_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pauses, [PauseId(1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_protected_hold_after_reset_leaves_replacement_session_ready() {
+    let (desktop, control, _) = pending_protected_hold(false).await;
+    let SessionResetOutcome::Reset { session_id, .. } = control
+        .reset_session(SessionResetReason::UserRequested)
+        .await
+        .unwrap()
+    else {
+        panic!("session was not reset");
+    };
+    finish_late_press(&desktop).await;
+    let status = control.status().await.unwrap();
+    assert_eq!(status.session_id, session_id);
+    assert_eq!(status.state, SessionState::Ready);
+    assert_eq!(
+        status.supervision.unwrap().review.unwrap().handoff_ready,
+        None
+    );
+}
+
+#[tokio::test]
+async fn protected_hold_waits_for_modifier_reconciliation_and_remembers_the_window() {
+    let desktop = Arc::new(Desktop::default());
+    let control = desktop
+        .start_with(
+            ControlConfig {
+                review_policy: ReviewPolicy::Unattended,
+                ..config()
+            },
+            Arc::new(NoopDecider),
+        )
+        .await;
+    let _ = correlated_action(
+        &control,
+        deskdive::host::ExternalAction::Hold(HoldSpec {
+            inputs: HeldGroup::Keys {
+                keys: HeldKeys::One(["Insert".into()]),
+                modifier: Some(Modifier::Shift),
+            },
+            duration_ms: 200.try_into().unwrap(),
+        }),
+    )
+    .await;
+    assert!(desktop.modifier_down.load(Ordering::Relaxed));
+    let status = control.status().await.unwrap();
+    assert_eq!(status.state, SessionState::Paused);
+    assert_eq!(
+        status.supervision.unwrap().review.unwrap().handoff_ready,
+        Some(false)
+    );
+    assert!(control.resume_local().await.is_err());
+    desktop.release_modifier.store(true, Ordering::Relaxed);
+    wait_for_handoff(&control).await;
+    assert!(!desktop.modifier_down.load(Ordering::Relaxed));
+    control.resume_local().await.unwrap();
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
+    control.observe(Default::default()).await.unwrap();
+    assert!(
+        matches!(submit(&control, shift_insert()).await, ResultMsg::Failed(reason) if reason == "protected_entry")
+    );
+}
+
+#[tokio::test]
+async fn unavailable_probe_in_another_window_never_sends_pinned_text_to_decider() {
+    let desktop = Arc::new(Desktop {
+        entry: Mutex::new(Some(TextEntryEvidence::Protected)),
+        entry_source: Some(InterventionSource::Win32LowLevelHook),
+        unavailable_window: Some(WindowIdentity {
+            id: "43".into(),
+            app: Some("Files".into()),
+            process_id: None,
+            lifetime: None,
+        }),
+        ..Default::default()
+    });
+    desktop.io.window.store(42, Ordering::Relaxed);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let control = desktop
+        .start(Arc::new(RiskProbe::Count(calls.clone())))
+        .await;
+    control.observe(Default::default()).await.unwrap();
+    assert!(matches!(
+        submit(&control, shift_insert()).await,
+        ResultMsg::Failed(_)
+    ));
+    wait_for_handoff(&control).await;
+    control.resume_local().await.unwrap();
+    *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
+    control.observe(Default::default()).await.unwrap();
+    let result = submit(&control, Update::Ready(Action::Text("private".into()))).await;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(result, ResultMsg::Failed("protected_entry".into()));
+    assert!(desktop.io.applied.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn positive_protection_survives_unavailable_entry_evidence_for_the_same_window() {
     for source in [
@@ -525,12 +1110,30 @@ async fn positive_protection_survives_unavailable_entry_evidence_for_the_same_wi
             ..Default::default()
         });
         desktop.io.window.store(42, Ordering::Relaxed);
-        let control = desktop.start(Arc::new(NoopDecider)).await;
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let control = desktop
+            .start(Arc::new(RiskProbe::Count(calls.clone())))
+            .await;
+        // This fake's entry probe carries no native identity. Supply the known foreground.
+        control.observe(Default::default()).await.unwrap();
         assert_eq!(
             submit(&control, shift_insert()).await.wire_payload(),
             serde_json::json!({"status":"failed", "reason":"protected_entry"})
         );
 
+        assert_eq!(desktop.io.captures.load(Ordering::Relaxed), 1);
+        let resume = || async {
+            let status = control.status().await.unwrap();
+            assert_eq!(status.state, SessionState::Paused);
+            let review = status.supervision.unwrap().review.unwrap();
+            assert!(review.local_resume_required);
+            assert_eq!(review.handoff_ready, Some(true));
+            assert!(control.resume().await.is_err());
+            let captures = desktop.io.captures.load(Ordering::Relaxed);
+            control.resume_local().await.unwrap();
+            assert_eq!(desktop.io.captures.load(Ordering::Relaxed), captures);
+        };
+        resume().await;
         // Unavailable is the adapter's result when its protection probe times out.
         *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
         control.observe(Default::default()).await.unwrap();
@@ -538,26 +1141,31 @@ async fn positive_protection_survives_unavailable_entry_evidence_for_the_same_wi
             assert!(matches!(submit(&control, update).await,
                 ResultMsg::Failed(reason) if reason == "protected_entry"));
             assert_eq!(control.status().await.unwrap().review_id, None);
+            resume().await;
         }
         assert!(desktop.io.applied.lock().unwrap().is_empty());
+
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
 
         // Ordinary optional evidence is still sufficient for a different window.
         desktop.io.window.store(43, Ordering::Relaxed);
         control.observe(Default::default()).await.unwrap();
         assert!(matches!(
             submit(&control, shift_insert()).await,
-            ResultMsg::Executed { .. }
+            ResultMsg::AppliedUnverified { .. }
         ));
         desktop.io.window.store(42, Ordering::Relaxed);
         control.observe(Default::default()).await.unwrap();
         assert!(matches!(submit(&control, shift_insert()).await,
             ResultMsg::Failed(reason) if reason == "protected_entry"));
         *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Clear);
+        resume().await;
         assert!(matches!(
             submit(&control, shift_insert()).await,
-            ResultMsg::Executed { .. }
+            ResultMsg::AppliedUnverified { .. }
         ));
         assert_eq!(desktop.io.applied.lock().unwrap().len(), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }
 
@@ -590,10 +1198,53 @@ async fn equal_unavailable_entry_samples_respect_the_effective_review_policy() {
                 .unwrap();
             assert_eq!(approved, id);
             assert!(
-                matches!(outcome, Ok(ResultMsg::Executed { .. })),
+                matches!(outcome, Ok(ResultMsg::AppliedUnverified { .. })),
                 "{outcome:?}"
             );
             assert_eq!(desktop.io.applied.lock().unwrap().len(), 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_uia_or_at_spi_evidence_is_strict_only_when_configured() {
+    for source in [
+        InterventionSource::Win32LowLevelHook,
+        #[cfg(target_os = "linux")]
+        InterventionSource::XInput2,
+    ] {
+        for review_policy in [
+            ReviewPolicy::Standard,
+            ReviewPolicy::Reduced,
+            ReviewPolicy::Unattended,
+        ] {
+            for strict in [false, true] {
+                let desktop = Arc::new(Desktop {
+                    entry: Mutex::new(Some(TextEntryEvidence::Unavailable)),
+                    entry_source: Some(source),
+                    ..Default::default()
+                });
+                let mut cfg = ControlConfig {
+                    review_policy,
+                    ..config()
+                };
+                cfg.policy.require_verified_non_protected_entry = strict;
+                let control = desktop.start_with(cfg, Arc::new(NoopDecider)).await;
+                let result = submit(&control, shift_insert()).await;
+                if strict {
+                    assert_eq!(result, ResultMsg::Failed("entry_evidence_required".into()));
+                } else {
+                    assert!(
+                        matches!(result, ResultMsg::AppliedUnverified { .. }),
+                        "{source:?} {review_policy:?} {result:?}"
+                    );
+                }
+                assert_eq!(control.status().await.unwrap().review_id, None);
+                assert_eq!(
+                    desktop.io.applied.lock().unwrap().len(),
+                    usize::from(!strict)
+                );
+            }
         }
     }
 }
@@ -634,7 +1285,21 @@ async fn protection_discovered_while_reviewing_survives_return_to_the_original_s
     *desktop.entry.lock().unwrap() = Some(TextEntryEvidence::Unavailable);
     desktop.io.confirm(id);
     assert_eq!(control.status().await.unwrap().review_id, None);
-    control.resume().await.unwrap();
+    assert!(control.resume().await.is_err());
+    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    desktop.io.hud.push(OverlayEvent::ResumeClicked {
+        verified_origin: true,
+    });
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if control.status().await.unwrap().state == SessionState::Ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(matches!(submit(&control, shift_insert()).await,
         ResultMsg::Failed(reason) if reason == "protected_entry"));
     assert_eq!(control.status().await.unwrap().review_id, None);
@@ -672,7 +1337,7 @@ async fn strict_review_requires_clear_entry_at_both_post_acceptance_checks() {
         assert_eq!(approved, id);
         assert!(desktop.entry_samples.lock().unwrap().is_empty());
         if allowed {
-            assert!(matches!(outcome, Ok(ResultMsg::Executed { .. })));
+            assert!(matches!(outcome, Ok(ResultMsg::AppliedUnverified { .. })));
         } else {
             assert!(
                 matches!(outcome, Ok(ResultMsg::Failed(reason)) if reason == ERR_DRIFT_CANCELLED)
@@ -763,12 +1428,76 @@ async fn missing_trusted_confirmation_is_an_immediate_typed_refusal() {
     }
 }
 
+#[tokio::test]
+async fn local_denials_never_send_the_proposal_to_risk_advice() {
+    for rule in [
+        "denied_apps",
+        "denied_actions",
+        "allowed_apps",
+        "allowed_url_hosts",
+    ] {
+        let mut cfg = config();
+        let mut update = Update::Ready(Action::Text("private-proposal".into()));
+        match rule {
+            "denied_apps" => cfg.policy.denied_apps.push("Editor".into()),
+            "denied_actions" => cfg.policy.denied_actions.push(policy::ActionClass::Text),
+            "allowed_apps" => cfg.policy.allowed_apps.push("Browser".into()),
+            _ => {
+                cfg.policy.allowed_url_hosts.push("allowed.example".into());
+                update = Update::SemanticAction {
+                    intent: "open_url".into(),
+                    target: "https://other.example".into(),
+                    expected_effect: "Page opens".into(),
+                };
+            }
+        }
+        let desktop = Arc::new(Desktop::default());
+        let advice = Arc::new(EscalateAny::default());
+        let control = desktop.start_with(cfg, advice.clone()).await;
+        assert_eq!(
+            submit(&control, update).await,
+            ResultMsg::Failed("policy_denied".into()),
+            "{rule}"
+        );
+        assert_eq!(advice.0.load(Ordering::Relaxed), 0, "{rule}");
+        assert!(desktop.io.applied.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn local_denial_precedes_missing_confirmation_for_a_reviewable_key() {
+    let io = Arc::new(Harness::default());
+    let mut cfg = config();
+    cfg.policy.allowed_apps = vec!["Browser".into()];
+    let control = io
+        .start_with_overlay(cfg, Arc::new(NoopOverlay::new()))
+        .await;
+    assert_eq!(
+        submit(&control, press("Delete")).await,
+        ResultMsg::Failed("policy_denied".into())
+    );
+    assert_eq!(control.status().await.unwrap().review_id, None);
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn external_policy_required_review_without_trusted_overlay_returns_confirmation_unavailable()
 {
+    for policy in [
+        ReviewPolicy::Standard,
+        ReviewPolicy::Reduced,
+        ReviewPolicy::Unattended,
+    ] {
+        check_headless_review(policy).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_headless_review(review_policy: ReviewPolicy) {
     let io = Arc::new(Harness::default());
     let mut cfg = config();
+    cfg.review_policy = review_policy;
     cfg.policy.external = Some(deskdive::config::ExternalPolicy {
         program: "/bin/sh".into(),
         args: vec![
@@ -809,6 +1538,71 @@ async fn external_policy_required_review_without_trusted_overlay_returns_confirm
                 }
             ))
     );
+}
+
+#[tokio::test]
+async fn elevated_preflight_keeps_the_input_unavailable_code_and_specific_detail() {
+    let io = Arc::new(Harness::default());
+    io.preflight
+        .lock()
+        .unwrap()
+        .push_back(CheckResult::Elevated);
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    let control = io.start_with_config(cfg).await;
+    assert_eq!(
+        submit(&control, press("Tab")).await,
+        ResultMsg::Failed("elevated_target".into())
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(
+        control
+            .session_events()
+            .await
+            .unwrap()
+            .read_after(0)
+            .iter()
+            .any(|event| matches!(
+                event.fact,
+                SessionFact::ActuationSettled {
+                    dispatch: DispatchDisposition::NotDispatched,
+                    reason: Some(RefusalCode::InputUnavailable),
+                    ..
+                }
+            ))
+    );
+}
+
+#[test]
+fn refused_action_batches_count_once_across_reads_and_waits_until_progress() {
+    let action = press("Tab");
+    let wait = Update::Ready(Action::Wait(Duration::from_millis(5)));
+    let read = Update::Ready(Action::Inspect { target: None });
+    let refused = ResultMsg::Failed("policy_denied".into());
+    let confirmed = ResultMsg::Verified(Evidence {
+        observation_id: 2,
+        verdict: Verdict::Confirmed {
+            reason: "Changed".into(),
+        },
+        elapsed: Duration::ZERO,
+    });
+    let mut streak = 0;
+    let mut settle = |batch: &[(&Update, &ResultMsg)]| {
+        ResultMsg::check_refused_batch(&mut streak, batch.iter().copied())
+    };
+    let rejected = [
+        (&action, &refused),
+        (&action, &refused),
+        (&read, &confirmed),
+    ];
+    settle(&rejected).unwrap();
+    settle(&rejected).unwrap();
+    settle(&[(&action, &refused), (&action, &confirmed)]).unwrap();
+    for _ in 0..2 {
+        settle(&rejected).unwrap();
+        settle(&[(&wait, &confirmed), (&read, &refused)]).unwrap();
+    }
+    assert!(matches!(settle(&rejected), Err(ModelError::NoProgress(_))));
 }
 
 #[tokio::test]
@@ -991,7 +1785,7 @@ async fn only_a_matching_hud_click_or_exclusively_consumed_physical_chord_can_co
             .unwrap()
             .unwrap();
         assert_eq!(approved, id);
-        assert!(matches!(result, Ok(ResultMsg::Executed { .. })));
+        assert!(matches!(result, Ok(ResultMsg::AppliedUnverified { .. })));
         assert_eq!(io.applied.lock().unwrap().len(), 1);
     }
 }
@@ -1016,7 +1810,7 @@ async fn backspace_requires_positive_focused_control_evidence_and_no_modifier() 
         } else {
             assert!(matches!(
                 submit(&control, press("Backspace")).await,
-                ResultMsg::Executed { .. }
+                ResultMsg::AppliedUnverified { .. }
             ));
             review(
                 &control,
@@ -1228,12 +2022,146 @@ async fn russian_commands_chatter_and_destructive_labels_use_unicode_words() {
 }
 
 #[tokio::test]
-async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() {
+async fn both_review_captures_use_only_valid_visible_window_geometry() {
+    let outer = Rect {
+        x: -20,
+        y: 10,
+        width: 640,
+        height: 480,
+    };
+    let visible = Rect {
+        x: 40,
+        y: 30,
+        width: 500,
+        height: 430,
+    };
+    for capture in [1, 2] {
+        for (bounds, visible, x, allowed) in [
+            (outer, visible, 0, true),
+            (outer, visible, 6, false),
+            (
+                outer,
+                Rect {
+                    width: 0,
+                    ..visible
+                },
+                0,
+                false,
+            ),
+            (
+                outer,
+                Rect {
+                    width: 640,
+                    ..visible
+                },
+                0,
+                false,
+            ),
+            (Rect { x: -21, ..outer }, visible, 0, false),
+        ] {
+            let desktop = Arc::new(Desktop {
+                geometry: Some(WindowGeometry {
+                    outer_bounds: bounds,
+                    visible_frame_bounds: Some(visible),
+                }),
+                ..Default::default()
+            });
+            desktop.display_layout.lock().unwrap().push(MonitorInfo {
+                id: "display".into(),
+                bounds: outer,
+                scale_factor: 1.,
+                primary: true,
+                work_area: None,
+            });
+            let frame = desktop.io.observe(Default::default()).await.unwrap();
+            let mut frames = [frame.clone(), frame.clone(), frame];
+            Arc::make_mut(&mut frames[capture].frame).put_pixel(x, 3, image::Rgba([255; 4]));
+            desktop.io.observations.lock().unwrap().extend(frames);
+            let control = desktop.start(Arc::new(NoopDecider)).await;
+            let id = review(&control, press("Delete")).await;
+            let mut results = control.review_outcomes();
+            desktop.io.confirm(id);
+            let (_, outcome) = timeout(Duration::from_secs(2), results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                matches!(outcome, Ok(ResultMsg::AppliedUnverified { .. })),
+                allowed,
+                "{outcome:?}"
+            );
+            assert_eq!(
+                desktop.io.applied.lock().unwrap().len(),
+                usize::from(allowed)
+            );
+            control.stop().await.unwrap();
+        }
+        // Whitespace-only window identity or a visible frame extending outside
+        // outer_bounds (even when inside the monitor and capture) must not narrow.
+        for (id, vis) in [
+            ("   ", visible),
+            (
+                "w",
+                Rect {
+                    x: -21,
+                    y: 10,
+                    width: 500,
+                    height: 430,
+                },
+            ),
+        ] {
+            let desktop = Arc::new(Desktop {
+                geometry: Some(WindowGeometry {
+                    outer_bounds: outer,
+                    visible_frame_bounds: Some(vis),
+                }),
+                ..Default::default()
+            });
+            let monitor = Rect {
+                x: -40,
+                y: 0,
+                width: 720,
+                height: 520,
+            };
+            desktop.display_layout.lock().unwrap().push(MonitorInfo {
+                id: "display".into(),
+                bounds: monitor,
+                scale_factor: 1.,
+                primary: true,
+                work_area: None,
+            });
+            let mut frame = desktop.io.observe(Default::default()).await.unwrap();
+            if let Some(window) = frame.active_window.as_mut() {
+                window.id = id.into();
+            }
+            let mut frames = [frame.clone(), frame.clone(), frame];
+            Arc::make_mut(&mut frames[capture].frame).put_pixel(0, 3, image::Rgba([255; 4]));
+            desktop.io.observations.lock().unwrap().extend(frames);
+            let control = desktop.start(Arc::new(NoopDecider)).await;
+            let review_id = review(&control, press("Delete")).await;
+            let mut results = control.review_outcomes();
+            desktop.io.confirm(review_id);
+            let (_, outcome) = timeout(Duration::from_secs(2), results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(outcome, Ok(ResultMsg::Failed(_))),
+                "{id:?} {vis:?}: {outcome:?}"
+            );
+            assert!(desktop.io.applied.lock().unwrap().is_empty());
+            control.stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn review_refreshes_pixels_on_the_selected_monitor_at_configured_resolution() {
     let desktop = Arc::new(Desktop::default());
     let control = desktop.start(Arc::new(NoopDecider)).await;
     let mcp = CaptureRequest {
         monitor_id: Some("remote".into()),
-        max_size: None,
+        max_size: Some((32, 24)),
     };
     control.observe(mcp.clone()).await.unwrap();
     desktop.io.pixel.store(200, Ordering::Relaxed);
@@ -1242,12 +2170,16 @@ async fn review_and_confirmation_ignore_cached_pixels_and_mcp_capture_options() 
     desktop.io.confirm(id);
     assert!(matches!(
         results.recv().await.unwrap().1,
-        Ok(ResultMsg::Executed { .. })
+        Ok(ResultMsg::AppliedUnverified { .. })
     ));
-    assert_eq!(
-        *desktop.requests.lock().unwrap(),
-        [mcp, config().capture, config().capture, config().capture]
-    );
+    let requests = desktop.requests.lock().unwrap();
+    assert_eq!(requests[0], mcp);
+    // Proposal, approval, final preflight and post-dispatch comparison.
+    let selected = CaptureRequest {
+        monitor_id: mcp.monitor_id,
+        ..config().capture
+    };
+    assert_eq!(requests[1..], vec![selected; 4]);
     assert_eq!(desktop.io.applied.lock().unwrap()[0].0, 4);
 }
 
@@ -1316,6 +2248,7 @@ async fn unverified_and_stale_clicks_preserve_the_prompt_and_allow_an_immediate_
             [(prompt.presentation_id, false), (previous, true)]
         {
             io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+                released_at: tokio::time::Instant::now(),
                 review_id: id,
                 presentation_id,
                 verified_origin,
@@ -1346,7 +2279,7 @@ async fn unverified_and_stale_clicks_preserve_the_prompt_and_allow_an_immediate_
                     .unwrap()
                     .unwrap()
                     .1,
-                Ok(ResultMsg::Executed { .. })
+                Ok(ResultMsg::AppliedUnverified { .. })
             ));
         }
         assert_eq!(io.applied.lock().unwrap().len(), 1);
@@ -1378,9 +2311,11 @@ async fn dialog_and_super_actions_require_review() {
     }
 }
 
-struct EscalateAny;
+#[derive(Default)]
+struct EscalateAny(std::sync::atomic::AtomicUsize);
 impl Decider for EscalateAny {
     fn risk_escalation(&self, _: Ctx, _: RiskInput) -> Decision<RiskEscalation> {
+        self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async { Ok(RiskEscalation::Review) })
     }
     fn addressability(&self, _: Ctx, _: String) -> Decision<AddressabilityVerdict> {
@@ -1391,6 +2326,137 @@ impl Decider for EscalateAny {
     }
     fn rerank_candidates(&self, _: Ctx, _: RerankInput) -> Decision<RerankVerdict> {
         unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn reduced_skips_only_routine_edits_and_never_requests_risk_advice() {
+    let chord = |modifier: &str, key: &str| {
+        Update::Ready(Action::Key {
+            chord: vec![modifier.into(), key.into()],
+        })
+    };
+    let text = |value: &str| Update::Ready(Action::Text(value.into()));
+    let paste = |value: &str| Update::SemanticAction {
+        intent: "Clipboard_Paste".into(),
+        target: value.into(),
+        expected_effect: "inserted".into(),
+    };
+    let routine = [
+        press("Enter"),
+        press("Return"),
+        press("KP_Enter"),
+        press("Backspace"),
+        press("Delete"),
+        press("Del"),
+        text("\x08"),
+        text("a\nb"),
+        text("a\rb"),
+        paste("a\r\nb"),
+    ];
+    let high = [
+        press("Ctrl+Enter"),
+        chord("Shift", "Delete"),
+        chord("Ctrl", "Backspace"),
+        chord("Ctrl", "W"),
+        chord("Cmd", "q"),
+        chord("Alt", "F4"),
+        text("rm draft\n"),
+        text("a\x08b\n"),
+        text("\x7f"),
+        paste("chmod file\r"),
+        paste("a\x08"),
+        paste("\x7f\n"),
+        paste("Delete\n"),
+        support::query_click("确认付款"),
+        Update::Ready(Action::Drag {
+            from: Target::Query("draft".into()),
+            to: Target::Query("Удалить".into()),
+        }),
+    ];
+    for (update, high_impact) in routine
+        .iter()
+        .map(|u| (u, false))
+        .chain(high.iter().map(|u| (u, true)))
+    {
+        for review_policy in [ReviewPolicy::Standard, ReviewPolicy::Reduced] {
+            let desktop = Arc::new(Desktop {
+                focus: Some(("Editor", "Canvas", Some(false))),
+                ..Default::default()
+            });
+            let advice = Arc::new(EscalateAny::default());
+            let control = desktop
+                .start_with(
+                    ControlConfig {
+                        review_policy,
+                        ..config()
+                    },
+                    advice.clone(),
+                )
+                .await;
+            if high_impact || review_policy == ReviewPolicy::Standard {
+                let id = review(&control, update.clone()).await;
+                assert_eq!(desktop.io.last_review().review_id, id);
+                assert!(desktop.io.applied.lock().unwrap().is_empty());
+            } else {
+                let result = submit(&control, update.clone()).await;
+                assert!(
+                    matches!(
+                        result,
+                        ResultMsg::AppliedUnverified { .. } | ResultMsg::Verified(_)
+                    ),
+                    "{update:?} {result:?}"
+                );
+                assert_eq!(desktop.io.applied.lock().unwrap().len(), 1);
+                assert!(
+                    !desktop
+                        .io
+                        .scenes
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| matches!(s.pill, PillState::Reviewing(_)))
+                );
+            }
+            assert_eq!(
+                advice.0.load(Ordering::Relaxed),
+                0,
+                "{review_policy:?} {update:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_standard_consults_advice_for_an_ordinary_key_or_editable_backspace() {
+    for review_policy in [
+        ReviewPolicy::Standard,
+        ReviewPolicy::Reduced,
+        ReviewPolicy::Unattended,
+    ] {
+        for key in ["Tab", "Backspace"] {
+            let desktop = Arc::new(Desktop::default());
+            let advice = Arc::new(EscalateAny::default());
+            let control = desktop
+                .start_with(
+                    ControlConfig {
+                        review_policy,
+                        ..config()
+                    },
+                    advice.clone(),
+                )
+                .await;
+            if review_policy == ReviewPolicy::Standard {
+                review(&control, press(key)).await;
+                assert_eq!(advice.0.load(Ordering::Relaxed), 1);
+            } else {
+                assert!(matches!(
+                    submit(&control, press(key)).await,
+                    ResultMsg::AppliedUnverified { .. }
+                ));
+                assert_eq!(advice.0.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 }
 
@@ -1410,7 +2476,7 @@ async fn display_gap_blocks_review_before_confirm_and_after_layout_change() {
         work_area: None,
     };
     *desktop.display_layout.lock().unwrap() = vec![monitor(-20, 480), monitor(300, 240)];
-    let control = desktop.start(Arc::new(EscalateAny)).await;
+    let control = desktop.start(Arc::new(EscalateAny::default())).await;
     let click = Update::Ready(Action::Click {
         target: Target::Point(NormPoint { x: 0.75, y: 0.75 }),
         button: MouseButton::Left,
@@ -1462,7 +2528,7 @@ async fn display_bounds_change_remaps_or_blocks_reviewed_points() {
         height: 100,
     };
     let desktop = Arc::new(Desktop::default());
-    let control = desktop.start(Arc::new(EscalateAny)).await;
+    let control = desktop.start(Arc::new(EscalateAny::default())).await;
     let click = |x| {
         Update::Ready(Action::Click {
             target: Target::Point(NormPoint { x, y: 0.5 }),
@@ -1554,7 +2620,9 @@ async fn hud_resume_reconnects_failed_monitor_and_allows_physical_resume() {
     })
     .await
     .unwrap();
-    desktop.io.hud.push(OverlayEvent::ResumeClicked);
+    desktop.io.hud.push(OverlayEvent::ResumeClicked {
+        verified_origin: true,
+    });
     tokio::task::yield_now().await;
     assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
     assert!(control.resume().await.is_err());
@@ -1567,7 +2635,9 @@ async fn hud_resume_reconnects_failed_monitor_and_allows_physical_resume() {
     .unwrap();
     timeout(Duration::from_secs(2), async {
         loop {
-            desktop.io.hud.push(OverlayEvent::ResumeClicked);
+            desktop.io.hud.push(OverlayEvent::ResumeClicked {
+                verified_origin: true,
+            });
             if control.status().await.unwrap().state == SessionState::Ready {
                 break;
             }
@@ -1625,21 +2695,28 @@ async fn guide_and_step_confirm_cannot_be_downgraded_and_keep_read_only_actions(
 }
 
 enum RiskProbe {
+    Count(Arc<std::sync::atomic::AtomicUsize>),
     Offline,
     Slow,
 }
 impl Decider for RiskProbe {
     fn risk_escalation(&self, ctx: Ctx, input: RiskInput) -> Decision<RiskEscalation> {
-        assert!(matches!(input.update, Update::Ready(Action::Click { .. })));
-        assert!(
-            (Duration::from_secs(2)..=Duration::from_secs(3))
-                .contains(&(ctx.deadline - Instant::now()))
-        );
+        if !matches!(self, Self::Count(_)) {
+            assert!(matches!(input.update, Update::Ready(Action::Click { .. })));
+            assert!(
+                (Duration::from_secs(2)..=Duration::from_secs(3))
+                    .contains(&(ctx.deadline - Instant::now()))
+            );
+        }
         match self {
             Self::Offline => {
                 Box::pin(async { Err(ModelError::Transport("connection reset".into())) })
             }
             Self::Slow => Box::pin(std::future::pending()),
+            Self::Count(calls) => {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Ok(RiskEscalation::Allow) })
+            }
         }
     }
     fn addressability(&self, _: Ctx, _: String) -> Decision<AddressabilityVerdict> {

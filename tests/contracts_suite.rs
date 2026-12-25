@@ -290,7 +290,11 @@ fn v2_keeps_the_old_submission_closed_and_negotiates_options_separately() {
         json!("submit_capabilities")
     );
     assert_eq!(
-        serde_json::to_value(IpcResponse::SubmitCapabilities { options: false }).unwrap(),
+        serde_json::to_value(IpcResponse::SubmitCapabilities {
+            options: false,
+            desktop_post_v1: false,
+        })
+        .unwrap(),
         json!({"submit_capabilities":{"options":false}})
     );
 }
@@ -318,7 +322,10 @@ async fn unsupported_submit_options_are_rejected_before_dispatch() {
     let update = Update::Ready(Action::Text("once".into()));
     assert_eq!(
         server.request(IpcRequest::SubmitCapabilities).await,
-        IpcResponse::SubmitCapabilities { options: true }
+        IpcResponse::SubmitCapabilities {
+            options: true,
+            desktop_post_v1: true,
+        }
     );
     assert!(matches!(
         server
@@ -419,6 +426,9 @@ fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
         "[routing]\nspeech='disabled'\nbrain='local'\nmotor='direct'\nverify='os'\n[profiles.local]\nadapter='openai-compat'\nmodel='test'\nendpoint='http://127.0.0.1:1234/v1'",
     ).unwrap();
     assert!(app.screenshots.dir.is_none() && !app.ui.share_annotations);
+    assert_eq!(app.screenshots.macos_stream_idle_secs, 0);
+    assert!(!app.ui.voice_transcript && !app.ui.native_ocr);
+    assert_eq!(app.routing.iter().count(), 5);
     assert!(!app.control.conversational_pointing && !app.control.interrupt_on_external_input);
     assert_eq!(app.control.unknown_text_focus, UnknownTextFocus::Block);
     assert!(
@@ -445,7 +455,7 @@ fn legacy_config_and_plain_run_leave_optional_capabilities_off() {
 
 #[test]
 fn v1_settings_default_safely_and_round_trip_named_routes() {
-    use deskdive::config::{QwenRegion, UplinkKind};
+    use deskdive::config::QwenRegion;
     use deskdive::control::{ActionPacing, ExecutionMode};
 
     let base = AppConfig::from_toml_str("version = 1\n[routing]\n").unwrap();
@@ -463,7 +473,7 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
     assert_eq!(base.control.max_session_micro_usd, None);
     assert_eq!(base.ui.skin.as_str(), "default");
     assert!(!base.ui.onboarding_completed);
-    assert!(!base.memory.enabled && base.uplinks.is_empty());
+    assert!(!base.memory.enabled);
     assert_eq!(base.memory.profile.as_str(), "default");
 
     let config = AppConfig::from_toml_str(
@@ -496,10 +506,6 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
         min_speech_ms = 120
         max_session_micro_usd = 10000000
         monitor_id = "left"
-        [uplinks.editor]
-        kind = "acp"
-        executable = "editor"
-        argv = ["--acp"]
     "#,
     )
     .unwrap();
@@ -520,8 +526,6 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
     assert_eq!(config.control.max_session_micro_usd, Some(10_000_000));
     assert_eq!(config.memory.profile.as_str(), "project-1");
     assert!(config.ui.motion_trail && config.ui.onboarding_completed);
-    assert_eq!(config.uplinks["editor"].kind, UplinkKind::Acp);
-    assert!(!config.uplinks["editor"].enabled);
     let runtime = deskdive::control::ControlConfig::from(&config.control);
     assert_eq!(runtime.execution_mode, ExecutionMode::DryRun);
     assert_eq!(runtime.pacing, ActionPacing::Calm);
@@ -565,12 +569,7 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
         }
     }
     let mut edited = config;
-    edited
-        .uplinks
-        .get_mut("editor")
-        .unwrap()
-        .argv
-        .push("sk-secret".into());
+    edited.providers.get_mut("omni").unwrap().model = Some("sk-secret".into());
     assert!(toml::to_string(&edited).is_err());
 }
 
@@ -578,7 +577,7 @@ fn v1_settings_default_safely_and_round_trip_named_routes() {
 fn both_config_readers_recognize_unversioned_v1_sections() {
     for section in [
         "[memory]\nprofile='team'",
-        "[uplinks.editor]\nkind='acp'\nexecutable='editor'",
+        "[uplinks]",
         "[ui]\nskin='reef'",
         "[control]\nexecution_mode='guide'",
         "[providers.chat]\nkind='openai'",
@@ -629,6 +628,286 @@ fn a_qwen_workspace_or_explicit_endpoint_is_required_for_38() {
             routes.profiles[&routes.routing.brain].endpoint.as_deref(),
             Some(expected)
         );
+    }
+}
+
+#[tokio::test]
+async fn mcp_repeats_count_distinct_actuations_per_client_and_epoch() {
+    use deskdive::{
+        control::{GrantOwner, ResultMsg},
+        host::{
+            ActRequest, ExternalAction, ExternalReply, ExternalRequest as R, Host, LocalHost,
+            Rejection, RequestId, RequestState, SubmissionOutcome,
+        },
+    };
+    use std::sync::atomic::Ordering;
+    let io = Arc::new(Harness::default());
+    let owner = io.start().await;
+    let local = LocalHost::new(owner.clone());
+    let host = local.external().unwrap();
+    let register = || async {
+        let ExternalReply::Registered(caps) = host.request(R::RegisterClient).await.unwrap() else {
+            panic!()
+        };
+        caps.client_scope
+    };
+    let a = register().await;
+    let b = register().await;
+    let action = || {
+        Update::Ready(Action::Click {
+            target: Target::Point(NormPoint { x: 0.5, y: 0.5 }),
+            button: MouseButton::Left,
+            count: 1,
+        })
+    };
+    for (client, id) in [(a, 1), (a, 2), (b, 1), (a, 3), (a, 4)] {
+        io.window.fetch_add(1, Ordering::Relaxed);
+        let ExternalReply::Image { viewport, .. } = host
+            .request(R::Observe {
+                client,
+                include_image: true,
+                monitor_id: None,
+                roi: None,
+                max_size: None,
+                since_observation_id: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        let request_id = RequestId(id);
+        let request = R::Act {
+            client,
+            request_id,
+            action: ActRequest {
+                observation: viewport.source,
+                coordinates: Default::default(),
+                options: Default::default(),
+                action: ExternalAction::Update(action()),
+            },
+        };
+        let result = host.request(request.clone()).await.unwrap();
+        assert_eq!(host.request(request).await.unwrap(), result);
+        assert_eq!(
+            host.request(R::GetResult { client, request_id })
+                .await
+                .unwrap(),
+            result
+        );
+        let ExternalReply::Result(RequestState::Submitted(reply)) = result else {
+            panic!("{result:?}")
+        };
+        if id == 4 {
+            assert!(
+                matches!(reply.outcome, SubmissionOutcome::Rejected(Rejection::Nack {ref reason,..})
+                if reason.contains("Repeated identical"))
+            );
+        } else {
+            assert!(
+                matches!(reply.outcome, SubmissionOutcome::Applied { .. }),
+                "{reply:?}"
+            );
+        }
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 4);
+    let submit = |update| async {
+        owner
+            .submit_with_owner(
+                GrantOwner::Mcp,
+                envelope(&owner.status().await.unwrap()),
+                update,
+            )
+            .await
+            .unwrap()
+    };
+    for _ in 0..3 {
+        io.window.fetch_add(1, Ordering::Relaxed);
+        owner.observe(Default::default()).await.unwrap();
+        assert!(!matches!(submit(action()).await, ResultMsg::Nack { .. }));
+        submit(Update::Ready(Action::Wait(std::time::Duration::ZERO))).await;
+    }
+    assert!(
+        matches!(submit(action()).await, ResultMsg::Nack { reason,.. } if reason.contains("Repeated identical"))
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 7);
+    owner.pause().await.unwrap();
+    owner.resume().await.unwrap();
+    owner.observe(Default::default()).await.unwrap();
+    assert!(!matches!(submit(action()).await, ResultMsg::Nack { .. }));
+    assert_eq!(io.applied.lock().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn only_local_resume_can_unlock_a_disarmed_owner() {
+    use deskdive::control::{ReviewPolicy, SessionResetReason, SessionState};
+    use deskdive::overlay::OverlayEvent;
+    let io = Arc::new(Harness::default());
+    let mut cfg = support::config();
+    cfg.review_policy = ReviewPolicy::Unattended;
+    cfg.policy.allowed_apps.push("private app".into());
+    cfg.policy.denied_apps.push("private deny".into());
+    cfg.policy.require_verified_non_protected_entry = true;
+    let control = io.start_with_config(cfg).await;
+    let initial = control.status().await.unwrap();
+    let initial_review = initial.supervision.unwrap().review.unwrap();
+    let wire = serde_json::to_value(initial_review).unwrap();
+    assert_eq!(
+        wire,
+        json!({
+            "review_policy":"unattended", "app_scope":"allowlist_and_denylist",
+            "require_verified_non_protected_entry":true, "local_resume_required":false,
+            "handoff_ready":null
+        })
+    );
+    control.pause().await.unwrap();
+    control
+        .reset_session(SessionResetReason::UserRequested)
+        .await
+        .unwrap();
+    assert!(control.resume().await.is_err());
+    io.hud.push(OverlayEvent::ResumeClicked {
+        verified_origin: false,
+    });
+    let locked = control.status().await.unwrap();
+    assert_eq!(locked.state, SessionState::Paused);
+    let review = locked.supervision.unwrap().review.unwrap();
+    assert!(review.local_resume_required && review.handoff_ready.is_none());
+    assert_eq!(review.review_policy, ReviewPolicy::Standard);
+    io.hud.push(OverlayEvent::ResumeClicked {
+        verified_origin: true,
+    });
+    let ready = control.status().await.unwrap();
+    assert_eq!(ready.state, SessionState::Ready);
+    assert!(ready.observation_id.is_none());
+    let review = ready.supervision.unwrap().review.unwrap();
+    assert_eq!(review.review_policy, ReviewPolicy::Standard);
+    assert!(!review.local_resume_required);
+}
+
+#[tokio::test]
+async fn protected_handoff_waits_for_recording_and_stays_locked_on_stop_failure() {
+    use deskdive::{
+        control::{ResultMsg, ReviewPolicy, SessionResetReason, SessionState},
+        daemon::{DaemonServer, IpcResponse},
+        desktop::TextEntryEvidence,
+        overlay::{FakeOverlay, OverlayEvent},
+        recording::{
+            FakeRecordingBackend, RecordingController, RecordingErrorCode, RecordingState,
+        },
+        telemetry::JsonlLedger,
+    };
+    use std::{sync::atomic::Ordering, time::Duration};
+    use tokio::time::timeout;
+    for (operator_stop, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = AppConfig::default();
+        app.control.review_policy = ReviewPolicy::Unattended;
+        app.recording.output_dir = Some(dir.path().join("video").display().to_string());
+        let io = Arc::new(Harness {
+            entry: Some(TextEntryEvidence::Protected),
+            ..Default::default()
+        });
+        let control = io.start_with_config((&app).into()).await;
+        let mut backend =
+            FakeRecordingBackend::default().with_stop_delay(Duration::from_millis(350));
+        if fail {
+            backend = backend.with_stop_error(RecordingErrorCode::EncoderFailed, "private");
+        }
+        let recording =
+            RecordingController::with_backend(app.recording.clone(), None, None, Arc::new(backend));
+        recording.start().await.unwrap();
+        let server = DaemonServer::new(
+            control.clone(),
+            Arc::new(FakeOverlay::new()),
+            dir.path().join("settings.toml"),
+            &app,
+            JsonlLedger::new(dir.path().join("ledger")).unwrap(),
+        )
+        .unwrap()
+        .with_recording(recording.clone());
+        let task = server.run_background();
+        let mut stop = std::pin::pin!(server.request(IpcRequest::RecordStop));
+        if operator_stop {
+            // Keep the operator's request in flight across the protected entry.
+            assert!(futures::poll!(&mut stop).is_pending());
+        }
+        let header = envelope(&control.status().await.unwrap());
+        let result = control
+            .submit(header, Update::Ready(Action::Text("sensitive".into())))
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Failed(reason) if reason == "protected_entry"));
+        let paused = timeout(Duration::from_millis(100), control.status())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(io.trace.lock().unwrap().contains(&"release"));
+        assert_eq!(paused.state, SessionState::Paused);
+        let pending = paused.supervision.unwrap().review.unwrap();
+        assert_eq!(pending.review_policy, ReviewPolicy::Standard);
+        assert_eq!(pending.handoff_ready, Some(false));
+        assert!(pending.local_resume_required);
+        assert!(control.resume_local().await.is_err());
+        assert!(control.resume().await.is_err());
+        assert!(matches!(
+            server.request(IpcRequest::RecordStart).await,
+            IpcResponse::Error { .. }
+        ));
+        if operator_stop {
+            assert_eq!(matches!(stop.await, IpcResponse::Error { .. }), fail);
+        }
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let status = control
+                    .status()
+                    .await
+                    .unwrap()
+                    .supervision
+                    .unwrap()
+                    .review
+                    .unwrap();
+                if control.handoff_stop_failed() || status.handoff_ready == Some(true) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(control.handoff_stop_failed(), fail);
+        control
+            .reset_session(SessionResetReason::UserRequested)
+            .await
+            .unwrap();
+        assert!(control.resume().await.is_err());
+        io.hud.push(OverlayEvent::ResumeClicked {
+            verified_origin: false,
+        });
+        let status = control.status().await.unwrap();
+        assert_eq!(status.state, SessionState::Paused);
+        assert_eq!(
+            status.supervision.unwrap().review.unwrap().handoff_ready,
+            Some(!fail)
+        );
+        let captures = io.captures.load(Ordering::Relaxed);
+        assert_eq!(control.resume_local().await.is_err(), fail);
+        if !fail {
+            let review = control
+                .status()
+                .await
+                .unwrap()
+                .supervision
+                .unwrap()
+                .review
+                .unwrap();
+            assert!(!review.local_resume_required && review.handoff_ready.is_none());
+            assert_eq!(recording.status().state, RecordingState::Idle);
+        }
+        assert_eq!(io.captures.load(Ordering::Relaxed), captures);
+        assert!(io.applied.lock().unwrap().is_empty());
+        server.cancellation_token().cancel();
+        task.await.unwrap();
     }
 }
 
@@ -863,7 +1142,6 @@ fn only_committed_local_origins_are_eligible_to_remember() {
     for remote in [
         CommandOrigin::Model,
         CommandOrigin::Mcp,
-        CommandOrigin::Acp,
         CommandOrigin::ProvisionalSpeech,
     ] {
         assert!(!remote.can_remember());
@@ -882,53 +1160,8 @@ fn only_committed_local_origins_are_eligible_to_remember() {
 }
 
 #[test]
-fn agent_permissions_are_scoped_to_the_offered_job_and_options() {
-    use deskdive::{
-        daemon::{
-            AgentPermissionDecision as Decision, AgentPermissionRequest, InstanceMetadata, JobRef,
-            PromptReceipt, UplinkAdaptor, UplinkCapabilities,
-        },
-        overlay::{ReviewDetails, ReviewPrompt, TrustedPresentation},
-    };
-    let _: Option<&dyn UplinkAdaptor> = None;
-    assert!(!UplinkCapabilities::default().permissions);
-    let job_ref = JobRef(uuid::Uuid::new_v4());
-    let receipt = PromptReceipt { job_ref };
-    let request = AgentPermissionRequest {
-        job_ref: receipt.job_ref,
-        request_id: "req".into(),
-        title: "Build".into(),
-        allow_once: Some("run-once".into()),
-        reject_once: Some("no".into()),
-    };
-    let allow = Decision::AllowOnce {
-        option_id: "run-once".into(),
-    };
-    assert!(request.accepts(job_ref, "req", &allow));
-    assert!(!request.accepts(JobRef(uuid::Uuid::new_v4()), "req", &allow));
-    assert!(!request.accepts(job_ref, "stale", &allow));
-    assert!(request.accepts(
-        job_ref,
-        "req",
-        &Decision::RejectOnce {
-            option_id: "no".into()
-        }
-    ));
-    assert!(request.accepts(job_ref, "req", &Decision::Cancelled));
-    for id in ["no", "allow_always", "expired", ""] {
-        assert!(!request.accepts(
-            job_ref,
-            "req",
-            &Decision::AllowOnce {
-                option_id: id.into()
-            }
-        ));
-    }
-    let agent = TrustedPresentation::AgentPermission {
-        presentation_id: 10,
-        uplink_name: "codex".into(),
-        request,
-    };
+fn desktop_review_ids_and_ipc_requests_remain_distinct() {
+    use deskdive::overlay::{ReviewDetails, ReviewPrompt, TrustedPresentation};
     let desktop = TrustedPresentation::DesktopReview {
         prompt: ReviewPrompt {
             review_id: 5,
@@ -938,18 +1171,13 @@ fn agent_permissions_are_scoped_to_the_offered_job_and_options() {
         },
         preview: None,
     };
-    assert_eq!(agent.presentation_id(), 10);
     assert_eq!(desktop.presentation_id(), 11);
-    let meta = InstanceMetadata {
+    let meta = deskdive::daemon::InstanceMetadata {
         pid: 42,
         nonce: uuid::Uuid::new_v4(),
         protocol_version: deskdive::host::IPC_PROTOCOL_VERSION,
     };
     assert_eq!(serde_json::to_value(&meta).unwrap()["protocol_version"], 2);
-    assert_eq!(
-        serde_json::to_value(receipt).unwrap()["job_ref"],
-        job_ref.0.to_string()
-    );
     for forged in [
         json!({"allow_once":{"option_id":"run-once"}}),
         json!({"prompt":{"text":"ok","origin":"cli"}}),
@@ -1027,10 +1255,9 @@ fn the_panel_can_request_a_card_but_cannot_answer_it() {
     );
     assert!(TrayAvailability::Available.is_hud_visible(HudStyle::Companion, HudStyle::Pill));
     let skin: SkinId = "reef".parse().unwrap();
-    assert!(!QuickPanel::default().permission_pending);
+    assert!(QuickPanel::default().replay_action().is_none());
     let _local_requests = [
         PanelAction::ResetSession,
-        PanelAction::ShowAgentPermission,
         PanelAction::SelectSkin(skin.clone()),
     ];
     let root = tempfile::tempdir().unwrap();
@@ -1191,7 +1418,7 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
     let handle = control.clone();
     let terminal = tokio::spawn(async move {
         handle
-            .command_with_origin(CommandOrigin::Acp, "draft".into())
+            .command_with_origin(CommandOrigin::Tui, "draft".into())
             .await
     });
     let (ctx, brain) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1205,7 +1432,7 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
     .await
     .unwrap();
     assert_eq!(ctx.execution_mode, ExecutionMode::DryRun);
-    assert_eq!(ctx.command_origin, Some(CommandOrigin::Acp));
+    assert_eq!(ctx.command_origin, Some(CommandOrigin::Tui));
     assert!(!terminal.is_finished());
     let old = envelope(&control.status().await.unwrap());
     brain
@@ -1232,6 +1459,139 @@ async fn typed_command_waits_for_the_turn_and_reset_retires_only_the_old_session
         }
     );
     assert_eq!(*io.retired.lock().unwrap(), [old.session_id]);
+}
+
+#[test]
+fn doctor_auth_uses_the_proxy_and_separates_route_evidence_without_fallback() {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("route.toml");
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", origin.local_addr().unwrap());
+    std::fs::write(&config, format!(
+        "version=1\n[routing]\nbrain='chat'\n[providers.chat]\nkind='openai-compat'\nmodel='chosen'\napi_key_env='TEST_KEY'\nendpoint='{endpoint}'\n"
+    )).unwrap();
+    for (status, body, authorized, listed) in [
+        (200, r#"{"data":[{"id":"chosen"}]}"#, true, true),
+        (200, r#"{"data":[{"id":"another"}]}"#, true, false),
+        (401, "response-secret", false, false),
+        (407, "response-secret", false, false),
+    ] {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let route = format!("http://user:proxy-secret@{}", proxy.local_addr().unwrap());
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        cmd.env_clear()
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("TEST_KEY", "key-secret")
+            .env("HTTP_PROXY", &route)
+            .args(["doctor", "--json", "--auth", "--config"])
+            .arg(&config);
+        let serve = std::thread::spawn(move || {
+            let (mut stream, _) = proxy.accept().unwrap();
+            let mut bytes = [0; 2048];
+            let len = stream.read(&mut bytes).unwrap();
+            let request = String::from_utf8_lossy(&bytes[..len]).to_ascii_lowercase();
+            write!(
+                stream,
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            request
+        });
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("-secret"));
+        }
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ok = |name: &str| {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == name)
+                .unwrap_or_else(|| panic!("{report}"))["ok"]
+                .as_bool()
+                .unwrap()
+        };
+        assert_eq!(ok("routed_reachability"), status != 407);
+        assert_eq!(ok("http_auth"), authorized);
+        assert_eq!(ok("catalog"), authorized);
+        assert_eq!(ok("model_capability"), listed);
+        assert_eq!(report["status"] == "ok", listed);
+        let request = serve.join().unwrap();
+        assert!(request.starts_with(&format!("get {endpoint}/models ")));
+        assert!(request.contains("authorization: bearer key-secret"));
+        assert!(request.contains("proxy-authorization: basic "));
+        assert!(matches!(origin.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+}
+
+#[tokio::test]
+async fn doctor_auth_reports_realtime_session_evidence_separately_from_the_upgrade() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("realtime.toml");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::fs::write(&config, format!(
+        "version=1\n[routing]\nbrain='live'\n[providers.live]\nkind='gemini-live'\napi_key_env='TEST_KEY'\nendpoint='ws://{}'\n",
+        listener.local_addr().unwrap()
+    )).unwrap();
+    for accepted in [false, true] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        command
+            .env_clear()
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("TEST_KEY", "key-secret")
+            .args(["doctor", "--json", "--locale", "de", "--auth", "--config"])
+            .arg(&config);
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let setup = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(setup.contains("setup"));
+            let ack = if accepted {
+                r#"{"setupComplete":{}}"#
+            } else {
+                r#"{"error":"response-secret"}"#
+            };
+            ws.send(Message::text(ack)).await.unwrap();
+            assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+        };
+        let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            tokio::join!(command.output(), serve)
+        })
+        .await
+        .unwrap();
+        let output = output.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(!report.to_string().contains("-secret"));
+        let checks = report["checks"].as_array().unwrap();
+        for (name, ok) in [
+            ("routed_reachability", true),
+            ("realtime_auth", accepted),
+            ("model_capability", accepted),
+        ] {
+            assert!(
+                checks.iter().any(|c| c["name"] == name && c["ok"] == ok),
+                "{report}"
+            );
+        }
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "catalog" && c["detail"] == "live not applicable")
+        );
+    }
 }
 
 #[test]
@@ -1780,7 +2140,7 @@ async fn rotation_grant_requires_the_current_connection_and_epoch() {
     assert!(matches!(
         &io.brain_inputs.lock().unwrap()[4],
         BrainInput::ToolResult {
-            result: deskdive::control::ResultMsg::Executed { .. },
+            result: deskdive::control::ResultMsg::AppliedUnverified { .. },
             ..
         }
     ));
@@ -1867,14 +2227,12 @@ async fn client_observe_cannot_change_or_supply_the_dialogue_frame() {
 #[tokio::test]
 async fn overlay_transports_numbered_vectors_and_one_exclusive_trusted_card() {
     use deskdive::{
-        daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef},
         desktop::Rect,
         overlay::{
             ConfirmPreview, FakeOverlay, HudContext, HudPresentation, HudTarget, Overlay,
-            OverlayEvent, PillState, ReviewPrompt, Scene, TrustedPresentation,
+            PillState, ReviewPrompt, Scene, TrustedPresentation,
         },
     };
-    use futures::StreamExt;
     let overlay = FakeOverlay::new();
     let scene = Scene {
         revision: 1,
@@ -1924,77 +2282,32 @@ async fn overlay_transports_numbered_vectors_and_one_exclusive_trusted_card() {
         .await
         .unwrap();
     assert!(overlay.scene().unwrap().shapes.is_empty());
-    assert_eq!(overlay.presentation(), HudPresentation::Trusted(review));
-    let agent = TrustedPresentation::AgentPermission {
-        presentation_id: 8,
-        uplink_name: "codex".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "one".into(),
-            title: "Run".into(),
-            allow_once: Some("once".into()),
-            reject_once: None,
-        },
-    };
-    assert!(
-        overlay
-            .present_trusted(scene.clone(), HudContext::default(), agent.clone())
-            .await
-            .is_err()
-    );
-    overlay.present(scene.clone()).await.unwrap();
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), agent.clone())
-        .await
-        .unwrap();
     assert_eq!(
         overlay.presentation(),
-        HudPresentation::Trusted(agent.clone())
+        HudPresentation::Trusted(review.clone())
     );
+    let TrustedPresentation::DesktopReview {
+        mut prompt,
+        preview,
+    } = review;
+    prompt.presentation_id += 1;
+    let next = TrustedPresentation::DesktopReview { prompt, preview };
     assert!(
         overlay
-            .present_dry_run(scene.clone(), HudContext::default(), vec![drag])
+            .present_trusted(scene.clone(), HudContext::default(), next.clone())
             .await
             .is_err()
     );
-    let mut events = overlay.events();
-    let allow = AgentPermissionDecision::AllowOnce {
-        option_id: "once".into(),
-    };
-    overlay.emit(OverlayEvent::AgentPermissionDecided {
-        presentation_id: 8,
-        decision: allow.clone(),
-    });
-    let old = events.next().await.unwrap().unwrap();
-    assert_eq!(agent.agent_decision(&old), Some(&allow));
     overlay.present(scene.clone()).await.unwrap();
-    let TrustedPresentation::AgentPermission { mut request, .. } = agent else {
-        unreachable!()
-    };
-    request.request_id = "two".into();
-    let next = TrustedPresentation::AgentPermission {
-        presentation_id: 9,
-        uplink_name: "codex".into(),
-        request,
-    };
     overlay
         .present_trusted(scene.clone(), HudContext::default(), next.clone())
         .await
         .unwrap();
-    assert!(next.agent_decision(&old).is_none());
-    overlay.emit(OverlayEvent::AgentPermissionDecided {
-        presentation_id: 9,
-        decision: allow.clone(),
-    });
-    let fresh = events.next().await.unwrap().unwrap();
-    assert_eq!(next.agent_decision(&fresh), Some(&allow));
-
+    overlay.clear_trusted(7).await.unwrap();
+    assert_eq!(overlay.active_trusted(), Some(next.clone()));
     let noop = deskdive::overlay::NoopOverlay::new();
-    assert!(
-        noop.present_trusted(scene.clone(), HudContext::default(), next)
-            .await
-            .is_err()
-    );
+    assert!(!noop.supports_confirmation());
+    assert!(noop.active_trusted().is_none());
     noop.present_dry_run(scene, HudContext::default(), vec![])
         .await
         .unwrap();
@@ -2658,4 +2971,32 @@ async fn physical_hold_sends_cues_only_during_a_live_conversation_and_retires_be
     .await
     .unwrap();
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[test]
+fn workflow_and_review_extensions_are_optional_on_the_original_wire() {
+    use deskdive::{
+        control::Workflow,
+        host::{ExternalAction, HostOperations, ReviewId, SubmissionOutcome, SubmitReply},
+    };
+    let original: HostOperations = serde_json::from_value(json!({"act":true})).unwrap();
+    assert!(!original.workflow_v1 && !original.desktop_post_v1);
+    let data = serde_json::to_value(original).unwrap();
+    assert!(data.get("workflow_v1").is_none() && data.get("desktop_post_v1").is_none());
+    let reply = SubmitReply {
+        outcome: SubmissionOutcome::Reviewing(ReviewId(3)),
+        observation: None,
+        review_progress: None,
+    };
+    let data = serde_json::to_value(&reply).unwrap();
+    assert!(data.get("review_progress").is_none());
+    assert_eq!(serde_json::from_value::<SubmitReply>(data).unwrap(), reply);
+    let data =
+        json!({"steps":[{"wait":{"ms":1}},{"press_key":{"chord":["Tab"]}}],"checkpoints":[1]});
+    let workflow: Workflow = serde_json::from_value(data.clone()).unwrap();
+    let action = ExternalAction::Workflow(Box::new(workflow));
+    assert_eq!(
+        serde_json::to_value(action).unwrap(),
+        json!({"workflow":data})
+    );
 }

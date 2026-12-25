@@ -14,6 +14,7 @@ mod canvas;
 pub mod claim;
 mod execution;
 mod gate;
+pub(crate) use gate::TextFieldContext;
 mod hold;
 mod instant;
 mod lineage;
@@ -28,7 +29,7 @@ pub use crate::models::ExchangeRef;
 pub use crate::surface::{
     SceneInvalidated, SurfaceBinding, SurfaceBindingRef, SurfaceGesture, SurfaceKind,
 };
-pub use block::{ActionBlock, ActionBlockStep, BlockOutcome};
+pub use block::{ActionBlock, ActionBlockStep, BlockOutcome, Workflow, WorkflowStep};
 pub use canvas::{AnnotationLayer, AnnotationLifecycle, AnnotationOwner};
 pub use claim::{ClaimError, DesktopClaim};
 pub use gate::Effect;
@@ -71,9 +72,187 @@ pub enum ExecutionMode {
 }
 
 impl ExecutionMode {
+    pub fn label(self) -> crate::i18n::MsgKey {
+        use crate::i18n::MsgKey::*;
+        match self {
+            Self::Guide => ModeGuide,
+            Self::DryRun => ModeDryRun,
+            Self::StepConfirm => ModeStepConfirm,
+            Self::Standard => ModeStandard,
+        }
+    }
+
     pub fn is_stricter_than(self, current: Self) -> bool {
         self > current
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewPolicy {
+    #[default]
+    Standard,
+    Reduced,
+    Unattended,
+}
+
+impl ReviewPolicy {
+    pub fn label(self) -> crate::i18n::MsgKey {
+        use crate::i18n::MsgKey::*;
+        match self {
+            Self::Standard => ReviewPolicyStandard,
+            Self::Reduced => ReviewPolicyReduced,
+            Self::Unattended => ReviewPolicyUnattended,
+        }
+    }
+
+    pub const fn restrict(self, ceiling: Self) -> Self {
+        match (self, ceiling) {
+            (Self::Standard, _) | (_, Self::Standard) => Self::Standard,
+            (Self::Reduced, _) | (_, Self::Reduced) => Self::Reduced,
+            _ => Self::Unattended,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppScope {
+    Unrestricted,
+    Denylist,
+    Allowlist,
+    AllowlistAndDenylist,
+}
+
+impl AppScope {
+    pub fn label(self) -> crate::i18n::MsgKey {
+        use crate::i18n::MsgKey::*;
+        match self {
+            Self::Unrestricted => AppScopeUnrestricted,
+            Self::Denylist => AppScopeDenylist,
+            Self::Allowlist => AppScopeAllowlist,
+            Self::AllowlistAndDenylist => AppScopeAllowlistAndDenylist,
+        }
+    }
+
+    pub fn from_lists(allowed: &[String], denied: &[String]) -> Self {
+        match (allowed.is_empty(), denied.is_empty()) {
+            (true, true) => Self::Unrestricted,
+            (true, false) => Self::Denylist,
+            (false, true) => Self::Allowlist,
+            (false, false) => Self::AllowlistAndDenylist,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewStatus {
+    pub review_policy: ReviewPolicy,
+    pub app_scope: AppScope,
+    pub require_verified_non_protected_entry: bool,
+    pub local_resume_required: bool,
+    pub handoff_ready: Option<bool>,
+}
+
+impl ReviewStatus {
+    pub fn posture_labels(self) -> [crate::i18n::MsgKey; 4] {
+        use crate::i18n::MsgKey::*;
+        [
+            self.review_policy.label(),
+            self.app_scope.label(),
+            ReviewStrictEntry,
+            if self.require_verified_non_protected_entry {
+                TuiOn
+            } else {
+                TuiOff
+            },
+        ]
+    }
+
+    pub fn messages(
+        review: Option<Self>,
+        stop_failed: bool,
+    ) -> impl Iterator<Item = crate::i18n::MsgKey> {
+        use crate::i18n::MsgKey::*;
+        let (badge, scope) = match review {
+            None => (Some(ReviewStatusUnknown), None),
+            Some(status) => match status.review_policy {
+                ReviewPolicy::Standard if status.app_scope == AppScope::Unrestricted => (
+                    status
+                        .require_verified_non_protected_entry
+                        .then_some(ReviewPolicyStandard),
+                    None,
+                ),
+                ReviewPolicy::Standard => {
+                    (Some(ReviewPolicyStandard), Some(status.app_scope.label()))
+                }
+                ReviewPolicy::Reduced => (Some(ReviewBadgeReduced), Some(status.app_scope.label())),
+                ReviewPolicy::Unattended if status.app_scope == AppScope::Unrestricted => {
+                    (Some(ReviewBadgeUnattendedUnrestricted), None)
+                }
+                ReviewPolicy::Unattended => (Some(ReviewBadgeUnattendedScoped), None),
+            },
+        };
+        Self::notices(review, stop_failed).chain(badge).chain(scope)
+    }
+
+    pub fn notices(
+        review: Option<Self>,
+        stop_failed: bool,
+    ) -> impl Iterator<Item = crate::i18n::MsgKey> {
+        use crate::i18n::MsgKey::*;
+        let handoff = review.and_then(|s| s.handoff_ready).map(|ready| {
+            if ready {
+                HandoffReadyNotice
+            } else if stop_failed {
+                HandoffStopFailedNotice
+            } else {
+                HandoffPendingNotice
+            }
+        });
+        [
+            handoff,
+            review
+                .is_some_and(|s| s.local_resume_required)
+                .then_some(ReviewLocalResumeRequired),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn from_config(config: &ControlConfig, gate: ResumeGate) -> Self {
+        Self {
+            review_policy: config.review_policy,
+            app_scope: AppScope::from_lists(
+                &config.policy.allowed_apps,
+                &config.policy.denied_apps,
+            ),
+            require_verified_non_protected_entry: config
+                .policy
+                .require_verified_non_protected_entry,
+            local_resume_required: gate != ResumeGate::Ordinary,
+            handoff_ready: match gate {
+                ResumeGate::HandoffPending => Some(false),
+                ResumeGate::HandoffReady => Some(true),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ResumeGate {
+    #[default]
+    Ordinary,
+    LocalOnly,
+    HandoffPending,
+    HandoffReady,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeOrigin {
+    LocalTrusted,
+    Ipc,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +282,6 @@ pub enum CommandOrigin {
     CommittedSpeech,
     Model,
     Mcp,
-    Acp,
     Companion,
 }
 
@@ -186,6 +364,7 @@ impl FailureDetail {
             ModelError::Unavailable(_) => Unavailable,
             ModelError::Transport(_) | ModelError::Http { .. } | ModelError::Io { .. } => Transport,
             ModelError::Protocol(_) | ModelError::Rpc { .. } => Protocol,
+            ModelError::NoProgress(_) => Failed,
             ModelError::DeadlineExceeded => Deadline,
             ModelError::Cancelled => Cancelled,
         };
@@ -249,7 +428,6 @@ pub enum SessionResetOutcome {
         reason: SessionResetReason,
     },
     ReviewActive,
-    AgentPermissionActive,
 }
 
 /// Keep the original generation and scene revision across asynchronous work.
@@ -544,7 +722,7 @@ impl ResultMsg {
                     ..
                 },
             ) if reason == crate::ui_copy::ERR_REVIEW_UNAVAILABLE => json!({
-                "status":"failed","code":"confirmation_unavailable","review_required":true,"executed":false,
+                "status":"failed","code":"confirmation_unavailable","review_required":true,"executed":*completed_steps > 0,
                 "retryable":false,"completed_steps":completed_steps,"outcome":outcome
             }),
             Self::Block(outcome) => json!({"status":"block", "outcome":outcome}),
@@ -567,6 +745,9 @@ impl ResultMsg {
             Self::Failed(reason) if reason == crate::ui_copy::ERR_REVIEW_UNAVAILABLE => json!({
                 "status":"failed", "reason":reason, "code":"confirmation_unavailable",
                 "review_required":true, "executed":false, "retryable":false
+            }),
+            Self::Failed(reason) if reason == "elevated_target" => json!({
+                "status":"failed", "reason":reason, "code":"input_unavailable", "executed":false
             }),
             Self::Failed(reason) => json!({"status":"failed", "reason":reason}),
             Self::Nack {
@@ -712,10 +893,17 @@ pub struct SupervisionStatus {
     pub companion_connected: bool,
     pub speech_gate: Option<crate::models::VoiceGateState>,
     pub policy_reason: Option<PolicyRestriction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<ReviewStatus>,
 }
 
 impl SupervisionStatus {
     pub fn messages(&self) -> impl Iterator<Item = crate::i18n::MsgKey> {
+        self.operational_messages()
+            .chain(ReviewStatus::messages(self.review, false))
+    }
+
+    fn operational_messages(&self) -> impl Iterator<Item = crate::i18n::MsgKey> {
         use crate::{i18n::MsgKey::*, models::VoiceGateState, overlay::FrameTapState};
         [
             self.policy_reason.map(|restriction| match restriction {
@@ -775,7 +963,11 @@ pub struct ControlStatus {
     pub review_id: Option<u64>,
     #[serde(default)]
     pub execution_epoch: ExecutionEpoch,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "status_grant_owner"
+    )]
     pub grant_owner: Option<GrantOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_cause: Option<PauseCause>,
@@ -789,6 +981,12 @@ pub(crate) fn is_false(value: &bool) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct ControlConfig {
+    pub aliases: Arc<crate::config::aliases::Aliases>,
+    pub voice_transcript: bool,
+    pub native_ocr: bool,
+    pub prompt_target: crate::config::PromptTarget,
+    pub shell: crate::config::ShellSettings,
+    pub shells: std::collections::BTreeMap<String, crate::config::ShellProfile>,
     pub max_hold_ms: u16,
     pub policy: crate::config::PolicySettings,
     pub privacy: crate::config::PrivacySettings,
@@ -802,6 +1000,9 @@ pub struct ControlConfig {
     pub conversational_pointing: bool,
     pub memory: crate::config::MemoryConfig,
     pub execution_mode: ExecutionMode,
+    /// Restrictions imposed by the bound routes for this Owner's lifetime.
+    pub min_execution_mode: ExecutionMode,
+    pub review_policy: ReviewPolicy,
     pub pacing: ActionPacing,
     pub action_block_enabled: bool,
     pub motion_trail: bool,
@@ -830,6 +1031,12 @@ impl Default for ControlConfig {
 impl From<&crate::config::AppConfig> for ControlConfig {
     fn from(app: &crate::config::AppConfig) -> Self {
         Self {
+            aliases: Arc::new(app.aliases.clone()),
+            voice_transcript: app.ui.voice_transcript,
+            native_ocr: app.ui.native_ocr,
+            prompt_target: app.routing.prompt_target,
+            shell: app.shell.clone(),
+            shells: app.shells.clone(),
             policy: app.policy.clone(),
             privacy: app.privacy.clone(),
             session_events: app.session_events.clone(),
@@ -847,6 +1054,12 @@ impl From<&crate::config::AppConfig> for ControlConfig {
 impl From<&crate::config::ControlSettings> for ControlConfig {
     fn from(settings: &crate::config::ControlSettings) -> Self {
         Self {
+            aliases: Default::default(),
+            voice_transcript: false,
+            native_ocr: false,
+            prompt_target: Default::default(),
+            shell: Default::default(),
+            shells: Default::default(),
             max_hold_ms: settings.max_hold_ms,
             policy: Default::default(),
             privacy: Default::default(),
@@ -860,6 +1073,8 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
             unknown_text_focus: settings.unknown_text_focus,
             conversational_pointing: settings.conversational_pointing,
             execution_mode: settings.execution_mode,
+            min_execution_mode: ExecutionMode::Standard,
+            review_policy: settings.review_policy,
             pacing: settings.pacing,
             action_block_enabled: settings.action_block_enabled,
             motion_trail: false,
@@ -946,7 +1161,18 @@ impl CommandReply {
 }
 
 // Session controls stay available while a serialized desktop operation is pending.
+type ClientStatus = (
+    ControlStatus,
+    Option<StillExportNotice>,
+    Option<crate::daemon::ShellStatus>,
+);
+
 enum Control {
+    Shell(
+        crate::daemon::ShellRequest,
+        Reply<crate::daemon::IpcResponse>,
+    ),
+    StopBound(crate::host::ClientId, Reply<()>),
     Connect(
         crate::surface::ConnectionScope,
         Reply<crate::surface::LocalConnection>,
@@ -969,7 +1195,7 @@ enum Control {
     Adapter(Box<crate::surface::external::AdapterMessage>, Reply<()>),
     ReleaseAll(Reply<()>),
     Status(Reply<ControlStatus>),
-    ClientStatus(Reply<(ControlStatus, Option<StillExportNotice>)>),
+    ClientStatus(Reply<ClientStatus>),
     Events(Reply<crate::session_events::EventReader>),
     Subscribe(Reply<broadcast::Receiver<SessionEvent>>),
     Command(CommandOrigin, String, CommandReply),
@@ -984,7 +1210,8 @@ enum Control {
     Interrupt(Envelope, Update, Reply<Submission>),
     Cancel(u64, Reply<()>),
     BeginEdit(Reply<()>),
-    Resume(Reply<()>),
+    Resume(ResumeOrigin, Reply<()>),
+    SetHandoffReady(bool, Reply<()>),
     ReconnectMonitor(Reply<()>),
     AcquireGrant(
         GrantOwner,
@@ -1009,9 +1236,19 @@ enum Request {
 /// Read-only outcome of a physical confirmation attempt.
 pub type ReviewOutcome = (u64, Result<ResultMsg, Arc<ControlError>>);
 
+/// Ephemeral speech for the standalone terminal only. Never a session event.
+pub enum TranscriptEntry<'a> {
+    Partial(&'a str),
+    Final(&'a str),
+    Ignored { reason: &'static str, text: &'a str },
+}
+
+pub type TranscriptSink = Arc<dyn Fn(TranscriptEntry<'_>) + Send + Sync>;
+
 /// Optional process-level adapters injected by the executable or daemon host.
 #[derive(Clone, Default)]
 pub struct ControlRuntime {
+    pub transcript: Option<TranscriptSink>,
     pub voice_output: Option<Arc<dyn crate::models::VoiceOutput>>,
     pub pricing: Option<Arc<dyn Fn(crate::models::brain::Usage) -> Option<u64> + Send + Sync>>,
     pub session_meter: Option<crate::models::SessionMeter>,
@@ -1023,11 +1260,19 @@ pub struct ControlRuntime {
 /// Clones address the same owner. Only start_control creates a session.
 #[derive(Clone, Debug)]
 pub struct ControlHandle {
-    pub(crate) interrupt_on_external_input: bool,
+    pub(crate) min_execution_mode: ExecutionMode,
     brain_disabled: bool,
+    pub(crate) native_ocr: bool,
+    aliases: Arc<crate::config::aliases::Aliases>,
+    listener: Arc<std::sync::OnceLock<(std::path::PathBuf, uuid::Uuid)>>,
     controls: mpsc::Sender<Control>,
     requests: mpsc::Sender<Request>,
     outcomes: broadcast::Sender<ReviewOutcome>,
+    handoff_isolation: tokio::sync::watch::Receiver<bool>,
+    pub(crate) active_tap: tokio::sync::watch::Receiver<Option<u64>>,
+    handoff_managed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) image_responses: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) review_updates: tokio::sync::watch::Receiver<(ReviewStatus, bool)>,
 }
 
 pub async fn start_control(
@@ -1050,7 +1295,7 @@ pub async fn start_control(
 
 impl ControlHandle {
     pub async fn start_with_runtime(
-        config: ControlConfig,
+        mut config: ControlConfig,
         desktop: Arc<dyn DesktopBackend>,
         overlay: Arc<dyn Overlay>,
         audio: Option<Arc<dyn AudioBackend>>,
@@ -1058,6 +1303,8 @@ impl ControlHandle {
         runtime: ControlRuntime,
     ) -> Result<Self, ControlError> {
         ControlValidation::model_timeout(config.model_timeout)?;
+        crate::config::shell::validate(&config.shell, &config.shells, config.prompt_target)
+            .map_err(ControlError::InvalidRequest)?;
         if config.memory.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.text.chars().count() > crate::config::MemoryStore::MAX_CHARS
         }) {
@@ -1092,26 +1339,45 @@ impl ControlHandle {
             return Err(ControlError::InvalidRequest("adapter_unavailable".into()));
         }
         desktop.configure_exclusions(&config.privacy.excluded_apps)?;
+        #[cfg(target_os = "macos")]
+        desktop.configure_macos_stream(config.screenshots.macos_stream_idle_secs);
         let (controls, control_rx) = mpsc::channel(32);
         let (requests, request_rx) = mpsc::channel(32);
         // Subscribe synchronously so a broadcast backend cannot lose a stop
         // between handle delivery and the first poll of the owner task.
         let inputs = desktop.events();
         let hud = overlay.events();
-        let interrupt_on_external_input = config.interrupt_on_external_input;
+        let min_execution_mode = config.min_execution_mode;
+        config.restrict_execution_mode(min_execution_mode);
         let brain_disabled = crate::models::brain::is_disabled(&models.brain);
+        let native_ocr = config.native_ocr;
+        let aliases = config.aliases.clone();
         let mut owner = owner::Owner::new(config, desktop, overlay, audio, models, runtime);
+        let listener = owner.shell.listener.clone();
         let outcomes = owner.outcomes.clone();
+        let handoff_isolation = owner.handoff_isolation.subscribe();
+        let active_tap = owner.active_tap.subscribe();
+        let handoff_managed = owner.handoff_managed.clone();
+        let image_responses = owner.image_responses.clone();
+        let review_updates = owner.review_updates.subscribe();
         owner.listen();
         owner.present().await?;
         owner.refresh_local_panel();
         tokio::spawn(owner.run(control_rx, request_rx, inputs, hud));
         Ok(Self {
-            interrupt_on_external_input,
+            min_execution_mode,
             brain_disabled,
+            native_ocr,
+            aliases,
+            listener,
             controls,
             requests,
             outcomes,
+            handoff_isolation,
+            active_tap,
+            handoff_managed,
+            image_responses,
+            review_updates,
         })
     }
 }
@@ -1138,10 +1404,36 @@ impl ControlHandle {
     }
 
     /// The implicit MCP envelope must name the client's view during dialogue.
-    pub(crate) async fn client_status(
-        &self,
-    ) -> Result<(ControlStatus, Option<StillExportNotice>), ControlError> {
+    pub(crate) async fn client_status(&self) -> Result<ClientStatus, ControlError> {
         ask(&self.controls, Control::ClientStatus).await
+    }
+
+    pub(crate) fn bind_listener(
+        &self,
+        endpoint: std::path::PathBuf,
+        nonce: uuid::Uuid,
+    ) -> std::io::Result<()> {
+        self.listener
+            .set((endpoint, nonce))
+            .map_err(|_| std::io::ErrorKind::AlreadyExists.into())
+    }
+
+    pub async fn shell(
+        &self,
+        request: crate::daemon::ShellRequest,
+    ) -> Result<crate::daemon::IpcResponse, ControlError> {
+        ask(&self.controls, |tx| Control::Shell(request, tx)).await
+    }
+
+    pub async fn shell_status(&self) -> Result<Option<crate::daemon::ShellStatus>, ControlError> {
+        Ok(self.client_status().await?.2)
+    }
+
+    pub(crate) async fn stop_bound(
+        &self,
+        client: crate::host::ClientId,
+    ) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| Control::StopBound(client, tx)).await
     }
 
     pub(crate) async fn connect_local(
@@ -1314,7 +1606,32 @@ impl ControlHandle {
     }
 
     pub async fn resume(&self) -> Result<(), ControlError> {
-        ask(&self.controls, Control::Resume).await
+        ask(&self.controls, |tx| Control::Resume(ResumeOrigin::Ipc, tx)).await
+    }
+
+    /// Only for the console in the process that owns the desktop.
+    pub async fn resume_local(&self) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| {
+            Control::Resume(ResumeOrigin::LocalTrusted, tx)
+        })
+        .await
+    }
+
+    pub fn handoff_stop_failed(&self) -> bool {
+        self.review_updates.borrow().1
+    }
+
+    pub(crate) fn manage_handoff(&self) {
+        self.handoff_managed
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn handoff_isolation(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.handoff_isolation.clone()
+    }
+
+    pub(crate) async fn set_handoff_ready(&self, ready: bool) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| Control::SetHandoffReady(ready, tx)).await
     }
 
     pub async fn pause(&self) -> Result<(), ControlError> {
@@ -1347,5 +1664,17 @@ impl ControlHandle {
 
     pub async fn stop(&self) -> Result<(), ControlError> {
         ask(&self.controls, Control::Stop).await
+    }
+}
+
+// Status from an older peer is informational. Requests still decode GrantOwner strictly.
+pub(crate) fn status_grant_owner<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<GrantOwner>, D::Error> {
+    use serde::de::IntoDeserializer;
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(name) if name == "uplink" => Ok(None),
+        Some(name) => GrantOwner::deserialize(name.into_deserializer()).map(Some),
     }
 }

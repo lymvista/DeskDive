@@ -10,8 +10,12 @@ use core_graphics::{
     window,
 };
 use foreign_types::ForeignType;
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr::NonNull;
+use std::sync::{
+    Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Screen {
@@ -159,7 +163,20 @@ impl Drop for Screenshot {
 }
 
 unsafe extern "C" {
+    fn dd_observation_create() -> *mut c_void;
+    fn dd_observation_release(owner: *mut c_void);
+    fn dd_observation_retire(owner: *mut c_void);
+    fn dd_observation_idle(owner: *mut c_void) -> bool;
+    fn dd_observation_read(
+        owner: *mut c_void,
+        key: FilterCacheState,
+        width: u32,
+        height: u32,
+        idle_secs: u64,
+        rgba: *mut u8,
+    ) -> i64;
     fn dd_has_screenshots() -> bool;
+    fn dd_screenshots_idle() -> bool;
     fn dd_screenshots(
         screens: *mut Screenshot,
         count: usize,
@@ -170,7 +187,135 @@ unsafe extern "C" {
     ) -> i64;
 }
 
+pub(super) fn captures_idle() -> bool {
+    unsafe { dd_screenshots_idle() }
+}
+
 use super::filter::{FilterCacheState, active_ids};
+
+#[unsafe(no_mangle)]
+extern "C" fn dd_observation_fits(width: u32, height: u32, stride: usize) -> bool {
+    filter::stream_fits(width, height, stride)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn dd_observation_current(key: FilterCacheState) -> bool {
+    HUD.lock()
+        .is_ok_and(|hud| hud.snapshot() == Some((key.ids, key.generation)))
+}
+
+// The bridge serializes all state on its own queue. Rust owns one retained
+// reference, and native callbacks keep their own references through shutdown.
+struct NativeStream(NonNull<c_void>);
+unsafe impl Send for NativeStream {}
+unsafe impl Sync for NativeStream {}
+
+impl Drop for NativeStream {
+    fn drop(&mut self) {
+        unsafe { dd_observation_release(self.0.as_ptr()) }
+    }
+}
+
+// The HUD is process-wide. Invalidate even a warm producer between reads.
+static STREAMS: Mutex<Vec<Weak<NativeStream>>> = Mutex::new(Vec::new());
+
+pub(super) fn retire_streams() {
+    STREAMS.lock().unwrap().retain(|weak| {
+        let Some(owner) = weak.upgrade() else {
+            return false;
+        };
+        unsafe { dd_observation_retire(owner.0.as_ptr()) };
+        true
+    });
+}
+
+#[derive(Default)]
+pub(super) struct ObservationStream {
+    idle_secs: AtomicU64,
+    owner: OnceLock<Option<Arc<NativeStream>>>,
+}
+
+impl ObservationStream {
+    pub(super) fn configure(&self, idle: std::time::Duration) {
+        let seconds = idle.as_secs();
+        if seconds != 0 {
+            self.owner.get_or_init(|| {
+                let owner = Arc::new(NativeStream(NonNull::new(unsafe {
+                    dd_observation_create()
+                })?));
+                let mut streams = STREAMS.lock().unwrap();
+                streams.retain(|s| s.strong_count() != 0);
+                streams.push(Arc::downgrade(&owner));
+                Some(owner)
+            });
+        }
+        let previous = self.idle_secs.swap(seconds, Ordering::AcqRel);
+        if previous != 0 && previous != seconds {
+            self.retire();
+        }
+    }
+
+    pub(super) fn retire(&self) {
+        if let Some(Some(owner)) = self.owner.get() {
+            unsafe { dd_observation_retire(owner.0.as_ptr()) }
+        }
+    }
+
+    pub(super) fn idle(&self) -> bool {
+        self.owner
+            .get()
+            .and_then(Option::as_ref)
+            .is_none_or(|owner| unsafe { dd_observation_idle(owner.0.as_ptr()) })
+    }
+
+    fn read(
+        &self,
+        tile: Option<Screen>,
+        ids: [u32; 3],
+        generation: u64,
+    ) -> Result<Option<RgbaImage>, DesktopError> {
+        let Some(Some(owner)) = self.owner.get() else {
+            return Ok(None);
+        };
+        // Serialize resident destinations across clones and retiring owners.
+        // Hand-off never takes this lock. No pixels are cached between reads.
+        static READER: Mutex<()> = Mutex::new(());
+        let _reader = READER.lock().unwrap();
+        let seconds = self.idle_secs.load(Ordering::Acquire);
+        let (display, width, height) =
+            tile.map_or((0, 0, 0), |s| (s.id, s.pixels.width, s.pixels.height));
+        let key = FilterCacheState {
+            display,
+            ids,
+            generation,
+        };
+        let mut frame = (seconds != 0 && filter::stream_fits(width, height, width as usize * 4))
+            .then(|| RgbaImage::new(width, height));
+        // Composites and over-budget sizes use Part A only after draining any
+        // previous producer and checking the sticky user-stop decision.
+        let status = unsafe {
+            dd_observation_read(
+                owner.0.as_ptr(),
+                key,
+                width,
+                height,
+                seconds,
+                frame
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |f| f.as_mut_ptr()),
+            )
+        };
+        match status {
+            0 => Ok(frame),
+            i64::MIN => Err(DesktopError::Unavailable(
+                "ScreenCaptureKit observation stopped by the user".into(),
+            )),
+            code => Err(DesktopError::Backend(format!(
+                "ScreenCaptureKit stream (error {code})"
+            ))),
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn dd_filter_covers(old: FilterCacheState, next: FilterCacheState) -> bool {
@@ -238,22 +383,11 @@ pub(crate) fn capture_capabilities() -> (bool, bool) {
     (direct, filtered)
 }
 
-pub(super) fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
-    capture_inner(screens, bounds, None)
-}
-
 pub(super) fn capture_scaled(
     screens: &[Screen],
     bounds: Rect,
-    target_size: (u32, u32),
-) -> Result<RgbaImage, DesktopError> {
-    capture_inner(screens, bounds, Some(target_size))
-}
-
-fn capture_inner(
-    screens: &[Screen],
-    bounds: Rect,
-    target_size: Option<(u32, u32)>,
+    output: (u32, u32),
+    stream: &ObservationStream,
 ) -> Result<RgbaImage, DesktopError> {
     let check_access = || require_permission(ScreenCaptureAccess.preflight(), "Screen Recording");
     check_access()?;
@@ -262,40 +396,54 @@ fn capture_inner(
             DesktopError::Backend("HUD window IDs unavailable for capture".into())
         })?;
     let (excluded, generation) = before;
-    let frame =
-        capture_displays(screens, bounds, target_size, excluded, generation).or_else(|error| {
+    let frame = capture_displays(screens, bounds, output, excluded, generation, stream).or_else(
+        |error| {
             // Access can be revoked while the native batch is in flight.
             check_access()?;
             Err(error)
-        })?;
+        },
+    )?;
     if !HUD.lock().unwrap().post_capture_covered(before) {
         return Err(DesktopError::Backend(
             "HUD windows changed during capture".into(),
         ));
     }
-    Ok(frame)
+    if frame.dimensions() == output {
+        return Ok(frame);
+    }
+    // Quartz and composite desktops retain their native seams until composed.
+    Ok(image::imageops::resize(
+        &frame,
+        output.0,
+        output.1,
+        image::imageops::FilterType::Triangle,
+    ))
 }
 
 fn capture_displays(
     screens: &[Screen],
     bounds: Rect,
-    target_size: Option<(u32, u32)>,
+    output: (u32, u32),
     excluded: [u32; 3],
     generation: u64,
+    stream: &ObservationStream,
 ) -> Result<RgbaImage, DesktopError> {
     let selected = screens
         .iter()
         .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
+    let single = single_display(selected.clone(), bounds, output);
+    if let Some(frame) = stream.read(single, excluded, generation)? {
+        return Ok(frame);
+    }
     if unsafe { dd_has_screenshots() } {
-        if let Some((single, mut request)) =
-            single_display_scaled_request(screens, bounds, target_size)
+        // Only the bridge and bitmap context see the smaller tile. The driver
+        // keeps the sampled displays, physical bounds and pointer coordinates.
+        if output != (bounds.width, bounds.height)
+            && let Some(tile) = single
         {
-            screenshots(std::slice::from_mut(&mut request), excluded, generation)?;
-            return compose_scaled_screenshot(
-                single.id,
-                (request.width, request.height),
-                &mut request,
-            );
+            let mut request = [Screenshot::new(&tile)];
+            screenshots(&mut request, excluded, generation)?;
+            return compose_screenshots(tile.pixels, std::iter::once(&tile), &mut request);
         }
         let mut targets = selected.clone().map(Screenshot::new);
         let mut first = targets.next();
@@ -341,59 +489,26 @@ fn capture_displays(
     )
 }
 
-fn single_display_scaled_request(
-    screens: &[Screen],
+fn single_display<'a>(
+    mut selected: impl Iterator<Item = &'a Screen>,
     bounds: Rect,
-    target_size: Option<(u32, u32)>,
-) -> Option<(&Screen, Screenshot)> {
-    let (tw, th) = target_size?;
-    if tw == 0
-        || th == 0
-        || tw > bounds.width
-        || th > bounds.height
-        || (tw == bounds.width && th == bounds.height)
-    {
-        return None;
-    }
-    let mut selected = screens
-        .iter()
-        .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
-    let single = selected.next()?;
-    if selected.next().is_some() || single.pixels != bounds {
-        return None;
-    }
-    Some((
-        single,
-        Screenshot {
-            display: single.id,
-            width: tw,
-            height: th,
-            image: None,
-        },
-    ))
-}
-
-fn compose_scaled_screenshot(
-    display: u32,
-    target_size: (u32, u32),
-    request: &mut Screenshot,
-) -> Result<RgbaImage, DesktopError> {
-    let (tw, th) = target_size;
-    let image = request.take_image().ok_or_else(|| {
-        DesktopError::Backend(format!("Missing ScreenCaptureKit display {display}"))
-    })?;
-    if image.width() != tw as usize || image.height() != th as usize {
-        return Err(DesktopError::Backend(format!(
-            "ScreenCaptureKit display {display} changed size during capture"
-        )));
-    }
-    let out_bounds = Rect {
-        x: 0,
-        y: 0,
-        width: tw,
-        height: th,
-    };
-    compose(out_bounds, [Ok((out_bounds, image))])
+    (width, height): (u32, u32),
+) -> Option<Screen> {
+    let screen = *selected.next()?;
+    (screen.pixels == bounds
+        && selected.next().is_none()
+        && width > 0
+        && height > 0
+        && width <= bounds.width
+        && height <= bounds.height)
+        .then_some(Screen {
+            pixels: Rect {
+                width,
+                height,
+                ..bounds
+            },
+            ..screen
+        })
 }
 
 fn compose_screenshots<'a>(
@@ -452,6 +567,7 @@ fn compose(
 
 unsafe extern "C" {
     fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
+    fn CGWindowLevelForKey(key: i32) -> i32;
 }
 
 // NSRunningApplication and its NSString are autoreleased. Copy the identifier
@@ -491,13 +607,54 @@ fn window_rect(dict: CFRef) -> Option<CGRect> {
 }
 
 pub(super) fn pixel_bounds(screens: &[Screen], rect: CGRect) -> Option<Rect> {
-    let screen = screens.iter().find(|s| s.points.is_intersects(&rect))?;
-    let (x, y) = screen.to_pixels(rect.origin);
+    let (x, y) = (rect.origin.x, rect.origin.y);
+    let (right, bottom) = (x + rect.size.width, y + rect.size.height);
+    if !(x < right && y < bottom) {
+        return None;
+    }
+    let (mut left_px, mut top_px) = (i32::MAX, i32::MAX);
+    let (mut right_px, mut bottom_px) = (i32::MIN, i32::MIN);
+    let mut covered = 0.;
+    for screen in screens {
+        let p = screen.points;
+        let (x0, y0) = (x.max(p.origin.x), y.max(p.origin.y));
+        let x1 = right.min(p.origin.x + p.size.width);
+        let y1 = bottom.min(p.origin.y + p.size.height);
+        if x0 >= x1 || y0 >= y1 {
+            continue;
+        }
+        // Round the two local edges outwards so a fractional edge cannot
+        // drop the last pixel on either side of a display boundary.
+        let project = |a: f64, b: f64, origin: f64, base: i32, extent: u32| {
+            let start = ((a - origin) * screen.scale).floor();
+            let end = ((b - origin) * screen.scale).ceil();
+            if !(0. <= start && start < end && end <= f64::from(extent)) {
+                return None;
+            }
+            Some((
+                base.checked_add_unsigned(start as u32)?,
+                base.checked_add_unsigned(end as u32)?,
+            ))
+        };
+        let b = screen.pixels;
+        let (l, r) = project(x0, x1, p.origin.x, b.x, b.width)?;
+        let (t, bottom) = project(y0, y1, p.origin.y, b.y, b.height)?;
+        left_px = left_px.min(l);
+        top_px = top_px.min(t);
+        right_px = right_px.max(r);
+        bottom_px = bottom_px.max(bottom);
+        covered += (x1 - x0) * (y1 - y0);
+    }
+    // Never publish a clipped fragment as the whole window. Review falls
+    // back to the capture when points are missing or multiply covered.
+    if covered != (right - x) * (bottom - y) || covered == 0. {
+        return None;
+    }
     Some(Rect {
-        x,
-        y,
-        width: (rect.size.width * screen.scale).round() as u32,
-        height: (rect.size.height * screen.scale).round() as u32,
+        x: left_px,
+        y: top_px,
+        width: right_px.abs_diff(left_px),
+        height: bottom_px.abs_diff(top_px),
     })
 }
 
@@ -534,9 +691,7 @@ pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
     };
     let virtual_bounds = CoordinateMapper::new(displays.iter().map(Screen::info).collect())
         .and_then(|m| m.bounds(None));
-    if !ScreenCaptureAccess.preflight()
-        || !(displays.iter().any(|s| s.pixels == source) || virtual_bounds.ok() == Some(source))
-    {
+    if !(displays.iter().any(|s| s.pixels == source) || virtual_bounds.ok() == Some(source)) {
         return AppCoverage::Uncertain;
     }
     // Include untitled, floating and desktop windows. Test the whole display
@@ -544,11 +699,20 @@ pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
     let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
         return AppCoverage::Uncertain;
     };
-    if list.is_empty() {
+    list_coverage(source, apps, &displays, &list)
+}
+
+fn list_coverage(
+    source: Rect,
+    apps: &[String],
+    displays: &[Screen],
+    list: &CFArray,
+) -> AppCoverage {
+    if list.is_empty() || !ScreenCaptureAccess.preflight() {
         return AppCoverage::Uncertain;
     }
     let mut coverage = AppCoverage::Covered;
-    for dict in &list {
+    for dict in list {
         let intersects = window_rect(*dict).map(|rect| {
             displays
                 .iter()
@@ -577,8 +741,8 @@ pub(super) fn active_window(
     front_window(screens, apps, None, true)
 }
 
-// Quartz returns front-to-back dictionaries. For an effect edge, every window
-// above the foreground that covers the actual anchor is a potential occluder.
+// Quartz returns front-to-back dictionaries. Focus and the first window
+// covering an anchor can belong to different applications.
 pub(super) fn front_window(
     screens: &[Screen],
     apps: &[String],
@@ -586,21 +750,67 @@ pub(super) fn front_window(
     capture: bool,
 ) -> Option<(WindowInfo, WindowIdentity)> {
     let _pool = Pool::new();
-    let list = window::copy_window_info(
-        window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
-        0,
-    )?;
-    for dict in &list {
+    // An independent hit probe has no preflight list to borrow. Check the
+    // entire hit display before applying any cursor or HUD exception.
+    let list = if let Some(point) = anchor
+        && !apps.is_empty()
+    {
+        let display = screens.iter().find(|s| s.points.contains(&point))?;
+        let list = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0)?;
+        if list_coverage(display.pixels, apps, screens, &list) != AppCoverage::Covered {
+            return None;
+        }
+        list
+    } else {
+        window::copy_window_info(
+            window::kCGWindowListOptionOnScreenOnly | window::kCGWindowListExcludeDesktopElements,
+            0,
+        )?
+    };
+    window_in_list(&list, screens, apps, anchor, capture)
+}
+
+fn window_in_list(
+    list: &CFArray,
+    screens: &[Screen],
+    apps: &[String],
+    anchor: Option<CGPoint>,
+    capture: bool,
+) -> Option<(WindowInfo, WindowIdentity)> {
+    for dict in list {
         unsafe {
             let value = |key| CFDictionaryGetValue(*dict, key);
+            let string = |key| {
+                let s = value(key);
+                if s.is_null() || CFGetTypeID(s) != CFStringGetTypeID() {
+                    return None;
+                }
+                let text = msg!(s, c"UTF8String", *const c_char);
+                if text.is_null() {
+                    return None;
+                }
+                let text = CStr::from_ptr(text).to_str().ok()?;
+                // Embedded NULs must not turn a prefix into an exact match.
+                (text.len() == msg!(s, c"lengthOfBytesUsingEncoding:", usize, usize => 4))
+                    .then_some(text)
+            };
             let layer = value(window::kCGWindowLayer.cast());
             if layer.is_null() {
                 return None;
             }
-            if msg!(layer, c"intValue", i32) != 0 {
+            let layer = msg!(layer, c"intValue", i32);
+            if layer != 0 {
                 if let Some(p) = anchor
                     && window_rect(*dict)?.contains(&p)
                 {
+                    if filter::is_cursor(
+                        layer,
+                        CGWindowLevelForKey(19), // kCGCursorWindowLevelKey
+                        string(window::kCGWindowOwnerName.cast()),
+                        string(window::kCGWindowName.cast()),
+                    ) {
+                        continue;
+                    }
                     // Only the canvas is permanently mouse-transparent. A
                     // visible Pill or panel can still intercept the press.
                     let id = msg!(
@@ -609,13 +819,14 @@ pub(super) fn front_window(
                         u32
                     );
                     let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
-                    if id == 0
-                        || pid as u32 != std::process::id()
-                        || HUD.lock().ok()?.snapshot()?.0[0] != id
-                    {
+                    if !filter::is_canvas(id, pid, HUD.lock().ok()?.snapshot()?.0[0]) {
                         return None;
                     }
                 }
+                continue;
+            }
+            let rect = window_rect(*dict)?;
+            if anchor.is_some_and(|p| !rect.contains(&p)) {
                 continue;
             }
             let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
@@ -627,42 +838,29 @@ pub(super) fn front_window(
             if pid <= 0 || id == 0 {
                 return None;
             }
-            let rect = window_rect(*dict)?;
-            if !capture {
+            if !capture && anchor.is_none() {
                 let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
                 let front = msg!(workspace, c"frontmostApplication", objc::Id);
-                if msg!(front, c"processIdentifier", i32) != pid
-                    || anchor.is_some_and(|p| !rect.contains(&p))
-                {
+                if msg!(front, c"processIdentifier", i32) != pid {
                     return None;
                 }
             }
-            let string = |key| {
-                let text = msg!(value(key), c"UTF8String", *const c_char);
-                (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy().into_owned())
-            };
-            let app = if apps.is_empty() {
-                string(window::kCGWindowOwnerName.cast())
-            } else {
-                Some(bundle_id(pid)?)
-            };
-            if semantic::app_excluded(apps, || app.as_deref()) {
+            let identity = window_identity(pid, id);
+            if semantic::app_excluded(apps, || identity.app.as_deref()) {
                 return None;
             }
             let info = WindowInfo {
                 editable: None,
-                id: id.to_string(),
+                id: identity.id.clone(),
                 title: if capture {
-                    string(window::kCGWindowName.cast()).unwrap_or_default()
+                    string(window::kCGWindowName.cast())
+                        .unwrap_or_default()
+                        .to_owned()
                 } else {
                     String::new()
                 },
-                app,
+                app: identity.app.clone(),
                 bounds: pixel_bounds(screens, rect),
-            };
-            let identity = WindowIdentity {
-                process_id: Some(pid as u32),
-                ..WindowIdentity::from(&info)
             };
             return Some((info, identity));
         }
@@ -694,8 +892,21 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         }
         None => None,
     };
-    let Some((window, identity)) = front_window(&displays, driver.exclusions(), point, false)
-    else {
+    let _pool = Pool::new();
+    let apps = driver.exclusions();
+    let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
+        return CheckResult::Unavailable;
+    };
+    // One ordering for all three passes. No hit-test exemptions or desktop
+    // filtering may narrow the source used to prove exclusion.
+    if !apps.is_empty() {
+        match list_coverage(pin.bounds, apps, &displays, &list) {
+            AppCoverage::Uncertain => return CheckResult::Unavailable,
+            AppCoverage::Excluded => return CheckResult::Changed,
+            AppCoverage::Covered => {}
+        }
+    }
+    let Some((window, identity)) = window_in_list(&list, &displays, apps, None, false) else {
         return CheckResult::Unavailable;
     };
     let binding = driver.binding();
@@ -704,12 +915,14 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         topology_revision: target.evidence.topology_revision,
         layout_revision: target.evidence.layout_revision,
         source_revision: driver.source_revision(pin.observation_id),
-        foreground: Some(identity.clone()),
+        foreground: Some(identity),
         geometry: window.bounds.map(|outer_bounds| WindowGeometry {
             outer_bounds,
             visible_frame_bounds: None,
         }),
-        hit: point.map(|_| identity),
+        hit: point.and_then(|point| {
+            window_in_list(&list, &displays, apps, Some(point), false).map(|(_, hit)| hit)
+        }),
     };
     let sampled = target.anchor.map(|anchor| viewport::ResolvedPoint {
         anchor,
@@ -721,6 +934,32 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture(screens: &[Screen], bounds: Rect) -> Result<RgbaImage, DesktopError> {
+        capture_scaled(
+            screens,
+            bounds,
+            (bounds.width, bounds.height),
+            &ObservationStream::default(),
+        )
+    }
+
+    #[test]
+    fn disabled_observation_has_no_native_owner() {
+        let stream = ObservationStream::default();
+        for _ in 0..2 {
+            assert!(stream.owner.get().is_none());
+            assert!(
+                stream
+                    .read(Some(fixture_screens()[0]), [0; 3], 0)
+                    .unwrap()
+                    .is_none()
+            );
+            stream.retire();
+            assert!(stream.idle());
+            stream.configure(std::time::Duration::ZERO);
+        }
+    }
 
     #[test]
     fn coverage_uses_native_ids_for_every_intersecting_window() {
@@ -819,6 +1058,8 @@ mod tests {
         failure: u32,
         wait_timed_out: u32,
         cached_displays: u32,
+        idle_before_late: u32,
+        idle_after_late: u32,
         newer_status: i64,
         newest_status: i64,
     }
@@ -857,10 +1098,12 @@ mod tests {
         LookupError,
         MissingContent,
         ImageWithError,
+        ScaledDisplay,
     }
 
     #[link(name = "deskdive_capture_fixture", kind = "static")]
     unsafe extern "C" {
+        fn dd_test_anchor_window(kind: u32) -> CFRef;
         fn dd_test_filter_orders_uses_by_batch() -> bool;
         fn dd_test_capture(
             screens: *mut Screenshot,
@@ -870,6 +1113,22 @@ mod tests {
             scenario: Scenario,
             stats: *mut CaptureStats,
         ) -> i64;
+    }
+
+    #[test]
+    fn only_cursor_passes_through_to_the_document_in_the_quartz_fixture() {
+        let _pool = Pool::new();
+        let document = OwnedCF(unsafe { dd_test_anchor_window(0) });
+        for kind in 1..=4 {
+            let overlay = OwnedCF(unsafe { dd_test_anchor_window(kind) });
+            let list = CFArray::from_copyable(&[overlay.0, document.0]);
+            let hit = window_in_list(&list, &[], &[], Some(CGPoint::new(5., 5.)), false);
+            assert_eq!(
+                hit.map(|(_, identity)| identity.id),
+                (kind == 1).then(|| "100".to_owned()),
+                "overlay {kind}"
+            );
+        }
     }
 
     fn fixture_capture(ids: [u32; 3], scenario: Scenario) -> (i64, CaptureStats, [Screenshot; 2]) {
@@ -892,7 +1151,11 @@ mod tests {
             ));
             context.create_image().unwrap()
         };
-        let displays = fixture_screens();
+        let mut displays = fixture_screens();
+        if matches!(scenario, Scenario::ScaledDisplay) {
+            displays[0].pixels.width = 2;
+            displays[0].pixels.height = 1;
+        }
         let images = [tile(&displays[0], 1., 0.), tile(&displays[1], 0., 1.)];
         capture_images(ids, scenario, images)
     }
@@ -902,7 +1165,12 @@ mod tests {
         scenario: Scenario,
         images: [CGImage; 2],
     ) -> (i64, CaptureStats, [Screenshot; 2]) {
-        let mut requests = fixture_screens().each_ref().map(Screenshot::new);
+        let screens = fixture_screens();
+        let mut requests = screens.each_ref().map(Screenshot::new);
+        if matches!(scenario, Scenario::ScaledDisplay) {
+            let selected = single_display(screens[..1].iter(), screens[0].pixels, (2, 1)).unwrap();
+            requests[0] = Screenshot::new(&selected);
+        }
         let (ids, count) = active_ids(ids);
         let mut stats = CaptureStats::default();
         let status = unsafe {
@@ -965,6 +1233,65 @@ mod tests {
             drop(requests);
             assert_eq!(Arc::strong_count(&pixels), 1);
         }
+    }
+
+    #[test]
+    fn single_display_requires_one_origin_and_a_nonempty_target_within_bounds() {
+        let mut displays = fixture_screens();
+        let select = |screens: &[Screen], output| {
+            let bounds = screens[0].pixels;
+            let selected = screens
+                .iter()
+                .filter(|s| bounds.contains(s.pixels.x, s.pixels.y));
+            single_display(selected, bounds, output)
+        };
+        // The left display initially contains the right display's origin.
+        assert!(select(&displays, (2, 1)).is_none());
+        displays[0].pixels.x = -3;
+        let bounds = displays[0].pixels;
+        let tile = select(&displays, (2, 1)).unwrap();
+        assert_eq!(tile.id, displays[0].id);
+        assert_eq!(
+            tile.pixels,
+            Rect {
+                width: 2,
+                height: 1,
+                ..bounds
+            }
+        );
+        assert!(select(&displays, (bounds.width, bounds.height)).is_some());
+        for target in [
+            (0, 1),
+            (2, 0),
+            (bounds.width + 1, 1),
+            (2, bounds.height + 1),
+        ] {
+            assert!(select(&displays, target).is_none(), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn scaled_one_shot_uses_only_the_requested_display_and_keeps_exclusions() {
+        let displays = fixture_screens();
+        let native = displays[0].pixels;
+        let tile = single_display(displays[..1].iter(), native, (2, 1)).unwrap();
+        assert_eq!(tile.id, displays[0].id);
+        assert_eq!(
+            tile.pixels,
+            Rect {
+                width: 2,
+                height: 1,
+                ..native
+            }
+        );
+        assert!(single_display(displays.iter(), FIXTURE_BOUNDS, (2, 1)).is_none());
+        assert!(single_display(displays[..1].iter(), tile.pixels, (2, 1)).is_none());
+        let (status, stats, mut requests) = fixture_capture([1, 2, 0], Scenario::ScaledDisplay);
+        assert_eq!((status, stats.starts, stats.excluded), (0, 1, [3, 0]));
+        let result = compose_screenshots(tile.pixels, [&tile].into_iter(), &mut requests).unwrap();
+        assert_eq!(result.dimensions(), (2, 1));
+        assert_eq!(result.get_pixel(1, 0).0, [255, 0, 0, 255]);
+        assert_eq!(displays[0].pixels.width, 3);
     }
 
     #[test]
@@ -1185,6 +1512,23 @@ mod tests {
     }
 
     #[test]
+    fn handoff_capture_barrier_waits_for_late_content_and_images() {
+        for scenario in [
+            Scenario::LateContent,
+            Scenario::LateImage,
+            Scenario::PartialSubmissionTimeout,
+        ] {
+            let (status, stats, _) = fixture_capture([1, 2, 0], scenario);
+            assert_ne!(status, 0, "{scenario:?}");
+            assert_eq!(
+                (stats.idle_before_late, stats.idle_after_late),
+                (0, 1),
+                "{scenario:?}"
+            );
+        }
+    }
+
+    #[test]
     fn capture_fixture_discards_partial_batches() {
         const ETIMEDOUT: i64 = 60;
         for (scenario, result, counts, wait_timed_out) in [
@@ -1218,6 +1562,57 @@ mod tests {
             assert_eq!(frame.dimensions(), (bounds.width, bounds.height));
             eprintln!("ScreenCaptureKit frame {:?}", started.elapsed());
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires macOS 14+ and Screen Recording permission"]
+    async fn scaled_screen_capture_kit_preserves_display_metadata_and_one_id() {
+        assert!(unsafe { dd_has_screenshots() });
+        let desktop = MacDesktop::new().unwrap();
+        let monitors = Driver::monitors(&desktop).unwrap();
+        let display = &monitors[0];
+        let frame = desktop
+            .observe(CaptureRequest {
+                monitor_id: Some(display.id.clone()),
+                max_size: Some((801, 601)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(frame.bounds, display.bounds);
+        assert_eq!(frame.monitors, monitors);
+        assert!(frame.frame.width() <= 801 && frame.frame.height() <= 601);
+        let history = desktop.core.metadata();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].monitor_id.as_ref(), Some(&display.id));
+        assert_eq!(history[0].observation_id, frame.observation_id);
+        assert_eq!(history[0].frame_size, frame.frame.dimensions());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Screen Recording and a logged-in macOS 12.3+ session"]
+    async fn resident_observation_retires_across_clones_on_handoff() {
+        let desktop = MacDesktop::new().unwrap();
+        let display = Driver::monitors(&desktop).unwrap().remove(0);
+        desktop.configure_macos_stream(10);
+        let frame = desktop
+            .observe(CaptureRequest {
+                monitor_id: Some(display.id),
+                max_size: Some((1024, 768)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(frame.bounds, display.bounds);
+        assert!(frame.frame.width() <= 1024 && frame.frame.height() <= 768);
+        assert_eq!(desktop.core.metadata().len(), 1);
+        let clone = desktop.clone();
+        assert!(!clone.native_captures_idle());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            clone.wait_passive_captures_idle(),
+        )
+        .await
+        .unwrap();
+        assert!(desktop.native_captures_idle());
     }
 
     #[test]
@@ -1274,9 +1669,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn backing_pixel_edges_survive_mixed_scales_and_negative_origins() {
-        let display = |x: f64, y: f64, scale: f64| Screen {
+    fn display(x: f64, y: f64, scale: f64) -> Screen {
+        Screen {
             id: 0,
             primary: x == 0. && y == 0.,
             scale,
@@ -1287,7 +1681,42 @@ mod tests {
                 width: (1440. * scale) as u32,
                 height: (900. * scale) as u32,
             },
+        }
+    }
+
+    #[test]
+    fn spanning_bounds_use_each_backing_scale_and_require_complete_coverage() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let pixels = |x, y, width, height| {
+            Some(Rect {
+                x,
+                y,
+                width,
+                height,
+            })
         };
+        let mut screens = [display(-1440., 0., 2.), display(0., 0., 1.)];
+        layout(&mut screens, true);
+        let [left, right] = screens;
+        let window = rect(-10.25, 10., 30.5, 20.);
+        for pair in [[left, right], [right, left]] {
+            assert_eq!(pixel_bounds(&pair, window), pixels(-21, 10, 42, 50));
+            assert_eq!(
+                pixel_bounds(&pair, rect(0., 0., 1., 1.)),
+                pixels(0, 0, 1, 1)
+            );
+        }
+        for other in [
+            display(1., 0., 1.),
+            display(-1., 0., 1.),
+            display(0., 0., f64::NAN),
+        ] {
+            assert_eq!(pixel_bounds(&[left, other], window), None);
+        }
+    }
+
+    #[test]
+    fn backing_pixel_edges_survive_mixed_scales_and_negative_origins() {
         let mut screens = [
             display(-1440., 0., 2.),
             display(0., 0., 2.),
@@ -1304,129 +1733,5 @@ mod tests {
             let last = (b.x + b.width as i32 - 1, b.y + b.height as i32 - 1);
             assert_eq!(screen.to_pixels(screen.to_point(last.0, last.1)), last);
         }
-    }
-
-    #[test]
-    fn single_display_scaled_request_handles_odd_ratios_negative_origins_and_fallbacks() {
-        let displays = fixture_screens();
-        // Overlapping displays (left contains right's origin) must fall back safely.
-        assert!(
-            single_display_scaled_request(&displays, displays[0].pixels, Some((2, 1))).is_none()
-        );
-
-        // Non-overlapping negative-origin single display downscale succeeds with exact target dimensions.
-        let mut disjoint = fixture_screens();
-        disjoint[0].pixels.x = -3;
-        let left = disjoint[0].pixels;
-        let (screen, req) = single_display_scaled_request(&disjoint, left, Some((2, 1))).unwrap();
-        assert_eq!(screen.id, 1);
-        assert_eq!((req.display, req.width, req.height), (1, 2, 1));
-
-        // Odd aspect ratio Retina / ultrawide display with negative origin.
-        let ultrawide = [Screen {
-            id: 7,
-            primary: false,
-            scale: 2.0,
-            points: CGRect::default(),
-            pixels: Rect {
-                x: -5120,
-                y: -360,
-                width: 5120,
-                height: 1440,
-            },
-        }];
-        let (_, uw_req) =
-            single_display_scaled_request(&ultrawide, ultrawide[0].pixels, Some((1440, 405)))
-                .unwrap();
-        assert_eq!(
-            (uw_req.display, uw_req.width, uw_req.height),
-            (7, 1440, 405)
-        );
-
-        // Multi-display combined bounds must fall back to full-res batch capture.
-        assert!(single_display_scaled_request(&displays, FIXTURE_BOUNDS, Some((3, 2))).is_none());
-
-        // Partial sub-rect of a single display must fall back.
-        let subrect = Rect {
-            x: left.x,
-            y: left.y,
-            width: left.width - 1,
-            height: left.height,
-        };
-        assert!(single_display_scaled_request(&displays, subrect, Some((1, 1))).is_none());
-
-        // No-op, zero, or upscaling on either axis must fall back.
-        for target in [
-            None,
-            Some((0, 1)),
-            Some((2, 0)),
-            Some((left.width, left.height)),
-            Some((left.width + 1, 1)),
-            Some((2, left.height + 1)),
-        ] {
-            assert!(
-                single_display_scaled_request(&displays, left, target).is_none(),
-                "expected fallback for {target:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn scaled_single_display_fixture_excludes_hud_and_composes_negative_origin_pixels() {
-        let mut displays = fixture_screens();
-        displays[0].pixels.x = -3; // non-overlapping negative origin (-3, -1), size 3x2
-        let left = displays[0].pixels;
-        let (single, req) = single_display_scaled_request(&displays, left, Some((2, 1))).unwrap();
-        assert_eq!(single.id, 1);
-
-        let solid_tile = |width: usize, height: usize, red: f64, green: f64, blue: f64| {
-            let context = CGContext::create_bitmap_context(
-                None,
-                width,
-                height,
-                8,
-                width * 4,
-                &CGColorSpace::create_device_rgb(),
-                kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast,
-            );
-            context.set_rgb_fill_color(red, green, blue, 1.);
-            context.fill_rect(CGRect::new(
-                &CGPoint::default(),
-                &CGSize::new(width as f64, height as f64),
-            ));
-            context.create_image().unwrap()
-        };
-
-        let images = [solid_tile(2, 1, 1., 0., 0.), solid_tile(3, 3, 0., 0., 1.)];
-        let mut requests = [req, Screenshot::new(&displays[1])];
-        let (ids, count) = active_ids([1, 2, 0]);
-        let mut stats = CaptureStats::default();
-        let status = unsafe {
-            dd_test_capture(
-                requests.as_mut_ptr(),
-                images.each_ref().map(CGImage::as_ptr).as_ptr(),
-                ids.as_ptr(),
-                count,
-                Scenario::SingleDisplay,
-                &mut stats,
-            )
-        };
-        assert_eq!(status, 0);
-        assert_eq!((stats.lookups, stats.starts, stats.completed), (1, 1, 1));
-        // Both HUD windows (canvas=1, pill=2) must be excluded on the scaled capture.
-        assert_eq!(stats.excluded[0], 0b011);
-
-        let frame = compose_scaled_screenshot(single.id, (2, 1), &mut requests[0]).unwrap();
-        assert_eq!(frame.dimensions(), (2, 1));
-        assert_eq!(frame.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(frame.get_pixel(1, 0).0, [255, 0, 0, 255]);
-
-        // Mismatched returned image size must fail closed without stretching.
-        let (full_status, _, mut wrong) = fixture_capture([1, 2, 0], Scenario::SingleDisplay);
-        assert_eq!(full_status, 0);
-        assert!(matches!(
-            compose_scaled_screenshot(single.id, (2, 1), &mut wrong[0]),
-            Err(DesktopError::Backend(msg)) if msg.contains("display 1 changed size")
-        ));
     }
 }

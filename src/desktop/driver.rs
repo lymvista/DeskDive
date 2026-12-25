@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Mutex,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -13,14 +13,22 @@ use std::{
 use super::*;
 use crate::control::ActionPacing;
 
+struct Edge {
+    target: TargetBinding,
+    destination: Option<TargetBinding>,
+    deadline: Instant,
+    dispatched: Arc<AtomicBool>,
+    elevated: Arc<AtomicBool>,
+}
+
 // Scope the observer to this action future, including its intermediate glide samples.
 tokio::task_local! {
     // Trajectory rows already carry their own deadlines and interpolation.
     static SAMPLED: ();
     // Carry the resolved anchor through wrappers without changing legacy Primitive wire shapes.
-    static EDGE: (TargetBinding,Instant,Arc<std::sync::atomic::AtomicBool>);
+    static EDGE: Edge;
     // Carry the native identity through DesktopBackend wrappers for one probe.
-    static ENTRY_WINDOW: std::cell::OnceCell<Option<WindowIdentity>>;
+    static ENTRY_WINDOW: std::cell::RefCell<Option<(TextEntryEvidence, Option<WindowIdentity>)>>;
     static MOTION: Box<dyn Fn((i32, i32)) + Send + Sync>;
 }
 
@@ -29,17 +37,70 @@ impl TextEntryEvidence {
         ENTRY_WINDOW.scope(Default::default(), probe).await
     }
 
-    pub(super) fn sampled_in(self, window: Option<WindowIdentity>) -> Self {
-        let _ = ENTRY_WINDOW.try_with(|slot| slot.set(window));
+    /// Associate a native entry probe with the foreground it actually sampled.
+    pub fn sampled_in(self, window: Option<WindowIdentity>) -> Self {
+        let _ = ENTRY_WINDOW.try_with(|slot| slot.replace(Some((self.clone(), window))));
         self
     }
 
-    pub(crate) fn sampled_window(fallback: Option<WindowIdentity>) -> Option<WindowIdentity> {
+    pub(crate) fn sampled_window(
+        &self,
+        fallback: Option<WindowIdentity>,
+    ) -> Option<WindowIdentity> {
         ENTRY_WINDOW
-            .try_with(|slot| slot.get().cloned())
+            .try_with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .filter(|(value, _)| value == self)
+                    .map(|(_, window)| window.clone())
+            })
             .ok()
             .flatten()
             .unwrap_or(fallback)
+    }
+}
+
+impl TargetBinding {
+    pub(crate) fn drag_checkpoints(arrival: Instant) -> [Instant; 3] {
+        let start = Instant::now();
+        let span = arrival.saturating_duration_since(start);
+        [
+            start,
+            start + span / 2,
+            arrival - (span / 4).min(Duration::from_millis(16)),
+        ]
+    }
+
+    // Race these checks against playback, never against individual samples.
+    // A late tick must not erase a checkpoint, nor may a stalled pickup probe
+    // prevent the midpoint and approach probes from starting.
+    pub(crate) async fn check_drag_destination(
+        &self,
+        desktop: &dyn DesktopBackend,
+        [pickup, midpoint, approach]: [(Instant, Instant); 3],
+    ) -> Result<(), ()> {
+        let check = |(at, due)| async move {
+            if at > Instant::now() {
+                tokio::time::sleep_until(at).await;
+            }
+            if Instant::now() >= due {
+                return Err(());
+            }
+            match tokio::time::timeout_at(due, desktop.preflight(self)).await {
+                Ok(CheckResult::Matched) if Instant::now() < due => Ok(()),
+                _ => Err(()),
+            }
+        };
+        tokio::try_join!(check(pickup), check(midpoint), check(approach))?;
+        Ok(())
+    }
+
+    async fn drag_destination_lost(&self, desktop: &dyn DesktopBackend, arrival: Instant) {
+        let times = Self::drag_checkpoints(arrival).map(|at| (at, arrival));
+        let checks = self.check_drag_destination(desktop, times);
+        if let Ok(Ok(())) = tokio::time::timeout_at(arrival, checks).await {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -47,10 +108,36 @@ impl dyn DesktopBackend {
     pub(crate) async fn with_target<T>(
         target: TargetBinding,
         deadline: Instant,
-        dispatched: Arc<std::sync::atomic::AtomicBool>,
+        dispatched: Arc<AtomicBool>,
         action: impl Future<Output = T>,
     ) -> T {
-        EDGE.scope((target, deadline, dispatched), action).await
+        Self::with_target_detail(
+            target,
+            None,
+            deadline,
+            dispatched,
+            Arc::new(AtomicBool::new(false)),
+            action,
+        )
+        .await
+    }
+
+    pub(crate) async fn with_target_detail<T>(
+        target: TargetBinding,
+        destination: Option<TargetBinding>,
+        deadline: Instant,
+        dispatched: Arc<AtomicBool>,
+        elevated: Arc<AtomicBool>,
+        action: impl Future<Output = T>,
+    ) -> T {
+        let edge = Edge {
+            target,
+            destination,
+            deadline,
+            dispatched,
+            elevated,
+        };
+        EDGE.scope(edge, action).await
     }
 
     pub(crate) fn sample_timing() -> bool {
@@ -82,6 +169,17 @@ struct Slot {
     pointer: Option<PointerState>,
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn blocking_preflight(
+    probe: impl FnOnce() -> CheckResult + Send + 'static,
+) -> BoxFuture<'static, CheckResult> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(probe)
+            .await
+            .unwrap_or(CheckResult::Unavailable)
+    })
+}
+
 pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn core(&self) -> &DesktopCore;
     /// Opt in only when exact physical strokes can be released after a layout change.
@@ -90,17 +188,29 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     }
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError>;
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError>;
-    /// Optional GPU-scaled capture. Backends that can scale before CPU readback
-    /// may return an image of exact target_size instead of full bounds.
-    fn capture_scaled(
-        &self,
-        bounds: Rect,
-        target_size: (u32, u32),
-    ) -> Result<RgbaImage, DesktopError> {
-        let _ = target_size;
-        self.capture(bounds)
+    fn capture_scaled(&self, bounds: Rect, output: (u32, u32)) -> Result<RgbaImage, DesktopError> {
+        let frame = self.capture(bounds)?;
+        if frame.dimensions() != (bounds.width, bounds.height) {
+            return Err(DesktopError::Backend("capture geometry".into()));
+        }
+        if frame.dimensions() == output {
+            return Ok(frame);
+        }
+        Ok(image::imageops::resize(
+            &frame,
+            output.0,
+            output.1,
+            image::imageops::FilterType::Triangle,
+        ))
     }
-
+    #[cfg(target_os = "macos")]
+    fn set_stream_idle_timeout(&self, _idle: Duration) {}
+    /// Request retirement without blocking. Report completion, including
+    /// pending native callbacks, through native_captures_idle.
+    fn retire_native_captures(&self) {}
+    fn native_captures_idle(&self) -> bool {
+        true
+    }
     fn probe_app_exclusion(&self, _source: Rect, _excluded_apps: &[String]) -> AppCoverage {
         AppCoverage::Uncertain
     }
@@ -170,7 +280,15 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn button_needs_release(&self, _button: MouseButton) -> bool {
         false
     }
-    fn type_text(&self, text: &str) -> impl Future<Output = Result<(), DesktopError>> + Send;
+    /// Cleanup may bypass ordinary input work. An error keeps the edge held.
+    fn priority_release(&self, input: &Held) -> Result<(), DesktopError> {
+        input.send(self, false)
+    }
+    fn type_text(
+        &self,
+        text: &str,
+        edge: &Action<'_, Self>,
+    ) -> impl Future<Output = Result<(), DesktopError>> + Send;
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
     fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
         None
@@ -198,26 +316,24 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn record(&self, _primitive: Primitive) {}
 }
 
-pub(super) async fn type_chars(
-    text: &str,
-    mut send: impl FnMut(char) -> Result<(), DesktopError>,
-) -> Result<(), DesktopError> {
-    for ch in text.chars() {
-        send(ch)?;
-        tokio::task::yield_now().await;
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 pub(super) struct DesktopCore {
     history: Mutex<VecDeque<Slot>>,
+    capture_workers: tokio::sync::watch::Sender<usize>,
     exclusions: std::sync::OnceLock<Vec<String>>,
     sequence: AtomicU64,
     actions: tokio::sync::Mutex<()>,
     interrupt: Mutex<CancellationToken>,
     held: Mutex<Vec<Held>>,
     scroll: AtomicI32,
+}
+
+struct CaptureWorker(tokio::sync::watch::Sender<usize>);
+
+impl Drop for CaptureWorker {
+    fn drop(&mut self) {
+        self.0.send_modify(|workers| *workers -= 1);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +352,10 @@ impl Held {
 }
 
 impl DesktopCore {
+    pub(super) fn excluded_apps(&self) -> &[String] {
+        self.exclusions.get().map(Vec::as_slice).unwrap_or_default()
+    }
+
     pub(super) fn wheel(&self, delta: i32) {
         self.scroll.fetch_add(delta, Ordering::Relaxed);
     }
@@ -268,8 +388,23 @@ impl DesktopCore {
             .collect()
     }
 
+    fn window_identity(&self, id: u64) -> Option<WindowIdentity> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|slot| slot.meta.observation_id == id)?
+            .identity
+            .clone()
+    }
+
     pub(super) fn held(&self) -> Vec<Held> {
         self.held.lock().unwrap().clone()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(super) fn retain_key(&self, key: &str) {
+        self.held.lock().unwrap().push(Held::Key(key.into()));
     }
 
     fn release(&self, driver: &impl Driver) -> Result<(), DesktopError> {
@@ -278,7 +413,7 @@ impl DesktopCore {
         // Release in reverse press order. A failed release must not strand the
         // other inputs, and stays tracked for a subsequent release attempt.
         for i in (0..held.len()).rev() {
-            match held[i].send(driver, false) {
+            match driver.priority_release(&held[i]) {
                 Ok(()) => {
                     held.remove(i);
                 }
@@ -289,37 +424,40 @@ impl DesktopCore {
         error.map_or(Ok(()), Err)
     }
 
-    fn resolve(&self, id: u64, monitors: &[MonitorInfo]) -> Result<Rect, DesktopError> {
+    fn resolve(&self, id: u64, monitors: &[MonitorInfo]) -> Result<(Rect, bool), DesktopError> {
         let mut history = self.history.lock().unwrap();
-        history.retain(|o| o.meta.monitors == monitors);
-        history
+        let slot = history
             .iter()
             .find(|o| o.meta.observation_id == id)
-            .map(|o| o.meta.bounds)
-            .ok_or(DesktopError::StaleObservation(id))
+            .ok_or(DesktopError::StaleObservation(id))?;
+        if slot.meta.monitors != monitors {
+            history.retain(|o| o.meta.monitors == monitors);
+            return Err(DesktopError::StaleObservation(id));
+        }
+        Ok((slot.meta.bounds, slot.identity.is_some()))
     }
 }
 
-fn observe(driver: &impl Driver, request: CaptureRequest) -> Result<Observation, DesktopError> {
-    observe_inner(driver, request, true)
+struct Capture {
+    observation: Observation,
+    identity: Option<WindowIdentity>,
+    geometry: Option<WindowGeometry>,
 }
 
-fn scaled_dimensions(bounds: Rect, max_width: u32, max_height: u32) -> (u32, u32) {
-    if bounds.width > max_width || bounds.height > max_height {
-        let scale = (f64::from(max_width) / f64::from(bounds.width))
-            .min(f64::from(max_height) / f64::from(bounds.height));
-        let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
-        (scaled(bounds.width), scaled(bounds.height))
-    } else {
-        (bounds.width, bounds.height)
-    }
+async fn capture(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
+    // Count queued work too. Dropping a JoinHandle cannot stop a running capture.
+    let worker = CaptureWorker(driver.core().capture_workers.clone());
+    worker.0.send_modify(|workers| *workers += 1);
+    let driver = driver.clone();
+    tokio::task::spawn_blocking(move || {
+        let _worker = worker;
+        capture_frame(&driver, request)
+    })
+    .await
+    .map_err(|e| DesktopError::Backend(e.to_string()))?
 }
 
-fn observe_inner(
-    driver: &impl Driver,
-    request: CaptureRequest,
-    publish: bool,
-) -> Result<Observation, DesktopError> {
+fn capture_frame(driver: &impl Driver, request: CaptureRequest) -> Result<Capture, DesktopError> {
     let monitors = driver.monitors()?;
     let bounds = CoordinateMapper::new(monitors.clone())?.bounds(request.monitor_id.as_deref())?;
     let (w, h) = request.max_size.unwrap_or((bounds.width, bounds.height));
@@ -327,12 +465,7 @@ fn observe_inner(
         return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
     }
 
-    let apps = driver
-        .core()
-        .exclusions
-        .get()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let apps = driver.core().excluded_apps();
     let coverage = || {
         if driver.app_coverage(bounds, apps) != AppCoverage::Covered {
             return Err(DesktopError::Unavailable(
@@ -342,21 +475,37 @@ fn observe_inner(
         Ok(())
     };
     coverage()?;
-    let target_size = scaled_dimensions(bounds, w, h);
-    let frame = if target_size != (bounds.width, bounds.height) {
-        driver.capture_scaled(bounds, target_size)?
-    } else {
-        driver.capture(bounds)?
+    let foreground = || {
+        let (window, identity) = driver
+            .active_window(apps)?
+            .filter(|(w, id)| {
+                !id.id.trim().is_empty() && !semantic::app_excluded(apps, || w.app.as_deref())
+            })
+            .unzip();
+        let geometry = window.as_ref().and_then(|w| {
+            Some(WindowGeometry {
+                outer_bounds: w.bounds?,
+                visible_frame_bounds: driver.visible_frame_bounds(w),
+            })
+        });
+        Ok::<_, DesktopError>((window, identity, geometry))
     };
+    let (_, before, before_geometry) = foreground()?;
+    let scale = (f64::from(w) / f64::from(bounds.width))
+        .min(f64::from(h) / f64::from(bounds.height))
+        .min(1.0);
+    let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+    let output = (scaled(bounds.width), scaled(bounds.height));
     let captured_at = Instant::now();
-    let (active_window, identity) = driver
-        .active_window(apps)?
-        .filter(|(w, _)| !semantic::app_excluded(apps, || w.app.as_deref()))
-        .unzip();
-    let dims = frame.dimensions();
-    if (dims != (bounds.width, bounds.height) && dims != target_size)
-        || monitors != driver.monitors()?
-    {
+    let frame = driver.capture_scaled(bounds, output)?;
+    let (active_window, identity, geometry) = foreground()?;
+    coverage()?;
+    if before != identity || before_geometry != geometry {
+        return Err(DesktopError::Unavailable(
+            "Foreground changed during capture".into(),
+        ));
+    }
+    if frame.dimensions() != output || monitors != driver.monitors()? {
         return Err(DesktopError::Backend("capture geometry".into()));
     }
     let pointer = driver.pointer()?.and_then(|(x, y, left, right)| {
@@ -364,34 +513,11 @@ fn observe_inner(
             point: NormPoint::from_pixel(bounds, x, y).ok()?,
             left,
             right,
-            scroll: if publish {
-                driver.core().scroll.swap(0, Ordering::Relaxed)
-            } else {
-                driver.core().scroll.load(Ordering::Relaxed)
-            },
+            scroll: driver.core().scroll.load(Ordering::Relaxed),
         })
     });
-    let frame = if dims != target_size {
-        image::imageops::resize(
-            &frame,
-            target_size.0,
-            target_size.1,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        frame
-    };
-    let geometry = active_window.as_ref().and_then(|window| {
-        Some(WindowGeometry {
-            outer_bounds: window.bounds?,
-            visible_frame_bounds: publish
-                .then(|| driver.visible_frame_bounds(window))
-                .flatten(),
-        })
-    });
-    coverage()?;
-    if !publish {
-        return Ok(Observation {
+    Ok(Capture {
+        observation: Observation {
             observation_id: 0,
             captured_at,
             bounds,
@@ -399,19 +525,23 @@ fn observe_inner(
             monitors,
             active_window,
             pointer,
-        });
-    }
-    let core = driver.core();
+        },
+        identity,
+        geometry,
+    })
+}
+
+fn publish(core: &DesktopCore, capture: Capture, monitor_id: Option<String>) -> Observation {
+    let Capture {
+        observation: mut obs,
+        identity,
+        geometry,
+    } = capture;
     let mut history = core.history.lock().unwrap();
-    let obs = Observation {
-        observation_id: core.sequence.fetch_add(1, Ordering::Relaxed) + 1,
-        captured_at,
-        bounds,
-        frame: Arc::new(frame),
-        monitors,
-        active_window,
-        pointer,
-    };
+    obs.observation_id = core.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(pointer) = &mut obs.pointer {
+        pointer.scroll = core.scroll.swap(0, Ordering::Relaxed);
+    }
     history.retain(|o| o.meta.monitors == obs.monitors);
     if history.len() == HISTORY_LEN {
         history.pop_front();
@@ -438,10 +568,10 @@ fn observe_inner(
     history.push_back(Slot {
         meta: ObservationMeta {
             observation_id: obs.observation_id,
-            captured_at,
-            bounds,
+            captured_at: obs.captured_at,
+            bounds: obs.bounds,
             frame_size: obs.frame.dimensions(),
-            monitor_id: request.monitor_id,
+            monitor_id,
             monitors: obs.monitors.clone(),
         },
         frame: cache.then(|| obs.frame.clone()),
@@ -450,12 +580,13 @@ fn observe_inner(
         geometry,
         pointer: obs.pointer,
     });
-    Ok(obs)
+    obs
 }
 
 /// Drop runs on task abort too, including while a drag is asleep between samples.
-struct Action<'a, D: Driver> {
+pub(crate) struct Action<'a, D: Driver> {
     driver: &'a D,
+    observation_id: u64,
     token: CancellationToken,
     interrupted: CancellationToken,
     armed: bool,
@@ -471,24 +602,46 @@ impl<D: Driver> Drop for Action<'_, D> {
 }
 
 impl<D: Driver> Action<'_, D> {
-    fn check(&self) -> Result<(), DesktopError> {
-        if self.token.is_cancelled() || self.interrupted.is_cancelled() {
+    pub(crate) fn check(&self) -> Result<(), DesktopError> {
+        if self.token.is_cancelled()
+            || self.interrupted.is_cancelled()
+            || EDGE
+                .try_with(|edge| Instant::now() >= edge.deadline)
+                .unwrap_or(false)
+        {
             Err(DesktopError::Cancelled)
         } else {
             Ok(())
         }
     }
 
-    async fn preflight(&self) -> Result<(), DesktopError> {
-        let Ok((pin, deadline, _)) = EDGE.try_with(Clone::clone) else {
+    pub(crate) fn target(&self) -> Option<TargetBinding> {
+        EDGE.try_with(|edge| edge.target.clone()).ok()
+    }
+
+    // Direct DesktopBackend callers have no Owner pin. They still type into
+    // the window captured in the named observation, never a newly focused one.
+    pub(super) fn text_window(&self) -> Result<WindowIdentity, DesktopError> {
+        match self.target() {
+            Some(pin) => pin.evidence.foreground,
+            None => self.driver.core().window_identity(self.observation_id),
+        }
+        .ok_or(DesktopError::Preflight(
+            crate::control::RefusalCode::PreflightUnavailable,
+        ))
+    }
+
+    pub(crate) async fn preflight(&self) -> Result<(), DesktopError> {
+        let Some(pin) = self.target() else {
             return self.check();
         };
+        self.preflight_for(&pin).await
+    }
+
+    async fn preflight_for(&self, pin: &TargetBinding) -> Result<(), DesktopError> {
         self.check()?;
-        let check = self.driver.preflight_target(&pin).await;
+        let check = self.driver.preflight_target(pin).await;
         self.check()?;
-        if Instant::now() >= deadline {
-            return Err(DesktopError::Cancelled);
-        }
         match check {
             CheckResult::Matched => Ok(()),
             CheckResult::Changed => Err(DesktopError::Preflight(
@@ -497,11 +650,17 @@ impl<D: Driver> Action<'_, D> {
             CheckResult::Unavailable => Err(DesktopError::Preflight(
                 crate::control::RefusalCode::PreflightUnavailable,
             )),
+            CheckResult::Elevated => {
+                let _ = EDGE.try_with(|edge| edge.elevated.store(true, Ordering::Relaxed));
+                Err(DesktopError::Preflight(
+                    crate::control::RefusalCode::InputUnavailable,
+                ))
+            }
         }
     }
 
-    fn dispatched(&self) {
-        let _ = EDGE.try_with(|(_, _, sent)| sent.store(true, Ordering::Relaxed));
+    pub(crate) fn dispatched(&self) {
+        let _ = EDGE.try_with(|edge| edge.dispatched.store(true, Ordering::Relaxed));
     }
 
     fn set(&self, input: Held, pressed: bool) -> Result<(), DesktopError> {
@@ -519,7 +678,11 @@ impl<D: Driver> Action<'_, D> {
             _ => input.send(self.driver, pressed),
         };
         let mut held = self.driver.core().held.lock().unwrap();
-        self.check()?;
+        // Cancellation cannot veto an up for an input we still hold. A
+        // concurrent ReleaseAll may already have removed it under this lock.
+        if pressed || !held.contains(&input) {
+            self.check()?;
+        }
         if pressed {
             if held.contains(&input) {
                 return Err(DesktopError::InvalidInput(format!("duplicate {input:?}")));
@@ -550,8 +713,9 @@ impl<D: Driver> Action<'_, D> {
         Ok(())
     }
 
-    fn resolve_current(&self, id: u64) -> Result<Rect, DesktopError> {
-        self.driver.core().resolve(id, &self.driver.monitors()?)
+    fn resolve_current(&self, id: u64) -> Result<(), DesktopError> {
+        self.driver.core().resolve(id, &self.driver.monitors()?)?;
+        Ok(())
     }
 
     fn motion(&self, point: (i32, i32)) -> Result<(), DesktopError> {
@@ -588,7 +752,7 @@ impl<D: Driver> Action<'_, D> {
         if dx.hypot(dy) <= 3.0 {
             return self.motion(target);
         }
-        self.travel(id, (x, y), target, monitors).await
+        self.travel(id, (x, y), target, monitors, None).await
     }
 
     async fn travel(
@@ -597,6 +761,7 @@ impl<D: Driver> Action<'_, D> {
         from: (i32, i32),
         to: (i32, i32),
         monitors: &[MonitorInfo],
+        destination: Option<&TargetBinding>,
     ) -> Result<(), DesktopError> {
         if from == to {
             return Ok(());
@@ -609,22 +774,37 @@ impl<D: Driver> Action<'_, D> {
             ActionPacing::Standard => duration_ms,
             ActionPacing::Fast => duration_ms / 3,
         };
-        let steps = (duration_ms * 60).div_ceil(1000).max(1);
+        let duration = Duration::from_millis(duration_ms);
+        let ticks = (duration_ms * 60).div_ceil(1000) as u32;
         let started = Instant::now();
+        // Reserve the last interval for hover-induced changes at the drop point.
+        let steps = ticks - u32::from(destination.is_some());
+        let arrival = started + duration * steps / ticks;
+        let release = started + duration;
+        let stale = DesktopError::Preflight(crate::control::RefusalCode::StaleTarget);
+        // Keep a single monitor alive across ticks, including skipped samples.
+        let mut lost = std::pin::pin!(async {
+            if let Some(pin) = destination {
+                pin.drag_destination_lost(self.driver, arrival).await;
+            }
+        });
         let mut last = from;
         for i in 1..=steps {
             // Anchor every sample to the start so a slow backend never accumulates delay.
-            let nanos = u128::from(duration_ms) * 1_000_000 * u128::from(i) / u128::from(steps);
-            let deadline = started + Duration::from_nanos(nanos as u64);
+            let deadline = started + duration * i / ticks;
             if i < steps && Instant::now() > deadline {
                 continue;
             }
-            self.wait_until(deadline).await?;
+            tokio::select! {
+                biased;
+                _ = &mut lost, if destination.is_some() => return Err(stale),
+                result = self.wait_until(deadline) => result?,
+            }
             if i == steps {
                 break;
             }
 
-            let t = i as f64 / steps as f64;
+            let t = f64::from(i) / f64::from(steps);
             let eased = match self.pacing {
                 ActionPacing::Calm => t * t * (3.0 - 2.0 * t),
                 ActionPacing::Standard | ActionPacing::Fast => 1.0 - (1.0 - t).powi(2),
@@ -645,13 +825,48 @@ impl<D: Driver> Action<'_, D> {
         }
         // The display layout may have changed while this action was asleep.
         self.resolve_current(id)?;
-        self.motion(to)
+        self.motion(to)?;
+        let Some(pin) = destination else {
+            return Ok(());
+        };
+        // Moving onto the target can itself reveal a new window. Consume
+        // the result only within the original schedule, then always lift.
+        tokio::select! {
+            biased;
+            result = self.preflight_for(pin) => {
+                result?;
+                self.wait_until(release).await
+            }
+            result = self.wait_until(release) => {
+                result?;
+                Err(stale)
+            }
+        }
     }
 
-    async fn run(&self, id: u64, p: &Primitive) -> Result<(), DesktopError> {
+    async fn run(&self, p: &Primitive) -> Result<(), DesktopError> {
         self.check()?;
-        let monitors = self.driver.monitors()?;
-        let bounds = self.driver.core().resolve(id, &monitors)?;
+        let id = self.observation_id;
+        let sampled = <dyn DesktopBackend>::sample_timing();
+        let monitors = if sampled && matches!(p, Primitive::Move { .. } | Primitive::Release { .. })
+        {
+            // Capture validates the layout twice. Publishing a different layout
+            // evicts every affected observation before another tick can use it.
+            let history = self.driver.core().history.lock().unwrap();
+            let slot = history
+                .iter()
+                .find(|o| o.meta.observation_id == id)
+                .ok_or(DesktopError::StaleObservation(id))?;
+            slot.meta.monitors.clone()
+        } else {
+            self.driver.monitors()?
+        };
+        let (bounds, identified) = self.driver.core().resolve(id, &monitors)?;
+        if !identified && !matches!(p, Primitive::Release { .. }) {
+            return Err(DesktopError::Unavailable(
+                "Foreground window unavailable".into(),
+            ));
+        }
         let target_pixel = |point: NormPoint| {
             let (x, y) = point.to_pixel(bounds)?;
             if !monitors.iter().any(|monitor| monitor.bounds.contains(x, y)) {
@@ -661,7 +876,6 @@ impl<D: Driver> Action<'_, D> {
             }
             Ok((x, y))
         };
-        let sampled = SAMPLED.try_with(|_| ()).is_ok();
         match p {
             Primitive::Move { point } => {
                 let target = target_pixel(*point)?;
@@ -718,10 +932,34 @@ impl<D: Driver> Action<'_, D> {
             Primitive::Drag { from, to, button } => {
                 let from = target_pixel(*from)?;
                 let to = target_pixel(*to)?;
+                let destination = EDGE
+                    .try_with(|edge| edge.destination.clone())
+                    .ok()
+                    .flatten();
                 self.glide_to(id, from, &monitors).await?;
+                if let Some(pin) = &destination {
+                    if pin.anchor != Some(to) {
+                        return Err(DesktopError::Preflight(
+                            crate::control::RefusalCode::StaleTarget,
+                        ));
+                    }
+                    self.preflight_for(pin).await?;
+                }
                 self.preflight().await?;
                 self.set_at(Held::Button(*button), true, Some(from))?;
-                self.travel(id, from, to, &monitors).await?;
+                if let Err(error) = self
+                    .travel(id, from, to, &monitors, destination.as_ref())
+                    .await
+                {
+                    // Release at the current cursor, never at a stale destination.
+                    let _ = self.set(Held::Button(*button), false);
+                    return Err(match error {
+                        DesktopError::Preflight(_) => {
+                            DesktopError::Preflight(crate::control::RefusalCode::StaleTarget)
+                        }
+                        other => other,
+                    });
+                }
                 self.set_at(Held::Button(*button), false, Some(to))?;
             }
             Primitive::Scroll { target, delta } => {
@@ -767,7 +1005,7 @@ impl<D: Driver> Action<'_, D> {
                     biased;
                     _ = self.token.cancelled() => return Err(DesktopError::Cancelled),
                     _ = self.interrupted.cancelled() => return Err(DesktopError::Cancelled),
-                    result = self.driver.type_text(text) => result?,
+                    result = self.driver.type_text(text, self) => result?,
                 }
             }
         }
@@ -797,10 +1035,16 @@ impl<D: Driver> DesktopBackend for D {
         let interrupted = self.core().interrupt.lock().unwrap().clone();
         Box::pin(async move {
             let _serial = self.core().actions.lock().await;
+            let action = Action {
+                driver: &driver,
+                observation_id: target.observation.observation_id.get(),
+                token,
+                interrupted,
+                armed: false,
+                pacing: ActionPacing::Standard,
+            };
             for edge in inputs.edges() {
-                if token.is_cancelled() || interrupted.is_cancelled() {
-                    return Err(DesktopError::Cancelled);
-                }
+                action.check()?;
                 let key = match &edge {
                     crate::control::HeldInput::Key(k) => Some(k.clone()),
                     crate::control::HeldInput::Modifier(m) => Some(m.name().into()),
@@ -817,28 +1061,20 @@ impl<D: Driver> DesktopBackend for D {
                         })
                         .collect::<Vec<_>>();
                     driver
-                        .before_key_down(&key, &held, &token, &interrupted)
+                        .before_key_down(&key, &held, &action.token, &action.interrupted)
                         .await?;
                     Held::Key(key)
                 } else if let crate::control::HeldInput::Button(button) = edge {
-                    let (x, y) = target.anchor.ok_or(DesktopError::StaleObservation(0))?;
-                    driver.move_to(x, y)?;
                     Held::Button(button)
                 } else {
                     unreachable!()
                 };
-                if driver.preflight_target(&target).await != CheckResult::Matched {
-                    return Err(DesktopError::Preflight(
-                        crate::control::RefusalCode::StaleTarget,
-                    ));
+                action.preflight_for(&target).await?;
+                if matches!(input, Held::Button(_)) {
+                    let (x, y) = target.anchor.ok_or(DesktopError::StaleObservation(0))?;
+                    driver.move_to(x, y)?;
+                    action.preflight_for(&target).await?;
                 }
-                let action = Action {
-                    driver: &driver,
-                    token: token.clone(),
-                    interrupted: interrupted.clone(),
-                    armed: false,
-                    pacing: ActionPacing::Standard,
-                };
                 action.set_at(input, true, target.anchor)?;
             }
             Ok(())
@@ -858,8 +1094,18 @@ impl<D: Driver> DesktopBackend for D {
         Some(result)
     }
 
+    #[cfg(target_os = "macos")]
+    fn configure_macos_stream(&self, idle_secs: u64) {
+        self.set_stream_idle_timeout(Duration::from_secs(idle_secs));
+    }
+
     fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
-        if !apps.is_empty() && self.core().exclusions.get_or_init(|| apps.to_vec()) != apps {
+        if !apps.is_empty()
+            && self.core().exclusions.get_or_init(|| {
+                self.retire_native_captures();
+                apps.to_vec()
+            }) != apps
+        {
             return Err(DesktopError::Unavailable(
                 "Desktop already bound to another privacy policy".into(),
             ));
@@ -876,14 +1122,7 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn window_identity(&self, frame: &Observation) -> Option<WindowIdentity> {
-        self.core()
-            .history
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|slot| slot.meta.observation_id == frame.observation_id)?
-            .identity
-            .clone()
+        self.core().window_identity(frame.observation_id)
     }
 
     fn hit_window(
@@ -917,11 +1156,14 @@ impl<D: Driver> DesktopBackend for D {
     }
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        let driver = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || observe(&driver, request))
-                .await
-                .map_err(|e| DesktopError::Backend(e.to_string()))?
+            // Only a live caller can publish pixels or consume the scroll delta.
+            let monitor_id = request.monitor_id.clone();
+            Ok(publish(
+                self.core(),
+                capture(self, request).await?,
+                monitor_id,
+            ))
         })
     }
 
@@ -929,11 +1171,19 @@ impl<D: Driver> DesktopBackend for D {
         &self,
         request: CaptureRequest,
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        let driver = self.clone();
+        Box::pin(async move { Ok(capture(self, request).await?.observation) })
+    }
+
+    fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
+        let mut workers = self.core().capture_workers.subscribe();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || observe_inner(&driver, request, false))
-                .await
-                .map_err(|e| DesktopError::Backend(e.to_string()))?
+            // A queued capture can still start a resident producer.
+            let _ = workers.wait_for(|count| *count == 0).await;
+            self.retire_native_captures();
+            while !self.native_captures_idle() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let _ = workers.wait_for(|count| *count == 0).await;
+            }
         })
     }
 
@@ -960,17 +1210,16 @@ impl<D: Driver> DesktopBackend for D {
             let started_at = Instant::now();
             let mut action = Action {
                 driver: self,
+                observation_id,
                 token,
                 interrupted,
                 armed: true,
                 pacing,
             };
-            let result = action.run(observation_id, &primitive).await;
+            // Keep cleanup armed on error. Failed releases stay in the ledger
+            // for retry without replacing the original action error.
+            action.run(&primitive).await?;
             action.armed = false;
-            if let Err(e) = result {
-                core.release(self)?;
-                return Err(e);
-            }
             self.record(primitive);
             Ok(Receipt {
                 observation_id,
@@ -1030,7 +1279,6 @@ impl<D: Driver> DesktopBackend for D {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn only_physical_non_repeat_f8_edges_change_the_latch() {
@@ -1106,9 +1354,9 @@ mod tests {
         }
         fn active_window(
             &self,
-            _: &[String],
+            apps: &[String],
         ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
-            Ok(None)
+            self.desktop.active_window(apps)
         }
         fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
             Ok(None)
@@ -1139,7 +1387,7 @@ mod tests {
         fn key_needs_release(&self, _: &str) -> bool {
             self.modifier_down.load(Ordering::Relaxed)
         }
-        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+        async fn type_text(&self, _: &str, _edge: &Action<'_, Self>) -> Result<(), DesktopError> {
             unreachable!()
         }
         fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -1178,36 +1426,101 @@ mod tests {
     }
 
     type ButtonEvent = (&'static str, MouseButton, bool, Option<(i32, i32)>);
+    type CaptureHook = Arc<dyn Fn(&FakeDesktop) + Send + Sync>;
 
     #[derive(Clone, Default)]
-    struct RecordedDrag {
+    struct RecordedDriver {
         desktop: FakeDesktop,
         events: Arc<Mutex<Vec<ButtonEvent>>>,
+        destination_check: Arc<Mutex<Option<CheckResult>>>,
+        destination_probes: Arc<AtomicU64>,
+        monitor_queries: Arc<AtomicU64>,
+        stall_after_pickup: bool,
+        drift_on_move: bool,
+        blocked_probe: Option<Arc<Mutex<std::sync::mpsc::Receiver<()>>>>,
+        moves: Arc<AtomicU64>,
+        fail_release: bool,
+        capture_start: Arc<std::sync::OnceLock<Instant>>,
+        during_capture: Option<CaptureHook>,
+        native_pending: Arc<AtomicBool>,
+        retirements: Arc<AtomicU64>,
     }
 
-    impl Driver for RecordedDrag {
+    impl Driver for RecordedDriver {
+        fn supports_bounded_hold(&self) -> bool {
+            true
+        }
         fn core(&self) -> &DesktopCore {
             self.desktop.core()
         }
         fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.monitor_queries.fetch_add(1, Ordering::Relaxed);
             self.desktop.monitors()
         }
+        fn retire_native_captures(&self) {
+            self.retirements.fetch_add(1, Ordering::Relaxed);
+        }
+        fn native_captures_idle(&self) -> bool {
+            !self.native_pending.load(Ordering::Acquire)
+        }
         fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-            self.desktop.capture(bounds)
+            self.capture_start.get_or_init(Instant::now);
+            let frame = self.desktop.capture(bounds)?;
+            if let Some(change) = &self.during_capture {
+                change(&self.desktop);
+            }
+            Ok(frame)
+        }
+        fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            Box::pin(async move {
+                if target
+                    .evidence
+                    .hit
+                    .as_ref()
+                    .is_some_and(|w| w.id == "files")
+                {
+                    if self.destination_probes.fetch_add(1, Ordering::Relaxed) == 1 {
+                        if self.stall_after_pickup {
+                            std::future::pending::<()>().await;
+                        }
+                        if let Some(blocked) = self.blocked_probe.clone() {
+                            return blocking_preflight(move || {
+                                let _ =
+                                    blocked.lock().unwrap().recv_timeout(Duration::from_secs(2));
+                                CheckResult::Matched
+                            })
+                            .await;
+                        }
+                    }
+                    self.destination_check
+                        .lock()
+                        .unwrap()
+                        .unwrap_or(CheckResult::Matched)
+                } else {
+                    CheckResult::Matched
+                }
+            })
         }
         fn active_window(
             &self,
-            _: &[String],
+            apps: &[String],
         ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
-            Ok(None)
+            self.desktop.active_window(apps)
         }
         fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
             Ok(None)
         }
         fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
+            self.moves.fetch_add(1, Ordering::Relaxed);
+            if self.drift_on_move {
+                *self.destination_check.lock().unwrap() = Some(CheckResult::Changed);
+            }
             Ok(())
         }
         fn button(&self, button: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+            if !pressed && self.fail_release {
+                return Err(DesktopError::Backend("button up failed".into()));
+            }
             self.events
                 .lock()
                 .unwrap()
@@ -1232,11 +1545,14 @@ mod tests {
         fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
             unreachable!()
         }
-        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+        async fn type_text(&self, _: &str, _edge: &Action<'_, Self>) -> Result<(), DesktopError> {
             unreachable!()
         }
         fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-            unreachable!()
+            self.desktop.input_events()
+        }
+        async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
+            Ok(TextEntryEvidence::Protected)
         }
         fn caps(&self) -> Capabilities {
             self.desktop.caps()
@@ -1244,8 +1560,232 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sampled_move_and_release_reuse_only_current_observation_monitors() {
+        let driver = RecordedDriver::default();
+        let old = driver.observe(Default::default()).await.unwrap();
+        let mut layout = old.monitors.clone();
+        layout[0].scale_factor += 1.0;
+        driver.desktop.set_monitors(layout).unwrap();
+        let current = driver.observe(Default::default()).await.unwrap();
+        let button = MouseButton::Left;
+        driver
+            .apply(
+                current.observation_id,
+                Primitive::Press { button },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let queries = driver.monitor_queries.load(Ordering::Relaxed);
+        let movement = Primitive::Move {
+            point: NormPoint { x: 0.5, y: 0.5 },
+        };
+        <dyn DesktopBackend>::with_sample_timing(async {
+            for action in [movement.clone(), Primitive::Release { button }] {
+                driver
+                    .apply(current.observation_id, action, Default::default())
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                driver
+                    .apply(old.observation_id, movement, Default::default())
+                    .await,
+                Err(DesktopError::StaleObservation(_))
+            ));
+        })
+        .await;
+        assert_eq!(driver.monitor_queries.load(Ordering::Relaxed), queries);
+        assert!(driver.held_inputs().unwrap().clear());
+    }
+
+    #[tokio::test]
+    async fn capture_rejects_drift_before_allocating_an_id() {
+        let changes: [fn(&FakeDesktop); 4] = [
+            |d| d.set_active_window(None),
+            |d| {
+                let (mut w, _) = d.active_window(&[]).unwrap().unwrap();
+                w.id = "other".into();
+                d.set_active_window(Some(w));
+            },
+            |d| {
+                let (mut w, _) = d.active_window(&[]).unwrap().unwrap();
+                w.bounds = Some(d.monitors().unwrap()[0].bounds);
+                d.set_active_window(Some(w));
+            },
+            |d| {
+                let mut monitors = d.monitors().unwrap();
+                monitors[0].scale_factor = 2.0;
+                d.set_monitors(monitors).unwrap();
+            },
+        ];
+        for change in changes {
+            let mut d = RecordedDriver {
+                during_capture: Some(Arc::new(change)),
+                ..Default::default()
+            };
+            assert!(d.observe(Default::default()).await.is_err());
+            assert!(d.core().metadata().is_empty());
+            d.during_capture = None;
+            assert_eq!(
+                d.observe(Default::default()).await.unwrap().observation_id,
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn capture_dates_pixels_from_the_start_and_ignores_title_updates() {
+        let d = RecordedDriver {
+            during_capture: Some(Arc::new(|d| {
+                let (mut w, _) = d.active_window(&[]).unwrap().unwrap();
+                w.title = "updated".into();
+                d.set_active_window(Some(w));
+            })),
+            ..Default::default()
+        };
+        let frame = d.observe(Default::default()).await.unwrap();
+        assert!(frame.captured_at <= *d.capture_start.get().unwrap());
+        assert_eq!(d.core().metadata()[0].captured_at, frame.captured_at);
+        assert_eq!(frame.active_window.unwrap().title, "updated");
+    }
+
+    #[tokio::test]
+    async fn late_protected_probe_uses_its_own_window_after_a_clear_key_down() {
+        let driver = FakeDesktop::new();
+        let first = driver.active_window(&[]).unwrap().unwrap().1;
+        let second = WindowIdentity {
+            id: "second".into(),
+            ..first.clone()
+        };
+        TextEntryEvidence::with_probe(async {
+            TextEntryEvidence::Clear.sampled_in(Some(first.clone()));
+            TextEntryEvidence::Protected.sampled_in(Some(second.clone()));
+            assert_eq!(
+                TextEntryEvidence::Protected.sampled_window(Some(first)),
+                Some(second)
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handoff_ready_waits_for_native_callbacks_after_worker_exit() {
+        use crate::control::{Action, Envelope, Update, start_control};
+        let driver = Arc::new(RecordedDriver::default());
+        let control = start_control(
+            Default::default(),
+            driver.clone(),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            None,
+            crate::models::routing::build_models(&Default::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+        driver.native_pending.store(true, Ordering::Release);
+        let status = control.status().await.unwrap();
+        control
+            .submit(
+                Envelope {
+                    session_id: status.session_id,
+                    generation_id: status.generation_id,
+                    scene_revision: status.scene_revision,
+                    observation_id: None,
+                    seq: status.next_seq,
+                    command_id: "entry".into(),
+                },
+                Update::Ready(Action::Text("private".into())),
+            )
+            .await
+            .unwrap();
+        let ready = || async {
+            control
+                .status()
+                .await
+                .unwrap()
+                .supervision
+                .unwrap()
+                .review
+                .unwrap()
+                .handoff_ready
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(ready().await, Some(false));
+        driver.native_pending.store(false, Ordering::Release);
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert_eq!(ready().await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn native_capture_retires_on_policy_binding_and_idle_drain() {
+        let driver = RecordedDriver::default();
+        driver.configure_exclusions(&[]).unwrap();
+        assert_eq!(driver.retirements.load(Ordering::Relaxed), 0);
+        for _ in 0..2 {
+            driver.configure_exclusions(&["private".into()]).unwrap();
+        }
+        assert_eq!(driver.retirements.load(Ordering::Relaxed), 1);
+        driver.wait_passive_captures_idle().await;
+        assert_eq!(driver.retirements.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn capture_idle_waits_for_cancelled_foreground_and_passive_workers() {
+        for passive in [false, true] {
+            let (release, blocked) = std::sync::mpsc::channel();
+            let blocked = Mutex::new(blocked);
+            let started = Arc::new(tokio::sync::Notify::new());
+            let driver = RecordedDriver {
+                during_capture: Some(Arc::new({
+                    let started = started.clone();
+                    move |_| {
+                        started.notify_one();
+                        let _ = blocked.lock().unwrap().recv();
+                    }
+                })),
+                ..Default::default()
+            };
+            let mut capture = if passive {
+                driver.observe_passive(Default::default())
+            } else {
+                driver.observe(Default::default())
+            };
+            assert!(futures::poll!(&mut capture).is_pending());
+            started.notified().await;
+            drop(capture);
+            let mut idle = driver.wait_passive_captures_idle();
+            assert!(futures::poll!(&mut idle).is_pending());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), idle)
+                .await
+                .unwrap();
+            assert!(driver.core().metadata().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_foreground_is_read_only_even_if_focus_returns() {
+        let d = FakeDesktop::new();
+        let (window, _) = d.active_window(&[]).unwrap().unwrap();
+        d.set_active_window(None);
+        let frame = d.observe(Default::default()).await.unwrap();
+        assert!(d.window_identity(&frame).is_none());
+        d.set_active_window(Some(window));
+        assert!(
+            d.apply(
+                frame.observation_id,
+                Primitive::Text("x".into()),
+                Default::default()
+            )
+            .await
+            .is_err()
+        );
+        assert!(d.recorded().is_empty());
+    }
+
+    #[tokio::test]
     async fn drag_posts_button_down_and_up_at_the_resolved_endpoints() {
-        let driver = RecordedDrag::default();
+        let driver = RecordedDriver::default();
         let frame = driver.observe(CaptureRequest::default()).await.unwrap();
         let from = (120, 80);
         let to = (420, 260);
@@ -1274,153 +1814,255 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scaled_dimensions_handles_exact_bounds_and_odd_aspect_ratios() {
-        let rect = |width, height| Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
+    fn drag_pins(
+        driver: &RecordedDriver,
+        frame: &Observation,
+    ) -> (TargetBinding, TargetBinding, Primitive) {
+        let from = (120, 80);
+        let to = (420, 260);
+        let button = MouseButton::Left;
+        let binding = driver.binding().reference;
+        let foreground = driver.window_identity(frame).unwrap();
+        let source = TargetBinding {
+            observation: ObservationRef {
+                surface_id: binding.surface_id,
+                observation_id: frame.observation_id.try_into().unwrap(),
+            },
+            evidence: SurfaceEvidence {
+                binding,
+                topology_revision: 1,
+                layout_revision: 1,
+                source_revision: 0,
+                foreground: Some(foreground.clone()),
+                geometry: driver.window_geometry(frame.observation_id),
+                hit: Some(foreground.clone()),
+            },
+            anchor: Some(from),
         };
-        assert_eq!(scaled_dimensions(rect(1280, 720), 1440, 900), (1280, 720));
-        assert_eq!(scaled_dimensions(rect(1440, 900), 1440, 900), (1440, 900));
-        // Retina 2x MacBook display
-        assert_eq!(scaled_dimensions(rect(3024, 1964), 1440, 900), (1386, 900));
-        // Ultrawide and tall portrait odd aspect ratios
-        assert_eq!(scaled_dimensions(rect(5120, 1440), 1440, 900), (1440, 405));
-        assert_eq!(scaled_dimensions(rect(1080, 2560), 1440, 900), (380, 900));
-        assert_eq!(scaled_dimensions(rect(1921, 1081), 1440, 900), (1440, 810));
-        // Extreme sliver clamps minimum axis to 1 px
-        assert_eq!(scaled_dimensions(rect(5000, 3), 1440, 900), (1440, 1));
-    }
-
-    #[derive(Clone, Copy)]
-    enum ScaledMode {
-        Exact,
-        FallbackFull,
-        BadSize,
-    }
-
-    type ScaledCall = (Rect, (u32, u32));
-
-    #[derive(Clone)]
-    struct ScaledCaptureDriver {
-        desktop: FakeDesktop,
-        mode: ScaledMode,
-        scaled_calls: Arc<Mutex<Vec<ScaledCall>>>,
-        full_calls: Arc<Mutex<Vec<Rect>>>,
-    }
-
-    impl ScaledCaptureDriver {
-        fn new(mode: ScaledMode) -> Self {
-            Self {
-                desktop: FakeDesktop::new(),
-                mode,
-                scaled_calls: Arc::new(Mutex::new(Vec::new())),
-                full_calls: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
-    }
-
-    impl Driver for ScaledCaptureDriver {
-        fn core(&self) -> &DesktopCore {
-            self.desktop.core()
-        }
-        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
-            self.desktop.monitors()
-        }
-        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-            self.full_calls.lock().unwrap().push(bounds);
-            self.desktop.capture(bounds)
-        }
-        fn capture_scaled(
-            &self,
-            bounds: Rect,
-            target_size: (u32, u32),
-        ) -> Result<RgbaImage, DesktopError> {
-            self.scaled_calls
-                .lock()
-                .unwrap()
-                .push((bounds, target_size));
-            match self.mode {
-                ScaledMode::Exact => Ok(RgbaImage::from_pixel(
-                    target_size.0,
-                    target_size.1,
-                    image::Rgba([12, 34, 56, 255]),
-                )),
-                ScaledMode::FallbackFull => self.desktop.capture(bounds),
-                ScaledMode::BadSize => Ok(RgbaImage::new(target_size.0 + 1, target_size.1)),
-            }
-        }
-        fn active_window(
-            &self,
-            _: &[String],
-        ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
-            Ok(None)
-        }
-        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
-            Ok(None)
-        }
-        fn move_to(&self, _: i32, _: i32) -> Result<(), DesktopError> {
-            unreachable!()
-        }
-        fn button(&self, _: MouseButton, _: bool) -> Result<(), DesktopError> {
-            unreachable!()
-        }
-        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
-            unreachable!()
-        }
-        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
-            unreachable!()
-        }
-        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
-            unreachable!()
-        }
-        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-            unreachable!()
-        }
-        fn caps(&self) -> Capabilities {
-            self.desktop.caps()
-        }
+        let mut destination = source.clone();
+        destination.anchor = Some(to);
+        destination.evidence.hit = Some(WindowIdentity {
+            id: "files".into(),
+            ..foreground
+        });
+        let drag = Primitive::Drag {
+            from: NormPoint::from_pixel(frame.bounds, from.0, from.1).unwrap(),
+            to: NormPoint::from_pixel(frame.bounds, to.0, to.1).unwrap(),
+            button,
+        };
+        (source, destination, drag)
     }
 
     #[tokio::test]
-    async fn observe_routes_downscaling_through_capture_scaled_and_validates_geometry() {
-        let exact = ScaledCaptureDriver::new(ScaledMode::Exact);
-        let req = CaptureRequest {
-            max_size: Some((640, 360)),
-            ..CaptureRequest::default()
+    async fn button_hold_rechecks_after_moving_before_down() {
+        let driver = RecordedDriver {
+            drift_on_move: true,
+            ..Default::default()
         };
-        let obs = exact.observe(req.clone()).await.unwrap();
-        assert_eq!(obs.frame.dimensions(), (640, 360));
-        assert_eq!(obs.frame.get_pixel(0, 0).0, [12, 34, 56, 255]);
-        assert_eq!(exact.scaled_calls.lock().unwrap().len(), 1);
-        assert_eq!(exact.scaled_calls.lock().unwrap()[0].1, (640, 360));
-        assert!(exact.full_calls.lock().unwrap().is_empty());
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let (_, target, Primitive::Drag { to, button, .. }) = drag_pins(&driver, &frame) else {
+            unreachable!()
+        };
+        let result = driver
+            .press_group(
+                crate::control::HeldGroup::Button { button, anchor: to },
+                target,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget
+            ))
+        ));
+        assert_eq!(driver.moves.load(Ordering::Relaxed), 1);
+        assert!(driver.events.lock().unwrap().is_empty());
+        assert!(driver.held_inputs().unwrap().clear());
+    }
 
-        // No downscaling needed: must use capture() directly, never capture_scaled().
-        let no_scale = ScaledCaptureDriver::new(ScaledMode::Exact);
-        let full_req = CaptureRequest {
-            max_size: Some((4096, 4096)),
-            ..CaptureRequest::default()
+    async fn monitored_drag(
+        driver: &RecordedDriver,
+        frame: &Observation,
+    ) -> Result<Receipt, DesktopError> {
+        let (source, destination, drag) = drag_pins(driver, frame);
+        <dyn DesktopBackend>::with_target_detail(
+            source,
+            Some(destination),
+            Instant::now() + Duration::from_secs(1),
+            Arc::default(),
+            Arc::default(),
+            driver.apply(frame.observation_id, drag, Default::default()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn blocking_destination_probe_does_not_delay_button_up() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let driver = RecordedDriver {
+            blocked_probe: Some(Arc::new(Mutex::new(blocked))),
+            ..Default::default()
         };
-        let full_obs = no_scale.observe(full_req).await.unwrap();
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let start = Instant::now();
+        let result = monitored_drag(&driver, &frame).await;
+        let _ = release.send(());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            result,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget
+            ))
+        ));
+        assert!(driver.moves.load(Ordering::Relaxed) > 2);
         assert_eq!(
-            full_obs.frame.dimensions(),
-            (full_obs.bounds.width, full_obs.bounds.height)
+            driver.events.lock().unwrap().last(),
+            Some(&("button", MouseButton::Left, false, None))
         );
-        assert!(no_scale.scaled_calls.lock().unwrap().is_empty());
-        assert_eq!(no_scale.full_calls.lock().unwrap().len(), 1);
+    }
 
-        // Backend falling back to full bounds still succeeds via CPU resize.
-        let fallback = ScaledCaptureDriver::new(ScaledMode::FallbackFull);
-        let fb_obs = fallback.observe(req.clone()).await.unwrap();
-        assert_eq!(fb_obs.frame.dimensions(), (640, 360));
-        assert_eq!(fallback.scaled_calls.lock().unwrap().len(), 1);
+    #[tokio::test(start_paused = true)]
+    async fn stalled_destination_probe_never_stalls_motion_or_release() {
+        let driver = RecordedDriver {
+            stall_after_pickup: true,
+            ..Default::default()
+        };
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let result =
+            tokio::time::timeout(Duration::from_millis(250), monitored_drag(&driver, &frame))
+                .await
+                .unwrap();
+        assert!(matches!(
+            result,
+            Err(DesktopError::Preflight(
+                crate::control::RefusalCode::StaleTarget
+            ))
+        ));
+        assert!(driver.moves.load(Ordering::Relaxed) > 2);
+        assert_eq!(
+            driver.events.lock().unwrap().last(),
+            Some(&("button", MouseButton::Left, false, None))
+        );
+        assert!(driver.held_inputs().unwrap().clear());
+    }
 
-        // Backend returning neither bounds nor target_size fails closed.
-        let bad = ScaledCaptureDriver::new(ScaledMode::BadSize);
-        let err = bad.observe(req).await.unwrap_err();
-        assert!(matches!(err, DesktopError::Backend(msg) if msg == "capture geometry"));
+    #[tokio::test(start_paused = true)]
+    async fn expired_interpolation_ticks_do_not_skip_the_destination_midpoint() {
+        let driver = RecordedDriver::default();
+        let frame = driver.observe(Default::default()).await.unwrap();
+        let mut drag = std::pin::pin!(monitored_drag(&driver, &frame));
+        assert!(futures::poll!(&mut drag).is_pending());
+        tokio::time::advance(Duration::from_millis(20)).await;
+        assert!(futures::poll!(&mut drag).is_pending());
+        let pickup = driver.destination_probes.load(Ordering::Relaxed);
+        tokio::time::advance(Duration::from_millis(85)).await;
+        assert!(futures::poll!(&mut drag).is_pending());
+        assert!(driver.destination_probes.load(Ordering::Relaxed) > pickup);
+        drag.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drag_releases_in_place_on_destination_drift_during_travel_or_before_drop() {
+        use crate::control::RefusalCode;
+        let from = (120, 80);
+        let to = (420, 260);
+        let button = MouseButton::Left;
+        for (on_arrival, failure) in [
+            (false, CheckResult::Changed),
+            (true, CheckResult::Changed),
+            (false, CheckResult::Unavailable),
+            (true, CheckResult::Elevated),
+        ] {
+            let driver = RecordedDriver::default();
+            let frame = driver.observe(Default::default()).await.unwrap();
+            let (source, destination, drag) = drag_pins(&driver, &frame);
+            let drift = driver.destination_check.clone();
+            let sent = Arc::new(AtomicBool::new(false));
+            let result = <dyn DesktopBackend>::with_target_detail(
+                source,
+                Some(destination),
+                Instant::now() + Duration::from_secs(1),
+                sent.clone(),
+                Arc::default(),
+                <dyn DesktopBackend>::with_motion_feedback(
+                    move |point| {
+                        if !on_arrival {
+                            assert_ne!(point, to, "moved onto an invalid destination");
+                        }
+                        if point != from && (point == to || !on_arrival) {
+                            *drift.lock().unwrap() = Some(failure);
+                        }
+                    },
+                    driver.apply(frame.observation_id, drag, Default::default()),
+                ),
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(DesktopError::Preflight(RefusalCode::StaleTarget))
+                ),
+                "{result:?}"
+            );
+            assert!(sent.load(Ordering::Relaxed));
+            assert_eq!(
+                *driver.events.lock().unwrap(),
+                [
+                    ("button_at", button, true, Some(from)),
+                    ("button", button, false, None),
+                ]
+            );
+            assert!(driver.held_inputs().unwrap().clear());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_drag_releases_in_place_and_keeps_failed_up_for_retry() {
+        for fail_release in [false, true] {
+            let mut driver = RecordedDriver {
+                fail_release,
+                ..Default::default()
+            };
+            let frame = driver.observe(Default::default()).await.unwrap();
+            let from = (120, 80);
+            let to = (420, 260);
+            let button = MouseButton::Left;
+            let drag = Primitive::Drag {
+                from: NormPoint::from_pixel(frame.bounds, from.0, from.1).unwrap(),
+                to: NormPoint::from_pixel(frame.bounds, to.0, to.1).unwrap(),
+                button,
+            };
+            let cancel = CancellationToken::new();
+            let action = driver.apply(frame.observation_id, drag, cancel.clone());
+            let result = <dyn DesktopBackend>::with_motion_feedback(
+                move |point| {
+                    if point != from {
+                        assert_ne!(point, to);
+                        assert!(
+                            !cancel.is_cancelled(),
+                            "motion continued after cancellation"
+                        );
+                        cancel.cancel();
+                    }
+                },
+                action,
+            )
+            .await;
+            assert!(matches!(result, Err(DesktopError::Cancelled)), "{result:?}");
+            if fail_release {
+                assert_eq!(driver.core().held(), [Held::Button(button)]);
+                driver.fail_release = false;
+                driver.release_all_inputs().await.unwrap();
+            }
+            assert_eq!(
+                *driver.events.lock().unwrap(),
+                [
+                    ("button_at", button, true, Some(from)),
+                    ("button", button, false, None),
+                ]
+            );
+            assert!(driver.held_inputs().unwrap().clear());
+        }
     }
 }

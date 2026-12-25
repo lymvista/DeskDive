@@ -1,11 +1,13 @@
 use deskdive::{
     config::{
-        AppConfig, CredentialsStore, EnvFileStore, ModelEdit, ProviderConfig, SecretSource,
-        SecretValue,
+        AppConfig, ConfigOriginTrust, CredentialsStore, EnvFileStore, ModelEdit, ProviderConfig,
+        SecretSource, SecretValue,
         legacy::to_routing_config,
+        load_with_trust,
         migrate::{apply_migration, preview_legacy_toml},
         persist::{save_model_edit, save_runtime_settings_patch},
     },
+    control::{ControlConfig, ReviewPolicy, policy::ActionClass},
     daemon::RuntimeSettingsPatch,
     models::{ModelError, ProfileConfig, RoutingConfig},
 };
@@ -59,6 +61,9 @@ excluded_apps = ['com.example.vault', 'org.example.private'] # private applicati
 [policy]
 require_verified_non_protected_entry = true
 allowed_apps = ['org.example.editor']
+denied_apps = ['org.example.private']
+denied_actions = ['launch_app']
+review_actions = ['still_export']
 allowed_url_hosts = ['example.test']
 
 [policy.external]
@@ -85,6 +90,7 @@ allow_text = true
 
 [control]
 max_hold_ms = 1000 # bounded hold
+review_policy = 'reduced'
 monitor_id = 'capture-display'
 pacing = 'fast' # operator preference
 
@@ -105,6 +111,45 @@ locale = 'en' # operator language
 "#;
 
 #[test]
+fn microphone_and_grounding_space_are_strict_optional_v1_settings() {
+    use deskdive::config::GroundingSpace;
+
+    let default = AppConfig::from_toml_str("version = 1").unwrap();
+    let saved = toml::to_string(&default).unwrap();
+    assert!(!saved.contains("microphone") && !saved.contains("grounding_space"));
+    for (unit, space) in [
+        ("pixel", GroundingSpace::Pixel),
+        ("normalized", GroundingSpace::Normalized),
+        ("norm1000", GroundingSpace::Norm1000),
+    ] {
+        let app = AppConfig::from_toml_str(&format!(
+            "version = 1\n[control]\nmicrophone = 'USB Mic:1'\ngrounding_space = '{unit}'"
+        ))
+        .unwrap();
+        assert_eq!(app.control.microphone.as_deref(), Some("USB Mic:1"));
+        assert_eq!(app.control.grounding_space, Some(space));
+        let saved = toml::to_string(&app).unwrap();
+        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+    }
+    for id in ["", "   ", " padded", "padded ", "a\nb", "a\tb", "a\u{7f}"] {
+        let mut app = default.clone();
+        app.control.microphone = Some(id.into());
+        assert!(toml::to_string(&app).is_err(), "{id:?}");
+        let value = toml::Value::String(id.into());
+        let source = format!("version = 1\n[control]\nmicrophone = {value}");
+        assert!(AppConfig::from_toml_str(&source).is_err(), "{id:?}");
+    }
+    for field in [
+        "microphone = 2",
+        "grounding_space = 'Pixel'",
+        "grounding_space = 'auto'",
+        "grounding_space = 1000",
+    ] {
+        assert!(AppConfig::from_toml_str(&format!("version = 1\n[control]\n{field}")).is_err());
+    }
+}
+
+#[test]
 fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
     use deskdive::config::SurfaceSource;
 
@@ -113,6 +158,7 @@ fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
         AppConfig::from_toml_str("version = 1").unwrap(),
         AppConfig::from_toml_str(LEGACY).unwrap(),
     ] {
+        assert_eq!(app.control.review_policy, ReviewPolicy::Standard);
         assert!(app.privacy.excluded_apps.is_empty());
         assert_eq!(app.policy, Default::default());
         assert!(!app.session_events.enabled);
@@ -138,6 +184,7 @@ fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
         ] {
             assert!(parsed.get(section).is_none(), "{section}");
         }
+        assert!(parsed["control"].get("review_policy").is_none());
         assert!(parsed["control"].get("max_hold_ms").is_none());
         assert!(parsed["ui"].get("hud_monitor").is_none());
         assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
@@ -170,8 +217,299 @@ fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
 }
 
 #[test]
+fn review_policy_and_public_rules_round_trip_into_control() {
+    for (name, review) in [
+        ("standard", ReviewPolicy::Standard),
+        ("reduced", ReviewPolicy::Reduced),
+        ("unattended", ReviewPolicy::Unattended),
+    ] {
+        let app = AppConfig::from_toml_str(&format!(
+            "version = 1
+            [control]
+            review_policy = '{name}'
+            [policy]
+            allowed_apps = ['  org.example.Editor  ']
+            denied_apps = ['　Private App.exe ', 'org.example.vault']
+            denied_actions = ['move', 'click', 'drag', 'scroll', 'key', 'text', 'hold']
+            review_actions = ['focus_window', 'launch_app', 'open_url', 'still_export']"
+        ))
+        .unwrap();
+        assert_eq!(app.control.review_policy, review);
+        assert_eq!(ControlConfig::from(&app.control).review_policy, review);
+        let control = ControlConfig::from(&app);
+        assert_eq!(control.review_policy, review);
+        assert_eq!(control.policy, app.policy);
+        assert_eq!(app.policy.allowed_apps, ["org.example.Editor"]);
+        assert_eq!(
+            app.policy.denied_apps,
+            ["Private App.exe", "org.example.vault"]
+        );
+        assert_eq!(
+            app.policy.denied_actions,
+            [
+                ActionClass::Move,
+                ActionClass::Click,
+                ActionClass::Drag,
+                ActionClass::Scroll,
+                ActionClass::Key,
+                ActionClass::Text,
+                ActionClass::Hold,
+            ]
+        );
+        assert_eq!(
+            app.policy.review_actions,
+            [
+                ActionClass::FocusWindow,
+                ActionClass::LaunchApp,
+                ActionClass::OpenUrl,
+                ActionClass::StillExport,
+            ]
+        );
+        let saved = toml::to_string(&app).unwrap();
+        assert_eq!(
+            saved.contains("review_policy"),
+            review != ReviewPolicy::Standard
+        );
+        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+    }
+}
+
+#[test]
+fn policy_omits_empty_lists_even_when_active() {
+    let app = AppConfig::from_toml_str(
+        "[control]
+        review_policy = 'standard'
+        [policy]
+        require_verified_non_protected_entry = true
+        allowed_apps = []
+        denied_apps = []
+        denied_actions = []
+        review_actions = []
+        allowed_url_hosts = []",
+    )
+    .unwrap();
+    let saved = toml::to_string(&app).unwrap();
+    let parsed: toml::Value = toml::from_str(&saved).unwrap();
+    assert!(parsed["control"].get("review_policy").is_none());
+    let policy = parsed["policy"].as_table().unwrap();
+    assert_eq!(policy.len(), 1);
+    assert_eq!(
+        policy["require_verified_non_protected_entry"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+}
+
+#[test]
+fn review_rules_reject_invalid_values_and_internal_actions() {
+    for source in [
+        "version = 2\n[control]\nreview_policy = 'reduced'",
+        "[control]\nreview_policy = 'standard'\nreview_policy = 'reduced'",
+        "[control]\nreview_policy = 'Reduced'",
+        "[control]\nreview_policy = 'never'",
+        "[control]\nreview_policy = true",
+        "[policy]\ndenied_apps = ['a']\ndenied_apps = ['b']",
+        "[policy]\ndenied_apps = [1]",
+        "[policy]\ndenied_actions = ['click', 'invalid']",
+        "[policy]\nreview_actions = ['key_down']",
+        "[policy]\ndenied_actions = ['read_only']",
+        "[policy]\nreview_actions = ['text', 'read_only']",
+    ] {
+        assert!(
+            matches!(AppConfig::from_toml_str(source), Err(ModelError::Config(_))),
+            "{source}"
+        );
+        assert!(RoutingConfig::from_toml_str(source).is_err(), "{source}");
+    }
+    for deny in [true, false] {
+        let mut app = AppConfig::default();
+        if deny {
+            app.policy.denied_actions.push(ActionClass::ReadOnly);
+        } else {
+            app.policy.review_actions.push(ActionClass::ReadOnly);
+        }
+        assert!(app.validate().is_err());
+        assert!(toml::to_string(&app).is_err());
+    }
+}
+
+#[test]
+fn app_rules_reject_empty_control_bidi_and_pattern_ids() {
+    for field in ["allowed_apps", "denied_apps"] {
+        for id in [
+            "",
+            " 　",
+            "a\0b",
+            "a\n",
+            "\tapp",
+            "a\rb",
+            "a\u{7f}b",
+            "\u{85}b",
+            "a\u{9f}b",
+            "a\u{061c}b",
+            "a\u{200e}b",
+            "a\u{200f}b",
+            "a\u{202a}b",
+            "a\u{202b}b",
+            "a\u{202c}b",
+            "a\u{202d}b",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\u{2067}b",
+            "a\u{2068}b",
+            "a\u{2069}b",
+            "org.*",
+            "app?",
+            "^editor$",
+            "sk-private",
+        ] {
+            let value = toml::Value::String(id.into());
+            let source = format!("[policy]\n{field} = ['ok', {value}]");
+            assert!(AppConfig::from_toml_str(&source).is_err(), "{field} {id:?}");
+            let mut app = AppConfig::default();
+            if field == "allowed_apps" {
+                app.policy.allowed_apps.push(id.into());
+            } else {
+                app.policy.denied_apps.push(id.into());
+            }
+            assert!(toml::to_string(&app).is_err(), "{field} {id:?}");
+        }
+        for kind in ["title", "regex", "substring"] {
+            let source = format!("[policy]\n{field} = [{{ {kind} = 'Editor' }}]");
+            assert!(AppConfig::from_toml_str(&source).is_err(), "{source}");
+        }
+    }
+}
+
+#[test]
+fn redirected_home_keeps_settings_and_reports_origin() {
+    const CASE: &str = "CONFIG_ORIGIN_TEST_CASE";
+    if let Ok(case) = std::env::var(CASE) {
+        let (app, origin) = load_with_trust(None).unwrap();
+        assert_eq!(origin, ConfigOriginTrust::RedirectedDefault);
+        if case == "absent" {
+            assert_eq!(app, AppConfig::default());
+        } else {
+            assert_eq!(app.ui.locale.as_deref(), Some("de"));
+            let review = if case == "standard" {
+                ReviewPolicy::Standard
+            } else {
+                ReviewPolicy::Reduced
+            };
+            assert_eq!(app.control.review_policy, review);
+        }
+        return;
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/deskdive");
+    fs::create_dir_all(&dir).unwrap();
+    for case in ["absent", "standard", "reduced"] {
+        if case != "absent" {
+            fs::write(
+                dir.join("deskdive.toml"),
+                format!("[ui]\nlocale = 'de'\n[control]\nreview_policy = '{case}'"),
+            )
+            .unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "redirected_home_keeps_settings_and_reports_origin",
+            ])
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env(CASE, case)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{case} {output:?}");
+    }
+}
+
+#[test]
+fn explicit_config_requires_a_readable_file_and_preserves_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.toml");
+    assert!(load_with_trust(Some(&path)).is_err());
+    assert!(load_with_trust(Some(dir.path())).is_err());
+    fs::write(&path, "[control]\nreview_policy = 'reduced'").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    let permissions = path.metadata().unwrap().permissions();
+    let (app, origin) = load_with_trust(Some(&path)).unwrap();
+    assert_eq!(origin, ConfigOriginTrust::ExplicitPath);
+    assert_eq!(app.control.review_policy, ReviewPolicy::Reduced);
+    assert_eq!(path.metadata().unwrap().permissions(), permissions);
+    fs::write(&path, "version = 2").unwrap();
+    assert!(load_with_trust(Some(&path)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_config_fails_before_any_provider_probe() {
+    use std::os::unix::fs::symlink;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/deskdive");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deskdive.toml");
+    let target = dir.join("target.toml");
+    fs::write(
+        &target,
+        format!(
+            "[providers.local]\nkind = 'openai-compat'\nmodel = 'local'\nendpoint = 'http://{}/v1'\n[routing]\nbrain = 'local'",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    AppConfig::from_file(&target).unwrap();
+    symlink(&target, &path).unwrap();
+    assert!(matches!(
+        load_with_trust(Some(&path)),
+        Err(ModelError::Config(_))
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_deskdive"))
+        .args(["doctor", "--auth", "--json"])
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(deskdive::cli::ExitStatusCode::Config as i32),
+        "{output:?}"
+    );
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["error"], "config");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+    fs::remove_file(target).unwrap();
+    assert!(load_with_trust(Some(&path)).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn foreign_owned_file_is_rejected_before_parsing() {
+    use std::{os::unix::fs::MetadataExt, path::Path};
+
+    let path = Path::new("/etc/hosts");
+    let dir = tempfile::tempdir().unwrap();
+    if path.metadata().unwrap().uid() != dir.path().metadata().unwrap().uid() {
+        let error = load_with_trust(Some(path)).unwrap_err();
+        assert!(matches!(error, ModelError::Config(msg) if msg.contains("permission denied")));
+    }
+}
+
+#[test]
 fn v05_settings_round_trip_and_reach_control_config() {
-    use deskdive::{config::SurfaceSource, control::ControlConfig};
+    use deskdive::config::SurfaceSource;
 
     let app = AppConfig::from_toml_str(V05_SETTINGS).unwrap();
     assert_eq!(app.version, Some(1));
@@ -381,7 +719,8 @@ fn screenshots_only_v1_preserves_the_directory_across_serialization_and_edits() 
     assert_eq!(app.routing, Default::default());
     assert_eq!(app.screenshots.dir, Some("stills".into()));
     let saved = serde_json::to_value(&app).unwrap();
-    assert_eq!(saved.as_object().unwrap().len(), 10);
+    assert_eq!(saved.as_object().unwrap().len(), 9);
+    assert!(saved.get("uplinks").is_none());
     assert_eq!(saved["screenshots"]["dir"], "stills");
     assert_eq!(
         AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
@@ -1471,4 +1810,37 @@ fn generic_protocols_require_explicit_model_while_legacy_v03_migrates() {
     .unwrap();
     let app = AppConfig::from_toml_str(&migrated.toml).unwrap();
     assert_eq!(app.providers["local"].model.as_deref(), Some("qwen3:8b"));
+}
+
+#[test]
+fn empty_uplinks_are_read_only_until_an_explicit_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.toml");
+    let source = "# keep\nversion = 1\n[routing]\n[uplinks]\n";
+    fs::write(&path, source).unwrap();
+    let cfg = AppConfig::from_file(&path).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    assert!(!toml::to_string(&cfg).unwrap().contains("uplinks"));
+    save_runtime_settings_patch(&path, &RuntimeSettingsPatch::default()).unwrap();
+    let saved = fs::read_to_string(path).unwrap();
+    assert!(saved.contains("# keep") && !saved.contains("uplinks"));
+    assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), cfg);
+}
+
+#[test]
+fn populated_uplinks_require_manual_migration_before_normalization_or_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("user.toml");
+    for prefix in ["version = 1\n[routing]", "[profiles]", "[routing]"] {
+        let source = format!("{prefix}\n[uplinks.editor]\nexecutable = 'private path'\n");
+        fs::write(&path, &source).unwrap();
+        let error = AppConfig::from_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("[shell]") && error.contains("[shells.<name>]"),
+            "{error}"
+        );
+        assert!(!error.contains("private path"));
+        assert!(save_runtime_settings_patch(&path, &RuntimeSettingsPatch::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
 }

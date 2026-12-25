@@ -1,5 +1,26 @@
 use super::InputSource;
 
+// Hit testing only. The exclusion pass must see even the real cursor.
+pub fn is_cursor(layer: i32, cursor_level: i32, owner: Option<&str>, title: Option<&str>) -> bool {
+    layer == cursor_level && owner == Some("Window Server") && title == Some("Cursor")
+}
+
+// There is no qualified WKWebView preview exception. The only other
+// mouse-transparent overlay we can prove is our own registered Canvas.
+pub fn is_canvas(id: u32, pid: i32, canvas: u32) -> bool {
+    id != 0 && id == canvas && pid as u32 == std::process::id()
+}
+
+pub fn bundle_id_matches(requested: &str, native: &str) -> bool {
+    requested == native && valid_bundle_id(requested)
+}
+
+pub fn valid_bundle_id(id: &str) -> bool {
+    id.split('.').all(|part| {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 // Also passed by value to the capture bridge. Zero denotes an ordered-out surface.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,6 +46,21 @@ pub fn active_ids(mut ids: [u32; 3]) -> ([u32; 3], usize) {
     let hidden = ids.partition_point(|&id| id == 0);
     ids.rotate_left(hidden);
     (ids, ids.len() - hidden)
+}
+
+// A read has one packed RGBA destination. Count even the borrowed BGRA
+// surface for the duration of the copy, including its row padding.
+pub fn stream_fits(width: u32, height: u32, stride: usize) -> bool {
+    const PIXEL_LIMIT: usize = 33_554_432;
+    let Some(row) = (width as usize).checked_mul(4) else {
+        return false;
+    };
+    row != 0
+        && height != 0
+        && stride >= row
+        && stride
+            .checked_add(row)
+            .is_some_and(|bytes| bytes <= PIXEL_LIMIT / height as usize)
 }
 
 // A visible window can have no interactive region (TrayOnly).

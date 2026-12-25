@@ -236,3 +236,171 @@ fn copilot_managed_check_is_exact() {
     assert!(!is_managed_copilot(&v));
     assert!(!is_managed_copilot(&json!({"command":exe,"args":["mcp"]})));
 }
+
+#[test]
+fn built_in_shell_launch_contracts_are_independent_of_host_registration() {
+    use super::descriptor::{
+        AttachmentTiming::*, Continuation::*, McpDelivery, ShellKind, ShellTier::*, ShellTransport,
+        shell_descriptor,
+    };
+
+    // These strings are expected argv tokens, never a shell command.
+    let rows: &[(&str, &str, &str, &str)] = &[
+        (
+            "claude",
+            "claude -p --input-format stream-json --output-format stream-json --verbose",
+            "",
+            "CLAUDECODE CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID",
+        ),
+        (
+            "codex",
+            "codex exec --json -",
+            "",
+            "CODEX_THREAD_ID CODEX_SESSION_ID",
+        ),
+        (
+            "agy",
+            "agy acp",
+            "AGY_CLI_DISABLE_AUTO_UPDATE=true",
+            "AGY_PERMISSION_MODE AGY_AUTO_APPROVE",
+        ),
+        (
+            "opencode",
+            "opencode acp",
+            "OPENCODE_CLIENT=acp OPENCODE_ENABLE_QUESTION_TOOL=false",
+            "OPENCODE_AUTH_CONTENT OPENCODE_PERMISSION OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG OPENCODE_CONFIG_DIR",
+        ),
+        (
+            "gemini",
+            "gemini --acp --approval-mode default",
+            "NO_BROWSER=true",
+            "GEMINI_APPROVAL_MODE GEMINI_YOLO",
+        ),
+        ("dsh", "dsh --profile acp", "", "DSH_PERMISSION_MODE"),
+        ("custom", "", "", ""),
+        (
+            "cursor",
+            "cursor-agent --disable-auto-update acp",
+            "",
+            "CURSOR_AUTO_APPROVE CURSOR_UNSAFE_ALLOW_ALL",
+        ),
+        (
+            "copilot",
+            "copilot --acp",
+            "",
+            "COPILOT_ALLOW_ALL COPILOT_ASSISTED_APPROVAL",
+        ),
+        ("qwen", "qwen --acp", "", "QWEN_APPROVAL_MODE QWEN_YOLO"),
+        ("goose", "goose acp", "", "GOOSE_MODE"),
+        (
+            "droid",
+            "droid exec --output-format acp",
+            "DROID_DISABLE_AUTO_UPDATE=true FACTORY_DROID_AUTO_UPDATE_ENABLED=false",
+            "",
+        ),
+        ("grok", "grok agent stdio", "", ""),
+        (
+            "cline",
+            "cline --acp",
+            "CLINE_SESSION_BACKEND_MODE=local",
+            "",
+        ),
+        (
+            "kiro",
+            "kiro-cli acp --agent-engine v3 --auth-method cli",
+            "",
+            "",
+        ),
+    ];
+    for &(id, line, set, scrub) in rows {
+        let kind: ShellKind = serde_json::from_value(json!(id)).unwrap();
+        let d = shell_descriptor(kind).unwrap();
+        let mut tokens = line.split_ascii_whitespace();
+        assert_eq!(d.executable, tokens.next().unwrap_or_default(), "{id}");
+        assert!(d.args.iter().copied().eq(tokens), "{id}");
+        assert!(
+            d.env_set.iter().copied().eq(set
+                .split_ascii_whitespace()
+                .map(|s| s.split_once('=').unwrap())),
+            "{id}"
+        );
+        for key in scrub.split_ascii_whitespace() {
+            assert!(d.env_scrub.contains(&key), "{id} must scrub {key}");
+        }
+        let tier = match id {
+            "claude" | "codex" | "agy" | "opencode" | "gemini" | "dsh" | "custom" => A,
+            _ => B,
+        };
+        assert_eq!(d.tier, tier, "{id}");
+        let expected = match id {
+            "claude" => (
+                ShellTransport::Ndjson,
+                McpDelivery::ClaudeConfig,
+                LateAfterPrompt,
+                ClaudeSession,
+            ),
+            "codex" => (
+                ShellTransport::Ndjson,
+                McpDelivery::CodexOverride,
+                LateAfterPrompt,
+                CodexThread,
+            ),
+            "cline" => (
+                ShellTransport::AcpStdio,
+                McpDelivery::None,
+                None,
+                AcpNegotiated,
+            ),
+            "custom" => (
+                ShellTransport::AcpStdio,
+                McpDelivery::AcpServers,
+                LateAfterPrompt,
+                AcpNegotiated,
+            ),
+            _ => (
+                ShellTransport::AcpStdio,
+                McpDelivery::AcpServers,
+                EarlyBeforePrompt,
+                AcpNegotiated,
+            ),
+        };
+        assert_eq!(
+            (d.transport, d.mcp, d.attachment_timing, d.continuation),
+            expected,
+            "{id}"
+        );
+        if tier == B {
+            for desktop in ["off", "required"] {
+                let profile: crate::config::ShellProfile =
+                    serde_json::from_value(json!({"kind":id,"desktop":desktop})).unwrap();
+                assert_eq!(
+                    profile.descriptor().is_ok(),
+                    desktop == "off" || id != "cline",
+                    "{id}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn codex_persistent_entries_never_own_invocation_options() {
+    use super::descriptor::codex_registration;
+    let exe = env::current_exe().unwrap();
+    let raw = format!(
+        "[mcp_servers.deskdive]\ncommand={}\nargs=['mcp']\n",
+        json!(exe)
+    );
+    assert!(codex_registration(&raw).unwrap());
+    assert!(!codex_registration("[mcp_servers.other]").unwrap());
+    for custom in [
+        format!("{raw}env_vars=['DESKDIVE_SHELL_RUN_ID']\n"),
+        format!("{raw}enabled=false\n"),
+        raw.replace("['mcp']", "['mcp', '--attach-only']"),
+    ] {
+        assert_eq!(
+            codex_registration(&custom).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+}

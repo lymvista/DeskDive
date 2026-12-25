@@ -96,6 +96,32 @@ fn hud_pixels_are_retained_only_while_recording() {
 }
 
 #[test]
+fn clean_recording_latches_transient_exposure_without_retaining_any_pixels() {
+    use deskdive::{desktop::Rect, overlay::hud_snapshot};
+    let _lock = HUD_LOCK.lock().unwrap();
+    let area = Rect {
+        x: 0,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let pixel = tiny_skia::Pixmap::new(1, 1).unwrap();
+    let layer = Some((area, &pixel));
+    let guard = hud_snapshot::begin_recording(false);
+    for exclusion in [Exclusion::All, Exclusion::TrustedOnly, Exclusion::All] {
+        hud_snapshot::update(area, exclusion, layer, layer, false, layer);
+        assert!(hud_snapshot::current().is_none());
+    }
+    assert_eq!(hud_snapshot::overlay_excluded(), Some(true));
+    assert_eq!(
+        hud_snapshot::for_recording(false).unwrap_err().code,
+        RecordingErrorCode::CleanUnsupported
+    );
+    drop(guard);
+    hud_snapshot::clear();
+}
+
+#[test]
 fn windows_recording_adds_only_excluded_layers_to_the_sink_copy() {
     use deskdive::{desktop::Rect, overlay::hud_snapshot};
     let _lock = HUD_LOCK.lock().unwrap();
@@ -315,6 +341,32 @@ async fn controller_publishes_recording_and_final_state_even_without_subscribers
     );
 }
 
+#[tokio::test]
+async fn settings_refresh_notifies_only_for_changed_visible_recording_status() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = settings(root.path());
+    let controller = RecordingController::with_backend(
+        cfg.clone(),
+        None,
+        None,
+        Arc::new(FakeRecordingBackend::default()),
+    );
+    let mut events = controller.subscribe();
+    controller.update_settings(cfg.clone());
+    assert!(!events.has_changed().unwrap());
+    cfg.include_hud = !cfg.include_hud;
+    controller.update_settings(cfg.clone());
+    assert!(events.has_changed().unwrap());
+    assert_eq!(events.borrow_and_update().include_hud, cfg.include_hud);
+    controller.start().await.unwrap();
+    events.borrow_and_update();
+    cfg.include_hud = !cfg.include_hud;
+    controller.update_settings(cfg.clone());
+    assert!(!events.has_changed().unwrap());
+    controller.stop().await.unwrap();
+    assert_eq!(events.borrow_and_update().include_hud, cfg.include_hud);
+}
+
 // Let the test drive the same asynchronous status changes as a platform backend.
 struct Controlled {
     fake: FakeRecordingBackend,
@@ -395,13 +447,76 @@ async fn protected_pause_ticks_and_slow_stop_does_not_block_the_executor() {
     .unwrap()
     .unwrap();
     assert!(!stopping.is_finished());
+    assert!(controller.status().is_active());
     assert_eq!(
         controller.start().await.unwrap_err().code,
         RecordingErrorCode::AlreadyActive
     );
     assert_eq!(stopping.await.unwrap().unwrap().state, RecordingState::Idle);
+    assert!(!controller.status().is_active());
     assert!(!tap.is_active());
     assert_eq!(controller.status().elapsed_secs, None);
+}
+
+#[tokio::test]
+async fn handoff_stop_detaches_capture_and_keeps_failed_finalization_distinct_from_idle() {
+    use deskdive::daemon::IpcResponse;
+
+    const PRIVATE: &str = "PRIVATE_RECORDING_DIRECTORY";
+    for fail in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(PRIVATE);
+        let tap = AudioTap::new();
+        let mut fake = FakeRecordingBackend::default().with_protected_pause(true);
+        if fail {
+            fake =
+                fake.with_stop_error(RecordingErrorCode::EncoderFailed, dir.display().to_string());
+        }
+        let controller = RecordingController::with_backend(
+            settings(&dir),
+            None,
+            Some(tap.clone()),
+            Arc::new(Controlled {
+                fake,
+                status: Default::default(),
+                fail_start: false,
+            }),
+        );
+        assert_eq!(
+            controller.start().await.unwrap().state,
+            RecordingState::ProtectedPaused
+        );
+        assert!(tap.is_active());
+        let stopped = controller.stop().await;
+        let status = controller.status();
+        assert!(!status.is_active());
+        assert!(!tap.is_active());
+        assert!(status.elapsed_secs.is_none());
+        assert!(!format!("{:?}", IpcResponse::Recording(status.clone())).contains(PRIVATE));
+
+        if fail {
+            let error = stopped.unwrap_err();
+            assert_eq!(error.code, RecordingErrorCode::EncoderFailed);
+            assert!(error.detail.contains(PRIVATE));
+            assert!(!format!("{:?}", IpcResponse::from(error)).contains(PRIVATE));
+            assert_eq!(status.state, RecordingState::Failed);
+            assert_eq!(status.error_code, Some(RecordingErrorCode::EncoderFailed));
+            assert!(status.last_file.is_none());
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        } else {
+            assert_eq!(stopped.unwrap(), status);
+            assert_eq!(status.state, RecordingState::Idle);
+            assert!(status.error_code.is_none());
+            assert!(Path::new(status.last_file.as_ref().unwrap()).starts_with(&dir));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        // A second stop cannot turn a failed drain into a successful one.
+        assert_eq!(
+            controller.stop().await.unwrap_err().code,
+            RecordingErrorCode::NotActive
+        );
+        assert_eq!(controller.status(), status);
+    }
 }
 
 async fn automatic_stop(events: &mut watch::Receiver<RecordingStatus>) -> RecordingStatus {
@@ -775,6 +890,15 @@ fn linux_recording_probe_and_isolated_x11_mux() {
             return;
         }
     }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    assert!(deskdive::recording::linux::register_voice_display(tx));
+    let hud = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let request = rx.blocking_recv().unwrap();
+            assert!(!request.until_stop.is_cancelled());
+            request.displayed.send(()).unwrap();
+        }
+    });
     let dir = tempfile::tempdir().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -836,5 +960,6 @@ fn linux_recording_probe_and_isolated_x11_mux() {
             }
         }
     });
+    hud.join().unwrap();
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
 }

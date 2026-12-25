@@ -143,6 +143,61 @@ impl ControlValidation {
         }
     }
 
+    pub fn workflow(workflow: &super::Workflow) -> Result<(), ControlError> {
+        use super::block::*;
+        let len = workflow.steps.len();
+        require(
+            (1..=MAX_WORKFLOW_STEPS).contains(&len),
+            "Expected 1 to 12 workflow steps",
+        )?;
+        let mut previous = 0;
+        require(
+            workflow.checkpoints.len() <= MAX_WORKFLOW_CHECKPOINTS
+                && workflow.checkpoints.iter().all(|&ordinal| {
+                    let valid = ordinal > previous && usize::from(ordinal) < len;
+                    previous = ordinal;
+                    valid
+                }),
+            "Expected up to three increasing intermediate checkpoint ordinals",
+        )?;
+
+        let mut wait = 0;
+        let mut text = 0;
+        let mut actuating = false;
+        for step in &workflow.steps {
+            match step {
+                WorkflowStep::Wait { ms } => {
+                    require(*ms <= MAX_WORKFLOW_WAIT_MS, "Workflow wait exceeds 1000 ms")?;
+                    wait += ms;
+                    require(
+                        wait <= MAX_WORKFLOW_TOTAL_WAIT_MS,
+                        "Workflow waits exceed 2000 ms",
+                    )?;
+                    continue;
+                }
+                WorkflowStep::TypeText { text: value } => {
+                    text += value.chars().count();
+                    require(
+                        text <= MAX_WORKFLOW_TEXT_SCALARS,
+                        "Workflow text exceeds 256 characters",
+                    )?;
+                }
+                WorkflowStep::PressKey { chord } => require(
+                    chord.len() <= MAX_WORKFLOW_CHORD_KEYS,
+                    "Workflow chord exceeds 8 keys",
+                )?,
+                WorkflowStep::Click { count, .. } => require(
+                    *count <= MAX_WORKFLOW_CLICK_COUNT,
+                    "Workflow click count exceeds 3",
+                )?,
+                _ => {}
+            }
+            Self::action(&step.clone().into())?;
+            actuating = true;
+        }
+        require(actuating, "Workflow needs an actuating step")
+    }
+
     pub fn action_block(block: &ActionBlock) -> Result<(), ControlError> {
         require(
             (1..=ActionBlock::MAX_STEPS).contains(&block.steps().len()),

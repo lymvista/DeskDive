@@ -1025,11 +1025,13 @@ fn cancellation_discards_a_blocked_pointing_encode_and_queued_release() {
         )
         .await;
         assert_eq!(client.next().await, BrainEvent::Interrupted);
-        release.send(()).unwrap();
-        worker.await.unwrap().unwrap();
         // A retained socket needs its clean replacement, but no receipt or
         // marked motion from the retired response belongs to the new turn.
+        // The only encoder thread is still blocked: restoration must use the
+        // exact JPEG acknowledged before the mark.
         assert_eq!(read(&mut ws).await, clean);
+        release.send(()).unwrap();
+        worker.await.unwrap().unwrap();
         cue(point);
         input
             .unbounded_send(BrainInput::Audio(vec![2; 32]))
@@ -1226,6 +1228,84 @@ async fn local_interruption_is_delivered_before_the_upstream_cancel_write() {
         event.unwrap().unwrap().unwrap(),
         BrainEvent::TextDelta("redirected".into())
     );
+}
+
+#[tokio::test]
+async fn local_websocket_presets_cancel_and_truncate_at_the_played_item_offset() {
+    use deskdive::{
+        audio::{MockAudio, PlaybackPosition},
+        control::start_control,
+        models::PlaybackPrecision,
+    };
+    for kind in ["vllm-omni", "sglang-omni"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bundle = models(
+            &listener,
+            kind,
+            "openai-realtime",
+            "/v1",
+            "model='vision'",
+            r#"brain="peer""#,
+            &SessionMeter::new(None),
+        );
+        let io = Arc::new(support::Harness::default());
+        let audio = Arc::new(MockAudio::new());
+        let owner = start_control(
+            support::config(),
+            io.clone(),
+            io,
+            Some(audio.clone()),
+            bundle,
+        )
+        .await
+        .unwrap();
+        owner.command("describe the screen".into()).await.unwrap();
+        let mut ws = accept(&listener, "/v1/realtime?model=vision", None).await;
+        configure(&mut ws).await;
+        while read(&mut ws).await["type"] != "response.create" {}
+        send(
+            &mut ws,
+            json!({"type":"response.created","response":{"id":"voice"}}),
+        )
+        .await;
+        for (item, index, samples) in [("first", 0, 240), ("second", 1, 960)] {
+            send(&mut ws, json!({
+                "type":"response.output_audio.delta","response_id":"voice",
+                "item_id":item,"content_index":index,"delta":STANDARD.encode(vec![0; samples * 2])
+            })).await;
+        }
+        timeout(WAIT, async {
+            while audio.playback().iter().map(Vec::len).sum::<usize>() < 1200 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both audio items must reach the device");
+        // 240 samples of the first item and 245 of the second. Truncation is
+        // item-relative and rounds down to complete milliseconds at 24 kHz.
+        let position = PlaybackPosition {
+            key: audio.playback_key().unwrap(),
+            precision: PlaybackPrecision::Confirmed,
+            samples: 485,
+        };
+        audio.set_playback_position(Some(position));
+        send(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+        assert_eq!(
+            read(&mut ws).await,
+            json!({"type":"response.cancel","response_id":"voice"}),
+            "{kind}"
+        );
+        assert_eq!(
+            read(&mut ws).await,
+            json!({
+                "type":"conversation.item.truncate","item_id":"second","content_index":1,"audio_end_ms":10
+            }),
+            "{kind}"
+        );
+        assert_eq!(audio.heard_prefix(), Some(position), "{kind}");
+        assert!(audio.playback().is_empty());
+        owner.stop().await.unwrap();
+    }
 }
 
 #[tokio::test]

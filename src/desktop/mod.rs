@@ -219,6 +219,11 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
+    /// Zero keeps observation on the one-shot path.
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    fn configure_macos_stream(&self, _idle_secs: u64) {}
+
     /// Bind the disclosure policy before the first capture, including passive reads.
     fn configure_exclusions(&self, apps: &[String]) -> Result<(), DesktopError> {
         if apps.is_empty() {
@@ -273,6 +278,11 @@ pub trait DesktopBackend: Send + Sync {
         request: CaptureRequest,
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
         self.observe(request)
+    }
+
+    /// Wait for all native captures, including those whose callers stopped waiting.
+    fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
     }
 
     /// Resolve points against the named observation. Reject stale geometry and
@@ -536,6 +546,22 @@ impl PhysicalF8 {
             pressed,
         })
     }
+}
+
+/// Native correlation for review edges. These clocks never replace the
+/// input monitor's local receipt time used for takeover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Supplied by the native review backends as they opt in.
+pub(crate) enum NativeEventOrder {
+    MacOs {
+        timestamp_ns: u64,
+        source_id: i64,
+    },
+    X11 {
+        server_time_ms: u32,
+        source_id: u16,
+        hierarchy_generation: u64,
+    },
 }
 
 #[derive(Clone, PartialEq)]

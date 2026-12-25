@@ -16,14 +16,15 @@ async fn helper_deadlines_and_cancelled_launches_preserve_the_public_contract() 
         HelperKind::SemanticSnapshot,
         HelperKind::PolicyEvaluator,
         HelperKind::ExternalSurface,
+        HelperKind::AgentShell,
     ] {
         let mut config = HelperConfig::new(kind, dir.path().join("missing-helper"), 64, 64);
         assert_eq!(
             config.timeout,
-            if kind == HelperKind::ExternalSurface {
-                ADAPTER_STARTUP_TIMEOUT
-            } else {
-                STATELESS_TIMEOUT
+            match kind {
+                HelperKind::ExternalSurface => ADAPTER_STARTUP_TIMEOUT,
+                HelperKind::AgentShell => Duration::from_secs(30),
+                _ => STATELESS_TIMEOUT,
             }
         );
         let token = CancellationToken::new();
@@ -139,7 +140,9 @@ mod unix {
                         "XDG_RUNTIME_DIR",
                         "WAYLAND_DISPLAY",
                     ],
-                    HelperKind::PolicyEvaluator => &[],
+                    HelperKind::PolicyEvaluator | HelperKind::AgentShell => &[],
+                    #[cfg(target_os = "linux")]
+                    HelperKind::PipeWireCapture => &[],
                 }
             } else {
                 &[]
@@ -306,6 +309,27 @@ mod unix {
                 sleep(Duration::from_millis(10)).await;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_unblocks_a_writer_even_when_the_process_group_ignores_term() {
+        let mut config = shell(HelperKind::AgentShell, "trap '' TERM; sleep 30 & wait");
+        config.max_input_bytes = 2 * 1024 * 1024;
+        let input = vec![b'x'; config.max_input_bytes];
+        let helper = launch(config).await;
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let write = helper.send_if(input, Box::new(move || started.send(()).is_ok()));
+        let cancel = async {
+            ready.await.unwrap();
+            helper.cancel();
+        };
+        let (result, ()) = timeout(Duration::from_secs(1), async {
+            tokio::join!(write, cancel)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(HelperError::Cancelled));
+        assert_eq!(helper.receive().await, Err(HelperError::Cancelled));
     }
 
     #[tokio::test]

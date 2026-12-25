@@ -69,6 +69,7 @@ mod launch {
     enum Case {
         Cold,
         Background,
+        Focus,
         WrongWindow,
         ActivationFailed,
         BrainRecovery,
@@ -115,7 +116,7 @@ mod launch {
         fn list_windows(&self) -> BoxFuture<'_, Result<Option<Vec<FocusCandidate>>, DesktopError>> {
             Box::pin(async move {
                 let first = self.enumerations.fetch_add(1, Ordering::SeqCst) == 0;
-                if first {
+                if first && self.case != Case::Focus {
                     // The launcher has exited. Only the foreground deadline remains.
                     tokio::time::pause();
                 }
@@ -150,7 +151,7 @@ mod launch {
             self.activations.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 match self.case {
-                    Case::Background => self.io.window.store(0x20, Ordering::SeqCst),
+                    Case::Background | Case::Focus => self.io.window.store(0x20, Ordering::SeqCst),
                     Case::ActivationFailed | Case::BrainRecovery => {
                         return win32_plan::activation_result(0x20, true, 0x10);
                     }
@@ -257,75 +258,76 @@ mod launch {
 
     #[tokio::test]
     async fn denied_desktop_id_blocks_launch_by_display_name() {
-        use deskdive::control::{
-            PolicyDecision, PolicyReason, ResolvedStep,
-            policy::{PolicyAction, PolicyGate, PolicyRequest, PolicyState},
-        };
-        use deskdive::desktop::{SurfaceEvidence, TargetBinding};
+        use deskdive::control::ReviewPolicy::{Reduced, Standard, Unattended};
 
         if !in_launch_subprocess(&[]).await {
             return;
         }
-        // ControlConfig exposes only the allowlist. Capture the actual policy
-        // request at the evaluator boundary and check the Owner denylist below.
         let request = desktop_entry(CALCULATOR, "Calculator").with_file_name("request.json");
-        let mut cfg = config();
-        cfg.policy.external = Some(deskdive::config::ExternalPolicy {
-            program: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"read -r request && printf '%s' "$request" > "$0" && echo '{"verdict":"deny"}'"#
-                    .into(),
-                request.to_str().unwrap().into(),
-            ],
-        });
-        let control = Arc::new(Harness::default()).start_with_config(cfg).await;
-        let header = envelope(&control.status().await.unwrap());
-        assert_eq!(
-            control
+        for tier in [Standard, Reduced, Unattended] {
+            let mut cfg = config();
+            cfg.review_policy = tier;
+            cfg.policy.allowed_apps.push(CALCULATOR.into());
+            cfg.policy.denied_apps.push(CALCULATOR.into());
+            cfg.policy.external = Some(deskdive::config::ExternalPolicy {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    r#"read -r request && printf '%s' "$request" > "$0" && echo '{"verdict":"pass"}'"#
+                        .into(),
+                    request.to_str().unwrap().into(),
+                ],
+            });
+            let control = Arc::new(Harness::default()).start_with_config(cfg).await;
+            let header = envelope(&control.status().await.unwrap());
+            let result = control
                 .submit(header, launch_app("Calculator"))
                 .await
-                .unwrap(),
-            ResultMsg::Failed("policy_denied".into())
-        );
-        control.stop().await.unwrap();
+                .unwrap();
+            assert_eq!(
+                result,
+                ResultMsg::Failed("policy_denied".into()),
+                "{tier:?}"
+            );
+            assert!(!request.exists(), "local denial invoked the evaluator");
+            control.stop().await.unwrap();
+        }
+    }
 
-        let mut wire: Value = serde_json::from_slice(&fs::read(request).unwrap()).unwrap();
-        let mut state = PolicyState::default();
-        state.config.denied_apps = vec![CALCULATOR.into()];
-        let gate = PolicyGate {
-            settings: Default::default(),
-            revision: 1,
-        };
-        let request = PolicyRequest {
-            step: serde_json::from_value(wire["step"].take()).unwrap(),
-            action: PolicyAction::Native(ResolvedStep::LaunchApp(
-                wire["app"].as_str().unwrap().into(),
-            )),
-            target: TargetBinding {
-                observation: serde_json::from_value(wire["observation"].take()).unwrap(),
-                evidence: SurfaceEvidence {
-                    binding: serde_json::from_value(wire["binding"].take()).unwrap(),
-                    topology_revision: 1,
-                    layout_revision: 1,
-                    source_revision: 1,
-                    foreground: None,
-                    geometry: None,
-                    hit: None,
-                },
-                anchor: None,
-            },
-            destination: None,
-            entry: None,
-            expires_at: tokio::time::Instant::now() + Duration::from_secs(1),
-        };
-        let bound = gate
-            .evaluate(&mut state, request, None, CancellationToken::new())
-            .await;
-        assert_eq!(
-            bound.decision(),
-            PolicyDecision::Deny(PolicyReason::AppNotAllowed)
-        );
+    #[tokio::test]
+    async fn focus_with_only_a_denylist_resolves_the_destination_app() {
+        for (denied, permitted) in [("chrome", false), ("other", true)] {
+            let io = Arc::new(Harness::default());
+            io.window.store(0x10, Ordering::SeqCst);
+            let desktop = Arc::new(Browser {
+                io: io.clone(),
+                case: Case::Focus,
+                enumerations: AtomicU64::new(0),
+                activations: AtomicU64::new(0),
+            });
+            let mut cfg = config();
+            cfg.policy.denied_apps.push(denied.into());
+            let control = start_control(cfg, desktop.clone(), io, None, offline())
+                .await
+                .unwrap();
+            let header = envelope(&control.status().await.unwrap());
+            let update = Update::SemanticAction {
+                intent: "focus_window".into(),
+                target: "Google Chrome".into(),
+                expected_effect: "Window focused".into(),
+            };
+            let result = control.submit(header, update).await.unwrap();
+            if permitted {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+            } else {
+                assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
+            }
+            assert_eq!(
+                desktop.activations.load(Ordering::SeqCst),
+                u64::from(permitted)
+            );
+            control.stop().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1402,6 +1404,27 @@ fn frame_gate_compares_against_the_acknowledged_scene() {
 }
 
 #[tokio::test]
+async fn distant_equal_luma_edit_cannot_confirm_the_blinking_target() {
+    let mut input = check(None);
+    let bounds = input.before.bounds;
+    input.target_roi = Some(deskdive::desktop::Rect {
+        width: 60,
+        ..bounds
+    });
+    Arc::make_mut(&mut input.before.frame).put_pixel(99, 45, image::Rgba([0, 128, 15, 255]));
+    let after = Arc::make_mut(&mut input.after.frame);
+    after.put_pixel(99, 45, image::Rgba([255, 0, 0, 255]));
+    for y in 10..26 {
+        after.put_pixel(10, y, image::Rgba([255; 4]));
+    }
+    let verifier = verify::build(&profile("os", None), None).unwrap();
+    assert!(matches!(
+        verifier.assess(ctx(), input).await.unwrap(),
+        Verdict::Uncertain { .. }
+    ));
+}
+
+#[tokio::test]
 async fn cloud_roi_resolves_caret_jitter_and_transitions_locally() {
     use deskdive::frame::{FrameGate, RoiComparison};
     let mut input = check(None);
@@ -1474,6 +1497,95 @@ fn dirty_bounds_cover_the_source_bin_on_a_scaled_capture() {
     );
     let dirty = gate.observe(&obs).dirty_rect.unwrap();
     assert_eq!((dirty.x, dirty.width), (-194, 2));
+}
+
+#[tokio::test]
+async fn explicit_max_size_preserves_one_observation_native_geometry_and_pointer() {
+    use deskdive::{
+        control::{ControlConfig, start_control},
+        desktop::{FakeDesktop, MonitorInfo, Rect},
+        host::{ExternalHost, ExternalReply, ExternalRequest, LocalHost, ObserveResult},
+        models::routing::{RoutingConfig, build_models},
+        overlay::FakeOverlay,
+    };
+    let bounds = Rect {
+        x: -301,
+        y: -10,
+        width: 301,
+        height: 171,
+    };
+    let monitor = MonitorInfo {
+        id: "retina".into(),
+        bounds,
+        scale_factor: 2.,
+        primary: true,
+        work_area: None,
+    };
+    let desktop = Arc::new(FakeDesktop::with_monitors(vec![monitor.clone()]).unwrap());
+    let control = start_control(
+        ControlConfig::default(),
+        desktop.clone(),
+        Arc::new(FakeOverlay::new()),
+        None,
+        build_models(&RoutingConfig::default()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let host = LocalHost::new(control.clone());
+    let ExternalReply::Registered(caps) =
+        host.request(ExternalRequest::RegisterClient).await.unwrap()
+    else {
+        panic!("registration")
+    };
+    let roi = Rect {
+        x: -250,
+        y: 0,
+        width: 120,
+        height: 80,
+    };
+    for (index, (roi, max_size, source, delivered)) in [
+        (None, Some((101, 100)), (101, 57), (101, 57)),
+        (Some(roi), Some((60, 60)), (301, 171), (60, 40)),
+        (None, None, (301, 171), (301, 171)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ExternalReply::Image {
+            result: ObserveResult::Full(frame),
+            viewport,
+        } = host
+            .request(ExternalRequest::Observe {
+                client: caps.client_scope,
+                include_image: true,
+                monitor_id: Some(monitor.id.clone()),
+                max_size,
+                roi,
+                since_observation_id: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("full clean image")
+        };
+        let history = desktop.observation_metadata();
+        assert_eq!(history.len(), index + 1);
+        assert_eq!(history[index].monitor_id.as_deref(), Some("retina"));
+        assert_eq!(history[index].frame_size, source);
+        assert_eq!(history[index].observation_id, frame.observation_id);
+        assert_eq!(viewport.source.observation_id.get(), frame.observation_id);
+        assert_eq!(viewport.source_raster, source);
+        assert_eq!(viewport.delivered_raster, delivered);
+        assert_eq!(viewport.source_bounds, bounds);
+        assert_eq!(frame.bounds, bounds);
+        assert_eq!(frame.monitors.as_slice(), std::slice::from_ref(&monitor));
+        let point = frame.pointer.unwrap().point;
+        assert_eq!(point.to_pixel(bounds).unwrap(), (bounds.x, bounds.y));
+        let decoded = image::load_from_memory(&frame.image).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), delivered);
+    }
+    assert_eq!(host.jpeg_encodes(), 3);
+    control.stop().await.unwrap();
 }
 
 #[tokio::test]
@@ -1952,7 +2064,54 @@ mod w34_native_settlement {
     struct FixedVerification(Option<Verdict>);
 
     #[tokio::test]
+    async fn stale_post_action_samples_cannot_reach_verification_or_replay_input() {
+        for stale_count in [1, 2] {
+            let io = Arc::new(support::Harness::default());
+            let control = io.start().await;
+            let mut old = control.observe(Default::default()).await.unwrap();
+            old.captured_at -= std::time::Duration::from_secs(1);
+            io.observations
+                .lock()
+                .unwrap()
+                .extend(std::iter::repeat_n(old, stale_count));
+            let start = tokio::time::Instant::now();
+            let result = control
+                .submit(
+                    support::envelope(&control.status().await.unwrap()),
+                    support::query_click("Save"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(io.applied.lock().unwrap().len(), 1);
+            if stale_count == 1 {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+                assert!(io.checks.lock().unwrap()[0].after.captured_at >= start);
+            } else {
+                assert!(
+                    matches!(result, ResultMsg::AppliedUnverified { .. }),
+                    "{result:?}"
+                );
+                assert!(io.checks.lock().unwrap().is_empty());
+                assert!(control.status().await.unwrap().observation_id.is_none());
+            }
+            control.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn semantic_node_is_pinned_for_review_and_rejects_stale_or_protected_evidence() {
+        exercise_node_review(None).await;
+    }
+
+    #[tokio::test]
+    async fn destructive_semantic_node_uses_the_high_impact_review_band() {
+        use deskdive::control::ReviewPolicy::*;
+        for policy in [Standard, Reduced, Unattended] {
+            exercise_node_review(Some(policy)).await;
+        }
+    }
+
+    async fn exercise_node_review(policy: Option<deskdive::control::ReviewPolicy>) {
         use deskdive::{
             control::{Action, ExecutionMode},
             desktop::{
@@ -1963,7 +2122,10 @@ mod w34_native_settlement {
             surface::SurfaceBindingRef,
         };
 
-        struct Tree(AtomicU64);
+        struct Tree {
+            change: AtomicU64,
+            origin: std::sync::OnceLock<tokio::time::Instant>,
+        }
         impl SemanticProvider for Tree {
             fn snapshot<'a>(
                 &'a self,
@@ -1972,31 +2134,46 @@ mod w34_native_settlement {
                 _: &'a [String],
                 _: SnapshotLimits,
             ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
-                let change = self.0.load(Ordering::SeqCst);
+                let change = self.change.load(Ordering::SeqCst);
+                if change == 6 {
+                    // The first approval sample agrees. Only the last refresh drifts.
+                    self.change.store(3, Ordering::SeqCst);
+                }
+                let timestamp = self.origin.get().unwrap().elapsed().as_micros() as u64;
                 Box::pin(async move {
                     Ok(SemanticSnapshot {
                         binding,
                         topology_revision,
-                        sampled_mono_us: 1,
+                        sampled_mono_us: if change == 4 { 0 } else { timestamp },
                         window: WindowIdentity {
                             id: "0".into(),
                             app: Some("Editor".into()),
                             process_id: None,
                             lifetime: None,
                         },
-                        nodes: vec![SemanticNode {
-                            id: 7,
-                            parent: None,
-                            role: "button".into(),
-                            protected: change == 2,
-                            name: Some("Save".into()),
-                            bounds: Some(Rect {
-                                x: if change == 1 { 200 } else { 100 },
-                                y: 50,
-                                width: 21,
-                                height: 11,
-                            }),
-                        }],
+                        nodes: vec![
+                            SemanticNode {
+                                id: 1,
+                                parent: None,
+                                role: "pane".into(),
+                                protected: false,
+                                name: Some(if change == 3 { "Archive" } else { "Draft" }.into()),
+                                bounds: None,
+                            },
+                            SemanticNode {
+                                id: 7,
+                                parent: Some(1),
+                                role: "button".into(),
+                                protected: change == 2,
+                                name: Some(if change == 7 { "Delete" } else { "Save" }.into()),
+                                bounds: Some(Rect {
+                                    x: if change == 1 { 200 } else { 100 },
+                                    y: 50,
+                                    width: 21,
+                                    height: 11,
+                                }),
+                            },
+                        ],
                         truncated: false,
                     })
                 })
@@ -2007,17 +2184,74 @@ mod w34_native_settlement {
             }
         }
 
+        struct Native(Arc<support::Harness>, Arc<Tree>);
+        impl DesktopBackend for Native {
+            fn hit_window(&self, _: (i32, i32), window: &WindowIdentity) -> Option<WindowIdentity> {
+                (self.1.change.load(Ordering::SeqCst) != 5).then(|| window.clone())
+            }
+            fn preflight<'a>(
+                &'a self,
+                target: &'a deskdive::desktop::TargetBinding,
+            ) -> BoxFuture<'a, deskdive::desktop::CheckResult> {
+                self.0.preflight(target)
+            }
+            fn observe(
+                &self,
+                request: CaptureRequest,
+            ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+                self.0.observe(request)
+            }
+            fn apply(
+                &self,
+                id: u64,
+                p: Primitive,
+                token: CancellationToken,
+            ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+                self.0.apply(id, p, token)
+            }
+            fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+                self.0.events()
+            }
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+                self.0.release_all_inputs()
+            }
+            fn capabilities(&self) -> Capabilities {
+                self.0.capabilities()
+            }
+        }
         let io = Arc::new(support::Harness::default());
         let mut config = support::config();
-        config.execution_mode = ExecutionMode::StepConfirm;
-        let control = io.start_with_config(config).await;
-        let tree = Arc::new(Tree(AtomicU64::new(0)));
+        if let Some(policy) = policy {
+            config.review_policy = policy;
+        } else {
+            config.execution_mode = ExecutionMode::StepConfirm;
+        }
+        let tree = Arc::new(Tree {
+            change: AtomicU64::new(if policy.is_some() { 7 } else { 0 }),
+            origin: Default::default(),
+        });
+        let mut models = offline();
+        models.motor = io.clone();
+        models.verify = io.clone();
+        let desktop = Arc::new(Native(io.clone(), tree.clone()));
+        let control = start_control(config, desktop, io.clone(), None, models)
+            .await
+            .unwrap();
         let host = LocalHost::new(control.clone()).with_semantic_provider(tree.clone());
         let ExternalReply::Registered(caps) =
             host.request(ExternalRequest::RegisterClient).await.unwrap()
         else {
             panic!("registration")
         };
+        tree.origin
+            .set(
+                control
+                    .observation_access(caps.client_scope)
+                    .await
+                    .unwrap()
+                    .clock_origin,
+            )
+            .unwrap();
         let before = control.observe(Default::default()).await.unwrap();
         let snapshot = || {
             host.request(ExternalRequest::Observe {
@@ -2047,6 +2281,21 @@ mod w34_native_settlement {
             ExternalReply::Semantic(_)
         ));
         assert_eq!(io.captures.load(Ordering::SeqCst), 1);
+        if let Some(policy) = policy {
+            if policy == deskdive::control::ReviewPolicy::Unattended {
+                assert!(matches!(click().await, ResultMsg::Verified(_)));
+                snapshot().await.unwrap();
+                tree.change.store(2, Ordering::SeqCst);
+                assert_eq!(click().await, ResultMsg::Failed("protected_entry".into()));
+                assert_eq!(io.applied.lock().unwrap().len(), 1);
+            } else {
+                assert!(matches!(click().await, ResultMsg::Nack { .. }));
+                assert!(control.status().await.unwrap().review_id.is_some());
+                assert!(io.applied.lock().unwrap().is_empty());
+            }
+            control.stop().await.unwrap();
+            return;
+        }
         assert!(matches!(click().await, ResultMsg::Nack { .. }));
         assert!(io.applied.lock().unwrap().is_empty());
         let mut outcomes = control.review_outcomes();
@@ -2076,12 +2325,30 @@ mod w34_native_settlement {
         assert_eq!(io.applied.lock().unwrap().len(), 2);
 
         snapshot().await.unwrap();
-        tree.0.store(1, Ordering::SeqCst);
-        assert_eq!(click().await, ResultMsg::Failed("stale_target".into()));
-        tree.0.store(2, Ordering::SeqCst);
+        for change in [1, 3, 4, 5] {
+            tree.change.store(change, Ordering::SeqCst);
+            assert_eq!(
+                click().await,
+                ResultMsg::Failed("stale_target".into()),
+                "change {change}"
+            );
+        }
+        tree.change.store(2, Ordering::SeqCst);
         snapshot().await.unwrap();
         assert_eq!(click().await, ResultMsg::Failed("protected_entry".into()));
-        tree.0.store(0, Ordering::SeqCst);
+        let paused = control.status().await.unwrap();
+        assert_eq!(paused.state, deskdive::control::SessionState::Paused);
+        assert!(
+            paused
+                .supervision
+                .unwrap()
+                .review
+                .unwrap()
+                .local_resume_required
+        );
+        assert!(control.resume().await.is_err());
+        control.resume_local().await.unwrap();
+        tree.change.store(0, Ordering::SeqCst);
         snapshot().await.unwrap();
         let mut moved = before.clone();
         moved
@@ -2105,7 +2372,7 @@ mod w34_native_settlement {
             .unwrap();
         snapshot().await.unwrap();
         assert!(matches!(click().await, ResultMsg::Nack { .. }));
-        tree.0.store(1, Ordering::SeqCst);
+        tree.change.store(6, Ordering::SeqCst);
         io.confirm(control.status().await.unwrap().review_id.unwrap());
         let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
             .await
@@ -2122,6 +2389,157 @@ mod w34_native_settlement {
             assert_ne!(check.before.observation_id, check.after.observation_id);
             let result = self.0.clone().ok_or(ModelError::DeadlineExceeded);
             Box::pin(async move { result })
+        }
+    }
+
+    #[tokio::test]
+    async fn drag_binds_the_drop_window_at_admission_review_and_dispatch() {
+        use deskdive::{
+            control::{Action, policy::ActionClass},
+            desktop::{CheckResult, TargetBinding, WindowIdentity},
+        };
+
+        struct Desktop {
+            io: Arc<support::Harness>,
+            drop_app: &'static str,
+            drift: bool,
+            drop_hits: AtomicU64,
+        }
+        impl DesktopBackend for Desktop {
+            fn hit_window(
+                &self,
+                point: (i32, i32),
+                window: &WindowIdentity,
+            ) -> Option<WindowIdentity> {
+                if point == (140, 250) {
+                    return Some(window.clone());
+                }
+                assert_eq!(point, (459, 250));
+                let n = self.drop_hits.fetch_add(1, Ordering::SeqCst);
+                let changed = self.drift && n > 0;
+                Some(WindowIdentity {
+                    id: if changed { "new" } else { "drop" }.into(),
+                    app: Some(self.drop_app.into()),
+                    ..window.clone()
+                })
+            }
+            fn observe(
+                &self,
+                request: CaptureRequest,
+            ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+                self.io.observe(request)
+            }
+            fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+                self.io.preflight(target)
+            }
+            fn apply(
+                &self,
+                id: u64,
+                p: Primitive,
+                token: CancellationToken,
+            ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+                self.io.apply(id, p, token)
+            }
+            fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+                self.io.events()
+            }
+            fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+                self.io.release_all_inputs()
+            }
+            fn capabilities(&self) -> Capabilities {
+                self.io.capabilities()
+            }
+        }
+
+        for (drop_app, drift, review) in [
+            ("Blocked", false, false),
+            ("Files", false, false),
+            ("Files", true, false),
+            ("Files", false, true),
+            ("Files", true, true),
+        ] {
+            let io = Arc::new(support::Harness::default());
+            let desktop = Arc::new(Desktop {
+                io: io.clone(),
+                drop_app,
+                drift,
+                drop_hits: AtomicU64::new(0),
+            });
+            let mut cfg = support::config();
+            cfg.policy.denied_apps.push("Blocked".into());
+            if review {
+                cfg.policy.review_actions.push(ActionClass::Drag);
+            }
+            let mut models = offline();
+            models.verify = io.clone();
+            let c = start_control(cfg, desktop.clone(), io.clone(), None, models)
+                .await
+                .unwrap();
+            c.observe(Default::default()).await.unwrap();
+            let drag = Update::Ready(Action::Drag {
+                from: Target::Point(NormPoint { x: 0.25, y: 0.5 }),
+                to: Target::Point(NormPoint { x: 0.75, y: 0.5 }),
+            });
+            let mut result = c
+                .submit(support::envelope(&c.status().await.unwrap()), drag)
+                .await
+                .unwrap();
+            if review {
+                assert!(matches!(result, ResultMsg::Nack { .. }), "{result:?}");
+                assert!(io.applied.lock().unwrap().is_empty());
+                let mut outcomes = c.review_outcomes();
+                io.confirm(c.status().await.unwrap().review_id.unwrap());
+                let (_, outcome) =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), outcomes.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                result = outcome.unwrap();
+            }
+            if drop_app == "Blocked" {
+                assert_eq!(result, ResultMsg::Failed("policy_denied".into()));
+            } else if drift {
+                assert!(matches!(result, ResultMsg::Failed(_)), "{result:?}");
+                assert!(desktop.drop_hits.load(Ordering::SeqCst) >= 2);
+                if review {
+                    assert!(io.probes.lock().unwrap().is_empty());
+                }
+            } else {
+                assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+            }
+            assert_eq!(
+                io.applied.lock().unwrap().len(),
+                usize::from(drop_app == "Files" && !drift)
+            );
+            c.stop().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_actions_cover_resolved_paste_chords_and_literal_text() {
+        use deskdive::control::policy::ActionClass;
+
+        for (target, class) in [("", ActionClass::Key), ("contents", ActionClass::Text)] {
+            let io = Arc::new(support::Harness::default());
+            let mut config = support::config();
+            config.policy.denied_actions.push(class);
+            let control = io.start_with_config(config).await;
+            let update = Update::SemanticAction {
+                intent: "clipboard_paste".into(),
+                target: target.into(),
+                expected_effect: "Text inserted".into(),
+            };
+            let result = control
+                .submit(support::envelope(&control.status().await.unwrap()), update)
+                .await
+                .unwrap();
+            assert_eq!(
+                result,
+                ResultMsg::Failed("policy_denied".into()),
+                "{class:?}"
+            );
+            assert!(io.applied.lock().unwrap().is_empty());
+            control.stop().await.unwrap();
         }
     }
 

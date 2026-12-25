@@ -23,13 +23,43 @@ deskdive run --forget-session                   # clear a remembered choice
 deskdive mcp --print-config --session wayland   # keep --session in the printed MCP command
 ```
 
+### WSL2, WSLg and read-only containers
+
+Keep a working `DISPLAY` or an explicit `--session wayland`. A read-only `/tmp/.X11-unix` can still serve an existing socket. If display detection fails and `X0` is a socket there, try `DISPLAY=:0 deskdive doctor --session x11`. Check session access if the connection is refused. `doctor` never starts an X server.
+
+Without a usable display, `deskdive run --headless --text-only` supports conversation. A connected display can still be captured and controlled with those flags. See [recipe E](./configuration.md#e-wsl2-wslg-and-read-only-containers) for an isolated `xvfb-run -a` diagnostic on writable Linux.
+
+## Display-scoped runtime
+
+Select the session before startup. On local X11, `:7`, `:7.1` and `unix/:07.1` share the account's `run/x11-7` socket, log directory and exclusive server lock. The screen suffix still selects the screen for capture and input. Different local servers can operate independently. A global Owner excludes every server. Native Wayland, ambiguous sessions and nonlocal display addresses use the account-wide runtime. Redirecting `HOME` does not create another claim.
+
+```sh
+DISPLAY=:7 deskdive daemon start --session x11
+DISPLAY=:7 deskdive daemon status --session x11 --json
+DISPLAY=:7 deskdive daemon stop --session x11
+```
+
+Use the same display for the daemon and clients. Settings, credentials and memory stay shared. On X11 a recording needs a positive HUD acknowledgement that the private speech line was removed before the first frame. It stays hidden through stop.
+
+In `doctor --json`, raw input injection and supervised action readiness are separate checks. Supervised actions also need a live physical monitor, bounded takeover and successful capture. Native Wayland reports guarded workflows unavailable. A readable input device alone cannot establish foreground window ownership.
+
+## Capture and local confirmation
+
+GNOME and COSMIC use the ScreenCast portal. Select a screen when prompted. A nested Sway or Hyprland session uses `grim` even if it inherits the parent desktop name. Automated tests cover COSMIC detection. Capture with a live COSMIC portal still needs verification.
+
+Portal capture uses PipeWire and GStreamer. A helper reads raw frames through `appsink`. If the required libraries or format are unavailable, DeskDive can use `gst-launch-1.0` with `videorate` and `pngenc` without asking you to select a screen again. Both paths need `pipewiresrc` and `videoconvert`. A denied request ends capture.
+
+On X11, DeskDive uses XRender for downscaling and MIT-SHM for pixel transfers when available. If scaling fails, DeskDive resizes the same source on the CPU.
+
+For X11 review, wait 250 ms after the card appears, then click Confirm or Run. The press and release must come from the same physical device and land on the same button. Stop and Cancel act on press. Xvfb tests cover event ordering and rejection of synthetic clicks. Physical input still needs verification on hardware.
+
 ## Compositor matrix (`v0.5.0`)
 
 Verified offline in container sessions invoked explicitly with `--session wayland`:
 
 | Compositor | Screen capture & HUD | `daemon status --json` highlights | Honest boundary |
 | --- | --- | --- | --- |
-| **KDE Plasma (KWin 5.27.11)** | `org.kde.KWin.ScreenShot2` (`spectacle` fallback); `wlr-layer-shell` Pill/Popover and `StatusNotifierWatcher` tray | `protocol_version: 2`, `hud_visible: true`, `confirmation_available: false`, `hold: "free"` | Input injection `ok: false` (capture-only); Stage 3 actuation and Stage 4 trusted confirmation stay gated |
+| **KDE Plasma (KWin 5.27.11)** | `org.kde.KWin.ScreenShot2` (`spectacle` fallback), `wlr-layer-shell` Pill/Popover and `StatusNotifierWatcher` tray | `protocol_version: 2`, `hud_visible: true`, `confirmation_available: false`, `hold: "free"` | Capture only. Input injection reports `ok: false` even with a visible HUD. |
 | **Sway 1.10.1 (wlroots)** | `grim` capture (`HEADLESS-1`); `wlr-layer-shell` Pill rendered cleanly below the top bar | `hud_visible: true`, `confirmation_available: false`, clean foreground `daemon run` stop | Capture-only; Alpine container required host `/usr/share/fonts` for `cosmic-text` |
 | **GNOME Shell 46.0** | `xdg-desktop-portal` ScreenCast (opened lazily when capture is requested) | `protocol_version: 2`, `hud_visible: false`, `confirmation_available: false` | No `wlr-layer-shell` overlay on GNOME; input injection `ok: false`; Frame Tap sharing is not available when `hud_visible` is `false` |
 | **Hyprland (wlroots)** | `grim` with `hyprctl` output geometry and focused-window metadata (observation only) | `wlr-layer-shell` | Nested llvmpipe container lacks a usable output; physical-GPU reports welcome |
@@ -39,7 +69,8 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 ## App-exclusion coverage, AT-SPI2, and Hold disclosure
 
 - On X11 and Wayland, optional semantic snapshots (`snapshot` and `focused_entry`) use an in-process bounded async `zbus` AT-SPI2 client (compiled out under `--no-default-features`).
-- `[privacy] excluded_apps` checks native window/application identity before reading semantic trees or publishing observations. Windows whose identity cannot be verified fail closed when exclusion coverage is required.
+- On X11 use the exact `WM_CLASS` for [window rules](./configuration.md#policy-rules-in-toml-v1) and the desktop ID for `launch_app`. `[privacy] excluded_apps` checks identity before semantic reads and publication, across the full source before cropping.
+- **Native Wayland fails closed with a nonempty exclusion list when it cannot verify every window in the source.** Focused-window metadata alone is insufficient. DeskDive can refuse the configuration before opening a portal. Changing review policy or choosing a smaller crop cannot supply missing coverage.
 - Wayland reports Hold and clean-exclusion capabilities honestly per compositor, refusing gestures or frame sharing whenever exclusion or hold-release safety cannot be proven.
 
 ## Opt-in ScreenCast restore token and evdev monitoring
@@ -51,8 +82,10 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
 
-## Stage 3 and Stage 4 gating on native Wayland
+## Native Wayland input and confirmation
 
-Stage 3 native input actuation and Stage 4 trusted confirmation cards remain strictly gated behind independent per-compositor hardware proof (including physical `evdev` `t2 - t0 <= 100 ms` takeover latency). Container tests carry no `/dev/input/event*` devices, so native Wayland stays capture-only by default. On Wayland desktops exposing XWayland, `--session x11` provides full interactive confirmation and AT-SPI2 semantic reads (with live sampled window identity checks). Always pass `--session wayland` explicitly when testing native Wayland behavior, because automatic detection can select X11 when both are reachable.
+Native Wayland currently supports capture only. A visible pill, ScreenCast consent, evdev monitoring or [Unattended review](./cli-and-tui.md#choosing-review-at-owner-startup) cannot enable native input or trusted Confirm. Physical takeover timing (`t2 - t0 <= 100 ms`) still needs per-compositor hardware verification. The container tests had no `/dev/input/event*` devices.
+
+Use `--session wayland` to test native behavior when both backends are reachable. With XWayland, `--session x11` selects the X11 backend. Interactive confirmation and AT-SPI2 reads depend on live X11 capabilities and window identity. This grants no authority over native Wayland windows.
 
 Note: on Hide-only X11 environments without a compositor, `frame_tap` availability may differ between capability status and the native non-Hide exclusion check performed by the live sharing path.

@@ -1,4 +1,4 @@
-use super::{DesktopError, TextEntryEvidence};
+use super::{DesktopError, RefusalCode, TextEntryEvidence};
 use std::cell::RefCell;
 use tokio_util::sync::CancellationToken;
 
@@ -16,12 +16,26 @@ pub(crate) async fn with_reviewed_focus<T>(
         .await
 }
 
+// The press runs independently of the Hold timer. A parent task's
+// reviewed focus is not inherited across tokio::spawn.
+pub(crate) fn spawn_press<T: Send + 'static>(
+    entry: Option<TextEntryEvidence>,
+    press: impl Future<Output = T> + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    if let Some(focus @ TextEntryEvidence::UnknownFocus { .. }) = entry {
+        tokio::spawn(with_reviewed_focus(focus, press))
+    } else {
+        tokio::spawn(press)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtectedEntryReason {
     SecureInput,
     Untrusted,
     SecureField,
     Unsupported,
+    CannotComplete,
     QueryFailed,
 }
 
@@ -78,9 +92,14 @@ pub fn ax_attribute<T>(status: i32, value: Option<T>) -> Result<Option<T>, Prote
         (0, Some(value)) => Ok(Some(value)),
         (NO_VALUE, None) => Ok(None),
         (ATTRIBUTE_UNSUPPORTED, None) => Err(ProtectedEntryReason::Unsupported),
+        (AX_CANNOT_COMPLETE, None) => Err(ProtectedEntryReason::CannotComplete),
         _ => Err(ProtectedEntryReason::QueryFailed),
     }
 }
+
+// kAXErrorCannotComplete is a transient messaging failure. An invalid element,
+// malformed result, identity mismatch or missing value is not that evidence.
+const AX_CANNOT_COMPLETE: i32 = -25204;
 
 // On macOS 27, AXFocusedApplication can return the app with NoValue
 // when the app has no focused control.
@@ -88,6 +107,7 @@ pub fn ax_focused_application<T>(status: i32, value: Option<T>) -> Result<T, Pro
     const NO_VALUE: i32 = -25212;
     match (status, value) {
         (0 | NO_VALUE, Some(value)) => Ok(value),
+        (AX_CANNOT_COMPLETE, None) => Err(ProtectedEntryReason::CannotComplete),
         _ => Err(ProtectedEntryReason::QueryFailed),
     }
 }
@@ -156,7 +176,9 @@ pub fn require_clear(evidence: TextEntryEvidence) -> Result<(), DesktopError> {
     }
     let reason = match evidence {
         TextEntryEvidence::Clear => "FocusChanged",
-        TextEntryEvidence::Protected => "Protected",
+        TextEntryEvidence::Protected => {
+            return Err(DesktopError::Preflight(RefusalCode::ProtectedEntry));
+        }
         TextEntryEvidence::UnknownFocus { .. } => "UnknownFocus",
         TextEntryEvidence::Unavailable => "Unavailable",
     };
@@ -338,6 +360,55 @@ fn secure_field() -> bool {
 mod tests {
     use super::*;
     use ProtectedEntryReason::QueryFailed;
+
+    #[tokio::test]
+    async fn hold_press_task_uses_only_the_reviewed_focus() {
+        let focus = TextEntryEvidence::UnknownFocus {
+            application: "Editor".into(),
+            window_id: "42".into(),
+        };
+        let reviewed = focus.clone();
+        spawn_press(Some(focus.clone()), async move {
+            require_clear(reviewed.clone()).unwrap();
+            assert!(require_clear(TextEntryEvidence::Protected).is_err());
+            assert!(require_clear(reviewed).is_err());
+        })
+        .await
+        .unwrap();
+        assert!(require_clear(focus).is_err());
+    }
+
+    #[tokio::test]
+    async fn late_protection_refuses_before_posting_the_next_character() {
+        for prefix in ["", "a"] {
+            let mut posted = String::new();
+            let mut clear = prefix.chars();
+            let outcome = type_text(
+                "ab",
+                || {
+                    let sample = if clear.next().is_some() {
+                        TextEntryEvidence::Clear
+                    } else {
+                        TextEntryEvidence::Protected
+                    };
+                    std::future::ready(Ok(sample))
+                },
+                |ch| {
+                    posted.push(ch);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(posted, prefix);
+            assert!(
+                matches!(
+                    outcome,
+                    Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+                ),
+                "{outcome:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_focused_application_accepts_no_value_with_an_element() {

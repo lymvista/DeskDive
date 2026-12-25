@@ -2,6 +2,14 @@
 
 DeskDive keeps realtime voice/vision streaming deterministic by separating capability declaration, clean frame delivery synchronization, local-first cancellation, and playback precision.
 
+## Choosing where speech goes
+
+`routing.prompt_target` selects the local Brain or a foreground agent. Selecting an agent suspends continuous Brain audio forwarding. Only a positively addressed final command can start an agent or an alias. Drafts and uncertain utterances cannot. A destination change retires outstanding speech decisions. Local controls and literal dictation take precedence.
+
+`[ui] voice_transcript = false` is the default. Opting in displays a single line of up to 96 grapheme clusters. Ambiguous drafts show a listening indicator. Ignored speech shows a localized reason. A final command expires after about two seconds. Dictation, key identities, clipboard contents and agent output stay out of this line. Mute, takeover, review and protected handoff clear it. If recording cannot exclude the HUD, the recorder must obtain acknowledgement that the line is hidden before capturing.
+
+`run --transcript` is an independent terminal diagnostic and may print private speech. Gemini Live requests high media resolution by default and for `auto`. `original` leaves `mediaResolution` unset. WebSocket routes honor explicit scheme proxies, then `ALL_PROXY`, then supported system settings. A tunnel failure ends the attempt.
+
 ## 1. Protocol-first capability declaration
 
 Each interactive provider exposes `InteractiveCapabilities` (absent declarations confer no capabilities):

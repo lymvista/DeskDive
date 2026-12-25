@@ -191,13 +191,13 @@ mod tests {
             "off",
             Some("error"),
             Some(OsStr::new(
-                "trace,deskdive::daemon::uplink=debug,daemon=off,hyper=trace",
+                "trace,deskdive::daemon::server=debug,daemon=off,hyper=trace",
             )),
         )
         .unwrap();
         assert_eq!(warning, None);
-        assert!(filter.enabled("deskdive::daemon::uplink::child", Level::DEBUG));
-        assert!(!filter.enabled("deskdive::daemon::uplink", Level::TRACE));
+        assert!(filter.enabled("deskdive::daemon::server::child", Level::DEBUG));
+        assert!(!filter.enabled("deskdive::daemon::server", Level::TRACE));
         assert!(!filter.enabled("deskdive::daemon", Level::ERROR));
         assert!(filter.enabled("deskdive", Level::TRACE));
         for foreign in [

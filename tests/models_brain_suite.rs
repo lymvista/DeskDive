@@ -1387,6 +1387,10 @@ async fn live_server_with_capabilities(
     let setup = &setup["setup"];
     assert_eq!(setup["model"], "models/fixture");
     assert_eq!(
+        setup["generationConfig"]["mediaResolution"],
+        "MEDIA_RESOLUTION_HIGH"
+    );
+    assert_eq!(
         setup["generationConfig"]["responseModalities"],
         json!(["AUDIO"])
     );
@@ -1534,27 +1538,226 @@ async fn tool_free_live_route_converses_and_rejects_actuation_in_every_mode() {
     }
 }
 
-#[tokio::test]
-async fn realtime_peer_tool_capability_overrides_protocol_defaults() {
+fn realtime_brain(listener: &TcpListener, options: &str) -> Arc<dyn Brain> {
     use deskdive::{
         config::{AppConfig, EnvFileStore},
         models::{Catalog, RoutePlan},
     };
+    let app = AppConfig::from_toml_str(&format!(
+        "version=1\n[routing]\nbrain='peer'\n[providers.peer]\nkind='vllm'\nprotocol='openai-realtime'\nmodel='fixture'\nendpoint='ws://{}'\n{options}",
+        listener.local_addr().unwrap()
+    )).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    RoutePlan::resolve(&app, &Catalog::builtin())
+        .unwrap()
+        .bind(&app, &EnvFileStore::new(dir.path().join("keys")), None)
+        .unwrap()
+        .brain
+}
+
+async fn realtime_peer(listener: &TcpListener, capabilities: Value) -> TestSocket {
+    let mut ws = tokio_tungstenite::accept_async(accept_live_connection(listener).await)
+        .await
+        .unwrap();
+    send(&mut ws, json!({"type":"session.created"})).await;
+    assert_eq!(receive(&mut ws).await["type"], "session.update");
+    send(
+        &mut ws,
+        json!({"type":"session.updated","session":{"capabilities":capabilities}}),
+    )
+    .await;
+    ws
+}
+
+async fn realtime_image(ws: &mut TestSocket) -> image::RgbImage {
+    let message = receive(ws).await;
+    let data = message["item"]["content"][0]["image_url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("data:image/jpeg;base64,")
+        .unwrap();
+    assert!(data.len() <= 262_144);
+    image::load_from_memory(&STANDARD.decode(data).unwrap())
+        .unwrap()
+        .into_rgb8()
+}
+
+#[tokio::test]
+async fn realtime_fits_both_peer_dimensions_and_the_configured_edge() {
+    for ((w, h), limit, options, expected) in [
+        ((1600, 800), [1500, 600], "", (1200, 600)),
+        ((1280, 720), [640, 480], "", (640, 360)),
+        ((720, 1280), [480, 640], "", (360, 640)),
+        ((720, 1280), [640, 480], "", (270, 480)),
+        ((720, 720), [640, 480], "", (480, 480)),
+        ((320, 180), [640, 480], "", (320, 180)),
+        ((800, 600), [640, 480], "vision_max_edge=400", (400, 300)),
+    ] {
+        let listener = bind().await;
+        let brain = realtime_brain(&listener, options);
+        let input = stream::iter([frame(1, w, h)]).boxed();
+        let client = tokio::spawn(brain.open(context(), input).try_collect::<Vec<_>>());
+        let mut ws = realtime_peer(&listener, json!({"max_image_size":limit})).await;
+        assert_eq!(realtime_image(&mut ws).await.dimensions(), expected);
+        client.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn realtime_without_peer_limits_keeps_1024_encode_default_and_native_capture() {
+    let listener = bind().await;
+    let brain = realtime_brain(&listener, "");
+    let sample = frame(1, 1280, 240);
+    let source_frame = match &sample {
+        BrainInput::Observation { observation, .. } => observation.frame.clone(),
+        _ => unreachable!(),
+    };
+    let input = stream::iter([sample]).boxed();
+    let client = tokio::spawn(brain.open(context(), input).try_collect::<Vec<_>>());
+    let mut ws = realtime_peer(&listener, json!({})).await;
+    assert_eq!(realtime_image(&mut ws).await.dimensions(), (1024, 192));
+    client.await.unwrap().unwrap();
+    assert_eq!(source_frame.dimensions(), (1280, 240));
+}
+
+#[tokio::test]
+async fn realtime_rejects_zero_dimensions_before_upload() {
+    for ((w, h), limit) in [
+        ((32, 24), [0, 480]),
+        ((32, 24), [640, 0]),
+        ((0, 24), [640, 480]),
+        ((32, 0), [640, 480]),
+    ] {
+        let listener = bind().await;
+        let brain = realtime_brain(&listener, "");
+        let input = stream::iter([frame(1, w, h)]).boxed();
+        let client = tokio::spawn(brain.open(context(), input).try_collect::<Vec<_>>());
+        let mut ws = realtime_peer(&listener, json!({"max_image_size":limit})).await;
+        let error = client.await.unwrap().unwrap_err();
+        if limit.contains(&0) {
+            assert!(matches!(error, ModelError::Config(_)), "{error:?}");
+        } else {
+            assert!(matches!(error, ModelError::Protocol(_)), "{error:?}");
+        }
+        assert_eq!(brain.usage().images_sent, 0);
+        if let Some(Ok(message)) = ws.next().await {
+            assert!(message.is_close(), "{message:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn realtime_sends_single_pixel_vertical_glyphs_idle_and_after_actions() {
+    use deskdive::{control::Evidence, frame::FrameDelivery, models::Verdict};
+
+    let glyphs = [("l", 12), ("I", 16), ("|", 20)];
+    for post_action in [false, true] {
+        let listener = bind().await;
+        let brain = realtime_brain(&listener, "");
+        let (tx, rx) = unbounded();
+        let mut events = brain.open(context(), rx.boxed());
+        let server = tokio::spawn(async move {
+            let mut ws = realtime_peer(&listener, json!({"max_fps":30})).await;
+            let mut before = realtime_image(&mut ws).await;
+            for (index, (glyph, _)) in glyphs.into_iter().enumerate() {
+                if post_action {
+                    let call = json!({"type":"function_call","name":"text","call_id":glyph,
+                        "arguments":json!({"text":glyph}).to_string()});
+                    send(
+                        &mut ws,
+                        json!({"type":"response.done","response":{
+                        "id":glyph,"status":"completed","output":[call]}}),
+                    )
+                    .await;
+                    assert_eq!(receive(&mut ws).await["item"]["call_id"], glyph);
+                }
+                let after = realtime_image(&mut ws).await;
+                let x = 16 + index as u32 * 8;
+                assert!(before.get_pixel(x, 24)[0] > 200);
+                assert!(after.get_pixel(x, 24)[0] < 50, "{glyph}");
+                assert!(after.get_pixel(x + 1, 24)[0] > 200);
+                if post_action {
+                    assert_eq!(receive(&mut ws).await["type"], "response.create");
+                }
+                before = after;
+            }
+            if post_action {
+                send(
+                    &mut ws,
+                    json!({"type":"response.done","response":{
+                    "id":"final","status":"completed"}}),
+                )
+                .await;
+            }
+        });
+        let mut screen = frame(7, 96, 64);
+        tx.unbounded_send(screen.clone()).unwrap();
+        assert!(matches!(
+            events.try_next().await.unwrap(),
+            Some(BrainEvent::EpochStarted { .. })
+        ));
+        assert!(matches!(
+            events.try_next().await.unwrap(),
+            Some(BrainEvent::FrameDelivery {
+                delivery: FrameDelivery::Sent(7),
+                ..
+            })
+        ));
+        for (index, (glyph, height)) in glyphs.into_iter().enumerate() {
+            let id = 8 + index as u64;
+            if post_action {
+                let Some(BrainEvent::Update { envelope, .. }) = events.try_next().await.unwrap()
+                else {
+                    panic!("expected text action");
+                };
+                assert_eq!(envelope.command_id, glyph);
+                assert_eq!(envelope.observation_id, Some(id - 1));
+                tx.unbounded_send(feedback(
+                    glyph,
+                    ResultMsg::Verified(Evidence {
+                        observation_id: id,
+                        verdict: Verdict::Confirmed {
+                            reason: "Observed target change".into(),
+                        },
+                        elapsed: Duration::ZERO,
+                    }),
+                ))
+                .unwrap();
+            }
+            let BrainInput::Observation { observation, .. } = &mut screen else {
+                unreachable!()
+            };
+            observation.observation_id = id;
+            observation.captured_at = Instant::now();
+            let pixels = Arc::make_mut(&mut observation.frame);
+            for y in 16..16 + height {
+                pixels.put_pixel(16 + index as u32 * 8, y, image::Rgba([0, 0, 0, 255]));
+            }
+            tx.unbounded_send(screen.clone()).unwrap();
+            assert!(
+                matches!(events.try_next().await.unwrap(), Some(BrainEvent::FrameDelivery {
+                delivery: FrameDelivery::Sent(sent), ..
+            }) if sent == id),
+                "{glyph}, post_action={post_action}"
+            );
+        }
+        if post_action {
+            assert_eq!(events.try_next().await.unwrap(), Some(BrainEvent::Finished));
+        }
+        server.await.unwrap();
+        assert_eq!(brain.usage().frames_skipped, 0);
+    }
+}
+
+#[tokio::test]
+async fn realtime_peer_tool_capability_overrides_protocol_defaults() {
     for (declaration, required) in [("", false), ("tools=false", false), ("tools=true", true)] {
         let listener = bind().await;
-        let app = AppConfig::from_toml_str(&format!(
-            "version=1\n[routing]\nbrain='peer'\n[providers.peer]\nkind='vllm'\nprotocol='openai-realtime'\nmodel='fixture'\nendpoint='ws://{}'\n{declaration}",
-            listener.local_addr().unwrap()
-        )).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let models = RoutePlan::resolve(&app, &Catalog::builtin())
-            .unwrap()
-            .bind(&app, &EnvFileStore::new(dir.path().join("keys")), None)
-            .unwrap();
+        let brain = realtime_brain(&listener, declaration);
         let (tx, rx) = unbounded();
         tx.unbounded_send(BrainInput::Text("status".into()))
             .unwrap();
-        let mut events = models.brain.open(context(), rx.boxed());
+        let mut events = brain.open(context(), rx.boxed());
         let server = async {
             let mut ws = tokio_tungstenite::accept_async(accept_live_connection(&listener).await)
                 .await
@@ -1888,6 +2091,47 @@ async fn gemini_duplex_pcm_transcripts_and_tool_round_trip() {
         out.try_collect::<Vec<_>>().await.unwrap(),
         [BrainEvent::Finished]
     );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_counts_overlapping_refused_batches_once_after_all_siblings_return() {
+    let listener = bind().await;
+    let live = brain::build(&live_profile(&listener), Some("live-test")).unwrap();
+    let (tx, rx) = unbounded();
+    let mut events = live.open(context(), rx.boxed());
+    let server = tokio::spawn(async move {
+        let mut ws = live_server(&listener, true).await;
+        let key = |id: &str| json!({"id":id,"name":"key","args":{"chord":["Tab"]}});
+        for calls in [
+            vec![key("a"), key("b")],
+            vec![key("c")],
+            vec![json!({"id":"wait","name":"wait","args":{"ms":1}})],
+            vec![key("d"), key("e")],
+        ] {
+            send(&mut ws, json!({"toolCall":{"functionCalls":calls}})).await;
+        }
+        for id in ["b", "c", "a", "wait", "e"] {
+            let answer = receive(&mut ws).await;
+            assert_eq!(answer["toolResponse"]["functionResponses"][0]["id"], id);
+        }
+        if let Some(Ok(message)) = ws.next().await {
+            assert!(message.is_close(), "{message:?}");
+        }
+    });
+    for id in ["a", "b", "c", "wait", "d", "e"] {
+        let Some(BrainEvent::Update { envelope, .. }) = events.try_next().await.unwrap() else {
+            panic!("expected tool {id}");
+        };
+        assert_eq!(envelope.command_id, id);
+    }
+    for id in ["b", "c", "a", "wait", "e", "d"] {
+        tx.unbounded_send(tool_result(id)).unwrap();
+    }
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::NoProgress(_))
+    ));
     server.await.unwrap();
 }
 
@@ -3164,6 +3408,19 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
         })
     };
     let click = json!({"target":"OK","finish_on_success":true});
+    let key = json!({"chord":["Enter"],"finish_on_success":true});
+    let text = json!({"text":"hello","finish_on_success":true});
+    let confirmed = verified(Verdict::Confirmed {
+        reason: "Observed target change".into(),
+    });
+    let unverified = ResultMsg::AppliedUnverified {
+        receipt: deskdive::desktop::Receipt {
+            observation_id: 42,
+            started_at: Instant::now(),
+            completed_at: Instant::now(),
+        },
+        reason: "Capture failed".into(),
+    };
     let hint = json!({"finish_on_success":true});
     for (name, args, result, finish) in [
         ("clear", json!({}), executed(), false),
@@ -3208,6 +3465,12 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             executed(),
             false,
         ),
+        ("key", key.clone(), confirmed.clone(), true),
+        ("key", key.clone(), executed(), false),
+        ("key", key, unverified.clone(), false),
+        ("text", text.clone(), confirmed.clone(), true),
+        ("text", text.clone(), executed(), false),
+        ("text", text, unverified.clone(), false),
         ("click", click.clone(), executed(), false),
         (
             "click",
@@ -3224,19 +3487,7 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             },
             false,
         ),
-        (
-            "click",
-            click.clone(),
-            ResultMsg::AppliedUnverified {
-                receipt: deskdive::desktop::Receipt {
-                    observation_id: 42,
-                    started_at: Instant::now(),
-                    completed_at: Instant::now(),
-                },
-                reason: "Capture failed".into(),
-            },
-            false,
-        ),
+        ("click", click.clone(), unverified, false),
         (
             "click",
             click.clone(),
@@ -3253,14 +3504,7 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
             }),
             false,
         ),
-        (
-            "click",
-            click,
-            verified(Verdict::Confirmed {
-                reason: "ok".into(),
-            }),
-            true,
-        ),
+        ("click", click, confirmed, true),
     ] {
         let expected = match &result {
             ResultMsg::Block(_) => {
@@ -3302,6 +3546,59 @@ async fn only_the_requested_success_kind_can_finish_a_single_action() {
         assert_eq!(events.last(), Some(&BrainEvent::Finished));
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn chat_stops_on_the_third_fully_refused_batch_since_progress() {
+    let listener = bind().await;
+    let model = brain::build(&profile(&listener, "openai-compat"), None).unwrap();
+    let batches: &[&[&str]] = &[
+        &["a", "b"],
+        &["c"],
+        &["d", "progress"],
+        &["e", "f"],
+        &["read"],
+        &["g"],
+        &["wait"],
+        &["h", "i"],
+    ];
+    let server = tokio::spawn(async move {
+        for batch in batches {
+            let mut calls = Vec::new();
+            for (index, &id) in batch.iter().enumerate() {
+                let (name, args) = match id {
+                    "read" => ("inspect", "{}"),
+                    "wait" => ("wait", r#"{"ms":1}"#),
+                    _ => ("key", r#"{"chord":["Tab"]}"#),
+                };
+                calls.push(json!({"index":index,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":args}}));
+            }
+            Request::read(&listener)
+                .await
+                .chat(&[json!({"tool_calls":calls})], "tool_calls")
+                .await;
+        }
+    });
+    let (tx, rx) = unbounded();
+    tx.unbounded_send(BrainInput::Text("go".into())).unwrap();
+    let mut events = model.open(context(), rx.boxed());
+    for &id in batches.iter().copied().flatten() {
+        let Some(BrainEvent::Update { envelope, .. }) = events.try_next().await.unwrap() else {
+            panic!("expected tool {id}");
+        };
+        assert_eq!(envelope.command_id, id);
+        tx.unbounded_send(match id {
+            "progress" | "read" | "wait" => feedback(id, executed()),
+            _ => tool_result(id),
+        })
+        .unwrap();
+    }
+    assert!(matches!(
+        events.try_next().await,
+        Err(ModelError::NoProgress(_))
+    ));
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -6042,28 +6339,62 @@ async fn anthropic_thinking_effort_maps_budgets_and_rejects_unknown_values() {
         Err(ModelError::Config(_))
     ));
 
-    let listener = bind().await;
-    let mut p = profile(&listener, "anthropic");
-    p.thinking = Some(false);
-    p.reasoning_effort = Some("high".into());
-    let model = brain::build(&p, Some("test")).unwrap();
-    let server = tokio::spawn(async move {
-        let req = Request::read(&listener).await;
-        assert!(!req.head.contains("anthropic-beta"));
-        let body = req.json();
-        assert!(body.get("thinking").is_none());
-        assert_eq!(body["max_tokens"], json!(4096));
-        req.respond(
+    for thinking in [Some(false), None] {
+        let listener = bind().await;
+        let mut p = profile(&listener, "anthropic");
+        p.thinking = thinking;
+        p.reasoning_effort = Some("high".into());
+        let model = brain::build(&p, Some("test")).unwrap();
+        let server = tokio::spawn(async move {
+            let req = Request::read(&listener).await;
+            assert!(!req.head.contains("anthropic-beta"));
+            let body = req.json();
+            assert_eq!(
+                body.get("thinking"),
+                thinking.map(|_| json!({"type":"disabled"})).as_ref()
+            );
+            assert_eq!(body["max_tokens"], json!(4096));
+            req.respond(
             "text/event-stream",
             "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
         )
         .await;
-    });
-    assert_eq!(
-        run(&*model, vec![BrainInput::Text("hi".into())]).await,
-        [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+        });
+        assert_eq!(
+            run(&*model, vec![BrainInput::Text("hi".into())]).await,
+            [BrainEvent::TextDelta("ok".into()), BrainEvent::Finished]
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn anthropic_explicit_disabled_rejection_is_terminal() {
+    let listener = bind().await;
+    let mut p = profile(&listener, "anthropic");
+    p.thinking = Some(false);
+    let model = brain::build(&p, Some("test")).unwrap();
+    let mut events = model.open(
+        context(),
+        stream::iter([BrainInput::Text("hi".into())]).boxed(),
     );
-    server.await.unwrap();
+    let serve = async {
+        let request = Request::read(&listener).await;
+        assert_eq!(request.json()["thinking"], json!({"type":"disabled"}));
+        assert!(!request.head.contains("anthropic-beta"));
+        request
+            .respond_with_status(
+                "400 Bad Request",
+                "application/json",
+                r#"{"error":{"type":"invalid_request"}}"#,
+            )
+            .await;
+    };
+    let ((), result) = tokio::join!(serve, events.try_next());
+    assert!(
+        matches!(result, Err(ModelError::Transport(message)) if message == "HTTP 400 (invalid_request)")
+    );
+    assert_eq!(model.usage().retries, 0);
 }
 
 #[tokio::test]
@@ -6527,7 +6858,8 @@ async fn live_pointing_dispatches_mark_and_clear_on_static_pixels_only_in_the_cu
         notify.unbounded_send(event.unwrap()).unwrap();
         futures::future::ready(())
     }));
-    let mut ws = live_server(&listener, true).await;
+    let mut ws =
+        live_server_with_capabilities(&listener, true, json!({"max_image_size":[64,40]})).await;
     let Some(BrainEvent::EpochStarted {
         connection_id,
         prompt_epoch,
@@ -6594,6 +6926,12 @@ async fn live_pointing_dispatches_mark_and_clear_on_static_pixels_only_in_the_cu
     }
     let marked = receive(&mut ws).await;
     let clear = receive(&mut ws).await;
+    for view in [&clean, &marked, &clear] {
+        let data = view["realtimeInput"]["video"]["data"].as_str().unwrap();
+        assert!(data.len() <= 262_144);
+        let image = image::load_from_memory(&STANDARD.decode(data).unwrap()).unwrap();
+        assert_eq!((image.width(), image.height()), (53, 40));
+    }
     assert_ne!(marked, clean);
     assert_eq!(clear, clean);
     assert_eq!(results.next().await, Some(receipt));
@@ -6604,5 +6942,19 @@ async fn live_pointing_dispatches_mark_and_clear_on_static_pixels_only_in_the_cu
             .is_err()
     );
     assert_eq!(original.get_pixel(40, 30).0, [229, 229, 229, 255]);
+    tx.unbounded_send(BrainInput::Pointing {
+        epoch,
+        observation,
+        scene_revision,
+        cue: PointingCue {
+            observation_id: 8,
+            point,
+        },
+    })
+    .unwrap();
+    assert_eq!(receive(&mut ws).await, marked);
+    send(&mut ws, json!({"serverContent":{"interrupted":true}})).await;
+    assert_eq!(results.next().await, Some(BrainEvent::Interrupted));
+    assert_eq!(receive(&mut ws).await, clean);
     client.abort();
 }

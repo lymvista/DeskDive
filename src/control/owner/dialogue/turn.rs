@@ -57,10 +57,41 @@ impl Owner {
         text: String,
         reply: Option<CommandReply>,
     ) {
+        self.route_command(origin, text, reply, false).await;
+    }
+
+    async fn route_command(
+        &mut self,
+        origin: CommandOrigin,
+        text: String,
+        reply: Option<CommandReply>,
+        addressed: bool,
+    ) {
         let instant = if origin == CommandOrigin::CommittedSpeech
             && let Some(literal) = dictation(&text)
         {
             Some(Update::Ready(Action::Text(literal.into())))
+        } else if self.config.aliases.matches(&text) {
+            // Window enumeration is cancellable and must never stall physical Stop.
+            if self.shortcut_check.is_some() || self.shell.running() {
+                self.reject_command(reply, ControlError::Blocked(self.status.state));
+                return;
+            }
+            let work = self.work();
+            let aliases = self.config.aliases.clone();
+            self.shortcut_check = Some(Box::pin(async move {
+                let result = work
+                    .wait(async {
+                        aliases
+                            .resolve(origin, addressed, &text, work.desktop.as_ref())
+                            .await
+                            .and_then(|update| update.ok_or("Unknown alias"))
+                            .map_err(|reason| ControlError::InvalidRequest(reason.into()))
+                    })
+                    .await;
+                (origin, text, reply, result)
+            }));
+            return;
         } else {
             self.desktop
                 .capabilities()
@@ -160,18 +191,35 @@ impl Owner {
             }
             return;
         }
+        if self.shell.running() {
+            self.reject_command(reply, ControlError::InvalidRequest("shell_busy".into()));
+            return;
+        }
+        if instant.is_none() && self.shell_selected() {
+            match self.start_shell(Uuid::new_v4(), text, origin) {
+                Ok(()) => match reply {
+                    Some(CommandReply::Accepted(tx)) => {
+                        let _ = tx.send(Ok(()));
+                    }
+                    Some(CommandReply::Terminal(tx)) => self.terminal = Some(tx),
+                    None => {}
+                },
+                Err(code) => self.reject_command(reply, ControlError::InvalidRequest(code.into())),
+            }
+            return;
+        }
         if instant.is_none() && brain::is_disabled(&self.models.brain) {
             let caps = self.desktop.capabilities();
             if caps.capture
                 && caps.input_injection
-                && self.browser_check.is_none()
+                && self.shortcut_check.is_none()
                 && browser_candidate(&text)
             {
                 // A shortcut needs live focus. Keep the check cancellable and
                 // leave the client's observation and current Turn untouched.
                 let work = self.work();
                 let request = self.config.capture.clone();
-                self.browser_check = Some(Box::pin(async move {
+                self.shortcut_check = Some(Box::pin(async move {
                     let shortcut = work
                         .wait(work.desktop.observe_passive(request))
                         .await
@@ -189,7 +237,7 @@ impl Owner {
         let mut mic = self.speech.take();
         if let Some(microphone) = &mut mic {
             microphone.onset = SpeechOnset::default();
-            microphone.check = None;
+            microphone.clear_check("superseded");
         }
         if matches!(self.status.state, Ready | Listening)
             && self.job.is_none()
@@ -217,7 +265,9 @@ impl Owner {
         self.begin_turn();
         // A local dictation contributes its typed action outcome only. The
         // objective is shared with live exchanges and later conversation.
-        if !matches!(instant, Some(Update::Ready(Action::Text(_)))) {
+        let private = self.config.aliases.matches(&text)
+            || matches!(instant, Some(Update::Ready(Action::Text(_))));
+        if !private {
             self.context.set_objective(self.turn_id, text.clone());
         }
         self.command_origin = Some(origin);
@@ -238,7 +288,8 @@ impl Owner {
             self.prepare_brain(BrainInput::Text(text), reply);
             return;
         };
-        self.hud_command = Some(Arc::from(text));
+        self.hud_command =
+            (!private && origin != CommandOrigin::CommittedSpeech).then(|| Arc::from(text));
         self.submit_instant(update, reply).await;
     }
 
@@ -272,7 +323,11 @@ impl Owner {
         reply: Option<Reply<()>>,
     ) {
         self.hud_command = match &input {
-            BrainInput::Text(text) => Some(Arc::from(text.as_str())),
+            BrainInput::Text(text)
+                if self.command_origin != Some(CommandOrigin::CommittedSpeech) =>
+            {
+                Some(Arc::from(text.as_str()))
+            }
             _ => None,
         };
         let mut work = self.work();
@@ -506,10 +561,23 @@ impl Owner {
         mut reply: Destination,
         mut result: Result<ResultMsg, ControlError>,
     ) {
+        if self.resume_gate == ResumeGate::HandoffPending {
+            reply.inline = None;
+            reply.post_frame = None;
+            reply.tool = None;
+        }
         if let Some(lease) = reply.grant.take() {
             self.authority.release(lease.id);
         }
         if reply.external {
+            if self.shell.running()
+                && matches!(
+                    result,
+                    Ok(ResultMsg::Planned { .. } | ResultMsg::Block(BlockOutcome::Planned { .. }))
+                )
+            {
+                self.record_outcome(CommandOutcome::Planned);
+            }
             self.external_result(result, reply.inline.map(|image| *image));
             return;
         }
@@ -572,6 +640,7 @@ impl Owner {
                 caller.send(result.map(|message| (message, reply.post_frame.map(|frame| *frame))));
         } else if reply.command_reply.is_some() || (self.instant_turn && self.pending.is_none()) {
             let outcome = result.and_then(|msg| match msg {
+                ResultMsg::AppliedUnverified { .. } if reply.command_reply.is_some() => Ok(()),
                 ResultMsg::Failed(reason)
                 | ResultMsg::AppliedUnverified { reason, .. }
                 | ResultMsg::Block(BlockOutcome::Aborted { reason, .. }) => {
@@ -604,6 +673,9 @@ impl Owner {
             self.stop_playback().await;
             self.report_error(error);
         } else {
+            if matches!(error, DialogueError::Model(ModelError::NoProgress(_))) {
+                self.status.pause_cause = Some(PauseCause::NoProgress);
+            }
             self.pause_failure(error, detail).await;
         }
     }
@@ -689,6 +761,9 @@ impl Owner {
         match event {
             BrainEvent::FrameReceipt { .. } => unreachable!(),
             BrainEvent::InputTranscript(text) => {
+                if let Some(emit) = &self.runtime.transcript {
+                    emit(TranscriptEntry::Final(&text));
+                }
                 if self.permits(&origin) && self.context.objective.is_none() {
                     self.context.set_objective(
                         self.turn_id,
@@ -1009,10 +1084,7 @@ impl Owner {
             && self.audio.as_ref().is_some_and(|audio| audio.is_playing())
     }
 
-    pub(in crate::control::owner) async fn finish_if_idle(&mut self) -> bool {
-        if self.remote.active() {
-            return false;
-        }
+    pub(in crate::control::owner) async fn dialogue_ready(&mut self) -> bool {
         if let Some(brain) = &self.dialogue
             && !brain.dormant
         {
@@ -1024,20 +1096,15 @@ impl Owner {
             if brain.finishing == 0 || !brain.idle() {
                 return false;
             }
-        } else if self.turn.is_none() {
-            return false;
         }
-        if self.job.is_some() || self.pending.is_some() || self.playback.is_some() {
-            return false;
-        }
-        if self.draining_audio() {
-            return true;
-        }
+        true
+    }
+
+    pub(in crate::control::owner) fn retire_dialogue(&mut self) {
         // Standalone submissions keep the client's observation, work generation
         // and progress guard across calls, including a series of queued steps.
         if !self.instant_turn && self.dialogue.as_ref().is_none_or(|brain| brain.dormant) {
-            self.settle_turn().await;
-            return false;
+            return;
         }
         // Keep the epoch channel available for local memory reloads between turns.
         if (self.models.capabilities.brain_audio_input || self.config.memory.enabled)
@@ -1066,8 +1133,6 @@ impl Owner {
             self.hud_command = None;
         }
         self.instant_turn = false;
-        self.settle_turn().await;
-        false
     }
 }
 
@@ -1082,7 +1147,7 @@ impl Owner {
         if !self.models.capabilities.speech_input {
             return;
         }
-        let duplex = self.models.capabilities.brain_audio_input;
+        let duplex = self.models.capabilities.brain_audio_input && !self.shell_selected();
         let events = self.events.clone();
         let pcm = audio
             .capture_16k()
@@ -1100,13 +1165,15 @@ impl Owner {
             .boxed();
         let ctx = self.context(CancellationToken::new());
         let (signal, stop) = mpsc::channel(1);
+        self.stop = stop;
         self.speech = Some(Microphone {
             _cancel: ctx.cancellation_token.clone().drop_guard(),
             started_in: None,
+            interrupted_running: None,
             check: None,
+            transcript: self.runtime.transcript.clone(),
 
             onset: SpeechOnset::default(),
-            stop,
             events: SPEECH_STOP.sync_scope(signal, || {
                 crate::models::speech::open_microphone(
                     self.models.speech.as_ref(),
@@ -1123,44 +1190,98 @@ impl Owner {
         }
     }
 
-    pub(in crate::control::owner) fn partial(&mut self, text: String) {
-        if self.status.state != Listening || (text.is_empty() && !self.has_partial) {
-            return;
+    fn voice(&mut self, make: impl FnOnce(u64, u64) -> crate::overlay::VoiceLine) {
+        if self.config.voice_transcript
+            && !self.muted
+            && !self.protected_input
+            && matches!(self.status.state, Listening | Running | Ready)
+        {
+            self.voice_active = true;
+            self.voice_revision += 1;
+            let line = make(self.status.generation_id, self.voice_revision);
+            self.feedback().send(HudCueKind::Voice(Some(line)));
         }
-        self.has_partial = !text.is_empty();
-        self.feedback().send(HudCueKind::Partial(text));
+    }
+
+    pub(in crate::control::owner) fn clear_voice(&mut self) {
+        self.has_partial = false;
+        if std::mem::take(&mut self.voice_active) {
+            self.feedback().send(HudCueKind::Voice(None));
+        }
+    }
+
+    pub(in crate::control::owner) fn partial(&mut self, text: String) {
+        if text.is_empty() {
+            if self.has_partial {
+                self.clear_voice();
+            }
+        } else if self.status.state == Listening {
+            self.has_partial = true;
+            // A prefix may still become dictation. Only complete, local
+            // scroll and clear phrases are eligible to show as a draft.
+            let command = (!self.config.aliases.matches(&text)
+                && matches!(
+                    instant::parse(&text),
+                    Some(Update::Ready(Action::Clear | Action::Scroll { .. }))
+                ))
+            .then_some(text.as_str());
+            self.voice(|g, r| crate::overlay::VoiceLine::draft(g, r, command));
+        }
+    }
+
+    fn ignored_voice(&mut self, reason: &str) {
+        use crate::i18n::MsgKey;
+        let key = match reason {
+            "not_addressed" => MsgKey::SpeechNotAddressed,
+            "check_failed" => MsgKey::CheckFailed,
+            "check_timed_out" => MsgKey::TuiTimedOut,
+            _ => return self.clear_voice(),
+        };
+        self.voice(|g, r| crate::overlay::VoiceLine::ignored(g, r, key));
     }
 
     fn check_address(&mut self, check_text: String, command_text: String) {
         if command_text.trim().is_empty() {
+            self.speech
+                .as_ref()
+                .unwrap()
+                .ignored("not_addressed", &check_text);
+            self.ignored_voice("not_addressed");
             return;
         }
         let token = CancellationToken::new();
         let mut ctx = self.context(token.clone());
         ctx.command_origin = Some(CommandOrigin::CommittedSpeech);
         let origin = self.provisional_origin();
+        let destination_generation = self.shell.generation;
         let mic = self.speech.as_mut().unwrap();
         let deadline = ctx.deadline;
+        let transcript = mic.transcript.as_ref().map(|_| check_text.clone());
         let decision = self.models.decider.addressability_with_context(
             ctx,
             check_text,
             self.context.decider_projection().to_vec(),
         );
         let cancel = token.drop_guard();
-        mic.check = Some(Box::pin(async move {
-            let _cancel = cancel;
-            let accepted = matches!(
-                tokio::time::timeout_at(deadline, decision).await,
-                Ok(Ok(
-                    AddressabilityVerdict::Command | AddressabilityVerdict::Uncertain
-                ))
-            );
-            VoiceInput::Decided {
-                origin,
-                text: command_text,
-                accepted,
-            }
-        }));
+        mic.check = Some(AddressCheck {
+            transcript,
+            decision: Box::pin(async move {
+                let _cancel = cancel;
+                let outcome = match tokio::time::timeout_at(deadline, decision).await {
+                    Ok(Ok(AddressabilityVerdict::Command)) => AddressOutcome::Command,
+                    Ok(Ok(AddressabilityVerdict::Uncertain)) => AddressOutcome::Uncertain,
+                    Ok(Ok(AddressabilityVerdict::Ignore)) => AddressOutcome::NotAddressed,
+                    Err(_) | Ok(Err(ModelError::DeadlineExceeded)) => AddressOutcome::CheckTimedOut,
+                    Ok(Err(_)) => AddressOutcome::CheckFailed,
+                };
+                VoiceInput::Decided {
+                    origin,
+                    destination_generation,
+                    text: command_text,
+                    outcome,
+                }
+            }),
+        });
     }
 
     pub(in crate::control::owner) async fn speech_event(&mut self, input: VoiceInput) {
@@ -1172,27 +1293,54 @@ impl Owner {
             VoiceInput::Raw(event) => event,
             VoiceInput::Decided {
                 origin,
+                destination_generation,
                 text,
-                accepted,
+                outcome,
             } => {
-                if !accepted
-                    || origin != self.provisional_origin()
-                    || !self.authority.is_active()
+                let alias = self.config.aliases.matches(&text);
+                let positive = matches!(outcome, AddressOutcome::Command);
+                let ignored = if origin != self.provisional_origin()
+                    || destination_generation != self.shell.generation
+                {
+                    Some("superseded")
+                } else if !self.authority.is_active()
                     || self.status.state == Reviewing
                     || (self.voice_grant.is_none() && self.authority.current_owner().is_some())
                 {
+                    Some("interrupted")
+                } else {
+                    match outcome {
+                        AddressOutcome::Uncertain if self.shell_selected() || alias => {
+                            Some("not_addressed")
+                        }
+                        AddressOutcome::Command | AddressOutcome::Uncertain => None,
+                        AddressOutcome::NotAddressed => Some("not_addressed"),
+                        AddressOutcome::CheckFailed => Some("check_failed"),
+                        AddressOutcome::CheckTimedOut => Some("check_timed_out"),
+                    }
+                };
+                let mic = self.speech.as_mut().unwrap();
+                if let Some(reason) = ignored {
+                    mic.clear_check(reason);
+                    self.ignored_voice(reason);
                     return;
                 }
-                if brain::is_disabled(&self.models.brain) {
-                    self.command(CommandOrigin::CommittedSpeech, text, None)
-                        .await;
-                    return;
-                }
-                if self.status.state == Running
+                mic.check = None;
+                let show = self.config.voice_transcript
+                    && positive
+                    && !alias
+                    && !gate::local_command(&text)
+                    && !browser_candidate(&text)
+                    && !matches!(instant::parse(&text), Some(Update::SemanticAction { .. }));
+                let spoken = show.then(|| text.clone());
+                if alias
+                    || self.shell_selected()
+                    || brain::is_disabled(&self.models.brain)
+                    || self.status.state == Running
                     || self.job.is_some()
                     || (self.desktop.capabilities().capture && instant::parse(&text).is_some())
                 {
-                    self.command(CommandOrigin::CommittedSpeech, text, None)
+                    self.route_command(CommandOrigin::CommittedSpeech, text, None, positive)
                         .await;
                 } else {
                     if self.acquire_voice_grant().is_err() {
@@ -1205,10 +1353,24 @@ impl Owner {
                     self.status.state = Running;
                     self.prepare_brain(BrainInput::Text(text), None);
                 }
+                if let Some(spoken) = spoken {
+                    self.voice(|g, r| crate::overlay::VoiceLine::final_command(g, r, &spoken));
+                }
                 return;
             }
         };
-        if matches!(self.status.state, Running | Reviewing)
+        if let Some(emit) = &self.runtime.transcript {
+            match &event {
+                Some(Ok(SpeechEvent::Partial(text))) => emit(TranscriptEntry::Partial(text)),
+                Some(Ok(SpeechEvent::Final(text))) => emit(TranscriptEntry::Final(text)),
+                _ => {}
+            }
+        }
+        if (matches!(self.status.state, Running | Reviewing)
+            || self
+                .speech
+                .as_ref()
+                .is_some_and(|mic| mic.interrupted_running == Some(self.status.generation_id)))
             && let Some(Ok(speech)) = &event
         {
             if let SpeechEvent::Partial(text) | SpeechEvent::Final(text) = speech {
@@ -1238,7 +1400,11 @@ impl Owner {
                 }
             }
             if self.status.state == Reviewing {
-                self.speech.as_mut().unwrap().check = None;
+                let mic = self.speech.as_mut().unwrap();
+                mic.clear_check("interrupted");
+                if let SpeechEvent::Final(text) = speech {
+                    mic.ignored("interrupted", text);
+                }
                 return;
             }
         }
@@ -1258,19 +1424,20 @@ impl Owner {
             Some(Ok(SpeechEvent::Final(text))) => {
                 self.partial(String::new());
                 let mic = self.speech.as_mut().unwrap();
+                mic.interrupted_running = None;
+                mic.clear_check("superseded");
                 if mic
                     .started_in
                     .take()
                     .is_some_and(|generation| generation != self.status.generation_id)
                 {
-                    mic.check = None;
+                    mic.ignored("superseded", &text);
                     return;
                 }
                 let command = addressed(&self.config, &text)
                     .unwrap_or_default()
                     .to_owned();
                 if RememberIntent::parse(&command).is_some() || dictation(&command).is_some() {
-                    mic.check = None;
                     self.record_heard_prefix();
                     self.command(CommandOrigin::CommittedSpeech, command, None)
                         .await;
@@ -1282,12 +1449,16 @@ impl Owner {
             Some(Ok(SpeechEvent::SpeechEnded)) => {
                 let mic = self.speech.as_mut().unwrap();
                 mic.started_in = None;
-                mic.check = None;
+                mic.interrupted_running = None;
+                // The recognizer emits SpeechEnded immediately after Final.
+                // The final still owns its pending decision until the next onset.
                 self.partial(String::new());
                 return;
             }
             Some(Ok(SpeechEvent::Audio(pcm)))
-                if self.models.capabilities.brain_audio_input && !self.config.wake_enabled =>
+                if self.models.capabilities.brain_audio_input
+                    && !self.shell_selected()
+                    && !self.config.wake_enabled =>
             {
                 if self.dialogue.as_ref().is_some_and(|brain| !brain.dormant)
                     && self.spending_limit_reached()
@@ -1304,7 +1475,7 @@ impl Owner {
                     && brain.finished_now()
                 {
                     brain.finishing = brain.finishing.max(1);
-                    let _ = self.finish_if_idle().await;
+                    let _ = self.settle_turn().await;
                 }
                 if let Some(brain) = &mut self.dialogue
                     && !brain.dormant
@@ -1344,12 +1515,16 @@ impl Owner {
                 BrainInput::Audio(onset)
             }
             Some(Ok(SpeechEvent::SpeechStarted)) => {
-                self.partial(String::new());
-                self.speech.as_mut().unwrap().check = None;
-                if self.status.state == Running && !self.config.wake_enabled {
+                self.clear_voice();
+                self.speech.as_mut().unwrap().clear_check("superseded");
+                let interrupted = self.status.state == Running
+                    && !self.shell.running()
+                    && !self.config.wake_enabled;
+                if interrupted {
                     self.interrupt_speech().await;
                 }
                 if let Some(mic) = &mut self.speech {
+                    mic.interrupted_running = interrupted.then_some(self.status.generation_id);
                     mic.started_in = Some(self.status.generation_id);
                 }
                 return;

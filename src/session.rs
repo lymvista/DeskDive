@@ -27,6 +27,13 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use x11rb::{
+    errors::{ConnectError, DisplayParsingError},
+    rust_connection::RustConnection,
+};
+
+use crate::runtime_scope::RuntimeScope;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Session {
     X11,
@@ -74,8 +81,70 @@ pub trait Probe {
 
 pub struct System;
 
+struct DisplayTarget {
+    name: Option<String>,
+    address: RuntimeScope,
+    x11_session: bool,
+}
+
+// Selecting paths must not connect to either display (e.g. for an IPC client).
+// Keep the X11 address even when XWayland needs a global claim.
+fn display_target() -> &'static DisplayTarget {
+    static TARGET: OnceLock<DisplayTarget> = OnceLock::new();
+    TARGET.get_or_init(|| {
+        let raw = std::env::var("DISPLAY")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let address = raw
+            .as_deref()
+            .map(RuntimeScope::from_display)
+            .unwrap_or_default();
+        let allows_x11 = |key| {
+            System
+                .var(key)
+                .is_none_or(|s| s.parse() == Ok(Session::X11))
+        };
+        let x11_session = System.var("WAYLAND_DISPLAY").is_none()
+            && allows_x11("XDG_SESSION_TYPE")
+            && REQUESTED
+                .get()
+                .map_or_else(|| allows_x11("DESKDIVE_SESSION"), |s| *s == Session::X11);
+        DisplayTarget {
+            name: address.x11_display().or(raw),
+            address,
+            x11_session,
+        }
+    })
+}
+
+pub(crate) fn runtime_scope() -> RuntimeScope {
+    let target = display_target();
+    if target.x11_session {
+        target.address
+    } else {
+        RuntimeScope::Global
+    }
+}
+
+pub(crate) fn x11_session() -> bool {
+    display_target().x11_session
+}
+
+/// The same address for capture, input, HUD, diagnostics and recording.
+pub fn x11_display() -> Option<&'static str> {
+    display_target().name.as_deref()
+}
+
+pub(crate) fn connect_x11() -> Result<(RustConnection, usize), ConnectError> {
+    let name = x11_display().ok_or(DisplayParsingError::DisplayNotSet)?;
+    x11rb::connect(Some(name))
+}
+
 impl Probe for System {
     fn var(&self, name: &str) -> Option<String> {
+        if name == "DISPLAY" {
+            return x11_display().map(str::to_owned);
+        }
         std::env::var(name).ok().filter(|v| !v.trim().is_empty())
     }
 
@@ -94,17 +163,6 @@ impl Probe for System {
     fn x11_reachable(&self, display: &str) -> bool {
         x11_answers(Path::new("/tmp"), display)
     }
-}
-
-/// The number of a local X display (`:1`, `:1.0`, `unix:1`). Remote and unusual
-/// forms have none.
-fn x11_number(display: &str) -> Option<&str> {
-    let number = display
-        .strip_prefix("unix:")
-        .or_else(|| display.strip_prefix(':'))?
-        .split('.')
-        .next()?;
-    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
 }
 
 /// Whether the process named in an X server's lock file is running. Every local
@@ -128,13 +186,17 @@ fn x11_lock_is_live(lock: &Path) -> bool {
 /// another pid namespace) does it connect, without any X handshake. Stale files
 /// from a dead server fail both ways.
 fn x11_answers(tmp: &Path, display: &str) -> bool {
-    let Some(number) = x11_number(display) else {
+    let scope = RuntimeScope::from_display(display);
+    let RuntimeScope::X11 {
+        display: number, ..
+    } = scope
+    else {
         return x11rb::connect(Some(display)).is_ok();
     };
     let socket = tmp.join(".X11-unix").join(format!("X{number}"));
     if !socket.exists() {
         // It may listen only in the abstract namespace.
-        return x11rb::connect(Some(display)).is_ok();
+        return x11rb::connect(scope.x11_display().as_deref()).is_ok();
     }
     x11_lock_is_live(&tmp.join(format!(".X{number}-lock")))
         || std::os::unix::net::UnixStream::connect(socket).is_ok()
@@ -420,7 +482,7 @@ pub fn resolve() -> Outcome {
 
 /// Where the remembered answer lives, next to the credentials file.
 pub fn remembered_path() -> Option<PathBuf> {
-    Some(std::env::home_dir()?.join(".config/deskdive/session"))
+    Some(crate::config::default_config_dir()?.join("session"))
 }
 
 pub fn remembered() -> Option<Session> {
@@ -931,10 +993,11 @@ mod tests {
     #[test]
     fn local_displays_have_a_number_and_others_do_not() {
         for (display, number) in [
-            (":1", Some("1")),
-            (":12.0", Some("12")),
-            ("unix:3", Some("3")),
-            ("unix:3.1", Some("3")),
+            (":1", Some(1)),
+            (":12.0", Some(12)),
+            ("unix/:3", Some(3)),
+            ("unix/:003.1", Some(3)),
+            ("unix:3", None),
             ("localhost:10.0", None),
             ("host:1", None),
             (":", None),
@@ -942,7 +1005,11 @@ mod tests {
             ("unix:/tmp/sock", None),
             ("", None),
         ] {
-            assert_eq!(x11_number(display), number, "{display}");
+            let parsed = match RuntimeScope::from_display(display) {
+                RuntimeScope::X11 { display, .. } => Some(display),
+                RuntimeScope::Global => None,
+            };
+            assert_eq!(parsed, number, "{display}");
         }
     }
 
@@ -991,6 +1058,7 @@ mod tests {
         )
         .unwrap();
         assert!(x11_answers(tmp.path(), ":5"));
+        assert!(x11_answers(tmp.path(), "unix/:005.1"));
         let error = listener.accept().unwrap_err();
         assert_eq!(
             error.kind(),

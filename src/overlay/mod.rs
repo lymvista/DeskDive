@@ -9,6 +9,8 @@ use crate::desktop::{NormPoint, Rect};
 
 pub mod companion;
 mod fake;
+pub(crate) mod foreground;
+pub use foreground::{AssistantReply, Foreground};
 pub mod hud_snapshot;
 mod layout;
 #[cfg(target_os = "macos")]
@@ -16,6 +18,8 @@ mod macos;
 mod native;
 pub mod panel;
 mod render;
+mod voice;
+pub use voice::{VoiceLine, VoicePhase};
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
@@ -32,6 +36,8 @@ pub use macos::run_with_appkit;
 pub use native::NativeOverlay;
 #[cfg(target_os = "linux")]
 pub use native::NativeOverlay as X11Overlay;
+#[cfg(not(target_os = "macos"))]
+pub(crate) use native::voice_display::VoiceGuard;
 pub use panel::PanelAction;
 pub use render::RenderedScene;
 
@@ -207,6 +213,8 @@ pub enum CaptureStrategy {
 #[derive(Clone, Debug, Default)]
 pub struct HudContext {
     pub frame_tap: FrameTapState,
+    pub review: Option<crate::control::ReviewStatus>,
+    pub handoff_stop_failed: bool,
     /// Retain ownership and lifecycle when presenting a Guide scene.
     pub annotations: Option<std::sync::Arc<AnnotationLayer>>,
     /// Presentation-only companion ring. Physical F8 uses pointing_cue.
@@ -218,6 +226,8 @@ pub struct HudContext {
     pub notice: Option<crate::i18n::MsgKey>,
     pub generation_id: u64,
     pub command: Option<std::sync::Arc<str>>,
+    pub voice_line: Option<VoiceLine>,
+    pub foreground: Option<Foreground>,
     pub presentation: HudPresentation,
 }
 
@@ -237,6 +247,10 @@ pub enum HudPresentation {
 }
 
 impl HudContext {
+    fn review_messages(&self) -> impl Iterator<Item = crate::i18n::MsgKey> {
+        crate::control::ReviewStatus::messages(self.review, self.handoff_stop_failed)
+    }
+
     pub fn sharing(&self) -> bool {
         self.frame_tap == FrameTapState::Sharing
     }
@@ -331,12 +345,22 @@ pub struct HudCue {
 
 #[derive(Clone, Debug)]
 pub enum HudCueKind {
+    // Legacy Owner input has no dictation classification. Never render it.
     Partial(String),
+    /// Latest eligible speech only. None retires the current revision.
+    Voice(Option<VoiceLine>),
     Phase(HudPhase),
-    Pointer { at: (i32, i32) },
+    Pointer {
+        at: (i32, i32),
+    },
     Target(HudTarget),
-    Drag { from: (i32, i32), to: (i32, i32) },
-    Click { at: (i32, i32) },
+    Drag {
+        from: (i32, i32),
+        to: (i32, i32),
+    },
+    Click {
+        at: (i32, i32),
+    },
     Shortcut(String),
     ActionFinished,
 }
@@ -357,16 +381,41 @@ enum FaceKind {
     Trusted,
 }
 
+pub(crate) const RECORDING_TILE_EDGE: usize = 128;
+pub(crate) type RecordingTile = std::sync::Arc<[u8; RECORDING_TILE_EDGE * RECORDING_TILE_EDGE * 4]>;
+
+/// A complete, row-major grid of premultiplied RGBA tiles, anchored at the
+/// workspace origin. Missing tiles and padding outside the workspace are clear.
+#[derive(Clone)]
+pub(crate) struct TileSnapshot {
+    pub workspace: Rect,
+    pub layout_generation: u64,
+    pub tiles: std::sync::Arc<[Option<RecordingTile>]>,
+}
+
+impl std::fmt::Debug for TileSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileSnapshot")
+            .field("workspace", &self.workspace)
+            .field("layout_generation", &self.layout_generation)
+            .field("tile_count", &self.tiles.len())
+            .finish()
+    }
+}
+
 struct DrawUpdate<'a> {
     pub canvas: Option<&'a Pixmap>,
     #[cfg(windows)]
     pub recording_canvas: Option<&'a Pixmap>,
+    #[cfg(windows)]
+    pub recording_tiles: Option<TileSnapshot>,
     pub pill: &'a Pixmap,
     pub panel: Option<(&'a Pixmap, Rect)>,
     pub panel_dirty: bool,
     pub workspace: Rect,
     pub pill_bounds: Rect,
-    /// Local Canvas pixels. None denotes a complete upload.
+    /// Local canvas pixels. With no canvas, None withdraws the layer and
+    /// Some(&[]) leaves it untouched. With pixels, None uploads the full image.
     pub damage: Option<&'a [Rect]>,
     pub pill_dirty: bool,
     pub pill_damage: Option<Rect>,
@@ -402,9 +451,10 @@ trait Surfaces {
         Ok(())
     }
     fn review_scroll_hit(&mut self, _hit: Option<(u64, Rect)>) {}
-    fn permission_scroll_hit(&mut self, _hit: (u64, Rect)) {
-        self.review_scroll_hit(None);
+    fn confirms_on_release(&self) -> bool {
+        false
     }
+    fn confirmation_hit(&mut self, _hit: Option<(&ReviewPrompt, Rect, Instant)>) {}
     fn editor_draft(&mut self, _draft: &str, _marked: Option<&native::ImeEdit>) {}
     /// Server-clock barrier for input generated before a changed layout.
     fn presentation_time(&mut self) -> ResultOf<Option<u32>> {
@@ -621,7 +671,6 @@ pub trait Overlay: Send + Sync {
             TrustedPresentation::DesktopReview { prompt, .. } => {
                 scene.pill = PillState::Reviewing(prompt.clone())
             }
-            TrustedPresentation::AgentPermission { .. } => scene.pill = PillState::Running,
         }
         scene.shapes.clear();
         context.annotations = None;
@@ -677,18 +726,8 @@ pub trait Overlay: Send + Sync {
     fn present_hud(
         &self,
         scene: Scene,
-        context: HudContext,
+        _context: HudContext,
     ) -> BoxFuture<'_, Result<(), OverlayError>> {
-        if matches!(
-            context.presentation,
-            HudPresentation::Trusted(TrustedPresentation::AgentPermission { .. })
-        ) {
-            return Box::pin(async {
-                Err(OverlayError::Unavailable(
-                    "Agent permission UI unavailable".into(),
-                ))
-            });
-        }
         self.present(scene)
     }
     /// Normal completion can leave a just-acknowledged click or shortcut
@@ -911,48 +950,19 @@ pub struct ReviewPrompt {
     pub deadline: Instant,
 }
 
-/// The single trusted slot. Neither kind of card is a Quick Panel action.
+/// The trusted desktop review slot is separate from Quick Panel actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustedPresentation {
     DesktopReview {
         prompt: ReviewPrompt,
         preview: Option<ConfirmPreview>,
     },
-    AgentPermission {
-        presentation_id: u64,
-        uplink_name: String,
-        request: crate::daemon::AgentPermissionRequest,
-    },
 }
 
 impl TrustedPresentation {
-    /// A repeated option ID on a later card never authorizes the new request.
-    pub fn agent_decision<'a>(
-        &self,
-        event: &'a OverlayEvent,
-    ) -> Option<&'a crate::daemon::AgentPermissionDecision> {
-        match (self, event) {
-            (
-                Self::AgentPermission {
-                    presentation_id,
-                    request,
-                    ..
-                },
-                OverlayEvent::AgentPermissionDecided {
-                    presentation_id: selected,
-                    decision,
-                },
-            ) if presentation_id == selected && request.offers(decision) => Some(decision),
-            _ => None,
-        }
-    }
-
     pub fn presentation_id(&self) -> u64 {
         match self {
             Self::DesktopReview { prompt, .. } => prompt.presentation_id,
-            Self::AgentPermission {
-                presentation_id, ..
-            } => *presentation_id,
         }
     }
 }
@@ -962,21 +972,18 @@ pub struct ReviewActivation {
     pub review_id: u64,
     pub presentation_id: u64,
     pub verified_origin: bool,
+    pub released_at: Instant,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverlayEvent {
     StopClicked,
     ConfirmClicked(ReviewActivation),
-    AgentPermissionDecided {
-        presentation_id: u64,
-        decision: crate::daemon::AgentPermissionDecision,
-    },
     CancelClicked(u64),
     BeginEdit,
     CancelEdit,
     SubmitCommand(String),
-    ResumeClicked,
+    ResumeClicked { verified_origin: bool },
 }
 
 #[derive(Debug, Error)]

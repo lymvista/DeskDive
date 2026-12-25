@@ -1,4 +1,4 @@
-//! Optional, capture-only Wayland path. Compositors differ in how they expose
+//! Native Wayland capture. Compositors differ in how they expose
 //! screenshots: wlroots compositors work with `grim`, while KDE Plasma's KWin
 //! serves native screenshots over `org.kde.KWin.ScreenShot2`. GNOME and COSMIC
 //! use a session-scoped ScreenCast portal stream, also available as a KDE
@@ -17,10 +17,14 @@ use std::time::{Duration, Instant};
 use zbus::{Fd, OwnedVariant, Variant};
 
 use super::kwin::{self, LogicalOutput};
-use super::*;
+use super::{driver::Action, *};
 
 mod hyprland;
 mod physical;
+mod remote;
+use physical::MonitorHealth;
+use portal::PortalPurpose;
+use tokio_util::task::TaskTracker;
 
 #[derive(Clone, Debug, PartialEq)]
 struct WaylandMonitor {
@@ -34,16 +38,26 @@ struct WaylandMonitor {
 #[derive(Clone)]
 pub struct WaylandDesktop {
     tool: CaptureTool,
-    monitor: bool,
-    wayland_input: bool,
-    restore_token: bool,
-    driver: Arc<tokio::sync::OnceCell<CaptureDriver>>,
+    monitor: tokio::sync::watch::Sender<MonitorHealth>,
+    purpose: PortalPurpose,
+    core: Arc<DesktopCore>,
+    current: Arc<Mutex<Arc<CaptureEpoch>>>,
+}
+
+#[derive(Default)]
+struct CaptureEpoch {
+    driver: tokio::sync::OnceCell<CaptureDriver>,
+    stop: CancellationToken,
+    workers: TaskTracker,
 }
 
 #[derive(Clone)]
 struct CaptureDriver {
     core: Arc<DesktopCore>,
+    input: Option<remote::InputDriver>,
     capture: Arc<Mutex<CaptureSession>>,
+    // Cancellation must not queue behind Session::frame's blocking wait.
+    portal: Option<(CancellationToken, TaskTracker)>,
 }
 
 enum CaptureSession {
@@ -90,6 +104,7 @@ impl CaptureTool {
             std::env::var("KDE_FULL_SESSION").ok().as_deref(),
             std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
             std::env::var("SWAYSOCK").ok().as_deref(),
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
         )
     }
 
@@ -99,10 +114,20 @@ impl CaptureTool {
         kde_full_session: Option<&str>,
         hyprland: Option<&str>,
         sway: Option<&str>,
+        session_bus: Option<&str>,
     ) -> Self {
         let active = |value: Option<&str>| value.is_some_and(|value| !value.trim().is_empty());
         if active(hyprland) || active(sway) {
             return Self::Grim;
+        }
+        // A service launcher can preserve the bus while stripping all
+        // compositor hints. Do not assume it supports wlr-screencopy.
+        if !active(current_desktop)
+            && !active(desktop_session)
+            && !kde_full_session.is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            && active(session_bus)
+        {
+            return Self::Portal;
         }
         Self::from_session(current_desktop, desktop_session, kde_full_session)
     }
@@ -126,7 +151,7 @@ impl CaptureTool {
         };
         // COSMIC's smithay compositor deliberately does not implement
         // wlr-screencopy (pop-os/cosmic-comp#560), so grim cannot capture
-        // there; use the ScreenCast portal like GNOME.
+        // there. Use the ScreenCast portal like GNOME.
         let mentions_cosmic = |value: &str| {
             value
                 .split(':')
@@ -173,8 +198,7 @@ impl CaptureTool {
     pub fn command(self) -> Option<&'static str> {
         match self {
             Self::Grim => Some("grim"),
-            Self::KWin => None,
-            Self::Portal => Some("gst-launch-1.0"),
+            Self::KWin | Self::Portal => None,
             Self::Spectacle => Some("spectacle"),
         }
     }
@@ -187,7 +211,7 @@ impl CaptureTool {
             }
             Self::KWin => "KWin ScreenShot2 is not available",
             Self::Portal => {
-                "Wayland ScreenCast needs the desktop portal, PipeWire and GStreamer (gst-launch-1.0, pipewiresrc, videorate, videoconvert and pngenc)"
+                "Wayland ScreenCast needs the desktop portal, PipeWire and GStreamer (pipewiresrc, videoconvert and appsink). PNG fallback also needs gst-launch-1.0, videorate and pngenc"
             }
             Self::Spectacle => {
                 "screen capture on KDE Wayland needs `spectacle`. Install it with your package manager \
@@ -1166,7 +1190,7 @@ fn copy_monitor(canvas: &mut RgbaImage, bounds: Rect, source: &RgbaImage, monito
     }
 }
 
-fn blank_canvas(bounds: Rect) -> Result<RgbaImage, DesktopError> {
+fn validate_canvas(bounds: Rect) -> Result<(), DesktopError> {
     if bounds.width == 0 || bounds.height == 0 {
         return Err(DesktopError::InvalidInput(format!("bounds {bounds:?}")));
     }
@@ -1180,6 +1204,11 @@ fn blank_canvas(bounds: Rect) -> Result<RgbaImage, DesktopError> {
             pixels
         )));
     }
+    Ok(())
+}
+
+fn blank_canvas(bounds: Rect) -> Result<RgbaImage, DesktopError> {
+    validate_canvas(bounds)?;
     Ok(RgbaImage::from_pixel(
         bounds.width,
         bounds.height,
@@ -1191,9 +1220,8 @@ fn capture_targets(
     monitors: &[WaylandMonitor],
     bounds: Rect,
 ) -> Result<Vec<&WaylandMonitor>, DesktopError> {
-    if bounds.width == 0
-        || bounds.height == 0
-        || bounds.x.checked_add_unsigned(bounds.width - 1).is_none()
+    validate_canvas(bounds)?;
+    if bounds.x.checked_add_unsigned(bounds.width - 1).is_none()
         || bounds.y.checked_add_unsigned(bounds.height - 1).is_none()
     {
         return Err(DesktopError::InvalidInput(format!("bounds {bounds:?}")));
@@ -1210,40 +1238,63 @@ fn capture_targets(
     Ok(hit)
 }
 
+// Validate even on the ownership fast path. One exact output needs no
+// second RGBA allocation, including when its desktop origin is negative.
+fn compose_outputs(
+    hit: &[&WaylandMonitor],
+    bounds: Rect,
+    mut capture: impl FnMut(&MonitorInfo) -> Result<RgbaImage, DesktopError>,
+) -> Result<RgbaImage, DesktopError> {
+    let mut native = |monitor: &WaylandMonitor| {
+        let info = &monitor.info;
+        let image = capture(info)?;
+        if image.dimensions() != (info.bounds.width, info.bounds.height) {
+            return Err(DesktopError::Backend(format!(
+                "screen {} returned {}x{}, expected {}x{}",
+                info.id,
+                image.width(),
+                image.height(),
+                info.bounds.width,
+                info.bounds.height
+            )));
+        }
+        Ok(image)
+    };
+    if let [only] = hit
+        && only.info.bounds == bounds
+    {
+        return native(only);
+    }
+    let mut canvas = blank_canvas(bounds)?;
+    for monitor in hit {
+        copy_monitor(&mut canvas, bounds, &native(monitor)?, monitor.info.bounds);
+    }
+    Ok(canvas)
+}
+
 fn capture_kwin_region(
     worker: &KWinWorker,
     monitors: &[WaylandMonitor],
     bounds: Rect,
 ) -> Result<RgbaImage, DesktopError> {
     let hit = capture_targets(monitors, bounds)?;
-    let mut canvas = blank_canvas(bounds)?;
-    let captures = worker.capture(hit.iter().map(|monitor| monitor.info.id.clone()).collect())?;
-    for monitor in hit {
-        let captured = captures.get(&monitor.info.id).ok_or_else(|| {
+    let mut captures =
+        worker.capture(hit.iter().map(|monitor| monitor.info.id.clone()).collect())?;
+    compose_outputs(&hit, bounds, |info| {
+        let captured = captures.remove(&info.id).ok_or_else(|| {
             DesktopError::Backend(format!(
                 "KWin ScreenShot2 did not return screen {}",
-                monitor.info.id
+                info.id
             ))
         })?;
-        if captured.image.dimensions() != (monitor.info.bounds.width, monitor.info.bounds.height) {
-            return Err(DesktopError::Backend(format!(
-                "KWin ScreenShot2 screen {} returned {}x{}, expected {}x{}",
-                monitor.info.id,
-                captured.image.width(),
-                captured.image.height(),
-                monitor.info.bounds.width,
-                monitor.info.bounds.height
-            )));
-        }
-        if (captured.scale - monitor.info.scale_factor).abs() > 0.02 {
+        if (captured.scale - info.scale_factor).abs() > 0.02 {
             return Err(DesktopError::Backend(format!(
                 "KWin ScreenShot2 screen {} changed scale from {} to {}",
-                monitor.info.id, monitor.info.scale_factor, captured.scale
+                info.id, info.scale_factor, captured.scale
             )));
         }
-        copy_monitor(&mut canvas, bounds, &captured.image, monitor.info.bounds);
-    }
-    Ok(canvas)
+        Ok(captured.image)
+    })
 }
 
 fn capture_grim_region(
@@ -1260,25 +1311,12 @@ fn capture_grim_with(
     full_desktop: &mut impl FnMut() -> Result<RgbaImage, DesktopError>,
 ) -> Result<RgbaImage, DesktopError> {
     let hit = capture_targets(monitors, bounds)?;
-    let mut canvas = blank_canvas(bounds)?;
-    let mut mapped_all = true;
-    for monitor in &hit {
-        let Ok(shot) = per_output(&monitor.info) else {
-            mapped_all = false;
-            break;
-        };
-        if shot.dimensions() != (monitor.info.bounds.width, monitor.info.bounds.height) {
-            mapped_all = false;
-            break;
-        }
-        copy_monitor(&mut canvas, bounds, &shot, monitor.info.bounds);
-    }
-    if mapped_all {
-        return Ok(canvas);
+    if let Ok(image) = compose_outputs(&hit, bounds, per_output) {
+        return Ok(image);
     }
     logical_union(monitors)?;
     let frame = full_desktop()?;
-    map_spectacle_frame(&frame, monitors, bounds)
+    map_spectacle_frame(frame, monitors, bounds)
 }
 
 fn capture_spectacle_region(
@@ -1290,11 +1328,11 @@ fn capture_spectacle_region(
     capture_targets(monitors, bounds)?;
     logical_union(monitors)?;
     let frame = spectacle_frame()?;
-    map_spectacle_frame(&frame, monitors, bounds)
+    map_spectacle_frame(frame, monitors, bounds)
 }
 
 fn map_spectacle_frame(
-    frame: &RgbaImage,
+    frame: RgbaImage,
     monitors: &[WaylandMonitor],
     bounds: Rect,
 ) -> Result<RgbaImage, DesktopError> {
@@ -1316,10 +1354,16 @@ fn map_spectacle_frame(
         )));
     }
     let hit = capture_targets(monitors, bounds)?;
+    if let [only] = monitors
+        && only.info.bounds == bounds
+        && frame.dimensions() == (bounds.width, bounds.height)
+    {
+        return Ok(frame);
+    }
     let mut canvas = blank_canvas(bounds)?;
     for monitor in hit {
         let crop = workspace
-            .project_region(monitor.logical, extent(frame))
+            .project_region(monitor.logical, extent(&frame))
             .ok_or_else(|| DesktopError::Backend("unmappable monitor crop".into()))?;
         let left = i64::from(bounds.x).max(i64::from(monitor.info.bounds.x));
         let top = i64::from(bounds.y).max(i64::from(monitor.info.bounds.y));
@@ -1437,38 +1481,99 @@ impl WaylandDesktop {
 
     pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         let tool = CaptureTool::detect();
+        let core = Arc::new(DesktopCore::default());
         let driver = if matches!(tool, CaptureTool::KWin | CaptureTool::Portal) {
-            Arc::default()
+            None
         } else {
-            let driver = CaptureDriver::open(tool, settings.wayland_restore_token)?;
-            Arc::new(tokio::sync::OnceCell::new_with(Some(driver)))
+            Some(CaptureDriver::new(core.clone(), CaptureDriver::new_grim()?))
         };
         Ok(Self {
-            monitor: settings.wayland_monitor,
-            wayland_input: settings.wayland_input,
-            restore_token: settings.wayland_restore_token,
+            monitor: tokio::sync::watch::channel(if settings.wayland_monitor {
+                MonitorHealth::Starting
+            } else {
+                MonitorHealth::Disabled
+            })
+            .0,
+            // KWin's fallback remains observation-only.
+            purpose: if settings.wayland_input && tool == CaptureTool::Portal {
+                PortalPurpose::RemoteDesktop
+            } else {
+                PortalPurpose::CaptureOnly {
+                    restore_token: settings.wayland_restore_token,
+                }
+            },
             tool,
-            driver,
+            core,
+            current: Arc::new(Mutex::new(Arc::new(CaptureEpoch {
+                driver: tokio::sync::OnceCell::new_with(driver),
+                ..Default::default()
+            }))),
         })
     }
 
-    // Driver::monitors is shared by observation and input validation. Open
-    // only for an actual frame request, before resolving the selected source.
-    async fn for_capture(&self, request: &CaptureRequest) -> Result<&CaptureDriver, DesktopError> {
+    fn epoch(&self) -> Arc<CaptureEpoch> {
+        self.current.lock().unwrap().clone()
+    }
+
+    fn input_driver(&self) -> Option<remote::InputDriver> {
+        self.epoch().driver.get()?.input.clone()
+    }
+
+    async fn capture_frame(
+        &self,
+        request: CaptureRequest,
+        passive: bool,
+    ) -> Result<Observation, DesktopError> {
         if let Some((w, h)) = request.max_size
             && (w == 0 || h == 0)
         {
             return Err(DesktopError::InvalidInput(format!("max_size {w}x{h}")));
         }
-        let tool = self.tool;
-        let restore_token = self.restore_token;
-        self.driver
-            .get_or_try_init(|| async move {
-                tokio::task::spawn_blocking(move || CaptureDriver::open(tool, restore_token))
-                    .await
-                    .map_err(|e| DesktopError::Backend(e.to_string()))?
-            })
-            .await
+        let epoch = self.epoch();
+        let mut capture = std::pin::pin!(async {
+            let driver = epoch
+                .driver
+                .get_or_try_init(|| async {
+                    let init = portal::Init {
+                        purpose: self.purpose,
+                        health: self.monitor.subscribe(),
+                        stop: epoch.stop.child_token(),
+                        workers: epoch.workers.clone(),
+                    };
+                    // Aborting the caller also cancels a queued opener or chooser.
+                    // The worker stays counted until it actually exits.
+                    let guard = init.stop.clone().drop_guard();
+                    let tool = self.tool;
+                    let core = self.core.clone();
+                    let driver = epoch
+                        .workers
+                        .spawn_blocking(move || CaptureDriver::open(core, tool, init))
+                        .await
+                        .map_err(|e| DesktopError::Backend(e.to_string()))??;
+                    guard.disarm();
+                    Ok::<_, DesktopError>(driver)
+                })
+                .await?;
+            if passive {
+                driver.observe_passive(request).await
+            } else {
+                driver.observe(request).await
+            }
+        });
+        // Cover registration of blocking work, never the time a suspended
+        // caller holds its future. The workers have their own lifetime guards.
+        let active = std::future::poll_fn(|cx| {
+            let _registration = epoch.workers.token();
+            if epoch.stop.is_cancelled() {
+                return std::task::Poll::Ready(Err(DesktopError::Cancelled));
+            }
+            capture.as_mut().poll(cx)
+        });
+        tokio::select! {
+            biased;
+            _ = epoch.stop.cancelled() => Err(DesktopError::Cancelled),
+            result = active => if epoch.stop.is_cancelled() { Err(DesktopError::Cancelled) } else { result },
+        }
     }
 }
 
@@ -1483,66 +1588,157 @@ impl DesktopBackend for WaylandDesktop {
     }
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
-        Box::pin(async move { self.for_capture(&request).await?.observe(request).await })
+        Box::pin(self.capture_frame(request, false))
     }
 
     fn observe_passive(
         &self,
         request: CaptureRequest,
     ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+        Box::pin(self.capture_frame(request, true))
+    }
+
+    fn wait_passive_captures_idle(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            self.for_capture(&request)
-                .await?
-                .observe_passive(request)
-                .await
+            let epoch = self.epoch();
+            epoch.stop.cancel();
+            epoch.workers.close();
+            epoch.workers.wait().await;
+            let next = CaptureEpoch::default();
+            if let Some(driver) = epoch.driver.get() {
+                driver.wait_passive_captures_idle().await;
+                // Only a portal has a continuous producer to retire. Keep
+                // native workers and their calibrated output watchers warm.
+                if !matches!(*driver.capture.lock().unwrap(), CaptureSession::Portal(_)) {
+                    let _ = next.driver.set(driver.clone());
+                }
+            }
+            let mut current = self.current.lock().unwrap();
+            if Arc::ptr_eq(&current, &epoch) {
+                *current = Arc::new(next);
+            }
         })
     }
 
     fn capture_backend(&self) -> Option<&'static str> {
-        match self.driver.get() {
-            Some(driver) => Driver::capture_backend(driver),
-            None => Some(self.tool.name()),
-        }
+        self.epoch()
+            .driver
+            .get()
+            .and_then(Driver::capture_backend)
+            .or(Some(self.tool.name()))
+    }
+
+    // Hyprland activewindow is observation metadata only. No per-step
+    // compositor query can attest foreground lifetime and pointer hit.
+    fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(std::future::ready(CheckResult::Unavailable))
     }
 
     fn capabilities(&self) -> Capabilities {
+        if let Some(input) = self.input_driver() {
+            return input.caps();
+        }
         // ScreenCast consent and the evdev opt-in prove neither clean exclusion
         // for Frame Tap nor a live takeover bound for native input.
-        WaylandEvidence::default().capabilities(self.wayland_input)
+        let mut caps = WaylandEvidence::default().capabilities(false);
+        caps.physical_input_monitoring = *self.monitor.borrow() == MonitorHealth::Live;
+        caps
     }
 
-    // Stage 3 must override apply_paced() here so Calm never falls back to Standard.
     fn apply(
         &self,
-        _: u64,
-        _: Primitive,
-        _: CancellationToken,
+        id: u64,
+        primitive: Primitive,
+        token: CancellationToken,
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
-        Box::pin(async { Err(unavailable()) })
+        self.apply_paced(id, primitive, crate::control::ActionPacing::Standard, token)
+    }
+
+    fn apply_paced(
+        &self,
+        id: u64,
+        primitive: Primitive,
+        pacing: crate::control::ActionPacing,
+        token: CancellationToken,
+    ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+        Box::pin(async move {
+            let input = self.input_driver().ok_or_else(unavailable)?;
+            if !input.caps().input_injection {
+                return Err(unavailable());
+            }
+            // The shared driver checks Click again after hover. Raw presses
+            // and drags also require a live sample before a Calm down.
+            if pacing == crate::control::ActionPacing::Calm
+                && matches!(primitive, Primitive::Press { .. } | Primitive::Drag { .. })
+                && input.pointer()?.is_none()
+            {
+                return Err(DesktopError::Cancelled);
+            }
+            input.apply_paced(id, primitive, pacing, token).await
+        })
+    }
+
+    fn held_inputs(&self) -> Option<crate::control::HeldInputs> {
+        Some(self.input_driver()?.remote.held_inputs())
     }
 
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
-        if self.monitor {
-            return physical::WAYLAND_MONITOR.sync_scope(self.monitor, physical::events);
-        }
-        Box::pin(futures::stream::pending())
+        physical::monitored(&self.monitor)
     }
 
     fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            let Some(input) = self.input_driver() else {
+                return Ok(());
+            };
+            let release = input.remote.release();
+            // Interrupt the shared action and reconcile its own ledger too.
+            let core = tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(input.release_all_inputs())
+            });
+            let result = release.await;
+            core.await
+                .map_err(|e| DesktopError::Backend(e.to_string()))??;
+            result
+        })
     }
 }
 
 impl CaptureDriver {
-    fn open(tool: CaptureTool, restore_token: bool) -> Result<Self, DesktopError> {
+    fn new(core: Arc<DesktopCore>, session: CaptureSession) -> Self {
+        let input = match &session {
+            CaptureSession::Portal(session) => {
+                session.input.clone().map(|remote| remote::InputDriver {
+                    core: core.clone(),
+                    remote,
+                })
+            }
+            _ => None,
+        };
+        Self {
+            core,
+            input,
+            capture: Arc::new(Mutex::new(session)),
+            portal: None,
+        }
+    }
+
+    fn open(
+        core: Arc<DesktopCore>,
+        tool: CaptureTool,
+        init: portal::Init,
+    ) -> Result<Self, DesktopError> {
+        init.check()?;
+        let retirement = (init.stop.clone(), init.workers.clone());
         let session = match tool {
-            CaptureTool::KWin => Self::new_kwin(restore_token)?,
-            CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(restore_token)?),
+            CaptureTool::KWin => Self::new_kwin(init)?,
+            CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(init)?),
             _ => Self::new_grim()?,
         };
+        let portal = matches!(session, CaptureSession::Portal(_)).then_some(retirement);
         Ok(Self {
-            core: Arc::default(),
-            capture: Arc::new(Mutex::new(session)),
+            portal,
+            ..Self::new(core, session)
         })
     }
 
@@ -1571,7 +1767,7 @@ impl CaptureDriver {
         })
     }
 
-    fn new_kwin(restore_token: bool) -> Result<CaptureSession, DesktopError> {
+    fn new_kwin(init: portal::Init) -> Result<CaptureSession, DesktopError> {
         let discovery = kwin::OutputWatcher::connect().and_then(|mut watcher| {
             let outputs = watcher.snapshot()?;
             Ok((watcher, outputs))
@@ -1579,7 +1775,7 @@ impl CaptureDriver {
         let (watcher, outputs) = match discovery {
             Ok(found) => found,
             Err(error) if kwin_error_is_unavailable(&error) => {
-                return Self::kwin_fallback(restore_token, error, None);
+                return Self::kwin_fallback(init, error, None);
             }
             Err(error) => return Err(error),
         };
@@ -1593,20 +1789,20 @@ impl CaptureDriver {
             }))),
             Err(error) if kwin_error_is_unavailable(&error) => {
                 drop(worker);
-                Self::kwin_fallback(restore_token, error, Some((watcher, outputs)))
+                Self::kwin_fallback(init, error, Some((watcher, outputs)))
             }
             Err(error) => Err(error),
         }
     }
 
     fn kwin_fallback(
-        restore_token: bool,
+        init: portal::Init,
         primary: DesktopError,
         discovery: Option<(kwin::OutputWatcher, Vec<LogicalOutput>)>,
     ) -> Result<CaptureSession, DesktopError> {
         // Once the user is asked to choose a source, never silently capture
         // the whole desktop on denial, cancellation or a broken stream.
-        match portal::Session::open(restore_token) {
+        match portal::Session::open(init) {
             Ok(session) => return Ok(CaptureSession::Portal(session)),
             Err(DesktopError::Unavailable(_)) => {
                 tracing::warn!(kind = "portal_unavailable", "spectacle_fallback");
@@ -1646,8 +1842,20 @@ impl Driver for CaptureDriver {
         false
     }
 
+    fn retire_native_captures(&self) {
+        if let Some((stop, _)) = &self.portal {
+            stop.cancel();
+        }
+    }
+
+    fn native_captures_idle(&self) -> bool {
+        self.portal
+            .as_ref()
+            .is_none_or(|(_, workers)| workers.is_empty())
+    }
+
     fn capture_backend(&self) -> Option<&'static str> {
-        let tool = match &*self.capture.lock().unwrap() {
+        let tool = match &*self.capture.try_lock().ok()? {
             CaptureSession::Single { tool, .. } => *tool,
             CaptureSession::Hyprland(_) => CaptureTool::Grim,
             CaptureSession::Plasma(session) => match session.source {
@@ -1697,7 +1905,10 @@ impl Driver for CaptureDriver {
                 *current = extent(&image);
                 Ok(image)
             }
-            CaptureSession::Portal(session) => session.frame(),
+            CaptureSession::Portal(session) => {
+                validate_canvas(bounds)?;
+                session.frame()
+            }
             CaptureSession::Hyprland(monitors) => capture_grim_region(monitors, bounds),
             CaptureSession::Plasma(session) => session.capture(bounds),
         }
@@ -1742,7 +1953,7 @@ impl Driver for CaptureDriver {
     fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
         Err(unavailable())
     }
-    async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+    async fn type_text(&self, _: &str, _: &Action<'_, Self>) -> Result<(), DesktopError> {
         Err(unavailable())
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
@@ -1760,4 +1971,5 @@ mod tests;
 
 /// Keep the requesting bus connection, portal session and PipeWire consumer
 /// together. All desktop clones share this owner. Restoration is opt-in.
-mod portal;
+#[doc(hidden)]
+pub mod portal;

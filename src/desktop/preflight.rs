@@ -54,12 +54,58 @@ pub enum CheckResult {
     Matched,
     Changed,
     Unavailable,
+    Elevated,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn check_integrity(current: Option<u32>, target: Option<u32>) -> CheckResult {
+    match (current, target) {
+        (Some(own), Some(other)) if other > own => CheckResult::Elevated,
+        (Some(_), Some(_)) => CheckResult::Matched,
+        _ => CheckResult::Unavailable,
+    }
 }
 
 impl WindowGeometry {
     fn valid(self) -> bool {
         let valid = |b: Rect| NormPoint::from_pixel(b, b.x, b.y).is_ok();
         valid(self.outer_bounds) && self.visible_frame_bounds.is_none_or(valid)
+    }
+
+    /// Only a stable window can narrow the area used for app exclusion.
+    #[cfg(any(windows, test))]
+    pub(super) fn coverage_bounds(
+        self,
+        source: Rect,
+        display: Option<Rect>,
+        same_window: bool,
+        live_outer: Rect,
+    ) -> Option<Rect> {
+        NormPoint::from_pixel(live_outer, live_outer.x, live_outer.y).ok()?;
+        let contains = |outer: Rect, inner: Rect| {
+            outer.contains(inner.x, inner.y)
+                && inner.width <= outer.width - inner.x.abs_diff(outer.x)
+                && inner.height <= outer.height - inner.y.abs_diff(outer.y)
+        };
+        if same_window
+            && self.outer_bounds == live_outer
+            && let Some(frame) = self.visible_frame_bounds
+            && self.valid()
+            && contains(live_outer, frame)
+            && contains(source, frame)
+            && display.is_some_and(|bounds| contains(bounds, frame))
+        {
+            return Some(frame);
+        }
+        // The outer rectangle already intersects the source. If it spans
+        // displays, keep the whole capture subject to the exclusion check.
+        Some(
+            if display.is_some_and(|bounds| contains(bounds, live_outer)) {
+                live_outer
+            } else {
+                source
+            },
+        )
     }
 }
 
@@ -86,6 +132,39 @@ fn identity_available(
 }
 
 impl TargetBinding {
+    /// A workflow pointer step must hit the same window as the foreground pin.
+    pub fn same_window(&self) -> CheckResult {
+        let Some(focus) = self
+            .evidence
+            .foreground
+            .as_ref()
+            .filter(|w| !w.id.trim().is_empty())
+        else {
+            return CheckResult::Unavailable;
+        };
+        if self.observation.surface_id != self.evidence.binding.surface_id {
+            return CheckResult::Changed;
+        }
+        let Some(geometry) = self.evidence.geometry.filter(|g| g.valid()) else {
+            return CheckResult::Unavailable;
+        };
+        let Some((x, y)) = self.anchor else {
+            return CheckResult::Matched;
+        };
+        if !geometry.outer_bounds.contains(x, y)
+            || geometry
+                .visible_frame_bounds
+                .is_some_and(|frame| !frame.contains(x, y))
+        {
+            return CheckResult::Changed;
+        }
+        match &self.evidence.hit {
+            Some(hit) if hit == focus => CheckResult::Matched,
+            Some(hit) if !hit.id.trim().is_empty() => CheckResult::Changed,
+            _ => CheckResult::Unavailable,
+        }
+    }
+
     /// Compare both approval and effect-edge samples against the same pin.
     /// `sampled` identifies the physical point actually probed, with its tile
     /// resolved in the source raster. Never infer it from the current cursor.
@@ -225,11 +304,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn same_window_requires_evidence_at_a_pointer_anchor() {
+        let mut target = pin();
+        assert_eq!(target.same_window(), Matched);
+        target.evidence.hit.as_mut().unwrap().id = "popup".into();
+        assert_eq!(target.same_window(), Changed);
+        target.evidence.hit = None;
+        assert_eq!(target.same_window(), Unavailable);
+        target.anchor = None;
+        assert_eq!(target.same_window(), Matched);
+        target.evidence.geometry = None;
+        assert_eq!(target.same_window(), Unavailable);
+        let mut target = pin();
+        target.anchor = Some((50, 40));
+        assert_eq!(target.same_window(), Changed);
+        let mut target = pin();
+        target.evidence.binding.surface_id += 1;
+        assert_eq!(target.same_window(), Changed);
+        let mut target = pin();
+        target.evidence.hit.as_mut().unwrap().lifetime = Some("reused".into());
+        assert_eq!(target.same_window(), Changed);
+    }
+
     fn sample(target: &TargetBinding) -> ResolvedPoint<'static> {
         ResolvedPoint {
             anchor: target.anchor.unwrap(),
             region: None,
         }
+    }
+
+    #[test]
+    fn integrity_requires_both_token_levels_and_compares_the_full_rid() {
+        let medium = Some(0x2000);
+        assert_eq!(check_integrity(medium, medium), Matched);
+        assert_eq!(check_integrity(medium, Some(0x1000)), Matched);
+        for higher in [0x2100, 0x3000, 0x4000] {
+            assert_eq!(check_integrity(medium, Some(higher)), CheckResult::Elevated);
+        }
+        for (own, other) in [(None, medium), (medium, None), (None, None)] {
+            assert_eq!(check_integrity(own, other), Unavailable);
+        }
+    }
+
+    #[test]
+    fn app_coverage_only_narrows_to_a_stable_visible_frame_on_one_display() {
+        let geometry = pin().evidence.geometry.unwrap();
+        let outer = geometry.outer_bounds;
+        let frame = geometry.visible_frame_bounds.unwrap();
+        let display = Some(outer);
+        let select = |g: WindowGeometry| g.coverage_bounds(frame, display, true, outer);
+        assert_eq!(select(geometry), Some(frame));
+        for invalid in [
+            None,
+            Some(Rect { width: 0, ..frame }),
+            Some(Rect { height: 0, ..frame }),
+            Some(Rect {
+                x: i32::MAX,
+                ..frame
+            }),
+            Some(Rect {
+                x: outer.x - 1,
+                ..frame
+            }),
+        ] {
+            assert_eq!(
+                select(WindowGeometry {
+                    visible_frame_bounds: invalid,
+                    ..geometry
+                }),
+                Some(outer)
+            );
+        }
+        let moved = Rect {
+            width: outer.width - 1,
+            ..outer
+        };
+        let split = Rect {
+            width: frame.width - 1,
+            ..frame
+        };
+        assert_eq!(
+            geometry.coverage_bounds(frame, display, false, outer),
+            Some(outer)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(frame, display, true, moved),
+            Some(moved)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(outer, Some(split), true, outer),
+            Some(outer)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(outer, Some(frame), true, outer),
+            Some(frame)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(split, None, true, outer),
+            Some(split)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(split, display, true, outer),
+            Some(outer)
+        );
+        assert_eq!(
+            geometry.coverage_bounds(frame, display, true, Rect { width: 0, ..outer }),
+            None
+        );
     }
 
     #[test]

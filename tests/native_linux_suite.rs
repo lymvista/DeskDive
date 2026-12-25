@@ -26,6 +26,7 @@ fn run_xvfb(test: &str, environment: &[(&str, &str)]) {
     let result = command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("TMPDIR", std::env::temp_dir())
         .env("HOME", home.path())
         .env("XDG_RUNTIME_DIR", home.path())
         .env("XDG_SESSION_TYPE", "x11")
@@ -33,7 +34,7 @@ fn run_xvfb(test: &str, environment: &[(&str, &str)]) {
         .envs(environment.iter().copied())
         .args(["-s", "-screen 0 640x480x24 -nolisten tcp"])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .args(["--exact", test, "--nocapture", "--test-threads=1", "-q"])
         .status();
     if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         eprintln!("Skipping {test}: xvfb-run is unavailable");
@@ -351,6 +352,145 @@ mod x11 {
         Ok(())
     }
 
+    #[test]
+    fn doctor_pins_x11_and_reports_raw_and_supervised_input() -> TestResult {
+        let test = "x11::doctor_pins_x11_and_reports_raw_and_supervised_input";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("offline.toml");
+        let offline =
+            "[routing]\nspeech='disabled'\nbrain='disabled'\nmotor='direct'\nverify='os'\n";
+        std::fs::write(&config, offline)?;
+        let number = std::env::var("DISPLAY")?;
+        let number = number.trim_start_matches(':');
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
+        cmd.env("DISPLAY", format!(":0{number}.0"))
+            .args(["doctor", "--session", "x11", "--locale", "en", "--config"])
+            .arg(&config);
+        let human = cmd.output()?;
+        assert!(human.status.success(), "{human:?}");
+        let human = String::from_utf8(human.stdout)?;
+        assert!(
+            human.contains("[ok] Input injection available (raw capability)"),
+            "{human}"
+        );
+        assert!(human.contains("[ok] Supervised actions ready"), "{human}");
+        cmd.arg("--json");
+        for ready in [true, false] {
+            if !ready {
+                // XTEST stays available even when the chosen monitor is gone.
+                std::fs::write(
+                    &config,
+                    format!("{offline}[control]\nmonitor_id='missing-screen'\n"),
+                )?;
+            }
+            let json = cmd.output()?;
+            assert!(json.status.success(), "{json:?}");
+            let report: serde_json::Value = serde_json::from_slice(&json.stdout)?;
+            let check = |name: &str| {
+                report["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == name)
+                    .unwrap_or_else(|| panic!("{report}"))
+            };
+            assert_eq!(check("DISPLAY")["detail"], format!("unix/:{number}.0"));
+            assert_eq!(check("Input injection")["ok"], true);
+            assert_eq!(check("Supervised actions")["ok"], ready);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recording_waits_for_the_cleared_x11_frame_and_latches_until_stop() -> TestResult {
+        use deskdive::recording::{
+            RecordingBackend, RecordingErrorCode, RecordingStartRequest, RecordingStatus,
+            linux::{LinuxRecorder, register_voice_display},
+        };
+        let test = "x11::recording_waits_for_the_cleared_x11_frame_and_latches_until_stop";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        if Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("clip.mp4");
+        let display = Display::new()?;
+        // A colored window covers the sample area until the HUD has cleared it.
+        let canary = display.window(display.root, 20, None)?;
+        let start = || {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || {
+                LinuxRecorder.start(
+                    RecordingStartRequest {
+                        settings: Default::default(),
+                        monitor_id: None,
+                    },
+                    path,
+                    None,
+                    tokio::sync::watch::channel(RecordingStatus::default()).0,
+                )
+            })
+        };
+        let refused = |result: Result<_, deskdive::recording::RecordingError>| {
+            assert_eq!(
+                result.err().unwrap().code,
+                RecordingErrorCode::CleanUnsupported
+            );
+            assert!(!path.exists());
+        };
+        refused(start().await?);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        assert!(register_voice_display(tx));
+        let attempt = start();
+        let expired = timeout(Duration::from_secs(2), rx.recv()).await?.unwrap();
+        refused(attempt.await?);
+        assert!(expired.until_stop.is_cancelled());
+        assert!(expired.displayed.send(()).is_err());
+
+        let attempt = start();
+        let request = timeout(Duration::from_secs(2), rx.recv()).await?.unwrap();
+        assert!(!path.exists());
+        display.conn.unmap_window(canary)?.check()?;
+        request.displayed.send(())?;
+        let recording = attempt.await??;
+        assert!(!request.until_stop.is_cancelled());
+        recording.stop()?;
+        assert!(request.until_stop.is_cancelled());
+        let pixels = Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "crop=16:16:48:48",
+                "-pix_fmt",
+                "rgb24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+            .output()?;
+        assert!(pixels.status.success(), "{pixels:?}");
+        assert_eq!(pixels.stdout.len(), 16 * 16 * 3);
+        assert!(
+            pixels.stdout.iter().all(|v| *v < 10),
+            "first frame retained the canary"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn hold_releases_press_time_keycodes_after_xkb_group_switch() -> TestResult {
         let test = "x11::hold_releases_press_time_keycodes_after_xkb_group_switch";
@@ -454,6 +594,113 @@ mod x11 {
     }
 
     #[tokio::test]
+    async fn text_requires_keyboard_focus_even_when_the_client_remains_active() -> TestResult {
+        let test = "x11::text_requires_keyboard_focus_even_when_the_client_remains_active";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let display = Display::new()?;
+        let (obs, target) = display.target().await?;
+        let client = target.evidence.foreground.as_ref().unwrap().id.parse()?;
+        let c = &display.conn;
+        let active = c.intern_atom(false, b"_NET_ACTIVE_WINDOW")?.reply()?.atom;
+        c.change_property32(
+            PropMode::REPLACE,
+            display.root,
+            active,
+            AtomEnum::WINDOW,
+            &[client],
+        )?
+        .check()?;
+        let type_text = || {
+            display.desktop.apply(
+                obs.observation_id,
+                Primitive::Text("a".into()),
+                CancellationToken::new(),
+            )
+        };
+        for focus in [x11rb::NONE, 1, display.root] {
+            display.focus(focus)?;
+            assert_eq!(c.get_input_focus()?.reply()?.focus, focus);
+            let metadata = display.desktop.observe(Default::default()).await?;
+            assert_eq!(metadata.active_window.unwrap().id, client.to_string());
+            assert!(matches!(
+                type_text().await,
+                Err(DesktopError::Preflight(
+                    deskdive::control::RefusalCode::StaleTarget
+                ))
+            ));
+        }
+        let child = display.window(client, 0, None)?;
+        display.focus(child)?;
+        type_text().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn text_restores_only_its_own_rows_and_cancellation_skips_the_batch_wait() -> TestResult {
+        use std::task::Poll;
+        let test = "x11::text_restores_only_its_own_rows_and_cancellation_skips_the_batch_wait";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let display = Display::new()?;
+        let (obs, target) = display.target().await?;
+        let d = &display.desktop;
+        display.watch_releases(&target)?;
+        let mapping = |code| display.conn.get_keyboard_mapping(code, 1)?.reply();
+        let type_text = |token| d.apply(obs.observation_id, Primitive::Text("界A".into()), token);
+
+        display.focus(display.root)?;
+        assert!(matches!(
+            type_text(CancellationToken::new()).await,
+            Err(DesktopError::Preflight(
+                deskdive::control::RefusalCode::StaleTarget
+            ))
+        ));
+        assert!(display.releases()?.is_empty());
+        display.focus(target.evidence.foreground.as_ref().unwrap().id.parse()?)?;
+
+        let cancel = CancellationToken::new();
+        let mut typing = type_text(cancel.clone());
+        assert!(futures::poll!(&mut typing).is_pending());
+        let code = display.keycode(0x0100754c)?;
+        cancel.cancel();
+        assert!(matches!(
+            futures::poll!(typing),
+            Poll::Ready(Err(DesktopError::Cancelled))
+        ));
+        assert!(mapping(code)?.keysyms.iter().all(|&sym| sym == 0));
+        assert_eq!(display.releases()?, [code]);
+
+        type_text(CancellationToken::new()).await?;
+        assert!(mapping(code)?.keysyms.iter().all(|&sym| sym == 0));
+        assert_eq!(
+            display.releases()?,
+            [code, display.keycode('a' as u32)?, display.keycode(0xffe1)?]
+        );
+
+        // Change only the second level while the first keysym still looks like ours.
+        let mut typing = type_text(CancellationToken::new());
+        assert!(futures::poll!(&mut typing).is_pending());
+        let mut row = mapping(code)?;
+        assert_eq!(row.keysyms[0], 0x0100754c);
+        row.keysyms[1] = 0x01004e2d;
+        display
+            .conn
+            .change_keyboard_mapping(1, code, row.keysyms_per_keycode, &row.keysyms)?
+            .check()?;
+        let other = mapping(code)?;
+        assert_eq!(other.keysyms[..2], row.keysyms[..2]);
+        typing.await?;
+        assert_eq!(mapping(code)?.keysyms, other.keysyms);
+        assert_eq!(display.keymap(), [0; 32]);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn destroyed_drag_target_settles_and_invalidates_the_pin() -> TestResult {
         let test = "x11::destroyed_drag_target_settles_and_invalidates_the_pin";
         if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
@@ -498,6 +745,44 @@ mod x11 {
         assert!(d.held_inputs().unwrap().clear());
         assert_eq!(d.preflight(&target).await, CheckResult::Changed);
         display.target().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn xrender_scales_the_clean_source_and_reopens_shm_after_handoff() -> TestResult {
+        let test = "x11::xrender_scales_the_clean_source_and_reopens_shm_after_handoff";
+        if std::env::var(XVFB_CHILD).as_deref() != Ok(test) {
+            run_xvfb(test, &[]);
+            return Ok(());
+        }
+        let display = Display::new()?;
+        let desktop = &display.desktop;
+        let (full, _) = display.target().await?;
+        assert!(desktop.uses_shm());
+        assert_eq!(full.frame.get_pixel(40, 40).0, [0x33, 0x66, 0x99, 255]);
+        let request = CaptureRequest {
+            monitor_id: None,
+            max_size: Some((320, 240)),
+        };
+        let scaled = desktop.observe(request.clone()).await?;
+        assert_eq!(scaled.bounds, full.bounds);
+        assert_eq!(scaled.frame.dimensions(), (320, 240));
+        assert_eq!(
+            desktop.window_identity(&scaled),
+            desktop.window_identity(&full)
+        );
+        // All fixture edges are aligned to 2x2 source blocks. Any wrong
+        // crop, clipped child window, or CPU triangle fallback changes pixels.
+        for (x, y, pixel) in scaled.frame.enumerate_pixels() {
+            assert_eq!(pixel, full.frame.get_pixel(x * 2, y * 2), "at {x},{y}");
+        }
+        desktop.wait_passive_captures_idle().await;
+        assert!(!desktop.uses_shm());
+        let next = desktop.observe_passive(request).await?;
+        assert_eq!(next.frame, scaled.frame);
+        assert!(desktop.uses_shm());
+        desktop.wait_passive_captures_idle().await;
+        assert!(!desktop.uses_shm());
         Ok(())
     }
 
@@ -1187,12 +1472,14 @@ mod atspi {
             }
 
             fn get_state(&self) -> Vec<u32> {
+                const ON_SCREEN: u32 = (1 << 25) | (1 << 30); // SHOWING | VISIBLE
                 if self.0 == "/secret" {
                     self.1.forbidden_reads.fetch_add(1, Relaxed);
                 }
                 let flags = match self.0 {
-                    "/window" => 1 << 1,                // ACTIVE
-                    "/editable" => (1 << 7) | (1 << 8), // EDITABLE | ENABLED
+                    "/window" => ON_SCREEN | (1 << 1),              // ACTIVE
+                    "/editable" => ON_SCREEN | (1 << 7) | (1 << 8), // EDITABLE | ENABLED
+                    path if CONTROLS.contains(&path) => ON_SCREEN,
                     _ => 0,
                 };
                 let focused = CONTROLS.get(self.1.focus.load(Relaxed)) == Some(&self.0);
@@ -1348,12 +1635,16 @@ mod atspi {
                 type_key().await,
                 ResultMsg::Failed("protected_entry".into())
             );
+            assert!(owner.resume().await.is_err());
+            owner.resume_local().await.unwrap();
             state.focus.store(3, Relaxed);
             owner.observe(Default::default()).await.unwrap();
             assert_eq!(
                 type_key().await,
                 ResultMsg::Failed("protected_entry".into())
             );
+            assert!(owner.resume().await.is_err());
+            owner.resume_local().await.unwrap();
             display.focus(first).unwrap();
             owner.observe(Default::default()).await.unwrap();
             assert!(matches!(type_key().await, ResultMsg::Nack { .. }));
@@ -2454,9 +2745,10 @@ fn doctor_distinguishes_layer_shell_from_capture_and_input() {
             "no zwlr_layer_shell_v1"
         }));
         assert_eq!(check("Input injection")["ok"], false);
+        assert_eq!(check("Supervised actions")["ok"], false);
         assert_eq!(check("Wayland capture")["ok"], false);
         let monitor = check("Wayland input monitor");
-        assert_eq!(monitor["ok"], true);
+        assert_eq!(monitor["ok"], false);
         assert!(
             monitor["detail"]
                 .as_str()

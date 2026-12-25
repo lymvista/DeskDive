@@ -1,6 +1,6 @@
 //! The local panel and tray may reveal a pending card, never authorize it.
 use crate::{
-    config::{HudAnchor, HudStyle, SkinId},
+    config::{HudAnchor, HudStyle, PromptTarget, SkinId},
     control::{ActionPacing, ExecutionMode, SessionState},
     daemon::RuntimeSettings,
     desktop::Rect,
@@ -19,7 +19,6 @@ pub enum PanelAction {
     Stop,
     ToggleMute,
     ResetSession,
-    ShowAgentPermission,
     SelectSkin(SkinId),
     SetLocale(Locale),
     SetHudStyle(HudStyle),
@@ -35,19 +34,18 @@ pub enum PanelAction {
     Quit,
 }
 
-/// Read-only view. No credentials, permission options, or desktop handles.
+/// Read-only view. No credentials or desktop handles.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuickPanel {
     pub settings: RuntimeSettings,
     pub active_route: Option<String>,
-    pub active_jobs: usize,
-    pub permission_pending: bool,
     pub available_skins: Vec<SkinId>,
     pub last_trace: Option<(uuid::Uuid, u64)>,
     pub session_state: Option<SessionState>,
+    pub review: Option<crate::control::ReviewStatus>,
+    pub handoff_stop_failed: bool,
     pub recording: crate::recording::RecordingStatus,
     pub watch: crate::daemon::WatchStatus,
-    pub uplink_progress: Option<String>,
 }
 
 impl QuickPanel {
@@ -75,15 +73,13 @@ impl QuickPanel {
             .unwrap_or_else(|| I18nCatalog::new(self.settings.locale).text(MsgKey::PanelRouteNone))
     }
 
-    fn jobs(&self) -> String {
-        I18nCatalog::new(self.settings.locale)
-            .text(MsgKey::PanelJobs)
-            .replace("{count}", &self.active_jobs.to_string())
-    }
-
     pub fn tray_tooltip(&self) -> String {
         let catalog = I18nCatalog::new(self.settings.locale);
         let mut parts = vec![self.status_label(), self.route()];
+        parts.extend(
+            crate::control::ReviewStatus::messages(self.review, self.handoff_stop_failed)
+                .map(|key| catalog.text(key)),
+        );
         let rec;
         if self.recording.is_active() {
             rec = catalog
@@ -94,20 +90,14 @@ impl QuickPanel {
         if self.settings.muted {
             parts.push(catalog.text(MsgKey::StatusMicMuted));
         }
-        let jobs;
-        if self.active_jobs > 0 || self.permission_pending {
-            jobs = self.jobs();
-            parts.push(&jobs);
-        }
         parts.join(" · ")
     }
 
     fn replay_busy(&self) -> bool {
-        self.permission_pending
-            || !matches!(
-                self.state(),
-                SessionState::Ready | SessionState::Listening | SessionState::Paused
-            )
+        !matches!(
+            self.state(),
+            SessionState::Ready | SessionState::Listening | SessionState::Paused
+        )
     }
 
     pub fn replay_action(&self) -> Option<PanelAction> {
@@ -122,6 +112,9 @@ impl QuickPanel {
 /// Navigation stays with the surface. Only Action crosses the command boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelTarget {
+    Destination,
+    SelectTarget(PromptTarget),
+    Assistant,
     Mode,
     Pacing,
     Language,
@@ -183,6 +176,7 @@ pub(super) struct Popover {
     hovered: Option<PanelTarget>,
     dragging: Option<(Scrollbar, i32)>,
     // Local HUD presentation only. The tray shares QuickPanel, not this state.
+    pub foreground: Option<super::Foreground>,
     pub pause_cause: Option<crate::control::PauseCause>,
     pub sharing_annotations: bool,
     pub skin_notice: Option<MsgKey>,
@@ -225,6 +219,14 @@ impl Popover {
             self.offset = 0;
         }
         let command = match target {
+            PanelTarget::SelectTarget(choice) => {
+                if let Some(view) = &self.foreground
+                    && *choice != view.target
+                {
+                    let _ = view.select.try_send(*choice);
+                }
+                None
+            }
             PanelTarget::Action(command) => Some(command.clone()),
             _ => None,
         };
@@ -314,7 +316,6 @@ mod tests {
         let session_id = uuid::Uuid::from_u128(39);
         let mut model = QuickPanel {
             active_route: Some("local / voice".into()),
-            active_jobs: 2,
             last_trace: Some((session_id, 77)),
             ..Default::default()
         };
@@ -339,7 +340,6 @@ mod tests {
                 catalog.text(MsgKey::StatusListening),
                 catalog.text(MsgKey::StatusMicMuted),
                 "local / voice",
-                &model.jobs(),
             ] {
                 assert!(tooltip.contains(part));
             }
@@ -347,20 +347,11 @@ mod tests {
 
         model.session_state = Some(SessionState::Running);
         assert!(model.replay_action().is_none());
-        model.session_state = Some(SessionState::Paused);
-        model.permission_pending = true;
+        model.session_state = Some(SessionState::Reviewing);
         let view = render(&model, Locale::En, PILL, SCREEN, 1., &mut fonts).unwrap();
         assert!(model.replay_action().is_none());
         assert!(view.targets().all(|(_, t)| t != &Action(replay.clone())));
-        for cmd in [
-            Resume,
-            ToggleMute,
-            Stop,
-            ShowAgentPermission,
-            ResetSession,
-            OpenConsole,
-            Quit,
-        ] {
+        for cmd in [Pause, ToggleMute, Stop, ResetSession, OpenConsole, Quit] {
             assert_eq!(
                 activate(&mut Popover::default(), &view, Action(cmd.clone())),
                 Some(cmd)
@@ -438,6 +429,127 @@ mod tests {
             assert!(returned.targets().any(|(_, t)| t == &Mode));
             assert_eq!(model.settings.skin, SkinId::default());
         }
+    }
+
+    #[test]
+    fn local_only_pause_keeps_stop_but_removes_panel_resume() {
+        let mut fonts = font_system();
+        for local_resume_required in [true, false] {
+            let model = QuickPanel {
+                session_state: Some(SessionState::Paused),
+                review: Some(crate::control::ReviewStatus {
+                    review_policy: crate::control::ReviewPolicy::Standard,
+                    app_scope: crate::control::AppScope::Unrestricted,
+                    require_verified_non_protected_entry: false,
+                    local_resume_required,
+                    handoff_ready: local_resume_required.then_some(true),
+                }),
+                ..Default::default()
+            };
+            let view = Popover::default()
+                .render(&model, HudStyle::Pill, PILL, SCREEN, 1., &mut fonts)
+                .unwrap();
+            assert_eq!(
+                view.targets().any(|(_, hit)| *hit == Action(Resume)),
+                !local_resume_required
+            );
+            assert!(view.targets().any(|(_, hit)| *hit == Action(Stop)));
+        }
+    }
+
+    #[test]
+    fn posture_stays_above_the_scrolling_controls() {
+        use crate::control::{AppScope, ReviewPolicy, ReviewStatus};
+        let mut fonts = font_system();
+        let host = Rect {
+            height: 360,
+            ..SCREEN
+        };
+        let mut draw = |review, offset| {
+            let mut panel = Popover {
+                offset,
+                ..Default::default()
+            };
+            let model = QuickPanel {
+                review: Some(review),
+                ..Default::default()
+            };
+            let view = panel
+                .render(&model, HudStyle::Pill, PILL, host, 1., &mut fonts)
+                .unwrap();
+            let rows = view.scroll.unwrap().track.y as usize;
+            view.pixels.data()[..rows * view.bounds.width as usize * 4].to_vec()
+        };
+        let standard = ReviewStatus {
+            review_policy: ReviewPolicy::Standard,
+            app_scope: AppScope::Unrestricted,
+            require_verified_non_protected_entry: false,
+            local_resume_required: false,
+            handoff_ready: None,
+        };
+        let baseline = draw(standard, 0);
+        assert!(baseline == draw(standard, u32::MAX));
+        for changed in [
+            ReviewStatus {
+                review_policy: ReviewPolicy::Reduced,
+                ..standard
+            },
+            ReviewStatus {
+                app_scope: AppScope::Allowlist,
+                ..standard
+            },
+            ReviewStatus {
+                require_verified_non_protected_entry: true,
+                ..standard
+            },
+        ] {
+            assert!(baseline != draw(changed, 0));
+        }
+    }
+
+    #[test]
+    fn centered_pill_at_double_scale_keeps_panel_rows_actionable() {
+        use crate::control::{AppScope, ReviewPolicy, ReviewStatus};
+        let host = Rect {
+            x: 0,
+            y: 0,
+            width: 1366,
+            height: 768,
+        };
+        let anchor = Rect {
+            x: 445,
+            y: 340,
+            width: 476,
+            height: 88,
+        };
+        let mut model = QuickPanel {
+            review: Some(ReviewStatus {
+                review_policy: ReviewPolicy::Standard,
+                app_scope: AppScope::Unrestricted,
+                require_verified_non_protected_entry: false,
+                local_resume_required: false,
+                handoff_ready: None,
+            }),
+            ..Default::default()
+        };
+        model.settings.locale = Locale::En;
+        let mut fonts = font_system();
+        let mut draw = |panel: &mut Popover| {
+            panel
+                .render(&model, HudStyle::Pill, anchor, host, 2., &mut fonts)
+                .unwrap()
+        };
+        let mut panel = Popover::default();
+        let main = draw(&mut panel);
+        assert!(main.bounds.y >= 0 && main.bounds.y + main.bounds.height as i32 <= 768);
+        assert!(target(&main, Mode).height >= 72);
+        assert!(activate(&mut panel, &main, Mode).is_none());
+        let picker = draw(&mut panel);
+        assert!(target(&picker, Action(SetMode(ExecutionMode::Guide))).height >= 72);
+        assert!(activate(&mut panel, &picker, Back).is_none());
+        assert!(panel.scroll(&main, 100));
+        let end = draw(&mut panel);
+        assert_eq!(activate(&mut panel, &end, Action(Quit)), Some(Quit));
     }
 
     #[test]

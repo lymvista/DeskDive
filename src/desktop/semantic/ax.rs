@@ -6,6 +6,7 @@ use crate::{
         TextEntryEvidence,
         macos::{
             accessibility,
+            ax_worker::{native, retry_snapshot},
             protected::{self, ProtectedEntryReason},
             screens,
         },
@@ -13,6 +14,7 @@ use crate::{
     subprocess::HelperKind,
 };
 use std::{collections::VecDeque, ffi::CStr, sync::LazyLock};
+#[cfg(test)]
 use tokio::sync::oneshot;
 
 pub(super) fn provider(clock_origin: Instant) -> Option<Arc<dyn SemanticProvider>> {
@@ -28,51 +30,51 @@ struct Ax(Instant);
 static SNAPSHOT: Mutex<()> = Mutex::const_new(());
 static ENTRY: Mutex<()> = Mutex::const_new(());
 
-// This is the escalation boundary for a supervised SemanticSnapshot / SemanticEntry
-// helper if the Aqua permanent-hang test fails. No CF objects cross this boundary.
-async fn native<T: Send + 'static>(
-    slot: &'static Mutex<()>,
-    kind: HelperKind,
-    query: impl FnOnce() -> Result<T, DesktopError> + Send + 'static,
-) -> Result<T, DesktopError> {
-    let guard = slot
-        .try_lock()
-        .map_err(|_| DesktopError::Unavailable("AX worker busy".into()))?;
-    let (reply, result) = oneshot::channel();
-    std::thread::Builder::new()
-        .name(format!("AX {kind:?}"))
-        .spawn(move || {
-            let sample = query();
-            drop(guard);
-            let _ = reply.send(sample);
-        })
-        .map_err(|e| DesktopError::Backend(e.to_string()))?;
+fn checked_entry() -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
+    let result = accessibility::entry();
+    match &result {
+        Err(reason) => {
+            let stage = match reason {
+                ProtectedEntryReason::SecureInput => "secure_input",
+                ProtectedEntryReason::Untrusted => "trust",
+                _ => "foreground_identity",
+            };
+            tracing::debug!(stage, ?reason, "AX entry check failed");
+        }
+        Ok((TextEntryEvidence::Unavailable, _)) => {
+            tracing::debug!(stage = "focus_consistency", "AX entry check failed");
+        }
+        _ => {}
+    }
     result
-        .await
-        .map_err(|_| DesktopError::Backend("AX worker stopped".into()))?
 }
 
 // Existing admission, per-character and per-key probes bypass the coordinator.
 // Give them the same bounded execution and never convert a failure into NoValue.
-pub(in crate::desktop) async fn text_entry(apps: &[String]) -> TextEntryEvidence {
+pub(in crate::desktop) async fn text_entry(
+    apps: &[String],
+) -> (TextEntryEvidence, Option<WindowIdentity>) {
     static DRIVER: LazyLock<Capacity> = LazyLock::new(Capacity::default);
-    let bundle = !apps.is_empty();
-    let evidence = DRIVER
+    let sample = DRIVER
         .run(STATELESS_TIMEOUT, || {
-            Box::pin(native(&ENTRY, HelperKind::SemanticEntry, move || {
-                Ok(accessibility::entry(bundle)
-                    .map(|(evidence, _)| evidence)
-                    .unwrap_or_else(ProtectedEntryReason::evidence))
+            Box::pin(native(&ENTRY, HelperKind::SemanticEntry, || {
+                Ok(checked_entry())
             }))
         })
-        .await
-        .unwrap_or(TextEntryEvidence::Unavailable);
-    if let TextEntryEvidence::UnknownFocus { application, .. } = &evidence
-        && app_excluded(apps, || Some(application))
-    {
-        return TextEntryEvidence::Unavailable;
+        .await;
+    match sample {
+        Ok(Ok((TextEntryEvidence::UnknownFocus { .. }, window)))
+            if app_excluded(apps, || window.app.as_deref()) =>
+        {
+            (TextEntryEvidence::Unavailable, None)
+        }
+        Ok(Ok((evidence, window))) => (evidence, Some(window)),
+        Ok(Err(reason)) => (reason.evidence(), None),
+        Err(error) => {
+            tracing::debug!(stage = "worker", %error, "AX entry check failed");
+            (TextEntryEvidence::Unavailable, None)
+        }
     }
-    evidence
 }
 
 fn evidence(
@@ -126,7 +128,7 @@ impl SemanticProvider for Ax {
         Box::pin(native(&ENTRY, HelperKind::SemanticEntry, move || {
             Ok(evidence(
                 origin.elapsed().as_micros() as u64,
-                accessibility::entry(false),
+                checked_entry(),
             ))
         }))
     }
@@ -136,22 +138,39 @@ impl SemanticProvider for Ax {
         binding: SurfaceBindingRef,
         topology_revision: u64,
         excluded_apps: &'a [String],
-        mut limits: SnapshotLimits,
+        limits: SnapshotLimits,
     ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
         let origin = self.0;
         let apps = excluded_apps.to_vec();
-        let started = Instant::now();
-        Box::pin(native(&SNAPSHOT, HelperKind::SemanticSnapshot, move || {
-            let displays = screens()?;
-            let (window, root) = accessibility::root(&displays, !apps.is_empty())
-                .map_err(|_| DesktopError::Unavailable("AX focused window unavailable".into()))?;
-            limits.timeout = limits.timeout.saturating_sub(started.elapsed());
-            let builder =
-                SnapshotBuilder::new(binding, topology_revision, window, &apps, limits, origin)?;
-            let snapshot = traverse(builder, root);
-            accessibility::check_trust()
-                .map_err(|_| DesktopError::Unavailable("AX protection changed".into()))?;
-            Ok(snapshot)
+        Box::pin(retry_snapshot(limits.timeout, move |deadline| {
+            let apps = apps.clone();
+            native(&SNAPSHOT, HelperKind::SemanticSnapshot, move || {
+                let displays = screens()?;
+                let (window, root) = match accessibility::root(&displays) {
+                    Ok(focused) => focused,
+                    Err(reason) => {
+                        // A lost trust grant or Secure Input always wins over a
+                        // transient failure to obtain the focused window.
+                        return Ok(Err(accessibility::check_trust().err().unwrap_or(reason)));
+                    }
+                };
+                let limits = SnapshotLimits {
+                    timeout: deadline.saturating_duration_since(Instant::now()),
+                    ..limits
+                };
+                let builder = SnapshotBuilder::new(
+                    binding,
+                    topology_revision,
+                    window,
+                    &apps,
+                    limits,
+                    origin,
+                )?;
+                let snapshot = traverse(builder, root);
+                accessibility::check_trust()
+                    .map_err(|_| DesktopError::Unavailable("AX protection changed".into()))?;
+                Ok(Ok(snapshot))
+            })
         }))
     }
 }

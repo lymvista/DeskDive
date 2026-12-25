@@ -33,7 +33,6 @@ pub enum GrantOwner {
     Cli,
     Tui,
     Mcp,
-    Uplink,
 }
 
 /// Opaque identifier of a single acquired execution grant.

@@ -172,6 +172,94 @@ async fn serve(listener: &TcpListener, role: &str, key: &str, reply: &str) -> Va
 }
 
 #[test]
+fn opencode_risk_uses_the_catalog_credential_at_startup_and_binding() {
+    use deskdive::config::{AppConfig, CredentialsStore, EnvFileStore, SecretSource, SecretValue};
+    use deskdive::models::{Catalog, CredentialRef, DecisionPlan, RoutePlan};
+
+    const CHILD: &str = "DESKDIVE_TEST_OPENCODE_CREDENTIAL";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "opencode_risk_uses_the_catalog_credential_at_startup_and_binding",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(CHILD, "1")
+            .env_remove("OPENCODE_API_KEY")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for kind in ["opencode", "opencode-systemone"] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = EnvFileStore::new(dir.path().join("env"));
+        let mut app = AppConfig::from_toml_str(&format!(
+            "version=1\n[routing]\ndecide='risk'\n[providers.risk]\nkind='{kind}'\nmodel='jev-1.14'"
+        ))
+        .unwrap();
+        let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+        let DecisionPlan::Composite { remote, .. } = &plan.decide else {
+            panic!()
+        };
+        assert_eq!(
+            remote.credential,
+            CredentialRef::EnvVar("OPENCODE_API_KEY".into())
+        );
+        let projected = app.providers["risk"].resolved_access().unwrap();
+        assert_eq!(
+            projected.profile().credential_env(),
+            Some("OPENCODE_API_KEY")
+        );
+        assert_eq!(
+            projected.endpoint.as_deref(),
+            Some("https://opencode.ai/inference/systemone/v1/systemone")
+        );
+        // The host relies on this exact error to enforce StepConfirm.
+        assert!(
+            matches!(app.resolve_role("decide", &store), Err(ModelError::MissingEnv { variable, .. }) if variable == "OPENCODE_API_KEY")
+        );
+        assert!(
+            matches!(plan.bind(&app, &store, None), Err(ModelError::MissingEnv { variable, .. }) if variable == "OPENCODE_API_KEY")
+        );
+
+        store
+            .store("OPENCODE_API_KEY", &SecretValue::new("fixture"))
+            .unwrap();
+        let role = app.resolve_role("decide", &store).unwrap().unwrap();
+        assert_eq!(role.source, SecretSource::CredentialsFile);
+        plan.bind(&app, &store, None).unwrap();
+        app.providers.get_mut("risk").unwrap().credential_name = Some("named-account".into());
+        let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+        let DecisionPlan::Composite { remote, .. } = &plan.decide else {
+            panic!()
+        };
+        assert_eq!(
+            remote.credential,
+            CredentialRef::Stored {
+                credential_name: "named-account".into(),
+                env_override: Some("OPENCODE_API_KEY".into()),
+            }
+        );
+        assert!(matches!(
+            app.resolve_role("decide", &store),
+            Err(ModelError::MissingEnv { .. })
+        ));
+        store
+            .store("named-account", &SecretValue::new("named"))
+            .unwrap();
+        let role = app.resolve_role("decide", &store).unwrap().unwrap();
+        assert_eq!(role.credential.unwrap().expose(), "named");
+        plan.bind(&app, &store, None).unwrap();
+        app.providers.get_mut("risk").unwrap().api_key_env = Some("CARGO_PKG_NAME".into());
+        let role = app.resolve_role("decide", &store).unwrap().unwrap();
+        assert_eq!(role.source, SecretSource::EnvVar);
+        assert_eq!(role.credential.unwrap().expose(), env!("CARGO_PKG_NAME"));
+    }
+}
+
+#[test]
 fn local_engines_keep_their_endpoint_and_credentials_across_protocols() {
     use deskdive::config::{CredentialsStore, EnvFileStore, ProviderConfig, SecretSource};
     use deskdive::models::{CapabilityRole, Catalog, CredentialRef, Tariff};
@@ -685,6 +773,146 @@ fn gateway_update(id: u64, update: Value) -> Value {
             "command_id":format!("tool-{id}"), "observation_id":9, "scene_revision":4},
         "update":update
     })
+}
+
+fn refused(id: u64) -> BrainInput {
+    BrainInput::ToolResult {
+        command_id: format!("tool-{id}"),
+        result: deskdive::control::ResultMsg::Failed("refused".into()),
+    }
+}
+
+#[tokio::test]
+async fn aggregate_http_halts_on_the_third_refused_batch_since_progress() {
+    use deskdive::control::{Action, ResultMsg, Timings, Update};
+    use serde_json::json;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain = grounded_gateway(&format!("http://{}/v1", listener.local_addr().unwrap()));
+    let call = |id| {
+        gateway_update(
+            id,
+            json!(Update::Ready(match id {
+                6 => Action::Inspect { target: None },
+                8 => Action::Wait(Duration::from_millis(1)),
+                _ => Action::Key {
+                    chord: vec!["Tab".into()]
+                },
+            })),
+        )
+    };
+    let server = async {
+        for (i, batch) in [
+            vec![1, 2],
+            vec![],
+            vec![3],
+            vec![4],
+            vec![5],
+            vec![6],
+            vec![7],
+            vec![8],
+            vec![9, 10],
+            vec![],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply = batch
+                .into_iter()
+                .map(|id| call(id).to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let input = serve(&listener, "brain", "deskdive", &reply).await;
+            if i > 0 {
+                assert_eq!(input["command_id"], format!("tool-{i}"));
+            }
+        }
+    };
+    let results = (1..=10).map(|id| {
+        if id != 4 {
+            return refused(id);
+        }
+        let now = Instant::now();
+        BrainInput::ToolResult {
+            command_id: "tool-4".into(),
+            result: ResultMsg::Executed {
+                receipt: deskdive::desktop::Receipt {
+                    observation_id: 9,
+                    started_at: now,
+                    completed_at: now,
+                },
+                timings: Timings {
+                    queued: Duration::ZERO,
+                    grounding: None,
+                    execution: Duration::ZERO,
+                },
+            },
+        }
+    });
+    let input = stream::iter(std::iter::once(BrainInput::Text("go".into())).chain(results));
+    let client = brain.open(ctx(), input.boxed()).collect::<Vec<_>>();
+    let (events, ()) = tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(events.len(), 11, "{events:?}");
+    assert!(matches!(
+        events.last(),
+        Some(Err(ModelError::NoProgress(_)))
+    ));
+    assert_eq!(brain.usage().retries, 0);
+}
+
+#[tokio::test]
+async fn aggregate_socket_settles_in_proposal_order_and_ignores_withdrawn_results() {
+    use serde_json::json;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let brain = grounded_gateway(&format!("ws://{}/v1", listener.local_addr().unwrap()));
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    tx.unbounded_send(BrainInput::Text("go".into())).unwrap();
+    let mut events = brain.open(ctx(), rx.boxed());
+    let server = async {
+        let mut ws = accept_async(listener.accept().await.unwrap().0)
+            .await
+            .unwrap();
+        ws.next().await.unwrap().unwrap();
+        let call = |id| gateway_update(id, json!({"ready":{"text":"x"}}));
+        for batch in [
+            json!([call(1), call(2)]),
+            call(3),
+            call(4),
+            json!({"type":"tool_withdrawn","command_id":"tool-4","turn_id":1}),
+            json!([call(5), call(6)]),
+        ] {
+            ws.send(Message::text(batch.to_string())).await.unwrap();
+        }
+        for id in [2, 3, 6, 5] {
+            let msg = ws.next().await.unwrap().unwrap();
+            let sent: Value = serde_json::from_slice(&msg.into_data()).unwrap();
+            assert_eq!(sent["input"]["command_id"], format!("tool-{id}"));
+        }
+        assert!(!matches!(ws.next().await, Some(Ok(frame)) if frame.is_text()));
+    };
+    let client = async {
+        for _ in 0..7 {
+            assert!(matches!(
+                events.try_next().await.unwrap(),
+                Some(BrainEvent::Update { .. } | BrainEvent::ToolWithdrawn { .. })
+            ));
+        }
+        for id in [2, 4, 3, 6, 5, 1] {
+            tx.unbounded_send(refused(id)).unwrap();
+        }
+        assert!(matches!(
+            events.try_next().await,
+            Err(ModelError::NoProgress(_))
+        ));
+    };
+    tokio::time::timeout(Duration::from_secs(6), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -2350,6 +2578,10 @@ async fn doctor_auth_attempts_each_realtime_route_once_and_never_prints_credenti
                         serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data())
                             .unwrap();
                     assert_eq!(setup["setup"]["model"], "models/fixture");
+                    assert_eq!(
+                        setup["setup"]["generationConfig"]["mediaResolution"],
+                        "MEDIA_RESOLUTION_HIGH"
+                    );
                     assert!(setup["setup"].get("systemInstruction").is_none());
                     ws.send(Message::text(r#"{"setupComplete":{}}"#))
                         .await

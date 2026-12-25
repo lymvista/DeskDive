@@ -135,8 +135,6 @@ msg_keys! {
     BtnStop,
     BtnPause,
     BtnResume,
-    BtnAllowOnce,
-    BtnDeny,
     HintDoubleEsc,
     HintAutoCancel,
     ErrDrift,
@@ -169,8 +167,6 @@ msg_keys! {
     // 32 updated keys
     StatusEditing,
     StatusReviewing,
-    CardAgentPerm,
-    PanelOpenPerm,
     PanelMicMute,
     PanelSkinDefault,
     PanelQuit,
@@ -211,7 +207,6 @@ msg_keys! {
     PanelTrayOnly,
     PanelShowHud,
     PanelRouteNone,
-    PanelJobs,
     PanelReplayBusy,
     PanelNoTrace,
     HudStyle,
@@ -248,8 +243,6 @@ msg_keys! {
     ReviewVector,
     ReviewEffect,
     ReviewClickHint,
-    ReviewUplink,
-    ReviewRequestUntitled,
     // Navigation, editing and state
     TabModels,
     TabModelsCompact,
@@ -304,9 +297,7 @@ msg_keys! {
     LiveActiveRoute,
     LiveLastRun,
     LiveStale,
-    LiveUplinkIdle,
     SetupCustom,
-    SetupDetectedAcp,
     SetupFinish,
     SetupExistingKey,
     SetupConflict,
@@ -314,7 +305,6 @@ msg_keys! {
     // Models and keys
     ModelsProviders,
     ModelsRoles,
-    ModelsUplinks,
     ModelsAdd,
     ModelsEdit,
     ModelsDelete,
@@ -483,11 +473,6 @@ msg_keys! {
     WatchLocalOnly,
     WatchUnavailable,
     // v0.4.x ACP progress & steering (5)
-    UplinkProgress,
-    UplinkSteer,
-    UplinkSteerQueued,
-    UplinkSteerForwarded,
-    UplinkSteerFailed,
     // v0.4.x Typed doctor & CLI human labels (41)
     DoctorTitle,
     DoctorStatusOk,
@@ -520,7 +505,6 @@ msg_keys! {
     CliLabelBackup,
     CliLabelProfile,
     CliLabelEntries,
-    CliLabelJob,
     CliLabelRoute,
     CliLabelRecording,
     CliLabelElapsed,
@@ -583,6 +567,54 @@ msg_keys! {
     LogClientOverrideNotice,
     StatusPausedError,
     StatusPausedErrorShort,
+    // Doctor routed checks & local microphone labels (19)
+    DoctorCheckRoutedReachability,
+    DoctorCheckHttpAuth,
+    DoctorCheckCatalog,
+    DoctorCheckModelCapability,
+    DoctorDetailAuthenticated,
+    DoctorDetailRejected,
+    DoctorDetailKeyless,
+    DoctorDetailUnknown,
+    DoctorDetailNotApplicable,
+    DoctorDetailListed,
+    DoctorDetailNotListed,
+    DoctorDetailSessionAccepted,
+    DoctorDetailSessionFailed,
+    CliLabelMicrophones,
+    CliLabelDevice,
+    CliLabelDeviceId,
+    CliLabelSampleRateHz,
+    CliLabelPackets,
+    CliLabelPeak,
+    // Review posture, app scope, and manual entry handoff (20)
+    ReviewPolicyStandard,
+    ReviewPolicyReduced,
+    ReviewPolicyUnattended,
+    AppScopeUnrestricted,
+    AppScopeDenylist,
+    AppScopeAllowlist,
+    AppScopeAllowlistAndDenylist,
+    ReviewBadgeReduced,
+    ReviewBadgeUnattendedUnrestricted,
+    ReviewBadgeUnattendedScoped,
+    ReviewStatusUnknown,
+    ReviewUnattendedStartupError,
+    ReviewUnattendedStartupNotice,
+    ReviewAttachedFlagHint,
+    ReviewLocalResumeRequired,
+    HandoffPendingNotice,
+    HandoffReadyNotice,
+    HandoffStopFailedNotice,
+    ReviewStrictEntry,
+    TuiClientConfigPath,
+    ShellDestination,
+    ShellLocalBrain,
+    ShellAgentShell,
+    ShellAssistant,
+    ShellScopeDisclosure,
+    SpeechNotAddressed,
+    DoctorCheckSupervisedActions,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -643,9 +675,9 @@ mod tests {
     }
 
     #[test]
-    fn all_446_keys_have_clean_translations_and_ascii_fallbacks() {
+    fn all_485_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 8);
-        assert_eq!(MsgKey::ALL.len(), 446);
+        assert_eq!(MsgKey::ALL.len(), 476);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

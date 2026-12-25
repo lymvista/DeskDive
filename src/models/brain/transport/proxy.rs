@@ -1,4 +1,4 @@
-//! Environment policy for model WebSockets. Diagnostic TCP probes bypass it.
+//! Environment and static system proxies for model WebSockets. No PAC or WPAD.
 use std::{env, io, net::IpAddr};
 
 use hyper_util::client::proxy::matcher::{Intercept, Matcher};
@@ -12,7 +12,10 @@ use zeroize::Zeroizing;
 
 use super::{ModelError, connect_tcp};
 
-fn select(origin: &Url) -> Result<Option<Intercept>, ModelError> {
+fn select(
+    origin: &Url,
+    system: impl FnOnce() -> Matcher,
+) -> Result<Option<(Url, Intercept)>, ModelError> {
     let (scheme, key) = match origin.scheme() {
         "ws" => ("http", "HTTP_PROXY"),
         "wss" => ("https", "HTTPS_PROXY"),
@@ -27,21 +30,44 @@ fn select(origin: &Url) -> Result<Option<Intercept>, ModelError> {
             .or_else(|| env::var_os(key.to_ascii_lowercase()))
             .filter(|value| !value.is_empty())
     };
-    let Some(raw) = variable(key).or_else(|| variable("ALL_PROXY")) else {
-        return Ok(None);
-    };
-    let target = format!("{scheme}://{}", origin.host().unwrap())
+    let host = origin
+        .host_str()
+        .ok_or_else(|| ModelError::Config("Invalid WebSocket endpoint".into()))?;
+    let target = format!("{scheme}://{host}")
         .parse()
         .map_err(|_| ModelError::Config("Invalid WebSocket endpoint".into()))?;
-    // Matcher silently skips unrecognized schemes. Parse the selected rule
-    // without exclusions first so only a real NO_PROXY hit can bypass it.
     let invalid = || ModelError::Config("Invalid or unsupported WebSocket proxy".into());
-    let proxy = Matcher::builder()
-        .all(raw.into_string().map_err(|_| invalid())?)
-        .build()
-        .intercept(&target)
-        .filter(|p| matches!(p.uri().scheme_str(), Some("http" | "socks5" | "socks5h")))
-        .ok_or_else(invalid)?;
+    let endpoint = |proxy: &Intercept| {
+        Url::parse(&proxy.uri().to_string())
+            .ok()
+            .filter(|u| u.has_host() && matches!(u.scheme(), "http" | "socks5" | "socks5h"))
+            .ok_or_else(invalid)
+    };
+    let (proxy, validated) = if let Some(raw) = variable(key).or_else(|| variable("ALL_PROXY")) {
+        // Match exactly one explicit rule before exclusions. Matcher otherwise
+        // drops unsupported schemes and strips paths without reporting errors.
+        let raw = raw.into_string().map_err(|_| invalid())?;
+        let authority = raw.split_once("://").map_or(raw.as_str(), |(_, a)| a);
+        if authority
+            .strip_suffix('/')
+            .unwrap_or(authority)
+            .contains(['/', '?', '#'])
+        {
+            return Err(invalid());
+        }
+        let proxy = Matcher::builder()
+            .all(raw)
+            .build()
+            .intercept(&target)
+            .ok_or_else(invalid)?;
+        let validated = endpoint(&proxy)?;
+        (proxy, Some(validated))
+    } else {
+        let Some(proxy) = system().intercept(&target) else {
+            return Ok(None);
+        };
+        (proxy, None)
+    };
     if let Some(no) = variable("NO_PROXY") {
         let no = no.into_string().map_err(|_| invalid())?;
         // The matcher's domain wildcard doesn't include IP literals.
@@ -56,18 +82,21 @@ fn select(origin: &Url) -> Result<Option<Intercept>, ModelError> {
             return Ok(None);
         }
     }
-    Ok(Some(proxy))
-}
-
-pub(super) async fn connect(origin: &Url) -> Result<TcpStream, ModelError> {
-    let Some(proxy) = select(origin)? else {
-        return connect_tcp(origin).await;
+    let mut endpoint = match validated {
+        Some(url) => url,
+        None => endpoint(&proxy)?,
     };
-    let invalid = || ModelError::Config("Invalid WebSocket proxy address".into());
-    let mut endpoint = Url::parse(&proxy.uri().to_string()).map_err(|_| invalid())?;
     if endpoint.port_or_known_default().is_none() {
         endpoint.set_port(Some(1080)).map_err(|_| invalid())?;
     }
+    Ok(Some((endpoint, proxy)))
+}
+
+pub(super) async fn connect(origin: &Url) -> Result<TcpStream, ModelError> {
+    // reqwest/system-proxy enables hyper-util's native Windows and macOS readers.
+    let Some((endpoint, proxy)) = select(origin, Matcher::from_system)? else {
+        return connect_tcp(origin).await;
+    };
     let mut socket = connect_tcp(&endpoint)
         .await
         .map_err(|_| ModelError::Transport("Cannot reach WebSocket proxy".into()))?;
@@ -361,6 +390,100 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn system_proxy_follows_explicit_rules_cgi_and_exclusions() {
+        use super::{Matcher, Url, select};
+        const TEST: &str = "system_proxy_follows_explicit_rules_cgi_and_exclusions";
+        const CASE: &str = "DESKDIVE_PROXY_CASE";
+        if std::env::var_os(PROXY_CHILD).is_none() {
+            for (case, vars) in [
+                ("system", vec![]),
+                (
+                    "explicit",
+                    vec![
+                        ("HTTP_PROXY", "plain:80"),
+                        ("https_proxy", "socks5h://secure"),
+                        ("ALL_PROXY", "fallback:8080"),
+                    ],
+                ),
+                ("all", vec![("all_proxy", "fallback:8080")]),
+                (
+                    "cgi",
+                    vec![("REQUEST_METHOD", "GET"), ("HTTP_PROXY", "plain:80")],
+                ),
+                (
+                    "excluded",
+                    vec![("NO_PROXY", ".example.org,127.0.0.1,::1,10.0.0.0/8")],
+                ),
+                ("wildcard", vec![("no_proxy", "*")]),
+            ] {
+                let mut command = proxy_command(TEST);
+                command.env(CASE, case).envs(vars);
+                check_child(&mut command).await;
+            }
+            return;
+        }
+        let case = std::env::var(CASE).unwrap();
+        let selected = |url: &str| {
+            select(&Url::parse(url).unwrap(), || {
+                assert!(!matches!(case.as_str(), "explicit" | "all" | "cgi"));
+                Matcher::builder()
+                    .http("system-plain:8080")
+                    .https("system-secure:8081")
+                    .build()
+            })
+            .unwrap()
+            .map(|(endpoint, _)| endpoint.to_string())
+        };
+        let (ws, wss) = match case.as_str() {
+            "system" => (
+                Some("http://system-plain:8080/"),
+                Some("http://system-secure:8081/"),
+            ),
+            "explicit" => (Some("http://plain/"), Some("socks5h://secure:1080/")),
+            "all" => (Some("http://fallback:8080/"), Some("http://fallback:8080/")),
+            _ => (None, None),
+        };
+        assert_eq!(selected("ws://model.example.org").as_deref(), ws);
+        assert_eq!(selected("wss://model.example.org").as_deref(), wss);
+        if matches!(case.as_str(), "excluded" | "wildcard") {
+            for url in ["ws://127.0.0.1", "wss://[::1]", "ws://10.1.2.3"] {
+                assert_eq!(selected(url), None);
+            }
+        }
+        if case == "system" {
+            assert!(matches!(
+                select(&Url::parse("wss://model.invalid").unwrap(), || {
+                    Matcher::builder().https("https://unsupported:443").build()
+                }),
+                Err(ModelError::Config(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_explicit_proxy_wins_over_exclusions_and_fallback() {
+        const TEST: &str = "malformed_explicit_proxy_wins_over_exclusions_and_fallback";
+        if std::env::var_os(PROXY_CHILD).is_none() {
+            for rule in [
+                "http://",
+                "http://host:99999",
+                "http://host/proxy.pac",
+                "https://unsupported",
+                "bad rule",
+            ] {
+                let mut command = proxy_command(TEST);
+                command
+                    .env("HTTP_PROXY", rule)
+                    .env("ALL_PROXY", "fallback:8080")
+                    .env("NO_PROXY", "*");
+                check_child(&mut command).await;
+            }
+            return;
+        }
+        assert!(matches!(rejected_proxy().await, ModelError::Config(_)));
     }
 
     #[tokio::test]

@@ -10,8 +10,8 @@ use tokio::sync::Notify;
 use super::*;
 use crate::frame::TransmittedObservations;
 use crate::models::{
-    AddressabilityVerdict, CapabilityRole, ConnectionId, OutputId, PlaybackKey, ResponseBinding,
-    SPEECH_STOP,
+    AddressabilityVerdict, BrainVisual, CapabilityRole, ConnectionId, OutputId, PlaybackKey,
+    ResponseBinding, SPEECH_STOP,
     brain::{
         self, PromptEpoch,
         history::{EpochId, SessionMemory},
@@ -78,12 +78,21 @@ impl Destination {
     }
 }
 
+pub(super) enum AddressOutcome {
+    Command,
+    Uncertain,
+    NotAddressed,
+    CheckFailed,
+    CheckTimedOut,
+}
+
 pub(super) enum VoiceInput {
     Raw(Option<Result<SpeechEvent, ModelError>>),
     Decided {
         origin: ProvisionalOrigin,
+        destination_generation: u64,
         text: String,
-        accepted: bool,
+        outcome: AddressOutcome,
     },
 }
 
@@ -140,7 +149,7 @@ pub(super) async fn next_work(
         let mic = speech.as_mut().unwrap();
         if has_pending {
             // A pending addressability request must never delay a local stop.
-            mic.check = None;
+            mic.clear_check("interrupted");
         }
         mic.next_event(audio_sink).await
     };
@@ -592,10 +601,11 @@ impl Dialogue {
         }
         if let Some(observation) = latest {
             self.frames.offer(observation, revision);
-            self.pending_feedback.push_back(BrainInput::Observation {
-                observation: observation.clone(),
+            let visual = BrainVisual {
+                source: observation,
                 scene_revision: revision,
-            });
+            };
+            self.pending_feedback.push_back(visual.observation());
         }
         self.flush_input();
     }
@@ -659,10 +669,23 @@ fn dictation(text: &str) -> Option<&str> {
 }
 
 impl ControlHandle {
+    pub fn routes_to_shell(&self, origin: CommandOrigin, text: &str) -> bool {
+        Self::shell_prompt(origin, text) && !self.aliases.matches(text)
+    }
+
+    pub fn shell_prompt(origin: CommandOrigin, text: &str) -> bool {
+        origin.can_remember()
+            && !gate::local_command(text)
+            && RememberIntent::parse(text).is_none()
+            && !(origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
+            && instant::parse(text).is_none()
+    }
+
     /// Preflight attached prompts before borrowing execution authority. The
     /// owner still checks origin, live focus and permissions for local commands.
     pub(crate) fn can_route_prompt(&self, origin: CommandOrigin, text: &str) -> bool {
         !self.brain_disabled
+            || self.aliases.matches(text)
             || (origin.can_remember() && RememberIntent::parse(text).is_some())
             || (origin == CommandOrigin::CommittedSpeech && dictation(text).is_some())
             || instant::parse(text).is_some()
@@ -685,7 +708,10 @@ fn browser_candidate(text: &str) -> bool {
     matches!(phrase, "next tab" | "下一个标签页")
         || matches!(phrase, "previous tab" | "prev tab" | "上一个标签页")
         || matches!(phrase, "select all" | "全选")
-        || matches!(phrase, "reload" | "refresh" | "刷新" | "刷新页面")
+        || matches!(
+            phrase,
+            "reload" | "refresh" | "刷新" | "刷新页面" | "重新加载"
+        )
         || matches!(phrase, "back" | "go back" | "后退" | "返回上一页")
         || matches!(phrase, "forward" | "go forward" | "前进")
         || matches!(phrase, "find" | "查找" | "页内查找")
@@ -754,40 +780,64 @@ fn addressed<'a>(config: &ControlConfig, text: &'a str) -> Option<&'a str> {
         .min_by_key(|s| s.len())
 }
 
+struct AddressCheck {
+    transcript: Option<String>,
+    decision: BoxFuture<'static, VoiceInput>,
+}
+
 pub(super) struct Microphone {
     // One recognizer may outlive a turn. Never rebind a late ASR final to
     // the generation that replaced its onset.
     started_in: Option<u64>,
-    check: Option<BoxFuture<'static, VoiceInput>>,
+    // The interrupt changes the generation and leaves Owner listening for this final.
+    interrupted_running: Option<u64>,
+    check: Option<AddressCheck>,
+    transcript: Option<TranscriptSink>,
 
-    stop: mpsc::Receiver<Result<SpeechEvent, ModelError>>,
     pub events: Output<SpeechEvent>,
     onset: SpeechOnset,
     _cancel: tokio_util::sync::DropGuard,
 }
 
+impl Drop for Microphone {
+    fn drop(&mut self) {
+        self.clear_check("interrupted");
+    }
+}
+
 impl Microphone {
+    fn ignored(&self, reason: &'static str, text: &str) {
+        if let Some(emit) = &self.transcript {
+            emit(TranscriptEntry::Ignored { reason, text });
+        }
+    }
+
+    fn clear_check(&mut self, reason: &'static str) {
+        if let Some(check) = self.check.take()
+            && let Some(text) = check.transcript
+        {
+            self.ignored(reason, &text);
+        }
+    }
+
     pub(super) async fn next_event(
         &mut self,
         audio_sink: Option<mpsc::Sender<BrainInput>>,
     ) -> VoiceInput {
-        tokio::select! {
-            biased;
-            Some(cue) = self.stop.recv() => VoiceInput::Raw(Some(cue)),
-            event = async {
-                if let Some(input) = audio_sink {
-                    // Leave room for the outstanding tool result and its frame.
-                    // A closed Brain channel is not microphone EOF.
-                    let _ = input.reserve_many(3).await;
-                }
-                if let Some(check) = &mut self.check {
-                    let decided = check.await;
-                    self.check = None;
-                    return decided;
-                }
-                VoiceInput::Raw(self.events.next().await)
-            } => event,
+        if let Some(input) = audio_sink {
+            // Leave room for the outstanding tool result and its frame.
+            // A closed Brain channel is not microphone EOF.
+            let _ = input.reserve_many(3).await;
         }
+        if let Some(check) = &mut self.check {
+            // A new utterance can supersede a slow decision.
+            return tokio::select! {
+                biased;
+                event = self.events.next() => VoiceInput::Raw(event),
+                decided = &mut check.decision => decided,
+            };
+        }
+        VoiceInput::Raw(self.events.next().await)
     }
 }
 
@@ -996,3 +1046,22 @@ impl SpeechOnset {
 
 #[cfg(test)]
 mod speech_onset;
+
+#[test]
+fn chinese_reload_requires_browser_focus_like_refresh() {
+    assert!(browser_candidate("重新加载。"));
+    assert!(!browser_candidate("重新加载并提交"));
+    let window = crate::desktop::WindowInfo {
+        id: "1".into(),
+        title: String::new(),
+        app: Some("Firefox".into()),
+        editable: None,
+        bounds: None,
+    };
+    assert_eq!(
+        instant::parse_browser("重新加载", Some(&window)),
+        instant::parse_browser("refresh", Some(&window))
+    );
+    assert!(instant::parse_browser("重新加载", Some(&window)).is_some());
+    assert!(instant::parse_browser("重新加载", None).is_none());
+}

@@ -23,26 +23,8 @@ pub(in crate::desktop) fn check_trust() -> Result<(), ProtectedEntryReason> {
     protected::check_trust(unsafe { IsSecureEventInputEnabled() != 0 }, trusted())
 }
 
-fn identity(
-    focus: &Foreground<OwnedCF>,
-    bundle: bool,
-) -> Result<WindowIdentity, ProtectedEntryReason> {
-    let app = if bundle {
-        screen::bundle_id(focus.pid).ok_or(QueryFailed)?
-    } else {
-        focus.application.clone()
-    };
-    Ok(WindowIdentity {
-        id: focus.window_id.to_string(),
-        app: Some(app),
-        process_id: Some(focus.pid as u32),
-        lifetime: None,
-    })
-}
-
-pub(in crate::desktop) fn entry(
-    bundle: bool,
-) -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
+pub(in crate::desktop) fn entry()
+-> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     check_trust()?;
     let _pool = objc::Pool::new();
     let system = OwnedCF::system()?;
@@ -51,22 +33,25 @@ pub(in crate::desktop) fn entry(
     let app_focus = app.focused_control(&before);
     let (_, after) = system.foreground()?;
     check_trust()?;
-    let window = identity(&before, bundle)?;
+    let window = window_identity(before.pid, before.window_id);
     let mut evidence = protected::merge_focus(before, system_focus, app_focus, after);
     if let TextEntryEvidence::UnknownFocus { application, .. } = &mut evidence {
-        application.clone_from(window.app.as_ref().ok_or(QueryFailed)?);
+        // Review must bind to the captured bundle, even for a named AX window.
+        let Some(bundle) = &window.app else {
+            return Ok((TextEntryEvidence::Unavailable, window));
+        };
+        application.clone_from(bundle);
     }
     Ok((evidence, window))
 }
 
 pub(in crate::desktop) fn root(
     screens: &[Screen],
-    bundle: bool,
 ) -> Result<(WindowIdentity, impl Element), ProtectedEntryReason> {
     check_trust()?;
     let _pool = objc::Pool::new();
     let (_, focus) = OwnedCF::system()?.foreground()?;
-    let window = identity(&focus, bundle)?;
+    let window = window_identity(focus.pid, focus.window_id);
     Ok((
         window,
         Node {

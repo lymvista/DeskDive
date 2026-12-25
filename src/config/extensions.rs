@@ -87,7 +87,11 @@ pub struct VoiceOutputSettings {
 
 #[cfg(test)]
 mod tests {
-    use crate::config::{AppConfig, SurfaceSource};
+    use crate::{
+        config::{AppConfig, ConfigOriginTrust, SurfaceSource, load_default},
+        control::ReviewPolicy,
+    };
+    use std::fs;
 
     const SECTIONS: [&str; 8] = [
         "logging",
@@ -99,6 +103,49 @@ mod tests {
         "frame_tap",
         "voice_output",
     ];
+
+    #[test]
+    fn account_default_requires_a_valid_source_when_present() {
+        let home = tempfile::tempdir().unwrap();
+        let load = || load_default(Some(home.path()), home.path());
+        assert_eq!(
+            load().unwrap(),
+            (AppConfig::default(), ConfigOriginTrust::AccountDefault)
+        );
+
+        let dir = home.path().join(".config/deskdive");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deskdive.toml");
+        fs::write(&path, "[control]\nreview_policy = 'reduced'").unwrap();
+        let (app, trust) = load().unwrap();
+        assert_eq!(trust, ConfigOriginTrust::AccountDefault);
+        assert_eq!(app.control.review_policy, ReviewPolicy::Reduced);
+        fs::write(&path, "version = 2").unwrap();
+        assert!(load().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_default_rejects_links_including_dangling_links() {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir().unwrap();
+        let load = || load_default(Some(home.path()), home.path());
+        let dir = home.path().join(".config/deskdive");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deskdive.toml");
+        let target = home.path().join("other.toml");
+        symlink(&target, &path).unwrap();
+        assert!(load().is_err());
+        fs::write(&target, "version = 1").unwrap();
+        assert!(load().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        symlink(home.path(), &dir).unwrap();
+        assert!(load().is_err());
+    }
 
     #[test]
     fn optional_sections_preserve_legacy_defaults_and_v1_detection() {

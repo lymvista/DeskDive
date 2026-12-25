@@ -1,5 +1,5 @@
 use crate::{
-    control::{Action, ActionBlockStep},
+    control::{Action, ActionBlockStep, TextFieldContext},
     frame::FrameSignature,
     models::Target,
 };
@@ -288,18 +288,22 @@ fn compare(before: &RgbaImage, after: &RgbaImage) -> Verdict {
     // Reserve a positive local verdict for a large transition on the 0..255 scale.
     if mean >= 96.0 {
         Verdict::Confirmed { reason }
-    } else if delta == 0 {
+    } else if delta == 0
+        && before
+            .pixels()
+            .zip(after.pixels())
+            .all(|(a, b)| a.0[..3] == b.0[..3])
+    {
         Verdict::Contradicted { reason }
     } else {
         Verdict::Uncertain { reason }
     }
 }
 
-fn sensitive(text: &str) -> bool {
+fn sensitive(text: &str, context: TextFieldContext) -> bool {
     let text = normalized(text);
     let terms = [
         "delete",
-        "del",
         "erase",
         "remove",
         "wipe",
@@ -336,7 +340,8 @@ fn sensitive(text: &str) -> bool {
         "опубликовать",
         "перезаписать",
     ];
-    text.split_whitespace().any(|word| terms.contains(&word))
+    text.split_whitespace()
+        .any(|word| context.is_del(word) || terms.contains(&word))
         || [
             "删除", "清空", "支付", "转账", "发送", "确认", "提交", "覆盖",
         ]
@@ -344,10 +349,24 @@ fn sensitive(text: &str) -> bool {
         .any(|word| text.contains(word))
 }
 
+// The general sensitivity list already covers rm, erase and remove-item.
+// Expected effects can also describe the result of a shell command.
+fn shell_effect(effect: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "rmdir", "shred", "unlink", "mkfs", "dd", "wipefs", "truncate", "chmod", "chown", "chgrp",
+        "setfacl", "diskpart", "icacls", "revoke", "grant",
+    ];
+    effect
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| VERBS.iter().any(|verb| word.eq_ignore_ascii_case(verb)))
+}
+
 fn risky(input: &RiskInput) -> bool {
+    use TextFieldContext::{CommandOrKey, Prose};
+    let command = |text: &str| sensitive(text, CommandOrKey);
     let target_risk = |target: &Target| match target {
         Target::Node(_) => false, // Owner checks the protected flag and label before admission.
-        Target::Query(q) => q.trim().is_empty() || sensitive(q),
+        Target::Query(q) => q.trim().is_empty() || command(q),
         Target::Point(p) => !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y),
     };
     let blank = || {
@@ -362,10 +381,20 @@ fn risky(input: &RiskInput) -> bool {
             target,
             expected_effect,
         } => {
+            let launch = ["open_url", "launch_app", "focus_window"]
+                .iter()
+                .any(|kind| intent.eq_ignore_ascii_case(kind));
+            let target_context = if launch { Prose } else { CommandOrKey };
+            let effect_context = if launch || intent.eq_ignore_ascii_case("clipboard_paste") {
+                Prose
+            } else {
+                CommandOrKey
+            };
             target.trim().is_empty()
-                || [intent, target, expected_effect]
-                    .iter()
-                    .any(|s| sensitive(s))
+                || command(intent)
+                || sensitive(target, target_context)
+                || sensitive(expected_effect, effect_context)
+                || shell_effect(expected_effect)
                 || blank()
         }
         Update::Ready(action @ (Action::Move { target } | Action::Scroll { target, .. })) => {
@@ -373,15 +402,34 @@ fn risky(input: &RiskInput) -> bool {
         }
         Update::Ready(Action::Click { target, .. }) => target_risk(target) || blank(),
         Update::Ready(Action::Drag { from, to }) => target_risk(from) || target_risk(to) || blank(),
-        Update::Ready(Action::Key { chord }) => chord.iter().any(|key| sensitive(key)),
-        Update::Ready(Action::Text(text)) => sensitive(text),
+        Update::Ready(Action::Key { chord }) => chord.iter().any(|key| command(key)),
+        Update::Ready(Action::Text(text)) => command(text),
         Update::Block(block) => match block.steps() {
             [ActionBlockStep::Click { target, .. }] => target_risk(target) || blank(),
-            [ActionBlockStep::PressKey { chord }] => chord.iter().any(|key| sensitive(key)),
-            [ActionBlockStep::TypeText { text }] => sensitive(text),
+            [ActionBlockStep::PressKey { chord }] => chord.iter().any(|key| command(key)),
+            [ActionBlockStep::TypeText { text }] => command(text),
             [_] => false,
             _ => true,
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn equal_luminance_distinguishes_one_rgb_level_from_alpha_only() {
+        let image = |rgba| RgbaImage::from_pixel(1, 1, image::Rgba(rgba));
+        let before = image([0, 0, 0, 255]);
+        assert!(matches!(
+            compare(&before, &image([0, 0, 1, 255])),
+            Verdict::Uncertain { .. }
+        ));
+        assert!(matches!(
+            compare(&before, &image([0, 0, 0, 0])),
+            Verdict::Contradicted { .. }
+        ));
     }
 }

@@ -279,6 +279,27 @@ pub enum CredentialRef {
     },
 }
 
+impl CredentialRef {
+    pub fn env_override(&self) -> Option<&str> {
+        match self {
+            Self::Keyless => None,
+            Self::EnvVar(var) => Some(var),
+            Self::Stored { env_override, .. } => env_override.as_deref(),
+        }
+    }
+
+    fn project(&self, provider: &mut ProviderConfig, endpoint: &Endpoint) {
+        provider.endpoint = Some(endpoint.0.clone());
+        provider.api_key_env = self.env_override().map(str::to_owned);
+        provider.credential_name = match self {
+            Self::Stored {
+                credential_name, ..
+            } => Some(credential_name.clone()),
+            _ => None,
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tariff {
     FreeLocal,
@@ -359,6 +380,32 @@ pub struct ResolvedRoute {
     pub role: CapabilityRole,
     pub timeout_secs: u64,
     pub vision_max_edge: Option<u32>,
+}
+
+impl ResolvedRoute {
+    /// Keep the preset's credential selection when adapting it to a wire protocol.
+    pub fn project_provider(&self, provider: &mut ProviderConfig) {
+        provider.model.clone_from(&self.model);
+        self.credential.project(provider, &self.endpoint);
+    }
+
+    /// Billing also treats private networks as local. Passive frames require a
+    /// loopback destination and the same proxy bypass as the HTTP client.
+    pub(crate) fn is_free_loopback(&self) -> bool {
+        if !self.engine.is_known_local_engine() || self.tariff != Some(Tariff::FreeLocal) {
+            return false;
+        }
+        let Ok(url) = super::brain::transport::parse_endpoint(self.endpoint.as_str()) else {
+            return false;
+        };
+        let loopback = match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        loopback && matches!(super::brain::transport::http_proxied(&url), Ok(false))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -729,9 +776,8 @@ impl Catalog {
                 "Provider '{name}' ({kind}) is missing a required 'model' field"
             )));
         }
-        let endpoint = resolve_endpoint(provider, engine, protocol)?;
+        let (endpoint, credential) = resolve_access(provider, engine, protocol)?;
         let disclosure = classify_disclosure(engine, &endpoint)?;
-        let credential = resolve_credential(provider, engine, protocol, &endpoint)?;
         let mut capabilities = capabilities_for(engine, protocol);
         capabilities.structured_tools &= provider.tools != Some(false);
         let tariff = resolve_tariff(engine, model.as_deref(), disclosure);
@@ -890,41 +936,62 @@ fn classify_disclosure(
     }
 }
 
-fn resolve_credential(
+impl ProviderConfig {
+    /// Diagnostics and credential lookups may run before a role is bound.
+    pub fn resolved_access(&self) -> Result<Self, ModelError> {
+        let mut provider = self.clone();
+        if self.protocol.is_none()
+            && matches!(
+                self.kind.as_str(),
+                "disabled" | "passthrough" | "direct" | "os" | "local"
+            )
+        {
+            return Ok(provider);
+        }
+        let engine = EnginePresetId::from_kind(self.kind.trim());
+        let protocol = Catalog::builtin().resolve_protocol(self)?;
+        let (endpoint, credential) = resolve_access(self, engine, protocol)?;
+        credential.project(&mut provider, &endpoint);
+        Ok(provider)
+    }
+}
+
+fn resolve_access(
     provider: &ProviderConfig,
     engine: EnginePresetId,
     protocol: WireProtocol,
-    endpoint: &Endpoint,
-) -> Result<CredentialRef, ModelError> {
+) -> Result<(Endpoint, CredentialRef), ModelError> {
+    let endpoint = resolve_endpoint(provider, engine, protocol)?;
     let default_env = if protocol == WireProtocol::OllamaChat {
         provider.ollama_credential_env().map(str::to_owned)
     } else if let Some(var) = &provider.api_key_env {
         Some(var.clone())
     } else {
-        default_env_var(engine, protocol, endpoint)?.map(str::to_owned)
+        default_env_var(engine, protocol, Some(&endpoint.parse_url()?)).map(str::to_owned)
     };
-    Ok(match (&provider.credential_name, default_env) {
+    let credential = match (&provider.credential_name, default_env) {
         (Some(name), env_override) => CredentialRef::Stored {
             credential_name: name.clone(),
             env_override,
         },
         (None, Some(var)) => CredentialRef::EnvVar(var),
         (None, None) => CredentialRef::Keyless,
-    })
+    };
+    Ok((endpoint, credential))
 }
 
-fn default_env_var(
+pub(super) fn default_env_var(
     engine: EnginePresetId,
     protocol: WireProtocol,
-    endpoint: &Endpoint,
-) -> Result<Option<&'static str>, ModelError> {
-    let url = endpoint.parse_url()?;
-    if engine.is_known_local_engine() || is_local_host(&url) && protocol != WireProtocol::Aggregate
+    url: Option<&Url>,
+) -> Option<&'static str> {
+    if engine.is_known_local_engine()
+        || url.is_some_and(is_local_host) && protocol != WireProtocol::Aggregate
     {
-        return Ok(None);
+        return None;
     }
-    let host = url.host_str().unwrap_or_default();
-    Ok(match (engine, protocol) {
+    let host = url.and_then(Url::host_str).unwrap_or_default();
+    match (engine, protocol) {
         (EnginePresetId::DeepSeek, _) => Some("DEEPSEEK_API_KEY"),
         (EnginePresetId::Gemini, _) | (_, WireProtocol::GeminiLive | WireProtocol::GeminiHttp) => {
             Some("GEMINI_API_KEY")
@@ -949,7 +1016,7 @@ fn default_env_var(
             | WireProtocol::OpenAiTranscribe,
         ) if host.eq_ignore_ascii_case("api.openai.com") => Some("OPENAI_API_KEY"),
         _ => None,
-    })
+    }
 }
 
 fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilities {

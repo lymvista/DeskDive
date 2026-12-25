@@ -96,6 +96,18 @@ impl Chrome {
         true
     }
 
+    pub(in crate::overlay) fn set_foreground(&mut self, view: Option<Foreground>) {
+        if self.panel.foreground.is_some() && view.is_none() {
+            self.panel.reset();
+        }
+        self.panel.foreground = view;
+        self.invalidate();
+    }
+
+    pub(in crate::overlay) fn foreground(&self) -> Option<&Foreground> {
+        self.panel.foreground.as_ref()
+    }
+
     pub fn invalidate(&mut self) {
         if self.view.is_some() || self.open {
             self.panel_gen = self.panel_gen.wrapping_add(1);
@@ -431,7 +443,7 @@ impl Chrome {
         layout: &mut PillLayout,
         options: &HudOptions,
         pill: &PillState,
-        animation: &Animation,
+        (animation, speaking): (&Animation, bool),
         now: Instant,
         fonts: &mut cosmic_text::FontSystem,
     ) -> ResultOf<Pixmap> {
@@ -451,13 +463,7 @@ impl Chrome {
             self.ensure_panel_view(layout, options, pill, fonts)?;
             return Ok(Pixmap::new(1, 1).unwrap());
         }
-        let state = companion::expression(
-            pill,
-            animation.phase(),
-            !animation.partial.is_empty(),
-            self.motion.done,
-            now,
-        );
+        let state = companion::expression(pill, animation.phase(), speaking, self.motion.done, now);
         let paused = *pill == PillState::Paused;
         self.motion
             .update(now, state, self.open, paused, self.skin.as_ref());

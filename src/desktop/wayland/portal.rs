@@ -1,9 +1,11 @@
+pub mod raw;
 mod token;
 
 use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::sync::Condvar;
 
+use super::remote::{Notify, Remote, RemoteHeld};
 use super::*;
 use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -12,10 +14,34 @@ use zbus::{Connection, MatchRule, MessageStream, OwnedObjectPath};
 const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
 const CAST: &str = "org.freedesktop.portal.ScreenCast";
+const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
+const KEYBOARD_POINTER: u32 = 1 | 2;
 const SESSION: &str = "org.freedesktop.portal.Session";
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 const FRAME_LIMIT: usize = 128 * 1024 * 1024;
 type Properties = HashMap<String, OwnedVariant>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortalPurpose {
+    CaptureOnly { restore_token: bool },
+    RemoteDesktop,
+}
+
+pub(super) struct Init {
+    pub purpose: PortalPurpose,
+    pub stop: CancellationToken,
+    pub workers: TaskTracker,
+    pub health: tokio::sync::watch::Receiver<MonitorHealth>,
+}
+
+impl Init {
+    pub fn check(&self) -> Result<(), DesktopError> {
+        if self.stop.is_cancelled() {
+            return Err(DesktopError::Cancelled);
+        }
+        Ok(())
+    }
+}
 
 fn failed(error: impl std::fmt::Display) -> DesktopError {
     DesktopError::Backend(format!("Wayland ScreenCast: {error}"))
@@ -40,15 +66,25 @@ async fn signals(bus: &Connection, interface: &str, member: &str) -> zbus::Resul
 async fn request(
     bus: &Connection,
     responses: &mut MessageStream,
+    interface: &str,
     method: &str,
     body: &(impl Serialize + zbus::DynamicType),
 ) -> Result<Properties, DesktopError> {
     let reply = bus
-        .call_method(Some(SERVICE), ROOT, Some(CAST), method, body)
+        .call_method(Some(SERVICE), ROOT, Some(interface), method, body)
         .await
         .map_err(|e| {
-            if method == "CreateSession" {
-                unavailable(e)
+            // Only a missing portal may let KDE try Spectacle. In
+            // particular, a live portal's NotAllowed is a final denial.
+            if method == "CreateSession"
+                && matches!(&e, zbus::Error::MethodError(name, _, _) if matches!(name.as_str(),
+                    "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    | "org.freedesktop.DBus.Error.UnknownObject"
+                    | "org.freedesktop.DBus.Error.UnknownInterface"
+                    | "org.freedesktop.DBus.Error.UnknownMethod"))
+            {
+                unavailable("portal service unavailable")
             } else {
                 // Do not surface a portal error body that may echo the token.
                 failed(format!("{method} failed"))
@@ -73,6 +109,7 @@ async fn request(
 }
 
 struct Source {
+    node: u32,
     target: String,
     id: String,
     position: Option<(i32, i32)>,
@@ -114,6 +151,7 @@ impl Source {
                 .map_err(failed)
         };
         Ok(Self {
+            node,
             target: serial
                 .map(|s| format!("target-object={s}"))
                 .unwrap_or_else(|| format!("path={node}")),
@@ -194,30 +232,63 @@ fn tracked_monitor(
 }
 
 struct Grant {
-    bus: Connection,
-    path: OwnedObjectPath,
     closed: MessageStream,
     source: Source,
     remote: OwnedFd,
 }
 
-async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError> {
-    let bus = Connection::session().await.map_err(unavailable)?;
-    let mut responses = signals(&bus, "org.freedesktop.portal.Request", "Response")
+async fn authorize(
+    bus: &Connection,
+    session: &mut Option<OwnedObjectPath>,
+    purpose: PortalPurpose,
+) -> Result<Grant, DesktopError> {
+    let interface = match purpose {
+        PortalPurpose::CaptureOnly { .. } => CAST,
+        PortalPurpose::RemoteDesktop => REMOTE,
+    };
+    let dir = if matches!(
+        purpose,
+        PortalPurpose::CaptureOnly {
+            restore_token: true
+        }
+    ) {
+        Some(
+            crate::config::default_config_dir()
+                .ok_or_else(|| failed("private token directory unavailable"))?
+                .join("screencast"),
+        )
+    } else {
+        None
+    };
+    let store = dir.as_deref().map(|dir| token::TokenStore::new(true, dir));
+    let mut responses = signals(bus, "org.freedesktop.portal.Request", "Response")
         .await
         .map_err(unavailable)?;
-    let closed = signals(&bus, SESSION, "Closed")
-        .await
-        .map_err(unavailable)?;
+    let closed = signals(bus, SESSION, "Closed").await.map_err(unavailable)?;
     let token = || Variant::from(format!("deskdive_{}", uuid::Uuid::new_v4().simple()));
     let options = HashMap::from([("handle_token", token()), ("session_handle_token", token())]);
-    let mut created = request(&bus, &mut responses, "CreateSession", &options).await?;
+    let mut created = request(bus, &mut responses, interface, "CreateSession", &options).await?;
     // The portal returns a string here, but subsequent calls require 'o'.
     let value = created
         .remove("session_handle")
         .ok_or_else(|| failed("missing session handle"))?;
     let path =
         OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
+    *session = Some(path.clone());
+    if purpose == PortalPurpose::RemoteDesktop {
+        let options = HashMap::from([
+            ("handle_token", token()),
+            ("types", Variant::from(KEYBOARD_POINTER)),
+        ]);
+        request(
+            bus,
+            &mut responses,
+            REMOTE,
+            "SelectDevices",
+            &(&path, options),
+        )
+        .await?;
+    }
     let mut options = HashMap::from([
         ("handle_token", token()),
         ("types", Variant::from(1u32)),
@@ -225,42 +296,73 @@ async fn authorize(store: &token::TokenStore<'_>) -> Result<Grant, DesktopError>
     ]);
     // Selection tokens are single-use. Consume before sending, including
     // timeout/cancellation, then install only a validated Start replacement.
-    if store.select_sources(&mut options).unwrap_or(false) {
+    if let Some(store) = &store
+        && store.select_sources(&mut options).unwrap_or(false)
+    {
         store
             .replace(None)
             .map_err(|_| failed("cannot retire ScreenCast selection"))?;
     }
-    request(&bus, &mut responses, "SelectSources", &(&path, options)).await?;
+    request(
+        bus,
+        &mut responses,
+        CAST,
+        "SelectSources",
+        &(&path, options),
+    )
+    .await?;
     let options = HashMap::from([("handle_token", token())]);
-    let mut result = request(&bus, &mut responses, "Start", &(&path, "", options)).await?;
+    let mut result = request(
+        bus,
+        &mut responses,
+        interface,
+        "Start",
+        &(&path, "", options),
+    )
+    .await?;
+    if purpose == PortalPurpose::RemoteDesktop {
+        let devices = result
+            .remove("devices")
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        if devices & KEYBOARD_POINTER != KEYBOARD_POINTER {
+            return Err(failed("keyboard and pointer consent required"));
+        }
+    }
     let replacement = result
         .remove("restore_token")
         .and_then(|value| String::try_from(value).ok());
     let source = Source::from_reply(result)?;
-    if store.replace(replacement).is_err() {
+    if let Some(store) = store
+        && store.replace(replacement).is_err()
+    {
         tracing::warn!("Could not persist ScreenCast selection");
     }
+    let remote = open_remote(bus, &path).await?;
+    Ok(Grant {
+        closed,
+        source,
+        remote,
+    })
+}
+
+async fn open_remote(bus: &Connection, path: &OwnedObjectPath) -> Result<OwnedFd, DesktopError> {
     let reply = bus
         .call_method(
             Some(SERVICE),
             ROOT,
             Some(CAST),
             "OpenPipeWireRemote",
-            &(&path, Properties::new()),
+            &(path, Properties::new()),
         )
         .await
-        .map_err(failed)?;
+        .map_err(|_| failed("OpenPipeWireRemote failed"))?;
     let remote: zbus::OwnedFd = reply.body().deserialize().map_err(failed)?;
-    Ok(Grant {
-        bus,
-        path,
-        closed,
-        source,
-        remote: remote.into(),
-    })
+    Ok(remote.into())
 }
 
 struct Frame {
+    raw: bool,
     bytes: Vec<u8>,
     width: u32,
     height: u32,
@@ -310,6 +412,7 @@ async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> Result<Frame, Deskt
         }
         if tag == b"IEND" {
             return Ok(Frame {
+                raw: false,
                 bytes,
                 width,
                 height,
@@ -320,8 +423,9 @@ async fn read_frame(input: &mut (impl AsyncRead + Unpin)) -> Result<Frame, Deskt
 }
 
 struct Latest {
-    frame: Mutex<Result<Arc<Frame>, String>>,
+    frame: Mutex<Result<Frame, String>>,
     changed: Condvar,
+    requested: tokio::sync::Notify,
 }
 
 impl Latest {
@@ -329,119 +433,323 @@ impl Latest {
         Self {
             frame: Mutex::new(Err("screen sharing has not started".into())),
             changed: Condvar::new(),
+            requested: tokio::sync::Notify::new(),
         }
     }
 
     fn publish(&self, frame: Result<Frame, String>) {
-        *self.frame.lock().unwrap() = frame.map(Arc::new);
+        *self.frame.lock().unwrap() = frame;
         self.changed.notify_all();
     }
 
     #[cfg(test)]
-    fn next(&self, timeout: Duration) -> Result<Arc<Frame>, DesktopError> {
-        self.next_with(None, timeout)
+    fn next(&self, timeout: Duration) -> Result<Frame, DesktopError> {
+        self.next_after(Instant::now(), timeout)
     }
 
-    fn next_after(&self, barrier: Instant, timeout: Duration) -> Result<Arc<Frame>, DesktopError> {
-        self.next_with(Some(barrier), timeout)
-    }
-
-    fn next_with(
-        &self,
-        barrier: Option<Instant>,
-        timeout: Duration,
-    ) -> Result<Arc<Frame>, DesktopError> {
+    fn next_after(&self, barrier: Instant, timeout: Duration) -> Result<Frame, DesktopError> {
+        // CaptureSession serializes requests. Keep geometry for the driver's
+        // post-capture recheck, but transfer pixels to the sole waiter.
         let current = self.frame.lock().unwrap();
-        let before = current.as_ref().map_err(failed)?.clone();
-        let (frame, wait) = self
+        let before = current.as_ref().map_err(failed)?.started_at;
+        self.requested.notify_one();
+        let (mut frame, wait) = self
             .changed
             .wait_timeout_while(current, timeout, |frame| {
                 frame.as_ref().is_ok_and(|f| {
-                    Arc::ptr_eq(f, &before) || barrier.is_some_and(|b| f.started_at < b)
+                    f.started_at <= before || f.started_at < barrier || f.bytes.is_empty()
                 })
             })
             .unwrap();
         if wait.timed_out() {
             return Err(failed("timed out waiting for a fresh frame"));
         }
-        frame.as_ref().cloned().map_err(failed)
+        let frame = frame.as_mut().map_err(failed)?;
+        Ok(Frame {
+            bytes: std::mem::take(&mut frame.bytes),
+            ..*frame
+        })
     }
 }
 
-async fn run(
-    latest: &Latest,
+// Probe before asking the user when the inspection tool is installed.
+// The raw helper can also run on systems with only the runtime libraries.
+async fn probe(
     stop: &CancellationToken,
-    ready: &mpsc::SyncSender<Result<Source, DesktopError>>,
-    restore_token: bool,
-) -> Result<(), DesktopError> {
-    let dedicated_dir = if restore_token {
-        crate::config::default_config_dir()
-            .ok_or_else(|| failed("private token directory unavailable"))?
-            .join("screencast")
-    } else {
-        PathBuf::new()
-    };
-    let store = token::TokenStore::new(restore_token, &dedicated_dir);
-    let Grant {
-        bus,
-        path,
-        mut closed,
-        source,
-        remote,
-    } = tokio::time::timeout(CaptureTool::Portal.timeout(), authorize(&store))
-        .await
-        .map_err(|_| failed("timed out waiting for screen sharing permission"))??;
-    // Command duplicates the CLOEXEC remote onto the child's stdin. This
-    // avoids changing descriptor flags in the multithreaded parent.
-    let mut child = tokio::process::Command::new("gst-launch-1.0")
-        .args([
-            "-q",
-            "pipewiresrc",
-            "fd=0",
-            &source.target,
-            "keepalive-time=250",
-            "!",
-            "videorate",
-            "drop-only=true",
-            "max-rate=8",
-            "!",
-            "videoconvert",
-            "!",
-            // PipeWire can send variable-rate buffers without durations.
-            // A concrete output rate lets videorate compute their duration
-            // instead of aborting on GNOME's 0/1 framerate.
-            "video/x-raw,format=RGB,framerate=8/1",
-            "!",
-            "pngenc",
-            "compression-level=1",
-            "!",
-            "fdsink",
-            "fd=1",
-            "sync=false",
-        ])
-        .stdin(Stdio::from(remote))
+    plugin: &str,
+    property: &str,
+) -> Result<bool, DesktopError> {
+    let missing = || unavailable(CaptureTool::Portal.install_hint());
+    let mut child = match tokio::process::Command::new("gst-inspect-1.0")
+        .arg(plugin)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(failed)?;
-    let mut input = child.stdout.take().unwrap();
+    {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Err(missing()),
+    };
+    let output = child.stdout.take().unwrap();
+    let mut bytes = Vec::new();
     let result = tokio::select! {
         biased;
-        _ = stop.cancelled() => Ok(()),
+        _ = stop.cancelled() => Err(DesktopError::Cancelled),
+        _ = tokio::time::sleep(FRAME_WAIT) => Err(missing()),
+        result = async {
+            output.take(256 * 1024).read_to_end(&mut bytes).await.map_err(|_| missing())?;
+            let status = child.wait().await.map_err(|_| missing())?;
+            match status.code() {
+                Some(0) => Ok(String::from_utf8_lossy(&bytes).contains(property)),
+                Some(255) => Ok(false), // gst-inspect: no such element
+                _ => Err(missing()),
+            }
+        } => result,
+    };
+    if result.is_err() {
+        let _ = child.kill().await;
+    }
+    result
+}
+
+async fn notify(
+    bus: &Connection,
+    path: &OwnedObjectPath,
+    node: u32,
+    event: Notify,
+) -> Result<(), DesktopError> {
+    let options = Properties::new();
+    let result = match event {
+        Notify::Down(held) | Notify::Up(held) => {
+            let down = u32::from(matches!(event, Notify::Down(_)));
+            let (method, code) = match held {
+                RemoteHeld::Button(button) => (
+                    "NotifyPointerButton",
+                    match button {
+                        MouseButton::Left => 0x110,
+                        MouseButton::Right => 0x111,
+                        MouseButton::Middle => 0x112,
+                    },
+                ),
+                RemoteHeld::Keycode(code) => ("NotifyKeyboardKeycode", code),
+                RemoteHeld::Keysym(code) => ("NotifyKeyboardKeysym", code),
+            };
+            bus.call_method(
+                Some(SERVICE),
+                ROOT,
+                Some(REMOTE),
+                method,
+                &(path, options, code, down),
+            )
+            .await
+        }
+        Notify::Motion(x, y) => {
+            bus.call_method(
+                Some(SERVICE),
+                ROOT,
+                Some(REMOTE),
+                "NotifyPointerMotionAbsolute",
+                &(path, options, node, x, y),
+            )
+            .await
+        }
+        Notify::Wheel(delta) => {
+            bus.call_method(
+                Some(SERVICE),
+                ROOT,
+                Some(REMOTE),
+                "NotifyPointerAxisDiscrete",
+                &(path, options, 0u32, delta),
+            )
+            .await
+        }
+    };
+    result.map(|_| ()).map_err(|_| remote::uncertain())
+}
+
+type Ready = mpsc::SyncSender<Result<(Source, Option<Remote>), DesktopError>>;
+
+async fn run(latest: &Latest, init: &Init, ready: &Ready) -> Result<(), DesktopError> {
+    init.check()?;
+    if !probe(&init.stop, "pipewiresrc", "keepalive-time").await? {
+        return Err(unavailable(CaptureTool::Portal.install_hint()));
+    }
+    let raw = probe(&init.stop, "appsink", "wait-on-eos").await?;
+    let deadline = tokio::time::Instant::now() + CaptureTool::Portal.timeout();
+    let timeout = || failed("timed out waiting for screen sharing permission");
+    let bus = tokio::select! {
+        biased;
+        _ = init.stop.cancelled() => return Err(DesktopError::Cancelled),
+        result = tokio::time::timeout_at(deadline, Connection::session()) => result.map_err(|_| timeout())?.map_err(unavailable)?,
+    };
+    let mut session = None;
+    let grant = tokio::select! {
+        biased;
+        _ = init.stop.cancelled() => Err(DesktopError::Cancelled),
+        result = tokio::time::timeout_at(deadline, authorize(&bus, &mut session, init.purpose)) => result.map_err(|_| timeout()).and_then(|r| r),
+    };
+    let result = match grant {
+        Ok(grant) => {
+            produce(
+                latest,
+                init,
+                ready,
+                &bus,
+                session.as_ref().unwrap(),
+                grant,
+                raw,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
+    if let Some(path) = session {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            bus.call_method(Some(SERVICE), &path, Some(SESSION), "Close", &()),
+        )
+        .await;
+    }
+    result
+}
+
+enum Consumer {
+    Raw(raw::Client),
+    Png(tokio::process::Child),
+}
+
+impl Consumer {
+    fn png(target: &str, remote: OwnedFd) -> Result<Self, DesktopError> {
+        // Command duplicates the CLOEXEC remote onto the child's stdin. This
+        // avoids changing descriptor flags in the multithreaded parent.
+        let child = tokio::process::Command::new("gst-launch-1.0")
+            .args([
+                "-q",
+                "pipewiresrc",
+                "fd=0",
+                target,
+                "keepalive-time=250",
+                "!",
+                "videorate",
+                "drop-only=true",
+                "max-rate=8",
+                "!",
+                "videoconvert",
+                "!",
+                // PipeWire can send variable-rate buffers without durations.
+                // A concrete output rate lets videorate compute their duration
+                // instead of aborting on GNOME's 0/1 framerate.
+                "video/x-raw,format=RGB,framerate=8/1",
+                "!",
+                "pngenc",
+                "compression-level=1",
+                "!",
+                "fdsink",
+                "fd=1",
+                "sync=false",
+            ])
+            .stdin(Stdio::from(remote))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(failed)?;
+        Ok(Self::Png(child))
+    }
+
+    async fn retire(&mut self) {
+        match self {
+            Self::Raw(client) => client.retire().await,
+            Self::Png(child) => {
+                let _ = child.kill().await;
+            }
+        }
+    }
+
+    async fn frame(
+        &mut self,
+        bus: &Connection,
+        path: &OwnedObjectPath,
+        target: &str,
+    ) -> Result<Frame, DesktopError> {
+        loop {
+            match self {
+                Self::Png(child) => return read_frame(child.stdout.as_mut().unwrap()).await,
+                Self::Raw(client) => {
+                    if let Some(frame) = client.request().await? {
+                        return Ok(frame);
+                    }
+                    // The socket may have exchanged PipeWire messages.
+                    // Reopen on the same grant, never dup or re-prompt.
+                    client.retire().await;
+                    *self = Self::png(target, open_remote(bus, path).await?)?;
+                }
+            }
+        }
+    }
+}
+
+async fn produce(
+    latest: &Latest,
+    init: &Init,
+    ready: &Ready,
+    bus: &Connection,
+    path: &OwnedObjectPath,
+    grant: Grant,
+    raw: bool,
+) -> Result<(), DesktopError> {
+    init.check()?;
+    let Grant {
+        mut closed,
+        source,
+        remote,
+    } = grant;
+    let target = source.target.clone();
+    let mut consumer = if raw {
+        Consumer::Raw(raw::Client::start(&target, remote).await?)
+    } else {
+        Consumer::png(&target, remote)?
+    };
+    let control = (init.purpose == PortalPurpose::RemoteDesktop).then(|| {
+        // Consent is one fact. This protocol supplies neither a pointer read
+        // nor hardware measurements of release and physical takeover.
+        let (input, worker) = Remote::new(
+            init.health.clone(),
+            WaylandEvidence {
+                compositor_authorized: true,
+                ..Default::default()
+            },
+        );
+        let (bus, path, node) = (bus.clone(), path.clone(), source.node);
+        let task = tokio::spawn(async move {
+            worker.run(|event| notify(&bus, &path, node, event)).await;
+        });
+        (input, task)
+    });
+    let result = tokio::select! {
+        biased;
+        _ = init.stop.cancelled() => Err(DesktopError::Cancelled),
         _ = async {
             while let Some(Ok(message)) = closed.next().await {
-                if message.header().path() == Some(&path) { break; }
+                if message.header().path() == Some(path) { break; }
             }
         } => Err(failed("screen sharing ended")),
         result = async {
             let mut first = Some(source);
             loop {
-                let frame = tokio::time::timeout(FRAME_WAIT, read_frame(&mut input)).await
+                if first.is_none() && matches!(consumer, Consumer::Raw(_)) {
+                    latest.requested.notified().await;
+                }
+                init.check()?;
+                let frame = tokio::time::timeout(FRAME_WAIT, consumer.frame(bus, path, &target)).await
                     .map_err(|_| failed("PipeWire stream timed out"))??;
+                init.check()?;
                 latest.publish(Ok(frame));
                 if let Some(source) = first.take() {
-                    ready.send(Ok(source)).map_err(|_| DesktopError::Cancelled)?;
+                    let input = control.as_ref().map(|(input, _)| input.clone());
+                    ready.send(Ok((source, input))).map_err(|_| DesktopError::Cancelled)?;
                 }
             }
         } => result,
@@ -450,62 +758,65 @@ async fn run(
         Err(error) => error.to_string(),
         Ok(()) => "screen sharing ended".into(),
     }));
-    let _ = child.kill().await;
-    let _ = tokio::time::timeout(
-        Duration::from_secs(1),
-        bus.call_method(Some(SERVICE), &path, Some(SESSION), "Close", &()),
-    )
-    .await;
+    if let Some((input, task)) = control {
+        input.stop();
+        let _ = task.await;
+    }
+    consumer.retire().await;
     result
 }
 
 pub(super) struct Session {
+    pub input: Option<Remote>,
     source: Source,
     tracked: Option<(Box<kwin::OutputWatcher>, String)>,
     latest: Arc<Latest>,
     stop: CancellationToken,
-    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Session {
-    pub(super) fn open(restore_token: bool) -> Result<Self, DesktopError> {
-        // Detect missing runtime plugins before asking the user to share.
-        let probe = output_within(
-            std::process::Command::new("gst-inspect-1.0").arg("pipewiresrc"),
-            FRAME_WAIT,
-        );
-        if !probe.is_ok_and(|result| {
-            result.status.success()
-                && String::from_utf8_lossy(&result.stdout).contains("keepalive-time")
-        }) {
-            return Err(unavailable(CaptureTool::Portal.install_hint()));
-        }
+    pub(super) fn open(init: Init) -> Result<Self, DesktopError> {
+        init.check()?;
         let latest = Arc::new(Latest::new());
         let shared = latest.clone();
-        let stop = CancellationToken::new();
-        let cancel = stop.clone();
+        let stop = init.stop.clone();
         let (ready, started) = mpsc::sync_channel(1);
-        let worker = std::thread::Builder::new()
+        // This acknowledgement includes the child reap, portal Close and
+        // runtime teardown even when the caller dropped its JoinHandle.
+        let producer = init.workers.token();
+        std::thread::Builder::new()
             .name("deskdive-screencast".into())
             .spawn(move || {
-                let result = capture_runtime()
-                    .and_then(|rt| rt.block_on(run(&shared, &cancel, &ready, restore_token)));
+                let _producer = producer;
+                let result =
+                    capture_runtime().and_then(|rt| rt.block_on(run(&shared, &init, &ready)));
                 if let Err(error) = result {
                     let _ = ready.try_send(Err(error));
                 }
             })
             .map_err(failed)?;
-        let source = started.recv().map_err(failed)??;
+        let (source, input) = started.recv().map_err(failed)??;
+        if stop.is_cancelled() {
+            return Err(DesktopError::Cancelled);
+        }
         Ok(Self {
+            input,
             tracked: source.track(),
             source,
             latest,
             stop,
-            worker: Some(worker),
         })
     }
 
     pub(super) fn monitor(&mut self) -> Result<MonitorInfo, DesktopError> {
+        let result = self.current_monitor();
+        if let Some(input) = &self.input {
+            input.set_monitor(result.as_ref().ok().cloned());
+        }
+        result
+    }
+
+    fn current_monitor(&mut self) -> Result<MonitorInfo, DesktopError> {
         let (width, height) = {
             let latest = self.latest.frame.lock().unwrap();
             let frame = latest.as_ref().map_err(failed)?;
@@ -520,16 +831,23 @@ impl Session {
 
     pub(super) fn frame(&self) -> Result<RgbaImage, DesktopError> {
         let barrier = Instant::now();
-        decode_png(&self.latest.next_after(barrier, FRAME_WAIT)?.bytes)
+        let frame = self.latest.next_after(barrier, FRAME_WAIT)?;
+        let image = if frame.raw {
+            RgbaImage::from_raw(frame.width, frame.height, frame.bytes)
+                .ok_or_else(|| failed("invalid raw frame"))?
+        } else {
+            decode_png(&frame.bytes)?
+        };
+        if self.stop.is_cancelled() || self.latest.frame.lock().unwrap().is_err() {
+            return Err(DesktopError::Cancelled);
+        }
+        Ok(image)
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop.cancel();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 
@@ -611,6 +929,7 @@ mod tests {
     #[test]
     fn untracked_portal_source_uses_both_axes_for_fractional_scale() {
         let source = Source {
+            node: 42,
             id: "share".into(),
             target: "path=42".into(),
             position: None,
@@ -670,7 +989,14 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let dir = tempfile::tempdir().unwrap();
             for (name, script) in [
-                ("gst-inspect-1.0", "echo keepalive-time"),
+                (
+                    "gst-inspect-1.0",
+                    r#"case "$1:$DESKDIVE_TEST_PRIVATE_PORTAL" in
+    pipewiresrc:*) echo keepalive-time ;;
+    appsink:raw|appsink:caps|appsink:error) echo wait-on-eos ;;
+    *) exit 255 ;;
+esac"#,
+                ),
                 (
                     "gst-launch-1.0",
                     r#"test "$3" = fd=0 && test "$4" = target-object=777 || exit 1
@@ -688,16 +1014,31 @@ esac"#,
             let config = dir.path().join("session.conf");
             std::fs::write(
                 &config,
-                r#"<busconfig>
-                    <type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth>
+                format!(r#"<busconfig>
+                    <type>session</type><listen>unix:abstract=deskdive-{}</listen><auth>EXTERNAL</auth>
                     <policy context="default">
                         <allow send_destination="*"/><allow receive_sender="*"/>
                         <allow own="org.freedesktop.portal.Desktop"/>
                     </policy>
-                </busconfig>"#,
+                </busconfig>"#, uuid::Uuid::new_v4()),
             )
             .unwrap();
-            for scenario in ["ephemeral", "restore", "reject"] {
+            let helper = dir.path().join("pipewire");
+            std::fs::write(
+                &helper,
+                include_str!("../../../tests/fixtures/wayland_remote/pipewire.py"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for scenario in [
+                "ephemeral",
+                "restore",
+                "reject",
+                "notify",
+                "raw",
+                "caps",
+                "error",
+            ] {
                 let status = std::process::Command::new("dbus-run-session")
                     .arg(format!("--config-file={}", config.display()))
                     .arg("--")
@@ -709,6 +1050,7 @@ esac"#,
                         "-q",
                     ])
                     .env(CHILD, scenario)
+                    .env("DESKDIVE_TEST_DECODER", &helper)
                     .env("HOME", dir.path().join(scenario))
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
                     .env("XDG_CURRENT_DESKTOP", "GNOME")
@@ -727,6 +1069,18 @@ esac"#,
         }
 
         let scenario = std::env::var(CHILD).unwrap();
+        if scenario == "notify" {
+            tokio::time::timeout(Duration::from_secs(5), check_notify_wire())
+                .await
+                .unwrap();
+            return;
+        }
+        let raw = matches!(scenario.as_str(), "raw" | "caps" | "error");
+        if raw {
+            raw::HELPER_EXE
+                .set(std::env::var_os("DESKDIVE_TEST_DECODER").unwrap().into())
+                .unwrap();
+        }
         let enabled = scenario != "ephemeral";
         let reject = scenario == "reject";
         let dir = crate::config::default_config_dir()
@@ -739,6 +1093,10 @@ esac"#,
         let bus = Connection::session().await.unwrap();
         let mut messages = MessageStream::from(&bus);
         bus.request_name(SERVICE).await.unwrap();
+        let (remote, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let remote = remote.into_std().unwrap();
+        remote.set_nonblocking(false).unwrap();
+        peer.write_all(&scenario.as_bytes()[..1]).await.unwrap();
         let (socket, pipe) = UnixStream::pair().unwrap();
         pipe.set_nonblocking(true).unwrap();
         let mut pipe = tokio::net::UnixStream::from_std(pipe).unwrap();
@@ -758,12 +1116,7 @@ esac"#,
                 "OpenPipeWireRemote",
                 "Close",
             ] {
-                let request = loop {
-                    let msg = messages.next().await.unwrap().unwrap();
-                    if msg.header().message_type() == zbus::message::Type::MethodCall {
-                        break msg;
-                    }
-                };
+                let request = next_call(&mut messages).await;
                 let header = request.header();
                 assert_eq!(header.member().unwrap().as_str(), method);
                 let mut response = HashMap::new();
@@ -804,7 +1157,21 @@ esac"#,
                     "OpenPipeWireRemote" => {
                         let (_, _): (OwnedObjectPath, Properties) =
                             request.body().deserialize().unwrap();
-                        bus.reply(&header, &Fd::from(socket.as_fd())).await.unwrap();
+                        if raw {
+                            bus.reply(&header, &Fd::from(remote.as_fd())).await.unwrap();
+                            if scenario == "caps" {
+                                // A format rejection gets a new socket on the same grant.
+                                let reopen = next_call(&mut messages).await;
+                                let header = reopen.header();
+                                assert_eq!(header.member().unwrap().as_str(), "OpenPipeWireRemote");
+                                let (path, _): (OwnedObjectPath, Properties) =
+                                    reopen.body().deserialize().unwrap();
+                                assert_eq!(path.as_str(), session);
+                                bus.reply(&header, &Fd::from(socket.as_fd())).await.unwrap();
+                            }
+                        } else {
+                            bus.reply(&header, &Fd::from(socket.as_fd())).await.unwrap();
+                        }
                         continue;
                     }
                     "Close" => {
@@ -834,6 +1201,9 @@ esac"#,
                 .unwrap();
                 bus.reply(&header, &path).await.unwrap();
                 if reject && method == "Start" {
+                    let close = next_call(&mut messages).await;
+                    assert_eq!(close.header().member().unwrap().as_str(), "Close");
+                    bus.reply(&close.header(), &()).await.unwrap();
                     break;
                 }
             }
@@ -860,6 +1230,10 @@ esac"#,
                 assert!(store.load().unwrap().is_none());
                 return;
             }
+            if scenario == "error" {
+                assert!(matches!(first, Err(DesktopError::Backend(_))));
+                return;
+            }
             let first = first.unwrap();
             if enabled {
                 let mut options = HashMap::new();
@@ -877,6 +1251,45 @@ esac"#,
             assert_eq!(second.observation_id, 0);
             assert_eq!(first.monitors, second.monitors);
             assert_ne!(first.frame, second.frame);
+            if scenario == "raw" {
+                assert_eq!(first.frame.get_pixel(0, 0).0, [2, 0, 0, 255]);
+                assert_eq!(second.frame.get_pixel(0, 0).0, [3, 0, 0, 255]);
+                // A change during capture invalidates the old geometry.
+                // The next observation must use the newly negotiated scale.
+                assert!(matches!(
+                    desktop.observe_passive(CaptureRequest::default()).await,
+                    Err(DesktopError::Backend(_))
+                ));
+                let resized = desktop
+                    .observe_passive(CaptureRequest::default())
+                    .await
+                    .unwrap();
+                assert_eq!(resized.monitors[0].scale_factor, 3.0);
+                assert_eq!(resized.frame.dimensions(), (6, 3));
+                assert_eq!(resized.frame.get_pixel(5, 2).0, [5, 0, 0, 255]);
+                let mut late = desktop.observe_passive(CaptureRequest::default());
+                let pid = tokio::select! {
+                    _ = &mut late => panic!("stalled request completed"),
+                    pid = peer.read_u32() => pid.unwrap(),
+                };
+                desktop.wait_passive_captures_idle().await;
+                assert!(matches!(late.await, Err(DesktopError::Cancelled)));
+                // SAFETY: inspect without consuming the supervisor's wait status.
+                let rc = unsafe {
+                    let mut info = std::mem::zeroed();
+                    libc::waitid(
+                        libc::P_PID,
+                        pid,
+                        &mut info,
+                        libc::WNOHANG | libc::WNOWAIT | libc::WEXITED,
+                    )
+                };
+                assert_eq!(rc, -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+            }
             tokio::task::spawn_blocking(move || drop(desktop))
                 .await
                 .unwrap();
@@ -889,5 +1302,88 @@ esac"#,
         })
         .await
         .unwrap();
+    }
+
+    async fn next_call(messages: &mut MessageStream) -> zbus::Message {
+        loop {
+            let message = messages.next().await.unwrap().unwrap();
+            if message.header().message_type() == zbus::message::Type::MethodCall {
+                return message;
+            }
+        }
+    }
+
+    async fn check_notify_wire() {
+        let bus = Connection::session().await.unwrap();
+        let mut calls = MessageStream::from(&bus);
+        bus.request_name(SERVICE).await.unwrap();
+        let client = Connection::session().await.unwrap();
+        let session =
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/test").unwrap();
+        for (event, name, expected) in [
+            (
+                Notify::Down(RemoteHeld::Button(MouseButton::Left)),
+                "NotifyPointerButton",
+                (0x110, 1),
+            ),
+            (
+                Notify::Up(RemoteHeld::Button(MouseButton::Left)),
+                "NotifyPointerButton",
+                (0x110, 0),
+            ),
+            (
+                Notify::Down(RemoteHeld::Keycode(29)),
+                "NotifyKeyboardKeycode",
+                (29, 1),
+            ),
+            (
+                Notify::Up(RemoteHeld::Keysym(0x0100_754c)),
+                "NotifyKeyboardKeysym",
+                (0x0100_754c, 0),
+            ),
+            (
+                Notify::Motion(1.5, 2.75),
+                "NotifyPointerMotionAbsolute",
+                (0, 0),
+            ),
+            (Notify::Wheel(-1), "NotifyPointerAxisDiscrete", (0, 0)),
+        ] {
+            let server = async {
+                let message = next_call(&mut calls).await;
+                let header = message.header();
+                assert_eq!(header.interface().unwrap().as_str(), REMOTE);
+                assert_eq!(header.member().unwrap().as_str(), name);
+                let (path, options) = match event {
+                    Notify::Motion(..) => {
+                        let (path, options, node, x, y): (
+                            OwnedObjectPath,
+                            Properties,
+                            u32,
+                            f64,
+                            f64,
+                        ) = message.body().deserialize().unwrap();
+                        assert_eq!((node, x, y), (42, 1.5, 2.75));
+                        (path, options)
+                    }
+                    Notify::Wheel(_) => {
+                        let (path, options, axis, steps): (OwnedObjectPath, Properties, u32, i32) =
+                            message.body().deserialize().unwrap();
+                        assert_eq!((axis, steps), (0, -1));
+                        (path, options)
+                    }
+                    _ => {
+                        let (path, options, code, down): (OwnedObjectPath, Properties, i32, u32) =
+                            message.body().deserialize().unwrap();
+                        assert_eq!((code, down), expected);
+                        (path, options)
+                    }
+                };
+                assert_eq!(path, session);
+                assert!(options.is_empty());
+                bus.reply(&header, &()).await.unwrap();
+            };
+            let (sent, ()) = tokio::join!(notify(&client, &session, 42, event), server);
+            sent.unwrap();
+        }
     }
 }

@@ -151,6 +151,19 @@ impl Session {
         }
     }
 
+    fn pointing_source(&self) -> Option<&CleanSource> {
+        self.baseline
+            .as_ref()
+            .filter(|b| b.pointable)
+            .map(|b| &b.screen.source)
+    }
+
+    fn retire_pointing(&mut self) {
+        if let Some(base) = &mut self.baseline {
+            base.pointable = false;
+        }
+    }
+
     pub(super) async fn publish(
         &mut self,
         ctx: &Ctx,
@@ -165,9 +178,9 @@ impl Session {
             id,
             revision,
             view,
-            data,
         } = frame;
-        let clear = matches!(view, View::Clear);
+        let clear = matches!(view, Ok(View::Clear(_)));
+        let mark = matches!(view, Ok(View::Mark(_)));
         if clear && self.surface != self.snapshot().map(|s| s.surface) {
             return Ok(());
         }
@@ -178,22 +191,19 @@ impl Session {
                     .visual
                     .as_ref()
                     .is_some_and(|wait| wait.offered != Some(offered))
-                || (matches!(view, View::Mark { .. })
+                || (mark
                     && self
-                        .clean_source
-                        .as_ref()
+                        .pointing_source()
                         .is_none_or(|s| (s.id, s.revision) != (id, revision))))
         {
             return Ok(());
         }
-        if matches!(view, View::Mark { .. })
-            && matches!(self.pointing.front(), Some((_, _, Some(_))))
-        {
+        if mark && matches!(self.pointing.front(), Some((_, _, Some(_)))) {
             // Owner has already replaced this cue (including hint -> physical F8).
             // Keep both edges when a short hold has already ended.
             return Ok(());
         }
-        let data = match data {
+        let view = match view {
             Err(_)
                 if self
                     .visual
@@ -206,53 +216,82 @@ impl Session {
             }
             other => other?,
         };
-        let delivery = FrameDelivery {
-            recipient: FrameRecipient::Inference(exchange),
-            frame: offered,
-            source: ObservationRef {
-                surface_id: self.surface.map_or(0, |s| s.surface_id),
-                observation_id: id.try_into().map_err(|_| invalid_response())?,
-            },
-            view: match view {
-                View::Mark { .. } => FrameView::Decorated,
-                View::Screen { .. } => FrameView::Clean,
-                View::Clear => FrameView::CleanPostPointing,
-            },
-            acknowledged_baseline: if data.is_none() {
-                self.baseline.map(|b| b.frame)
-            } else {
-                None
-            },
+        let (kind, jpeg, unchanged) = match &view {
+            View::Mark(data) => (FrameView::Decorated, data, None),
+            View::Clear(data) => (FrameView::CleanPostPointing, data.as_ref(), None),
+            View::Screen {
+                jpeg, unchanged, ..
+            } => (FrameView::Clean, jpeg.as_ref(), *unchanged),
         };
-        if let Some(data) = data {
-            connection.enqueue_image(ctx, data).await?;
+        let mut delivery = FrameDelivery::inference(
+            exchange,
+            offered,
+            self.surface.map_or(0, |s| s.surface_id),
+            id,
+            kind,
+        )?;
+        let previous = self.baseline.as_ref().map(|b| b.delivery);
+        delivery.acknowledged_baseline = unchanged;
+        if unchanged.is_none() {
+            connection.enqueue_image(ctx, jpeg).await?;
+            if mark {
+                // Even a partially flushed mark may reach the peer during
+                // cancellation. Keep its replacement ready before polling reads.
+                let base = self.baseline.as_ref().ok_or_else(invalid_response)?;
+                self.marked_source = Some(Replacement {
+                    id,
+                    revision,
+                    exchange,
+                    jpeg: base.jpeg.clone(),
+                });
+            }
             if !self
                 .flush_image(ctx, destination, connection, input)
                 .await?
             {
                 return Ok(());
             }
-        } else {
-            self.usage.record_skipped_frame();
+        }
+        if clear {
+            self.marked_source = None;
         }
         if !self.eligible() || exchange != self.exchange() {
             return Ok(());
         }
-        if let View::Mark { clean } = view {
-            self.marked_source = Some((id, revision, clean));
+        if mark {
             return self.delivered(destination, delivery, None).await;
         }
-        self.marked_source = None;
-        let Some(ack) = delivery.inference_ack(exchange, offered, self.baseline) else {
+        let Some(ack) = delivery.inference_ack(exchange, offered, previous) else {
             return Ok(());
         };
         let ready = self.visual.as_ref().map_or(Ok(false), |wait| {
-            wait.ready(self.active.as_ref(), revision, delivery, self.baseline)
+            wait.ready(self.active.as_ref(), revision, delivery, previous)
         });
-        if let View::Screen { digest, source } = view {
-            self.clean_source = Some(source);
-            self.digest = Some(digest);
+        // No candidate becomes reusable on encode, enqueue, or a failed
+        // receipt. Recheck the binding after backpressure on the event queue.
+        self.delivered(destination, delivery, Some(ack)).await?;
+        if !self.eligible() || exchange != self.exchange() {
+            return Ok(());
+        }
+        self.marked_source = None;
+        if let View::Screen { screen, jpeg, .. } = view {
+            // A fresh ID may point at the same pixels. Keep the actual
+            // upload receipt as the sole base for subsequent aliases.
+            let uploaded = if unchanged.is_some() {
+                self.usage.record_skipped_frame();
+                previous.ok_or_else(invalid_response)?
+            } else {
+                delivery
+            };
+            self.baseline = Some(Baseline {
+                screen: *screen,
+                delivery: uploaded,
+                jpeg,
+                pointable: true,
+            });
             self.pacer.feedback(FrameAck::Delivered(offered));
+        } else if let Some(base) = &mut self.baseline {
+            base.delivery = delivery;
         }
         if let crate::frame::FrameDelivery::Unchanged {
             last_sent_observation_id,
@@ -261,12 +300,9 @@ impl Session {
         {
             self.scene.observation_id = Some(last_sent_observation_id);
         } else {
-            self.baseline = Some(delivery);
-            self.gate.mark_sent(id);
             self.scene.observation_id = Some(id);
             self.scene.revision = revision;
         }
-        self.delivered(destination, delivery, Some(ack)).await?;
         if self.epoch.is_none() {
             self.awaiting_turn = true;
         }
@@ -361,56 +397,47 @@ impl Session {
 
     // Edges bypass the static-scene gate. Only the usual successful dispatch
     // path above can acknowledge either the mark or its clean replacement.
-    pub(super) fn admit_pointing(&mut self, edge: u32) {
+    pub(super) fn admit_pointing(&mut self, image_limit: Option<(u32, u32)>) {
         while let Some((source, revision, position)) = self.pointing.pop_front() {
             let id = source.observation_id;
-            let (view, pixels) = match position {
+            let (exchange, cached) = match position {
                 Some(_)
                     if self
-                        .clean_source
-                        .as_ref()
+                        .pointing_source()
                         .is_some_and(|s| s.matches(&source, revision)) =>
                 {
-                    (
-                        View::Mark {
-                            clean: source.frame.clone(),
-                        },
-                        source.frame,
-                    )
+                    (self.exchange(), None)
                 }
                 None => {
-                    let Some((marked_id, marked_revision, clean)) = &self.marked_source else {
+                    let Some(marked) = &self.marked_source else {
                         continue;
                     };
-                    if (*marked_id, *marked_revision) != (id, revision) {
+                    if (marked.id, marked.revision) != (id, revision) {
                         continue;
                     }
-                    (View::Clear, clean.clone())
+                    (marked.exchange, Some(marked.jpeg.clone()))
                 }
                 _ => continue,
             };
             let offered = self.next_sequence();
-            let exchange = self.exchange();
             self.encoding.push(
                 async move {
-                    let data = async {
-                        let pixels = if let Some(point) = position {
-                            tokio::task::spawn_blocking(move || pointing_view(&pixels, point))
-                                .await
-                                .map_err(|_| invalid_response())??
-                        } else {
-                            pixels
-                        };
-                        media::realtime_jpeg(pixels, edge).await.map(Some)
-                    }
-                    .await;
+                    let view = match cached {
+                        Some(jpeg) => Ok(View::Clear(jpeg)),
+                        None => BrainVisual {
+                            source: &source,
+                            scene_revision: revision,
+                        }
+                        .realtime_jpeg(image_limit, position)
+                        .await
+                        .map(View::Mark),
+                    };
                     EncodedFrame {
                         exchange,
                         offered,
                         id,
                         revision,
                         view,
-                        data,
                     }
                 }
                 .boxed(),
@@ -419,7 +446,7 @@ impl Session {
         }
     }
 
-    fn admit_latest(&mut self, edge: u32) {
+    fn admit_latest(&mut self, image_limit: Option<(u32, u32)>) {
         if self.latest.is_none()
             || FramePacer::next_recipient([((), &mut self.pacer)], Instant::now()).is_none()
         {
@@ -437,40 +464,42 @@ impl Session {
                     offered,
                 );
             }
-            let decision = self.gate.observe(&observation);
-            let digest = xxhash_rust::xxh3::xxh3_128(observation.frame.as_raw());
-            let skip = self.marked_source.is_none()
-                && self.digest == Some(digest)
-                && self
-                    .baseline
-                    .is_some_and(|base| base.recipient == FrameRecipient::Inference(exchange))
-                && !decision.send_frame
-                && decision.reason == FrameReason::Unchanged
-                && self.scene.revision == revision;
+            let visual = BrainVisual {
+                source: &observation,
+                scene_revision: revision,
+            };
+            let screen = Screen::new(&visual, self.surface, image_limit);
+            let cached = self
+                .baseline
+                .as_ref()
+                .filter(|base| {
+                    self.scene.revision == revision && base.matches(&screen, exchange, offered)
+                })
+                .map(|base| (base.jpeg.clone(), base.delivery.frame));
+            let marked = self.marked_source.is_some();
             self.encoding.push(
                 async move {
+                    let data = match cached {
+                        Some((jpeg, frame)) => Ok((jpeg, (!marked).then_some(frame))),
+                        None => BrainVisual {
+                            source: &observation,
+                            scene_revision: revision,
+                        }
+                        .realtime_jpeg(image_limit, None)
+                        .await
+                        .and_then(Baseline::cache_jpeg)
+                        .map(|jpeg| (jpeg, None)),
+                    };
                     EncodedFrame {
                         exchange,
                         offered,
                         id: observation.observation_id,
                         revision,
-                        view: View::Screen {
-                            digest,
-                            source: CleanSource {
-                                id: observation.observation_id,
-                                revision,
-                                bounds: observation.bounds,
-                                monitors: observation.monitors,
-                                pixels: Arc::downgrade(&observation.frame),
-                            },
-                        },
-                        data: if skip {
-                            Ok(None)
-                        } else {
-                            media::realtime_jpeg(observation.frame, edge)
-                                .await
-                                .map(Some)
-                        },
+                        view: data.map(|(jpeg, unchanged)| View::Screen {
+                            screen: Box::new(screen),
+                            jpeg,
+                            unchanged,
+                        }),
                     }
                 }
                 .boxed(),
@@ -522,9 +551,9 @@ impl Session {
                 }
             }
             if drained || self.visual.is_some() {
-                self.admit_pointing(connection.vision_max_edge);
+                self.admit_pointing(connection.image_limit);
                 if self.encoding.is_empty() {
-                    self.admit_latest(connection.vision_max_edge);
+                    self.admit_latest(connection.image_limit);
                 }
                 return Ok(());
             }
@@ -573,7 +602,7 @@ impl Session {
                         )
                         .await?;
                     } else {
-                        self.admit_latest(connection.vision_max_edge);
+                        self.admit_latest(connection.image_limit);
                     }
                 }
             }
@@ -603,7 +632,7 @@ impl Session {
         ctx: &Ctx,
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
-        self.clean_source = None;
+        self.baseline = None;
         self.done_while_pending = false;
         self.awaiting_turn = false;
         if self.owner.is_some()
@@ -633,6 +662,7 @@ impl Session {
         }
         self.turns_ended += 1;
         self.malformed_calls = 0;
+        self.batches = ToolBatches::default();
         if self.active.is_some()
             && self.playback.received != 0
             && (self.capabilities.truncate || self.capabilities.cumulative_ack)
@@ -687,8 +717,7 @@ impl Session {
                     && cue.observation_id == observation.observation_id
                     && (cue.point.is_none()
                         || self
-                            .clean_source
-                            .as_ref()
+                            .pointing_source()
                             .is_some_and(|s| s.matches(&observation, scene_revision)))
                     && self.can_upload()
                 {
@@ -744,6 +773,7 @@ impl Session {
                     return Ok(());
                 }
                 let target = PostAction::for_result(name, result, self.scene.observation_id);
+                self.batches.settle(command_id, Some(result))?;
                 let mut output = result.wire_payload();
                 if self.owner.is_none() {
                     self.stage_transcripts();
@@ -769,7 +799,7 @@ impl Session {
                                     .is_some_and(|a| a.origin == step.origin)
                         })
                         .map(|(_, step)| step.clone());
-                    self.clean_source = None;
+                    self.retire_pointing();
                     self.scene.observation_id = None;
                     if self.capabilities.vision && (self.owner.is_none() || step.is_some()) {
                         let deadline = state
@@ -868,7 +898,7 @@ impl Session {
                 "Post-action screen unavailable"
             );
             self.scene.observation_id = None;
-            self.clean_source = None;
+            self.retire_pointing();
             self.latest = None;
             self.encoding.clear();
             self.pacer.cancel();
@@ -1188,6 +1218,7 @@ impl Session {
                                 self.staged.abort();
                             }
                             if let Some((_, authority)) = pending {
+                                self.batches.settle(&id, None)?;
                                 invalidated |= authority.turn_id == self.turns_ended + 1;
                                 events
                                     .emit(BrainEvent::ToolWithdrawn {
@@ -1266,9 +1297,12 @@ impl Session {
             self.invalidate();
             // Barge-in keeps this socket. Erase a visible cue without crediting
             // the retired observation to the next turn.
-            if let Some((_, _, clean)) = self.marked_source.take() {
-                let data = media::realtime_jpeg(clean, connection.vision_max_edge).await?;
-                connection.dispatch(ctx, Outbound::Image(data)).await?;
+            if let Some(clean) = self.marked_source.take()
+                && self.surface == self.snapshot().map(|s| s.surface)
+            {
+                connection
+                    .dispatch(ctx, Outbound::Image(&clean.jpeg))
+                    .await?;
                 self.uploaded();
             }
         }
@@ -1278,13 +1312,10 @@ impl Session {
         self.visual = None;
         self.pacer.cancel();
         self.baseline = None;
-        self.digest = None;
         self.encoding.clear();
         self.pointing.clear();
-        self.clean_source = None;
         self.latest = None;
         self.scene = tools::Scene::default();
-        self.gate = FrameGate::default();
     }
 
     pub(super) async fn interrupt(
@@ -1308,6 +1339,7 @@ impl Session {
         self.transcript.clear();
         self.answer.clear();
         self.pending.clear();
+        self.batches = ToolBatches::default();
         self.deferred_tools.clear();
 
         self.turns_ended += 1;
@@ -1400,8 +1432,9 @@ impl Session {
 
         // Do not let a queued motion overtake the owner's transition to a
         // review or action. Its explicit clean replacement is still eligible.
-        self.clean_source = None;
+        self.retire_pointing();
         self.malformed_calls = 0;
+        let mut admitted = HashMap::new();
         for (id, name, update) in batch {
             if !self.eligible()
                 || self
@@ -1423,12 +1456,9 @@ impl Session {
             if self.audio_policy != AudioPolicy::Continuous {
                 Self::remember_id(&mut self.seen_calls, id.clone());
             }
-            let mut event = self.scene.event(
-                ctx,
-                &mut self.seq,
-                id,
-                update.map_err(|failure| failure.error)?,
-            );
+            let update = update.map_err(|failure| failure.error)?;
+            admitted.insert(id.clone(), update.clone());
+            let mut event = self.scene.event(ctx, &mut self.seq, id, update);
             // Keep the validated response generation even without a new frame.
             // Owner can then Nack tools that cannot recover the scene.
             if let Some(binding) = &self.active
@@ -1438,6 +1468,7 @@ impl Session {
             }
             events.emit(event).await?;
         }
+        self.batches.admit(admitted);
         Ok(())
     }
     // A reply can start playing well before turnComplete. Commit the previous

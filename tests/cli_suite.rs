@@ -19,9 +19,24 @@ fn help_describes_all_four_commands_and_their_options() {
         ),
         (
             vec!["run", "--help"],
-            vec!["--config", "--prompt", "--text-only", "--headless", "--dev"],
+            vec![
+                "--config",
+                "--prompt",
+                "--text-only",
+                "--headless",
+                "--dev",
+                "--transcript",
+            ],
         ),
-        (vec!["doctor", "--help"], vec!["--config", "--json"]),
+        (
+            vec!["doctor", "--help"],
+            vec![
+                "--config",
+                "--json",
+                "--list-microphones",
+                "--test-microphone",
+            ],
+        ),
         (
             vec!["record", "--help"],
             vec!["start", "stop", "status", "--json"],
@@ -56,13 +71,59 @@ fn help_describes_all_four_commands_and_their_options() {
 }
 
 #[test]
-fn dev_trace_conflicts_with_json_on_either_side_of_run() {
-    for args in [["run", "--dev", "--json"], ["--json", "run", "--dev"]] {
+fn explicit_json_usage_errors_are_single_redacted_objects() {
+    for args in [
+        &["--json"][..],
+        &["--json", "--locale", "zh-CN"],
+        &["run", "--dev", "--json"],
+        &["--json", "run", "--dev"],
+        &["run", "--headless", "--transcript", "--json"],
+        &["--json", "run", "--transcript"],
+        &["--json", "provider", "--secret=private-sentinel"],
+        &["--json", "provider", "private-sentinel"],
+        &["doctor", "--hud-scale", "private-sentinel", "--json"],
+        &["doctor", "--auth", "--test-microphone", "--json"],
+        &[
+            "doctor",
+            "--list-microphones",
+            "--test-microphone",
+            "--json",
+        ],
+        &["bench", "--json"],
+    ] {
         let output = Command::new(BIN).args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("--dev") && stderr.contains("--json"));
-        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stdout.iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            serde_json::json!({"ok":false,"error":"usage","detail":"Invalid command line arguments"})
+        );
+    }
+    for flag in ["--help", "--version"] {
+        let output = Command::new(BIN).args(["--json", flag]).output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("deskdive"));
+    }
+}
+
+#[test]
+fn invalid_mcp_arguments_keep_stdout_empty_and_redact_diagnostics() {
+    for args in [
+        &[
+            "--locale",
+            "zh-CN",
+            "mcp",
+            "--secret=private-sentinel",
+            "--json",
+        ][..],
+        &["--json", "mcp", "--review-policy", "private-sentinel"],
+        &["--json", "--review-policy=bogus", "mcp", "--headless"],
+    ] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-sentinel"));
     }
 }
 
@@ -90,6 +151,7 @@ fn printed_mcp_config_preserves_headless_without_starting_a_session() {
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .env("DESKDIVE_SESSION", "invalid")
+        .env("DESKDIVE_REVIEW_POLICY", "unattended")
         .output()
         .unwrap();
     assert!(
@@ -288,6 +350,82 @@ fn usage_and_runtime_errors_have_distinct_exit_codes() {
         .unwrap();
     assert_eq!(failure.status.code(), Some(1));
     assert!(failure.stdout.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_microphones_are_local_and_honor_config_and_device_override() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let recorder = home.join("arecord");
+    fs::write(
+        &recorder,
+        r#"#!/bin/sh
+echo "$*" >> calls
+if [ "$1" = "-L" ]; then
+    printf 'usb\n  USB headset\nline\n  Line in\nprivate-dup\nprivate-dup\n'
+else
+    printf '\001\000'
+    /usr/bin/head -c 638 /dev/zero
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let file = home.join("mic.toml");
+    fs::write(&file, format!(
+        "version=1\n[control]\nmicrophone='usb'\n[routing]\nbrain='chat'\n[providers.chat]\nkind='openai-compat'\nmodel='m'\nendpoint='http://{}/v1'\n",
+        listener.local_addr().unwrap()
+    )).unwrap();
+    let command = |args: &[&str]| {
+        let mut cmd = management(home, &["doctor", "--locale", "de"]);
+        cmd.current_dir(home)
+            .env("PATH", home)
+            .arg("--config")
+            .arg(&file)
+            .args(args);
+        cmd
+    };
+    let devices = json_result(command(&["--list-microphones"]), 0);
+    assert_eq!(
+        devices["microphones"][0],
+        serde_json::json!({"id":"usb","name":"USB headset"})
+    );
+    assert_eq!(fs::read_to_string(home.join("calls")).unwrap(), "-L\n");
+    for (args, id) in [
+        (&["--test-microphone"][..], "usb"),
+        (&["--test-microphone", "line"], "line"),
+    ] {
+        let test = json_result(command(args), 0);
+        assert_eq!(test["device"]["id"], id);
+        assert_eq!(test["sample_rate_hz"], 16000);
+        assert_eq!(test["packets"], 1);
+        assert_eq!(test["peak"], 1);
+        assert_eq!(test["status"], "active");
+        assert!(
+            fs::read_to_string(home.join("calls"))
+                .unwrap()
+                .ends_with(&format!("-D {id}\n"))
+        );
+    }
+    for (id, reason) in [
+        ("private-missing", "not found"),
+        ("private-dup", "ambiguous"),
+    ] {
+        let output = command(&["--test-microphone", id]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(body["ok"], false);
+        assert!(body["detail"].as_str().unwrap().contains(reason), "{body}");
+        for stream in [output.stdout, output.stderr] {
+            assert!(!String::from_utf8_lossy(&stream).contains(id));
+        }
+    }
+    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    assert!(!home.join("recordings").exists());
 }
 
 #[cfg(target_os = "linux")]
@@ -509,19 +647,21 @@ fn localized_doctor_uses_the_hud_locale_and_preserves_english_json() {
         ] {
             assert!(human.contains(catalog.text(key)), "{human}");
         }
-        assert!(
-            human.contains(
-                &catalog
-                    .text(DoctorFixPrefix)
-                    .replace("{fix}", "xvfb-run -a deskdive doctor")
-            )
-        );
         assert!(run(&["--auth"]).contains(catalog.text(DoctorCheckRealtimeAuth)));
 
         let json = run(&["--json"]);
         assert_eq!(json, run(&["--locale", "en", "--json"]));
         let report: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(check(&report, "DISPLAY")["ok"], false);
+        let display = check(&report, "DISPLAY");
+        assert_eq!(display["ok"], false);
+        let fix = display["fix"].as_str().unwrap();
+        assert!(matches!(
+            fix,
+            "DISPLAY=:0 deskdive doctor --session x11"
+                | "deskdive run --headless --text-only"
+                | "xvfb-run -a deskdive doctor"
+        ));
+        assert!(human.contains(&catalog.text(DoctorFixPrefix).replace("{fix}", fix)));
         let recording = check(&report, "Screen recording");
         assert_eq!(recording["ok"], true);
         assert!(recording["fix"].is_null());
@@ -613,6 +753,7 @@ fn json_doctor_keeps_machine_output_clean_and_suggests_single_line_fixes() {
         } else {
             let fix = check["fix"].as_str().unwrap();
             assert!(!fix.is_empty() && !fix.contains(['\n', '\r']));
+            assert!(!fix.contains("-listen tcp"));
             assert!(suggestions.contains(&check["fix"]));
         }
     }
@@ -2057,18 +2198,189 @@ async fn standalone_remember_persists_and_exits_at_eof() {
 }
 
 #[cfg(target_os = "linux")]
+fn full_stderr() -> (std::io::PipeReader, std::io::PipeWriter) {
+    use std::{io::Write, os::fd::AsRawFd};
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    // SAFETY: writer owns the pipe descriptor throughout this size query.
+    let capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+    assert!(capacity > 0);
+    writer.write_all(&vec![0; capacity as usize]).unwrap();
+    (reader, writer)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transcript_exits_with_full_or_closed_stderr() {
+    use std::{process::Stdio, time::Duration};
+
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("session.toml");
+    std::fs::write(&config, "version=1\n[routing]\nbrain='disabled'\n").unwrap();
+    for closed in [true, false] {
+        for missing in [false, true] {
+            let (reader, writer) = full_stderr();
+            if closed {
+                drop(reader);
+            }
+            let path = if missing {
+                home.path().join("missing.toml")
+            } else {
+                config.clone()
+            };
+            let mut child = tokio::process::Command::new(BIN)
+                .env_clear()
+                .env("HOME", home.path())
+                .args([
+                    "run",
+                    "--headless",
+                    "--text-only",
+                    "--transcript",
+                    "--log=debug",
+                    "--config",
+                ])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stderr(writer)
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("shutdown blocked on stderr")
+                .unwrap();
+            assert_eq!(status.code(), Some(i32::from(missing)), "closed={closed}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn headless_transcript_shows_only_local_stderr_and_binds_the_selected_microphone() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let home = tempfile::tempdir().unwrap();
+    let arecord = home.path().join("arecord");
+    fs::write(
+        &arecord,
+        r#"#!/bin/sh
+if [ "$1" = "-L" ]; then echo desk; exit; fi
+case "$*" in *"-D desk") ;; *) exit 1 ;; esac
+/usr/bin/head -c 6400 /dev/zero | /usr/bin/tr '\000' '\010'
+/usr/bin/head -c 22400 /dev/zero
+exec /usr/bin/sleep 5
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(arecord, fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let file = home.path().join("voice.toml");
+    fs::write(
+        &file,
+        format!(
+            r#"
+version = 1
+[control]
+microphone = 'desk'
+wake_enabled = true
+wake_words = ['Dive']
+early_asr_ms = 600
+[routing]
+speech = 'mic'
+[providers.mic]
+kind = 'openai-transcribe'
+model = 'base'
+endpoint = 'http://{}/v1'
+"#,
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let log = home.path().join("session.log");
+    let mut child = tokio::process::Command::new(BIN)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", home.path())
+        .args(["run", "--headless", "--transcript", "--config"])
+        .arg(file)
+        .arg("--log-file")
+        .arg(&log)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let mut stderr = String::new();
+    let exchange = async {
+        let mut client = BufReader::new(listener.accept().await.unwrap().0);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(client.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(size) = line.to_lowercase().strip_prefix("content-length: ") {
+                length = size.trim().parse().unwrap();
+            }
+        }
+        client.read_exact(&mut vec![0; length]).await.unwrap();
+        client.write_all(concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"type\":\"transcript.text.delta\",\"delta\":\"Die open\"}\n\n"
+        ).as_bytes()).await.unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            stderr.push_str(&line);
+            stderr.push('\n');
+            if line.contains("Draft: Die open") {
+                client.write_all(b"data: {\"type\":\"transcript.text.done\",\"text\":\"Die open Notepad\"}\n\n").await.unwrap();
+            }
+            if line.contains("Ignored (not_addressed)") {
+                break;
+            }
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(6), exchange).await;
+    assert!(done.is_ok(), "{stderr}");
+    for line in [
+        "Draft: Die open",
+        "Final: Die open Notepad",
+        "Ignored (not_addressed): Die open Notepad",
+    ] {
+        assert!(stderr.contains(line), "{stderr}");
+    }
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"quit\n")
+        .await
+        .unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("Die open"));
+    assert!(!fs::read_to_string(log).unwrap().contains("Die open"));
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn run_text_prompt_without_a_display_waits_for_the_reply_at_eof() {
-    run_text_prompt(false).await;
+    run_text_prompt(false, false).await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn standalone_dev_trace_goes_only_to_stderr() {
-    run_text_prompt(true).await;
+    run_text_prompt(true, false).await;
 }
 
-/// Writes a config in `home` for a loopback Brain that answers one "hello".
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn transcript_with_dev_trace_completes_with_blocked_stderr() {
+    run_text_prompt(true, true).await;
+}
+
 #[cfg(target_os = "linux")]
 async fn ready_brain(home: &std::path::Path) -> (std::path::PathBuf, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2124,62 +2436,6 @@ endpoint = "http://{}/v1"
 }
 
 #[cfg(target_os = "linux")]
-async fn run_text_prompt(dev: bool) {
-    use std::{process::Stdio, time::Duration};
-    let home = tempfile::tempdir().unwrap();
-    let (file, server) = ready_brain(home.path()).await;
-    let child = tokio::process::Command::new(BIN)
-        .kill_on_drop(true)
-        .args([
-            "run",
-            "--text-only",
-            "--headless",
-            "--prompt",
-            "hello",
-            "--config",
-        ])
-        .arg(file)
-        .args(dev.then_some("--dev"))
-        .env_remove("DISPLAY")
-        .env_remove("WAYLAND_DISPLAY")
-        .env_remove("DESKDIVE_SESSION")
-        .env_remove("MISSING_MIC_KEY")
-        .env("RUST_LOG", "trace")
-        .env("HOME", home.path())
-        .stdin(Stdio::null())
-        .output();
-    let output = tokio::time::timeout(Duration::from_secs(8), child)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    server.await.unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(stderr.contains("[dev]"), dev, "{stderr}");
-    if dev {
-        assert!(
-            stderr
-                .lines()
-                .any(|s| s.contains("[dev]") && s.contains("event=text_delta"))
-        );
-        assert!(
-            stderr
-                .lines()
-                .filter(|s| s.contains("[dev]"))
-                .all(|s| !s.contains("hello") && !s.contains("ready."))
-        );
-    }
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        "I am ready."
-    );
-}
-
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn standalone_run_survives_a_closed_stderr() {
     use std::{process::Stdio, time::Duration};
@@ -2226,6 +2482,71 @@ async fn standalone_run_survives_a_closed_stderr() {
         "I am ready."
     );
     server.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn run_text_prompt(dev: bool, blocked_transcript: bool) {
+    use std::{process::Stdio, time::Duration};
+    let home = tempfile::tempdir().unwrap();
+    let (file, server) = ready_brain(home.path()).await;
+    let mut command = tokio::process::Command::new(BIN);
+    command
+        .kill_on_drop(true)
+        .args([
+            "run",
+            "--text-only",
+            "--headless",
+            "--prompt",
+            "hello",
+            "--config",
+        ])
+        .arg(file)
+        .args(dev.then_some("--dev"))
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DESKDIVE_SESSION")
+        .env_remove("MISSING_MIC_KEY")
+        .env("RUST_LOG", "trace")
+        .env("HOME", home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let _reader = blocked_transcript.then(|| {
+        let (reader, writer) = full_stderr();
+        command.arg("--transcript").stderr(writer);
+        reader
+    });
+    let child = command.spawn().unwrap().wait_with_output();
+    let output = tokio::time::timeout(Duration::from_secs(8), child)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    server.await.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expect_trace = dev && !blocked_transcript;
+    assert_eq!(stderr.contains("[dev]"), expect_trace, "{stderr}");
+    if expect_trace {
+        assert!(
+            stderr
+                .lines()
+                .any(|s| s.contains("[dev]") && s.contains("event=text_delta"))
+        );
+        assert!(
+            stderr
+                .lines()
+                .filter(|s| s.contains("[dev]"))
+                .all(|s| !s.contains("hello") && !s.contains("ready."))
+        );
+    }
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "I am ready."
+    );
 }
 
 #[test]
@@ -2458,7 +2779,7 @@ async fn ipc_command(
     expected: deskdive::daemon::IpcRequest,
     reply: deskdive::daemon::IpcResponse,
 ) -> std::process::Output {
-    ipc_session(noun, args, [(expected, reply)], b"").await
+    ipc_session(noun, args, [(expected, reply)], b"", 0o600).await
 }
 
 #[cfg(unix)]
@@ -2467,9 +2788,45 @@ async fn ipc_session(
     args: &[&str],
     exchanges: impl IntoIterator<Item = (deskdive::daemon::IpcRequest, deskdive::daemon::IpcResponse)>,
     stdin: &[u8],
+    socket_mode: u32,
 ) -> std::process::Output {
-    let stderr = std::process::Stdio::piped();
-    ipc_session_with_stderr(noun, args, exchanges, stdin, stderr).await
+    ipc_session_with_stderr(
+        noun,
+        args,
+        exchanges,
+        stdin,
+        socket_mode,
+        std::process::Stdio::piped(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_run_survives_a_closed_stderr() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    let status: deskdive::daemon::DaemonStatus = serde_json::from_value(serde_json::json!({
+        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+    })).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = ipc_session_with_stderr(
+        "run",
+        &["--headless"],
+        [
+            (
+                IpcRequest::StatusCurrent,
+                IpcResponse::Status(status.clone()),
+            ),
+            (IpcRequest::StatusCurrent, IpcResponse::Status(status)),
+        ],
+        b"quit\n",
+        0o600,
+        writer.into(),
+    )
+    .await;
+    assert_eq!(output.status.code(), Some(0));
 }
 
 #[cfg(unix)]
@@ -2478,19 +2835,26 @@ async fn ipc_session_with_stderr(
     args: &[&str],
     exchanges: impl IntoIterator<Item = (deskdive::daemon::IpcRequest, deskdive::daemon::IpcResponse)>,
     stdin: &[u8],
+    socket_mode: u32,
     stderr: std::process::Stdio,
 ) -> std::process::Output {
     use deskdive::daemon::{IPC_PROTOCOL_VERSION, ipc::IpcWireRequest};
     use std::{os::unix::fs::PermissionsExt, process::Stdio};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let home = tempfile::tempdir_in("/tmp").unwrap();
-    let run = home.path().join(".config/deskdive/run");
-    std::fs::create_dir_all(&run).unwrap();
-    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = tempfile::Builder::new()
+        .prefix("d")
+        .rand_bytes(5)
+        .tempdir()
+        .unwrap();
+    let run = &deskdive::runtime_scope::RuntimePaths::resolve()
+        .unwrap()
+        .scoped;
+    std::fs::create_dir_all(run).unwrap();
+    std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o700)).unwrap();
     let endpoint = run.join("deskdive.sock");
     let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
-    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(socket_mode)).unwrap();
     let mut command = tokio::process::Command::new(BIN);
     command
         .env("HOME", home.path())
@@ -2523,6 +2887,8 @@ async fn ipc_session_with_stderr(
     })
     .await
     .unwrap();
+    drop(listener);
+    std::fs::remove_file(endpoint).unwrap();
     output
 }
 
@@ -2672,6 +3038,7 @@ async fn attached_mcp_hud_auto_reports_resident_visibility_without_changing_tool
                 (IpcRequest::StatusCurrent, reply),
             ],
             b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n",
+            0o600,
         )
         .await;
         assert!(output.status.success(), "{output:?}");
@@ -2686,162 +3053,62 @@ async fn attached_mcp_hud_auto_reports_resident_visibility_without_changing_tool
 
 #[cfg(unix)]
 #[tokio::test]
-async fn attached_run_rejects_dev_trace_after_read_only_status() {
+async fn attached_prompt_permission_denied_preserves_the_ipc_error() {
     use deskdive::daemon::{IpcRequest, IpcResponse};
-    let status = serde_json::from_value(serde_json::json!({
-        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
-        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
-    })).unwrap();
-    let output = ipc_command(
-        "run",
-        &["--dev", "--headless", "--prompt", "hello"],
-        IpcRequest::StatusCurrent,
-        IpcResponse::Status(status),
-    )
-    .await;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(
-        stderr.contains("--dev") && stderr.contains("standalone"),
-        "{stderr}"
-    );
-    assert!(!stderr.contains("[dev]"));
-    assert!(output.stdout.is_empty());
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn attached_run_survives_a_closed_stderr() {
-    use deskdive::daemon::{IpcRequest, IpcResponse};
-    let status: deskdive::daemon::DaemonStatus = serde_json::from_value(serde_json::json!({
-        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
-        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
-    })).unwrap();
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let output = ipc_session_with_stderr(
+    let reply = IpcResponse::Status(serde_json::from_value(serde_json::json!({
+        "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance":{"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2},
+        "prompt_report":true
+    })).unwrap());
+    // Status can attach, but PromptWithReport requires a private socket.
+    let output = ipc_session(
         "run",
-        &["--headless"],
+        &["--headless", "--prompt", "hello", "--json"],
         [
-            (
-                IpcRequest::StatusCurrent,
-                IpcResponse::Status(status.clone()),
-            ),
-            (IpcRequest::StatusCurrent, IpcResponse::Status(status)),
+            (IpcRequest::StatusCurrent, reply.clone()),
+            (IpcRequest::StatusCurrent, reply),
         ],
-        b"quit\n",
-        writer.into(),
+        b"",
+        0o644,
     )
     .await;
-    assert_eq!(output.status.code(), Some(0));
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn uplink_steer_timeout_reports_uncertain_delivery() {
-    use deskdive::daemon::{IpcRequest, IpcResponse, JobRef};
-    let job_ref = JobRef(uuid::Uuid::new_v4());
-    let output = ipc_command(
-        "uplink",
-        &["steer", &job_ref.0.to_string(), "pause"],
-        IpcRequest::UplinkSteer {
-            job_ref,
-            text: "pause".into(),
-        },
-        IpcResponse::Error {
-            code: "steer_timeout".into(),
-            message: "Steering timed out. Delivery unknown. Check job progress before retrying."
-                .into(),
-        },
-    )
-    .await;
-    assert_eq!(output.status.code(), Some(1));
-    let text = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(body["error"], "permission_denied");
     assert!(
-        text.contains("Delivery unknown. Check job progress before retrying."),
-        "{text}"
+        body["detail"]
+            .as_str()
+            .unwrap()
+            .contains("IPC permission denied")
     );
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn uplink_wire_preserves_cursors_and_delivery_in_json_and_translates_human_results() {
-    use deskdive::{
-        daemon::{
-            IpcRequest, IpcResponse, JobRef, SteerDelivery, SteerReceipt, UplinkProgressEntry,
-            UplinkProgressPage,
-        },
-        i18n::{I18nCatalog, Locale, MsgKey},
-    };
-    let job_ref = JobRef(uuid::Uuid::new_v4());
-    let id = job_ref.0.to_string();
-    let locale = I18nCatalog::new(Locale::Ru);
-    for (delivery, key, value) in [
-        (SteerDelivery::Queued, MsgKey::UplinkSteerQueued, "queued"),
-        (
-            SteerDelivery::Forwarded,
-            MsgKey::UplinkSteerForwarded,
-            "forwarded",
-        ),
-    ] {
-        let expected = IpcRequest::UplinkSteer {
-            job_ref,
-            text: "try again".into(),
-        };
-        let reply = IpcResponse::Steered(SteerReceipt { job_ref, delivery });
-        let mut args = vec!["steer", &id, "try again", "--locale", "ru"];
-        let output = ipc_command("uplink", &args, expected.clone(), reply.clone()).await;
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stdout).contains(locale.text(key)));
-        args.push("--json");
-        let output = ipc_command("uplink", &args, expected, reply).await;
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-            serde_json::json!({"steered":{"job_ref":id,"delivery":value}})
+async fn attached_run_rejects_standalone_diagnostics_after_read_only_status() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    for flag in ["--dev", "--transcript"] {
+        let status = serde_json::from_value(serde_json::json!({
+        "session": {"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+    })).unwrap();
+        let output = ipc_command(
+            "run",
+            &[flag, "--headless", "--prompt", "hello"],
+            IpcRequest::StatusCurrent,
+            IpcResponse::Status(status),
+        )
+        .await;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(flag) && stderr.contains("standalone"),
+            "{stderr}"
         );
+        assert!(!stderr.contains("[dev]"));
+        assert!(output.stdout.is_empty());
     }
-    let page = UplinkProgressPage {
-        job_ref,
-        entries: vec![UplinkProgressEntry {
-            seq: 8,
-            timestamp_ms: 42,
-            message: "testing\nnow".into(),
-        }],
-        next_cursor: 8,
-        finished: false,
-    };
-    let output = ipc_command(
-        "uplink",
-        &[
-            "progress", &id, "--after", "7", "--limit", "1", "--locale", "ru", "--json",
-        ],
-        IpcRequest::UplinkProgress {
-            job_ref,
-            after_seq: 7,
-            limit: Some(1),
-        },
-        IpcResponse::UplinkProgress(page.clone()),
-    )
-    .await;
-    assert!(output.status.success());
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
-        serde_json::json!({"uplink_progress": page})
-    );
-    let output = ipc_command(
-        "uplink",
-        &["progress", &id, "--locale", "ru"],
-        IpcRequest::UplinkProgress {
-            job_ref,
-            after_seq: 0,
-            limit: None,
-        },
-        IpcResponse::UplinkProgress(page),
-    )
-    .await;
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains(locale.text(MsgKey::UplinkProgress)) && text.contains("testing now"));
-    assert!(!text.contains("next_cursor") && !text.contains("job_ref"));
 }
 
 #[cfg(unix)]
@@ -2965,11 +3232,6 @@ mod terminal_contracts {
             "record start",
             "record stop",
             "record status",
-            "uplink",
-            "uplink prompt codex hello",
-            "uplink cancel 00000000-0000-0000-0000-000000000000",
-            "uplink steer 00000000-0000-0000-0000-000000000000 hello",
-            "uplink progress 00000000-0000-0000-0000-000000000000 --after 3 --limit 10",
             "usage",
             "history",
             "self-check",
@@ -3362,7 +3624,7 @@ mod terminal_contracts {
         }
     }
     #[tokio::test]
-    async fn steer_never_replays_a_timed_out_mutation() {
+    async fn reset_never_replays_a_timed_out_mutation() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Slow(AtomicUsize);
         impl DaemonIpc for Slow {
@@ -3370,20 +3632,13 @@ mod terminal_contracts {
                 &self,
                 req: IpcRequest,
             ) -> futures::future::BoxFuture<'_, io::Result<IpcResponse>> {
-                assert!(matches!(req, IpcRequest::UplinkSteer { .. }));
+                assert!(matches!(req, IpcRequest::ResetSession));
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async { Err(io::ErrorKind::TimedOut.into()) })
             }
         }
         let ipc = Slow(AtomicUsize::new(0));
-        let result = dispatch_uplink(
-            &ipc,
-            UplinkCommand::Steer {
-                job_ref: uuid::Uuid::new_v4(),
-                text: "one change".into(),
-            },
-        )
-        .await;
+        let result = dispatch_session(&ipc, SessionCommand::Reset).await;
         assert_eq!(ipc_output(result), Err(ExitStatusCode::Unavailable));
         assert_eq!(ipc.0.load(Ordering::Relaxed), 1);
     }
@@ -3452,24 +3707,6 @@ mod terminal_contracts {
             dispatch_memory(&ipc, &store, action).await.unwrap();
         }
         dispatch_session(&ipc, SessionCommand::Reset).await.unwrap();
-        dispatch_uplink(&ipc, UplinkCommand::List).await.unwrap();
-        dispatch_uplink(
-            &ipc,
-            UplinkCommand::Prompt {
-                name: "a".into(),
-                text: "b".into(),
-            },
-        )
-        .await
-        .unwrap();
-        dispatch_uplink(
-            &ipc,
-            UplinkCommand::Cancel {
-                job_ref: uuid::Uuid::nil(),
-            },
-        )
-        .await
-        .unwrap();
         use IpcRequest::*;
         assert!(matches!(
             ipc.0.lock().unwrap().as_slice(),
@@ -3479,9 +3716,6 @@ mod terminal_contracts {
                 MemoryForget { .. },
                 MemoryReload,
                 ResetSession,
-                UplinkList,
-                UplinkPrompt { .. },
-                UplinkCancel { .. }
             ]
         ));
         assert_eq!(dispatch_usage(&ledger, 1).unwrap().records, 0);
@@ -3507,7 +3741,6 @@ mod terminal_contracts {
         for args in [
             "memory",
             "session reset",
-            "uplink list",
             "usage",
             "history",
             "daemon status",
@@ -3631,7 +3864,7 @@ mod terminal_contracts {
         assert_eq!(body["error"], "permission_denied");
         assert_eq!(body["detail"], detail);
 
-        // Management commands (daemon status/stop, session, record, uplink, memory) all preserve Blocked.
+        // Management commands (daemon status/stop, session, record, memory) all preserve Blocked.
         let ipc = DeniedIpc {
             os_error: denied_os_error,
         };
@@ -3643,7 +3876,6 @@ mod terminal_contracts {
             "daemon stop",
             "session status",
             "record status",
-            "uplink list",
             "memory",
         ] {
             let mut cli =
@@ -3678,6 +3910,28 @@ fn management(home: &std::path::Path, args: &[&str]) -> Command {
     cmd
 }
 
+#[cfg(unix)]
+#[test]
+fn memory_file_and_editor_permission_denied_are_local_failures() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let editor = home.path().join("not-executable");
+    std::fs::write(&editor, "").unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut command = management(home.path(), &["memory", "edit"]);
+    command.arg("--editor").arg(editor);
+    let editor_error = json_result(command, 1);
+
+    let file = home.path().join(".config/deskdive/memory/default.md");
+    std::fs::write(&file, "").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let file_error = json_result(management(home.path(), &["memory"]), 1);
+    for body in [editor_error, file_error] {
+        assert_eq!(body["error"], "runtime");
+        assert!(!body["detail"].as_str().unwrap().contains("IPC"));
+    }
+}
+
 fn json_result(mut cmd: Command, code: i32) -> serde_json::Value {
     let output = cmd.output().unwrap();
     assert_eq!(output.status.code(), Some(code), "{cmd:?} {output:?}");
@@ -3687,6 +3941,504 @@ fn json_result(mut cmd: Command, code: i32) -> serde_json::Value {
         "{output:?}"
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn review_policy_ignores_environment_and_uses_only_the_selected_config() {
+    use deskdive::{config::ControlSettings, control::ReviewPolicy};
+
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/deskdive");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("deskdive.toml"), "version = 1\n").unwrap();
+    std::fs::write(
+        project.path().join("deskdive.toml"),
+        "version = 1\n[control]\nreview_policy = 'reduced'\n",
+    )
+    .unwrap();
+
+    let show = || {
+        let mut cmd = management(home.path(), &["config", "show"]);
+        cmd.current_dir(project.path())
+            .env_remove("DESKDIVE_REVIEW_POLICY")
+            .env_remove("DESKDIVE_UNATTENDED");
+        cmd
+    };
+    let default = json_result(show(), 0);
+    let control: ControlSettings = serde_json::from_value(default["control"].clone()).unwrap();
+    assert_eq!(control.review_policy, ReviewPolicy::Standard);
+    for policy in ["unattended", "reduced"] {
+        let mut cmd = show();
+        cmd.env("DESKDIVE_REVIEW_POLICY", policy)
+            .env("DESKDIVE_UNATTENDED", "1");
+        assert_eq!(json_result(cmd, 0), default);
+    }
+    let mut explicit = show();
+    explicit
+        .args(["--config", "./deskdive.toml"])
+        .env("DESKDIVE_REVIEW_POLICY", "unattended");
+    assert_eq!(
+        json_result(explicit, 0)["control"]["review_policy"],
+        "reduced"
+    );
+}
+
+#[test]
+fn invalid_review_policy_exits_with_usage_even_if_stderr_is_broken() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(BIN)
+        .args(["mcp", "--review-policy", "unattended", "--print-config"])
+        .stderr(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn unattended_startup_keeps_english_json_and_localizes_stderr() {
+    use deskdive::i18n::{I18nCatalog, Locale, MsgKey};
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("settings.toml");
+    std::fs::write(&path, "version=1\n[control]\nreview_policy='unattended'\n").unwrap();
+    let key = MsgKey::ReviewUnattendedStartupError;
+    let message = I18nCatalog::new(Locale::En).text(key);
+    for args in [["daemon", "run"], ["mcp", "--headless"]] {
+        let output = management(home.path(), &args)
+            .args(["--locale", "zh-CN", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{args:?} {output:?}");
+        if args[0] == "mcp" {
+            assert!(output.stdout.is_empty(), "{output:?}");
+        } else {
+            let body: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(body["error"], "config");
+            assert_eq!(
+                body["detail"],
+                format!("Invalid model configuration: {message}")
+            );
+        }
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(I18nCatalog::new(Locale::ZhCn).text(key)),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(message), "{stderr}");
+
+        let human = Command::new(BIN)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .args(args)
+            .args(["--locale", "zh-CN", "--config"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert_eq!(human.status.code(), Some(3));
+        assert!(human.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&human.stderr)
+                .contains(I18nCatalog::new(Locale::ZhCn).text(key))
+        );
+    }
+}
+
+#[test]
+fn owner_requires_explicit_unattended_and_never_generates_it() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("settings.toml");
+    std::fs::write(&path, "version=1\n[control]\nreview_policy='unattended'\n").unwrap();
+    for args in [
+        &["daemon", "run"][..],
+        &["daemon", "start"],
+        &["mcp", "--headless"],
+        &["run", "--text-only", "--headless"],
+    ] {
+        let output = Command::new(BIN)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .args(["--locale", "en", "--config"])
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{args:?} {output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--review-policy unattended"));
+    }
+    let output = Command::new(BIN)
+        .args(["mcp", "--review-policy", "unattended", "--print-config"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--print-config"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn session_status_localizes_review_scope_strict_entry_and_mode() {
+    use deskdive::{
+        daemon::{IpcRequest, IpcResponse},
+        i18n::{I18nCatalog, Locale, MsgKey},
+    };
+    let review = serde_json::json!({
+        "review_policy": "standard", "app_scope": "denylist",
+        "require_verified_non_protected_entry": true, "local_resume_required": false
+    });
+    let status = serde_json::from_value(serde_json::json!({
+        "session": {
+            "state": "ready", "session_id": "active", "generation_id": 1,
+            "scene_revision": 0, "next_seq": 1,
+            "supervision": {
+                "surface": "native", "external_working": false, "hold": "free",
+                "hud_visible": true, "confirmation_available": true, "frame_tap": "unavailable",
+                "companion": {}, "companion_connected": false, "review": review
+            }
+        },
+        "settings": {"mode": "step_confirm"}
+    }))
+    .unwrap();
+    let output = ipc_command(
+        "session",
+        &["status", "--locale", "zh-CN"],
+        IpcRequest::StatusCurrent,
+        IpcResponse::Status(status),
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let ui = I18nCatalog::new(Locale::ZhCn);
+    for key in [
+        MsgKey::ReviewPolicyStandard,
+        MsgKey::AppScopeDenylist,
+        MsgKey::ReviewStrictEntry,
+        MsgKey::TuiOn,
+        MsgKey::PanelMode,
+        MsgKey::ModeStepConfirm,
+    ] {
+        assert!(text.contains(ui.text(key)), "{key:?}\n{text}");
+    }
+    for field in review.as_object().unwrap().keys() {
+        assert!(!text.contains(field), "{text}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_console_discloses_scope_strict_entry_and_local_handoff() {
+    use deskdive::{
+        daemon::{IpcRequest, IpcResponse},
+        i18n::{I18nCatalog, Locale, MsgKey},
+    };
+    let status = serde_json::from_value(serde_json::json!({
+        "session": {
+            "state": "paused", "session_id": "active", "generation_id": 1,
+            "scene_revision": 0, "next_seq": 1,
+            "supervision": {
+                "surface": "native", "external_working": false, "hold": "free",
+                "hud_visible": true, "confirmation_available": true, "frame_tap": "unavailable",
+                "companion": {}, "companion_connected": false,
+                "review": {
+                    "review_policy":"unattended", "app_scope":"allowlist",
+                    "require_verified_non_protected_entry":true, "local_resume_required":true,
+                    "handoff_ready":false
+                }
+            }
+        },
+        "settings": {"locale": "de"},
+        "instance": {"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+    }))
+    .unwrap();
+    let reply = IpcResponse::Status(status);
+    let output = ipc_session(
+        "run",
+        &["--headless"],
+        [
+            (IpcRequest::StatusCurrent, reply.clone()),
+            (IpcRequest::StatusCurrent, reply),
+        ],
+        b"/quit\n",
+        0o600,
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    let ui = I18nCatalog::new(Locale::De);
+    for key in [
+        MsgKey::ReviewPolicyUnattended,
+        MsgKey::AppScopeAllowlist,
+        MsgKey::ReviewStrictEntry,
+        MsgKey::TuiOn,
+        MsgKey::HandoffPendingNotice,
+    ] {
+        assert!(text.contains(ui.text(key)), "{key:?} {text}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn attached_clients_cannot_select_the_owner_review_policy() {
+    use deskdive::daemon::{IpcRequest, IpcResponse};
+    for (client, extra) in [("run", &[][..]), ("mcp", &[]), ("mcp", &["--json"])] {
+        let status = serde_json::from_value(serde_json::json!({
+            "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+            "instance":{"pid":1,"nonce":uuid::Uuid::new_v4(),"protocol_version":2}
+        })).unwrap();
+        let output = ipc_command(
+            client,
+            &[
+                &[
+                    "--locale",
+                    "en",
+                    "--headless",
+                    "--review-policy",
+                    "standard",
+                ][..],
+                extra,
+            ]
+            .concat(),
+            IpcRequest::StatusCurrent,
+            IpcResponse::Status(status),
+        )
+        .await;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("Cannot change review policy while attaching")
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn standalone_mcp_reports_effective_review_and_preserves_json_rpc() {
+    use deskdive::i18n::{I18nCatalog, Locale, MsgKey};
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/deskdive");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("deskdive.toml");
+    for (configured, explicit_path, flag, expected) in [
+        ("standard", false, None, "standard"),
+        ("reduced", false, None, "standard"),
+        ("reduced", true, None, "reduced"),
+        ("unattended", false, Some("standard"), "standard"),
+        ("unattended", false, Some("reduced"), "reduced"),
+        ("standard", false, Some("unattended"), "unattended"),
+    ] {
+        std::fs::write(
+            &path,
+            format!("version=1\n[control]\nreview_policy='{configured}'\n"),
+        )
+        .unwrap();
+        let ui = I18nCatalog::new(if explicit_path {
+            Locale::ZhCn
+        } else {
+            Locale::En
+        });
+        let mut cmd = Command::new(BIN);
+        cmd.env("HOME", home.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION")
+            .args(["mcp", "--headless", "--locale", ui.locale.tag()]);
+        if explicit_path {
+            cmd.arg("--config").arg(&path);
+        }
+        if let Some(tier) = flag {
+            cmd.args(["--review-policy", tier]);
+        }
+        let (status, stderr, frames) = serve_mcp(
+            cmd,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_status","arguments":{}}}
+"#,
+        );
+        assert!(status.success(), "{stderr}");
+        assert_eq!(frames.len(), 2);
+        let review = &frames[1]["result"]["structuredContent"]["review"];
+        assert_eq!(review["review_policy"], expected, "{frames:?}");
+        assert_eq!(review["app_scope"], "unrestricted");
+        assert_eq!(
+            stderr.contains(ui.text(MsgKey::ReviewUnattendedStartupNotice)),
+            expected == "unattended"
+        );
+        for key in [
+            MsgKey::AppScopeUnrestricted,
+            MsgKey::ReviewStrictEntry,
+            MsgKey::TuiOff,
+            MsgKey::PanelMode,
+            MsgKey::ModeStandard,
+        ] {
+            assert!(stderr.contains(ui.text(key)), "{key:?}\n{stderr}");
+        }
+        for field in [
+            "review_policy",
+            "app_scope",
+            "require_verified_non_protected_entry",
+            "execution_mode",
+        ] {
+            assert!(!stderr.contains(field), "{stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn owner_rejects_linked_config_before_opening_a_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let path = dir.path().join("app.toml");
+    std::fs::write(&path, format!("version=1\n[routing]\nbrain='worker'\n[providers.worker]\nkind='ollama'\nendpoint='http://{}'\nmodel='local'\n", listener.local_addr().unwrap())).unwrap();
+    let link = dir.path().join("link.toml");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let out = Command::new(BIN)
+        .env("HOME", dir.path())
+        .args([
+            "run",
+            "--headless",
+            "--text-only",
+            "--prompt",
+            "hello",
+            "--config",
+        ])
+        .arg(link)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Cannot read configuration"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn headless_mcp_starts_with_redirected_home_and_no_project_config_discovery() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join("deskdive.toml"), "version = 99\n").unwrap();
+    let start = || {
+        let mut command = Command::new(BIN);
+        command
+            .args(["mcp", "--headless"])
+            .current_dir(project.path())
+            .env("HOME", home.path())
+            .env("DESKDIVE_REVIEW_POLICY", "unattended")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION");
+        let (status, stderr, frames) = serve_mcp(command, LIST_TOOLS);
+        assert!(status.success(), "{stderr}");
+        assert_six_mcp_tools(&frames[1]);
+    };
+    start();
+    let dir = home.path().join(".config/deskdive");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("deskdive.toml"),
+        "version = 1\n[control]\nreview_policy = 'standard'\n",
+    )
+    .unwrap();
+    start();
+
+    let mut explicit = management(
+        home.path(),
+        &["mcp", "--headless", "--config", "./deskdive.toml"],
+    );
+    explicit.current_dir(project.path());
+    let result = explicit.output().unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("Unsupported configuration version"));
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_config_edits_reject_a_symlink_and_preserve_its_target() {
+    let home = tempfile::tempdir().unwrap();
+    let target = home.path().join("original.toml");
+    let link = home.path().join("linked.toml");
+    let source = "version = 1\n";
+    std::fs::write(&target, source).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut command = management(
+        home.path(),
+        &[
+            "provider", "add", "lab", "--kind", "ollama", "--model", "alpha",
+        ],
+    );
+    command.arg("--config").arg(&link);
+    let result = json_result(command, 3);
+    assert_eq!(result["error"], "config");
+    assert!(
+        result["detail"]
+            .as_str()
+            .unwrap()
+            .contains("permission denied")
+    );
+    assert!(link.is_symlink());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), source);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_config_rejects_linked_or_non_private_credentials_before_network() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let config = home.path().join("explicit.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "version=1\n[routing]\nbrain='lab'\n[providers.lab]\nkind='openai'\nmodel='test'\n\
+             endpoint='http://{}/v1'\napi_key_env='DESKDIVE_CLI_TEST_KEY'\ntimeout_secs=1\n",
+            listener.local_addr().unwrap()
+        ),
+    )
+    .unwrap();
+    let env = home.path().join(".config/deskdive/env");
+    std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+    let target = home.path().join("credentials");
+    std::fs::write(&target, "DESKDIVE_CLI_TEST_KEY='private-sentinel'\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, &env).unwrap();
+    let run = || {
+        let mut command = management(
+            home.path(),
+            &["run", "--headless", "--text-only", "--prompt", "hello"],
+        );
+        command
+            .arg("--config")
+            .arg(&config)
+            .env_remove("DESKDIVE_CLI_TEST_KEY")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DESKDIVE_SESSION");
+        let result = json_result(command, 4);
+        assert_eq!(result["error"], "unavailable");
+        assert!(
+            result["detail"]
+                .as_str()
+                .unwrap()
+                .contains("permission denied")
+        );
+        assert!(!result.to_string().contains("private-sentinel"));
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    };
+    run();
+    std::fs::rename(&target, &env).unwrap();
+    std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
+    run();
 }
 
 #[test]
@@ -3829,8 +4581,15 @@ fn malformed_configuration_has_one_machine_result_and_exit_three() {
     ] {
         let mut cmd = management(dir.path(), args);
         cmd.arg("--config").arg(&path);
-        let json = json_result(cmd, 3);
-        assert!(!json.to_string().contains("private-sentinel"));
+        if args[0] == "mcp" {
+            let output = cmd.output().unwrap();
+            assert_eq!(output.status.code(), Some(3));
+            assert!(output.stdout.is_empty());
+            assert!(!String::from_utf8_lossy(&output.stderr).contains("private-sentinel"));
+        } else {
+            let json = json_result(cmd, 3);
+            assert!(!json.to_string().contains("private-sentinel"));
+        }
     }
 }
 
@@ -3888,7 +4647,17 @@ fn detached_logging_uses_only_the_child_writer_and_sigterm_drains_it() {
         return;
     };
     let home = tempfile::tempdir().unwrap();
-    let run = home.path().join(".config/deskdive/run");
+    let display = format!(":{}", _display.number);
+    let paths = deskdive::runtime_scope::RuntimePaths::for_root(
+        deskdive::runtime_scope::RuntimePaths::resolve()
+            .unwrap()
+            .root
+            .clone(),
+        deskdive::runtime_scope::RuntimeScope::from_display(&display),
+    );
+    let run = &paths.scoped;
+    cmd.env_remove("WAYLAND_DISPLAY")
+        .env("XDG_SESSION_TYPE", "x11");
     let file = run.join("resident.jsonl");
     let foreground = home.path().join("foreground.jsonl");
     let start = cmd
@@ -3915,7 +4684,11 @@ fn detached_logging_uses_only_the_child_writer_and_sigterm_drains_it() {
         .unwrap();
     let command = || {
         let mut cmd = Command::new(BIN);
-        cmd.env("HOME", home.path()).env_remove("RUST_LOG");
+        cmd.env("HOME", home.path())
+            .env_remove("RUST_LOG")
+            .env("DISPLAY", &display)
+            .env_remove("WAYLAND_DISPLAY")
+            .env("XDG_SESSION_TYPE", "x11");
         cmd
     };
     let stderr = fs::read_link(format!("/proc/{pid}/fd/2"));
@@ -3941,7 +4714,13 @@ fn detached_logging_uses_only_the_child_writer_and_sigterm_drains_it() {
     assert!(response["logs"].as_array().unwrap().iter().any(|line|
         serde_json::from_str::<serde_json::Value>(line.as_str().unwrap()).unwrap()["fields"]["message"]=="daemon_ready"));
     let until = Instant::now() + Duration::from_secs(5);
-    while run.join("deskdive.sock").exists() {
+    // Unbinding the socket precedes dropping the resident's desktop claim.
+    while paths.endpoint.exists()
+        || matches!(
+            deskdive::control::DesktopClaim::try_acquire_paths(&paths),
+            Err(deskdive::control::ClaimError::Busy(_))
+        )
+    {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -4044,9 +4823,14 @@ async fn tui_interrupt_restores_both_the_wizard_and_live_console() {
             assert_eq!(child.wait().await.unwrap().code(), Some(130));
             assert!(output.windows(8).any(|w| w == b"\x1b[?1049l"));
             assert!(
-                std::fs::read_to_string(home.path().join(".config/deskdive/run/tui.log"))
-                    .unwrap()
-                    .contains("logging_started")
+                std::fs::read_to_string(
+                    deskdive::runtime_scope::RuntimePaths::resolve()
+                        .unwrap()
+                        .scoped
+                        .join("tui.log")
+                )
+                .unwrap()
+                .contains("logging_started")
             );
         })
         .await
@@ -4212,7 +4996,10 @@ fn standalone_mcp_exits_cleanly_and_releases_runtime_lock_on_session_stop() {
         time::{Duration, Instant},
     };
     let dir = tempfile::tempdir().unwrap();
-    let run_dir = dir.path().join(".config").join("deskdive").join("run");
+    let run_dir = deskdive::runtime_scope::RuntimePaths::resolve()
+        .unwrap()
+        .root
+        .clone();
     let mut child = Command::new(BIN)
         .args(["mcp", "--headless"])
         .env("HOME", dir.path())
@@ -4268,4 +5055,12 @@ fn standalone_mcp_exits_cleanly_and_releases_runtime_lock_on_session_stop() {
     DesktopClaim::try_acquire(&run_dir)
         .expect("runtime.lock must be released after standalone `deskdive mcp` exits");
     drop(stdin);
+}
+
+#[test]
+fn retired_uplink_command_is_absent_from_the_cli() {
+    use clap::CommandFactory;
+    let mut cli = deskdive::cli::Cli::command();
+    assert!(cli.find_subcommand("uplink").is_none());
+    assert!(!cli.render_long_help().to_string().contains("uplink"));
 }

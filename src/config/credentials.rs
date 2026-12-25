@@ -233,15 +233,13 @@ impl CredentialsStore for EnvFileStore {
         provider: &ProviderConfig,
     ) -> Result<(Option<SecretValue>, SecretSource), ModelError> {
         provider.validate_references()?;
-        let profile = provider.profile();
-        let variable = if profile.adapter == "ollama" {
-            provider.ollama_credential_env()
-        } else if crate::models::EnginePresetId::from_kind(provider.kind.trim())
-            .is_known_local_engine()
-        {
-            provider.api_key_env.as_deref()
+        // A wire adapter alone cannot distinguish OpenCode from local SystemOne.
+        let resolved;
+        let variable = if let Some(variable) = provider.api_key_env.as_deref() {
+            Some(variable)
         } else {
-            profile.credential_env()
+            resolved = provider.resolved_access()?;
+            resolved.api_key_env.as_deref()
         };
         let Some(name) = provider.credential_name.as_deref().or(variable) else {
             return Ok((None, SecretSource::Keyless));

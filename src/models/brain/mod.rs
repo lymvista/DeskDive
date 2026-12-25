@@ -72,6 +72,14 @@ pub struct InteractiveCapabilities {
 }
 
 impl InteractiveCapabilities {
+    pub(in crate::models) fn image_limit(&self, edge: Option<u32>) -> Option<(u32, u32)> {
+        match (self.max_image_size, edge) {
+            (Some((w, h)), Some(edge)) => Some((w.min(edge), h.min(edge))),
+            (Some(size), None) => Some(size),
+            (None, edge) => edge.map(|e| (e, e)),
+        }
+    }
+
     pub fn image_ready(&self, audio_sent: bool, text_sent: bool) -> bool {
         self.vision
             && self
@@ -230,7 +238,7 @@ pub(crate) fn build_with_motor(
 }
 
 pub use media::Vision;
-pub use trace::with_standalone_trace;
+pub use trace::{with_standalone_trace, with_standalone_trace_sink};
 
 pub(crate) fn gemini_http_operational() -> bool {
     gemini_http::OPERATIONAL

@@ -2,8 +2,10 @@ use std::time::Duration;
 
 use super::{ExternalRequest as R, ExternalTurnState::*, RequestState::*, *};
 use crate::{
-    control::{Action, Authority, ExecutionEpoch, HeldInputs},
-    host::{Plan, SubmissionOutcome},
+    control::{
+        Action, AppScope, Authority, ExecutionEpoch, HeldInputs, ReviewPolicy, ReviewStatus,
+    },
+    host::{Assessment, ExecutionReceipt, HostObservation, Plan, SubmissionOutcome},
     models::Target,
 };
 use serde_json::json;
@@ -39,7 +41,55 @@ fn caps() -> HostCapabilities {
         preflight: true,
         action_admission: true,
         text_entry: true,
+        review: None,
     }
+}
+
+fn review() -> ReviewStatus {
+    ReviewStatus {
+        review_policy: ReviewPolicy::Reduced,
+        app_scope: AppScope::AllowlistAndDenylist,
+        require_verified_non_protected_entry: true,
+        local_resume_required: true,
+        handoff_ready: Some(false),
+    }
+}
+
+#[test]
+fn client_negotiation_preserves_review_when_removing_control() {
+    let mut owner = caps();
+    owner.surface.kind = SurfaceKind::ExternalCapture;
+    let client = ClientId(uuid::Uuid::new_v4());
+    for status in [None, Some(review())] {
+        owner.review = status;
+        let negotiated = owner.for_client(client);
+        assert_eq!(negotiated.client_scope, client);
+        assert!(!negotiated.operations.act);
+        assert_eq!(negotiated.review, status);
+    }
+}
+
+#[test]
+fn secondary_status_preserves_legacy_wire_and_reports_review_separately() {
+    let mut wire = json!({
+        "state":"paused", "pause_cause":"physical_takeover", "active":false,
+        "recording":false, "microphone_active":false, "pending_review":false
+    });
+    let mut status: SecondaryStatus = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(status.review, None);
+    assert_eq!(serde_json::to_value(status).unwrap(), wire);
+
+    status.review = Some(review());
+    wire["review"] = json!({
+        "review_policy":"reduced", "app_scope":"allowlist_and_denylist",
+        "require_verified_non_protected_entry":true, "local_resume_required":true,
+        "handoff_ready":false
+    });
+    assert_eq!(serde_json::to_value(status).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<SecondaryStatus>(wire).unwrap(),
+        status
+    );
 }
 
 fn setup() -> (ExternalRegistry, ClientId, Instant) {
@@ -75,12 +125,7 @@ fn begin(reg: &mut ExternalRegistry, client: ClientId, now: Instant) {
     let req = R::BeginTurn { client, request_id };
     reserve(reg, req.clone(), now);
     assert_eq!(result(reg, req.clone(), now), Pending);
-    let origin = ProposalOrigin {
-        session_id: "s".into(),
-        epoch: ExecutionEpoch(1),
-        generation_id: 2,
-        turn_id: 8,
-    };
+    let origin = origin();
     let state = reg.begin_turn(client, request_id, now, || Ok(origin.clone()));
     assert_eq!(state, Begun(origin));
     assert_eq!(result(reg, req, now), state);
@@ -88,6 +133,171 @@ fn begin(reg: &mut ExternalRegistry, client: ClientId, now: Instant) {
         reg.begin_turn(client, request_id, now, || panic!("duplicate allocation")),
         state
     );
+}
+
+fn origin() -> ProposalOrigin {
+    ProposalOrigin {
+        session_id: "s".into(),
+        epoch: ExecutionEpoch(1),
+        generation_id: 2,
+        turn_id: 8,
+    }
+}
+
+#[test]
+fn only_the_registered_shell_reuses_the_owner_turn() {
+    let (mut reg, client, now) = setup();
+    let other = reg.register_client(now).client_scope;
+    assert!(
+        reg.bind_shell(ClientId(uuid::Uuid::nil()), origin(), now)
+            .is_err()
+    );
+    let mut stale = origin();
+    stale.session_id = "previous".into();
+    assert!(reg.bind_shell(client, stale, now).is_err());
+    assert!(reg.turn().is_none());
+    let bound = reg.bind_shell(client, origin(), now).unwrap();
+    assert_eq!(bound.client_scope, client);
+    assert!(reg.bind_shell(other, origin(), now).is_err());
+    let begin = |client, n| R::BeginTurn {
+        client,
+        request_id: RequestId(n),
+    };
+    assert_eq!(result(&mut reg, begin(client, 1), now), Begun(origin()));
+    reg.transition(client, 8, Working, Executing, now).unwrap();
+    for n in [1, 2] {
+        assert_eq!(result(&mut reg, begin(client, n), now), Begun(origin()));
+    }
+    assert_eq!(reg.turn().unwrap().state, Executing);
+    assert_eq!(
+        result(&mut reg, begin(other, 1), now),
+        Refused(RefusalCode::InputUnavailable)
+    );
+    assert!(
+        reg.handoff(CommandDestination::External(client), "private".into())
+            .is_err()
+    );
+    assert_eq!(
+        result(&mut reg, legacy(other, Update::Ready(Action::Clear)), now),
+        Refused(RefusalCode::StaleContext)
+    );
+}
+
+#[test]
+fn shell_finish_is_idempotent_and_closes_every_mutation_path() {
+    let (mut reg, client, now) = setup();
+    reg.bind_shell(client, origin(), now).unwrap();
+    let finish = |id, turn_id| R::Finish {
+        client,
+        request_id: RequestId(id),
+        turn_id,
+    };
+    let held = HeldInputs::default();
+    reg.transition(client, 8, Working, Executing, now).unwrap();
+    reserve(&mut reg, finish(1, 8), now);
+    assert_eq!(
+        reg.finish(
+            client,
+            RequestId(1),
+            crate::control::HoldState::Free,
+            &held,
+            now
+        ),
+        Refused(RefusalCode::InputUnavailable)
+    );
+    reg.transition(client, 8, Executing, Working, now).unwrap();
+    reserve(&mut reg, finish(2, 8), now);
+    assert_eq!(
+        reg.finish(
+            client,
+            RequestId(2),
+            crate::control::HoldState::Free,
+            &held,
+            now
+        ),
+        Completed
+    );
+    for id in [2, 3] {
+        assert_eq!(result(&mut reg, finish(id, 8), now), Completed);
+    }
+    for request in [
+        finish(4, 999),
+        act(client, 5, Action::Clear),
+        legacy(client, Update::Ready(Action::Clear)),
+        R::Annotate {
+            client,
+            request_id: RequestId(6),
+            annotation: AnnotationRequest {
+                observation: observation(),
+                changes: vec![],
+                coordinates: Default::default(),
+            },
+        },
+        R::BeginTurn {
+            client,
+            request_id: RequestId(7),
+        },
+    ] {
+        assert_eq!(
+            result(&mut reg, request, now),
+            Refused(RefusalCode::StaleContext)
+        );
+    }
+    assert_eq!(reg.turn().unwrap().state, Finished);
+}
+
+#[test]
+fn retired_shell_keeps_landed_and_late_receipts_without_images_or_new_work() {
+    let (mut reg, client, now) = setup();
+    let caps = reg.bind_shell(client, origin(), now).unwrap();
+    let ExternalRoute::Reply(ExternalReply::Registered(refreshed)) =
+        reg.prepare(R::Capabilities { client }, now).unwrap()
+    else {
+        panic!("expected capabilities for the same client")
+    };
+    assert_eq!(refreshed, caps);
+    reserve(&mut reg, act(client, 1, Action::Clear), now);
+    reg.settle(client, RequestId(1), applied(32));
+    reserve(&mut reg, act(client, 2, Action::Clear), now);
+    reg.retire_client(client);
+    reg.retire_client(client);
+    assert!(reg.prepare(R::Capabilities { client }, now).is_err());
+    assert!(reg.prepare(act(client, 3, Action::Clear), now).is_err());
+    assert_eq!(reg.turn().unwrap().state, Cancelled);
+    let lookup = |client, id| R::GetResult {
+        client,
+        request_id: RequestId(id),
+    };
+    let unavailable = Refused(RefusalCode::ResultUnavailable);
+    assert_eq!(result(&mut reg, lookup(client, 2), now), unavailable);
+    reg.settle(client, RequestId(2), applied(32));
+    let other = reg.register_client(now).client_scope;
+    for id in [1, 2] {
+        assert_eq!(result(&mut reg, lookup(client, id), now), applied(0));
+        assert_eq!(result(&mut reg, lookup(other, id), now), unavailable);
+    }
+}
+
+#[test]
+fn capability_refresh_renews_only_the_original_live_registration() {
+    let (mut reg, client, now) = setup();
+    let ttl = Duration::from_secs(10);
+    let refreshed = now + Duration::from_secs(9);
+    for at in [now, refreshed] {
+        let ExternalRoute::Reply(ExternalReply::Registered(caps)) =
+            reg.prepare(R::Capabilities { client }, at).unwrap()
+        else {
+            panic!("expected current capabilities")
+        };
+        assert_eq!(caps.client_scope, client);
+    }
+    assert!(reg.expire_inactive(now + ttl, ttl).is_empty());
+    assert_eq!(reg.expire_inactive(refreshed + ttl, ttl), vec![client]);
+    assert!(
+        reg.prepare(R::Capabilities { client }, refreshed + ttl)
+            .is_err()
+    );
+    assert!(reg.next_expiry(ttl).is_none());
 }
 
 #[test]
@@ -310,8 +520,158 @@ fn act(client: ClientId, id: u64, action: Action) -> R {
     }
 }
 
+fn legacy(client: ClientId, update: Update) -> R {
+    R::LegacySubmit {
+        client,
+        envelope: crate::control::Envelope {
+            session_id: "s".into(),
+            generation_id: 2,
+            seq: 1,
+            command_id: "old-client".into(),
+            observation_id: None,
+            scene_revision: 0,
+        },
+        update,
+        options: SubmitOptions::default(),
+    }
+}
+
 #[test]
-fn exact_replay_reuses_defaults_implicit_evidence_and_typed_outcomes() {
+fn legacy_actions_and_annotations_never_consume_or_retire_public_ids() {
+    let (mut reg, client, now) = setup();
+    let mut last = None;
+    for update in [
+        Update::Ready(Action::Clear),
+        Update::SceneDelta {
+            base_revision: 0,
+            changes: vec![],
+        },
+    ] {
+        let ExternalRoute::Reserved {
+            request_id: key, ..
+        } = reg.prepare(legacy(client, update), now).unwrap()
+        else {
+            panic!("legacy submit was not reserved")
+        };
+        assert!(matches!(key, RequestKey::Legacy(_)));
+        assert_ne!(last, Some(key));
+        last = Some(key);
+        reg.settle(client, key, Refused(RefusalCode::ProtectedEntry));
+    }
+
+    let request = act(client, 1, Action::Clear);
+    reserve(&mut reg, request.clone(), now);
+    reg.settle(client, RequestId(1), Completed);
+    let ExternalRoute::Reserved {
+        request_id: key, ..
+    } = reg
+        .prepare(legacy(client, Update::Ready(Action::Clear)), now)
+        .unwrap()
+    else {
+        panic!("legacy call collided with a public key")
+    };
+    reg.settle(client, key, Refused(RefusalCode::StaleContext));
+    assert_eq!(result(&mut reg, request, now), Completed);
+    assert_eq!(
+        reg.get_result(client, RequestId(3)),
+        Refused(RefusalCode::ResultUnavailable)
+    );
+    reserve(&mut reg, act(client, 2, Action::Clear), now);
+}
+
+#[test]
+fn legacy_and_explicit_correlations_share_the_record_and_byte_limits() {
+    let (mut reg, client, now) = setup();
+    let unavailable = Refused(RefusalCode::ResultUnavailable);
+    let first = act(client, 999, Action::Clear);
+    reserve(&mut reg, first.clone(), now);
+    reg.settle(client, RequestId(999), Completed);
+    let unnumbered = legacy(client, Update::Ready(Action::Clear));
+    for _ in 1..MAX_REQUEST_RECORDS {
+        reserve(&mut reg, unnumbered.clone(), now);
+    }
+    assert_eq!(result(&mut reg, first.clone(), now), Completed);
+    reserve(&mut reg, unnumbered, now);
+    assert_eq!(result(&mut reg, first, now), unavailable);
+
+    let large = Action::Text("x".repeat(MAX_REQUEST_BYTES / 2));
+    let request = act(client, 1000, large.clone());
+    reserve(&mut reg, request.clone(), now);
+    reserve(&mut reg, legacy(client, Update::Ready(large)), now);
+    assert_eq!(result(&mut reg, request, now), unavailable);
+}
+
+#[test]
+fn legacy_submit_keeps_the_action_and_annotation_contracts() {
+    let (mut reg, client, now) = setup();
+    assert!(
+        reg.prepare(legacy(client, Update::Delta("part".into())), now)
+            .is_err()
+    );
+    let mut invalid = legacy(
+        client,
+        Update::SceneDelta {
+            base_revision: 0,
+            changes: vec![],
+        },
+    );
+    let R::LegacySubmit { options, .. } = &mut invalid else {
+        unreachable!()
+    };
+    options.return_observation = true;
+    assert!(reg.prepare(invalid, now).is_err());
+    let mut caps = caps();
+    caps.operations.act = false;
+    reg.set_capabilities(caps);
+    assert!(
+        reg.prepare(legacy(client, Update::Ready(Action::Clear)), now)
+            .is_err()
+    );
+    reserve(
+        &mut reg,
+        legacy(
+            client,
+            Update::SceneDelta {
+                base_revision: 0,
+                changes: vec![],
+            },
+        ),
+        now,
+    );
+}
+
+#[test]
+fn a_review_can_only_transition_to_one_terminal_result() {
+    let (mut reg, client, now) = setup();
+    let id = RequestId(2);
+    reserve(
+        &mut reg,
+        act(
+            client,
+            2,
+            Action::Key {
+                chord: vec!["Enter".into()],
+            },
+        ),
+        now,
+    );
+    let review = Submitted(Box::new(SubmitReply {
+        outcome: SubmissionOutcome::Reviewing(ReviewId(7)),
+        review_progress: None,
+        observation: None,
+    }));
+    reg.settle(client, id, review.clone());
+    reg.settle(client, id, Pending);
+    assert_eq!(reg.get_result(client, id), review);
+    let settled = Refused(RefusalCode::StaleTarget);
+    reg.settle(client, id, settled.clone());
+    reg.settle(client, id, review);
+    reg.settle(client, id, Completed);
+    assert_eq!(reg.get_result(client, id), settled);
+}
+
+#[test]
+fn exact_replay_reuses_defaults_and_typed_outcomes() {
     let (mut reg, client, now) = setup();
     let request_id = RequestId(3);
     let move_to = |x| {
@@ -339,16 +699,14 @@ fn exact_replay_reuses_defaults_implicit_evidence_and_typed_outcomes() {
         panic!()
     };
     assert_eq!(p.x.to_bits(), 0.0_f64.to_bits());
-    assert_eq!(
-        reg.resolve_observation(client, request_id, None, || panic!("resolved twice")),
-        Ok(observation())
-    );
+    assert_eq!(a.observation, observation());
     assert_eq!(result(&mut reg, move_to(0.0), now), Pending);
     assert_eq!(
         result(&mut reg, move_to(f64::EPSILON), now),
         Refused(RefusalCode::IdempotencyConflict)
     );
     let reply = Submitted(Box::new(SubmitReply {
+        review_progress: None,
         outcome: SubmissionOutcome::Planned(Plan {
             observation_id: Some(3),
             planned_steps: Some(1),
@@ -417,6 +775,7 @@ fn aliases_and_backspace_are_normalized_without_folding_literal_text() {
 #[test]
 fn eviction_and_protection_never_reopen_old_ids() {
     let (mut reg, client, now) = setup();
+    assert_eq!(MAX_REQUEST_RECORDS, 128);
     let unavailable = Refused(RefusalCode::ResultUnavailable);
     let text = |id, n| act(client, id, Action::Text("x".repeat(n)));
     for id in 1..=MAX_REQUEST_RECORDS as u64 + 1 {
@@ -424,6 +783,7 @@ fn eviction_and_protection_never_reopen_old_ids() {
         reg.settle(client, RequestId(id), Completed);
     }
     assert_eq!(result(&mut reg, text(1, 1), now), unavailable);
+    assert_eq!(reg.get_result(client, RequestId(2)), Completed);
     let id = MAX_REQUEST_RECORDS as u64 + 10;
     for i in id..=id + 1 {
         reserve(&mut reg, text(i, MAX_REQUEST_BYTES / 2), now);
@@ -463,6 +823,7 @@ fn byte_cap_counts_chord_slots_and_settled_replies() {
     let req = act(client, 2, Action::Clear);
     reserve(&mut reg, req.clone(), now);
     let reply = SubmitReply {
+        review_progress: None,
         outcome: SubmissionOutcome::Planned(Plan {
             observation_id: None,
             planned_steps: None,
@@ -475,4 +836,157 @@ fn byte_cap_counts_chord_slots_and_settled_replies() {
         result(&mut reg, req, now),
         Refused(RefusalCode::ResultUnavailable)
     );
+}
+
+fn applied(image_bytes: usize) -> RequestState {
+    Submitted(Box::new(SubmitReply {
+        outcome: SubmissionOutcome::Applied {
+            receipt: ExecutionReceipt {
+                observation_id: 3,
+                queued_ms: 7,
+                grounding_ms: None,
+                execution_ms: 10,
+            },
+            verification: Assessment::Unavailable("interrupted".into()),
+        },
+        review_progress: None,
+        observation: (image_bytes != 0).then(|| HostObservation {
+            observation_id: 4,
+            #[cfg(any(all(test, unix), target_os = "macos"))]
+            ocr: None,
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 240,
+            },
+            image: vec![1; image_bytes],
+            monitors: vec![],
+            active_window: None,
+            pointer: None,
+        }),
+    }))
+}
+
+#[test]
+fn image_pressure_preserves_receipts_without_redispatching() {
+    let (mut reg, client, now) = setup();
+    assert_eq!(MAX_REQUEST_BYTES, 1_048_576);
+    let request = |id| act(client, id, Action::Clear);
+    let image = applied(MAX_REQUEST_BYTES / 2);
+    for id in 1..=2 {
+        reserve(&mut reg, request(id), now);
+        reg.settle(client, RequestId(id), image.clone());
+        assert_eq!(reg.get_result(client, RequestId(id)), image);
+    }
+    assert_eq!(reg.get_result(client, RequestId(1)), applied(0));
+    assert_eq!(result(&mut reg, request(1), now), applied(0));
+    // A single oversized image cannot evict the receipt beside it.
+    reserve(&mut reg, request(3), now);
+    reg.settle(client, RequestId(3), applied(MAX_REQUEST_BYTES + 1));
+    assert_eq!(result(&mut reg, request(3), now), applied(0));
+    assert_eq!(reg.get_result(client, RequestId(1)), applied(0));
+
+    // Bytes above 127 cost two bytes per ARRAY element, one per BIN byte.
+    // Retention always charges the owned JPEG allocation, never either wire size.
+    let mut dense = applied(786_432);
+    let Submitted(reply) = &mut dense else {
+        unreachable!()
+    };
+    reply.observation.as_mut().unwrap().image.fill(0xff);
+    assert!(rmp_serde::to_vec_named(&dense).unwrap().len() > MAX_REQUEST_BYTES);
+    reserve(&mut reg, request(4), now);
+    reg.settle(client, RequestId(4), dense.clone());
+    assert_eq!(result(&mut reg, request(4), now), dense);
+}
+
+#[test]
+fn workflow_image_limits_preserve_the_receipt() {
+    use crate::control::{
+        BlockOutcome,
+        block::{MAX_WORKFLOW_IMAGES, MAX_WORKFLOW_JPEG_BYTES},
+    };
+    let packet = |count: usize, bytes: usize| {
+        let Submitted(mut reply) = applied(bytes) else {
+            unreachable!()
+        };
+        reply.outcome = SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 6 });
+        let checkpoints = (1..count)
+            .map(|i| (i as u8, reply.observation.clone().unwrap()))
+            .collect();
+        if count == 0 {
+            reply.observation = None;
+        }
+        let mut result = ExternalReply::Workflow { reply, checkpoints };
+        result.check_workflow_images();
+        let ExternalReply::Workflow { reply, checkpoints } = result else {
+            unreachable!()
+        };
+        assert!(matches!(
+            reply.outcome,
+            SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 6 })
+        ));
+        checkpoints.len() + usize::from(reply.observation.is_some())
+    };
+    for n in [0, 1, 4, 5] {
+        assert_eq!(
+            packet(n, 786432),
+            if n > MAX_WORKFLOW_IMAGES { 1 } else { n }
+        );
+    }
+    for bytes in [786431, 786432, 786433] {
+        assert_eq!(
+            packet(4, bytes),
+            if bytes <= MAX_WORKFLOW_JPEG_BYTES {
+                4
+            } else {
+                0
+            }
+        );
+    }
+    assert_eq!(MAX_WORKFLOW_IMAGES * MAX_WORKFLOW_JPEG_BYTES, 3_145_728);
+    assert_eq!(
+        MAX_WORKFLOW_IMAGES * base64::encoded_len(MAX_WORKFLOW_JPEG_BYTES, true).unwrap(),
+        4_194_304
+    );
+}
+
+#[test]
+fn workflow_and_extended_post_negotiate_independently_on_v2() {
+    for workflow_v1 in [false, true] {
+        for desktop_post_v1 in [false, true] {
+            let (mut reg, client, now) = setup();
+            let mut advertised = caps();
+            advertised.operations.workflow_v1 = workflow_v1;
+            advertised.operations.desktop_post_v1 = desktop_post_v1;
+            let wire = json!(advertised.operations);
+            assert_eq!(wire.get("workflow_v1").is_some(), workflow_v1);
+            assert_eq!(wire.get("desktop_post_v1").is_some(), desktop_post_v1);
+            assert_eq!(
+                serde_json::from_value::<HostOperations>(wire).unwrap(),
+                advertised.operations
+            );
+            reg.set_capabilities(advertised);
+            for (i, (workflow, post)) in [(true, false), (true, true), (false, true)]
+                .into_iter()
+                .enumerate()
+            {
+                let mut request = act(client, i as u64 + 1, Action::Text("a".into()));
+                let R::Act { action, .. } = &mut request else {
+                    unreachable!()
+                };
+                action.options.return_observation = post;
+                if workflow {
+                    action.action = ExternalAction::Workflow(Box::new(crate::control::Workflow {
+                        steps: vec![crate::control::WorkflowStep::TypeText { text: "a".into() }],
+                        checkpoints: vec![],
+                    }));
+                }
+                assert_eq!(
+                    reg.prepare(request, now).is_ok(),
+                    (!workflow || workflow_v1) && (!post || desktop_post_v1)
+                );
+            }
+        }
+    }
 }

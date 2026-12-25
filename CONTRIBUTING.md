@@ -147,8 +147,12 @@ Autonomous unreviewed agent PRs, untested PRs (whether human- or AI-written), or
 - Capability hooks for confirmation, input, and capture exclusion must default
   fail-closed (`false` or `Unavailable`). Any opt-out must be explicit and
   scoped rather than silently enabled by default.
-- Destructive actions require a physical click on `Confirm` in the local HUD.
-  MCP requests, model output, and synthetic input must never bypass this gate.
+- In default `Standard` review (and whenever `execution_mode` is `StepConfirm`),
+  destructive actions require a physical click on `Confirm` in the local HUD.
+  Only an explicit local Owner startup with `--review-policy unattended` (or
+  interactive local TUI confirmation) omits those built-in prompts; MCP
+  requests, model output, and synthetic input must never bypass the active gate
+  or weaken the Owner's review policy.
 - Exclude the HUD from screenshots and restore it after capture, including on
   error or cancellation.
 - Keep docs, `deskdive.example.toml`, and privacy or local-first disclosures

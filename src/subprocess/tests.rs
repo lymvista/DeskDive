@@ -78,6 +78,64 @@ mod unix {
             .unwrap()
     }
 
+    fn agent(body: &str) -> ShellPipes {
+        ShellPipes::spawn(
+            "/bin/sh".into(),
+            vec!["-c".into(), body.into()],
+            vec![],
+            &std::env::current_dir().unwrap(),
+            CancellationToken::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn shell_input_limits_exclude_only_a_framing_lf_and_never_wait_for_a_full_pipe() {
+        let pipes = agent("exec sleep 10");
+        let mut record = vec![b'x'; 256 * 1024 + 1];
+        assert_eq!(
+            pipes.write(record.clone(), false),
+            Err(HelperError::LimitExceeded)
+        );
+        *record.last_mut().unwrap() = b'\n';
+        pipes.write(record.clone(), false).unwrap();
+        // The writer can hold one in-flight record outside the 16 slots.
+        for _ in 0..17 {
+            match pipes.write(record.clone(), false) {
+                Ok(()) => {}
+                Err(HelperError::LimitExceeded) => return,
+                Err(error) => panic!("unexpected writer failure {error:?}"),
+            }
+        }
+        panic!("writer accepted more than 16 queued records");
+    }
+
+    #[test]
+    fn shell_diagnostic_is_ephemeral_single_line_ascii_and_capped_at_four_kib() {
+        let mut pipes = agent(
+            r"printf 'A\n\t\377' >&2; dd if=/dev/zero bs=4096 count=64 >&2 2>/dev/null; printf done",
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stdout = vec![];
+        loop {
+            assert!(Instant::now() < deadline);
+            match pipes.read().unwrap() {
+                ShellEvent::Record(record) => stdout.extend(record),
+                ShellEvent::Exited(status) => {
+                    assert!(status.success());
+                    break;
+                }
+                ShellEvent::Idle {
+                    stderr_progress: false,
+                    ..
+                } => thread::sleep(Duration::from_millis(1)),
+                _ => {}
+            }
+        }
+        assert_eq!(stdout, b"done");
+        assert_eq!(pipes.diagnostic(), format!("a{}", " ".repeat(4095)));
+    }
+
     #[tokio::test]
     async fn explicit_arguments_and_no_inherited_secrets() {
         // Run the test binary in a child with a synthetic key so this test never
@@ -117,6 +175,45 @@ mod unix {
         let mut config = shell(r#"test ! -e "/proc/self/fd/$1" && echo closed"#);
         config.args.extend(["sh".into(), fd.to_string().into()]);
         assert_eq!(launch(config).await.receive().await.unwrap(), b"closed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn pipewire_transfers_only_fd3_and_preserves_binary_framing() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let (remote, mut peer) = io::pipe().unwrap();
+        peer.write_all(b"remote\n").unwrap();
+        let fd = unsafe { libc::fcntl(peer.as_raw_fd(), libc::F_DUPFD, 64) };
+        assert!(fd >= 64);
+        let _unrelated = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut config = HelperConfig::new(HelperKind::PipeWireCapture, "/bin/sh".into(), 4, 4);
+        assert_eq!(config.timeout, ADAPTER_STARTUP_TIMEOUT);
+        config.args = vec![
+            "-c".into(),
+            r#"read -r token <&3 && test "$token" = remote &&
+               test ! -e "/proc/self/fd/$1" && exec cat"#
+                .into(),
+            "sh".into(),
+            fd.to_string().into(),
+        ];
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            OsSupervisor.spawn(config.clone(), cancel.clone()).await,
+            Err(HelperError::ContainmentUnavailable)
+        ));
+        let helper = OsSupervisor
+            .spawn_with_fd3(config, remote.into(), cancel)
+            .await
+            .unwrap();
+        for bytes in [vec![0, b'\n', 255], vec![1; 4]] {
+            helper.send(bytes.clone()).await.unwrap();
+            assert_eq!(helper.receive().await.unwrap(), bytes);
+        }
+        assert_eq!(
+            helper.send(vec![1; 5]).await,
+            Err(HelperError::LimitExceeded)
+        );
     }
 
     #[tokio::test]

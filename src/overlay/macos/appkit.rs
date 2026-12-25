@@ -1,10 +1,11 @@
 //! The application, three panels and their views stay on the main run loop.
 use super::*;
 use crate::desktop::macos::{
-    HUD, Hud, capture_capabilities, marker,
+    Hud, capture_capabilities, marker,
     objc::{Id, class, msg, rgba_bitmap, sel_registerName},
-    valid_hud,
+    review_edge, valid_hud,
 };
+use crate::desktop::{InputSource, NativeEventOrder};
 use crate::overlay::layout::appkit_geometry;
 use core_graphics::{
     display::{
@@ -270,8 +271,10 @@ impl Application {
                     w.events.push(UiInput::FocusLost);
                 }
                 if REDRAW.swap(false, Ordering::AcqRel) {
+                    HUD.lock().unwrap().review.present(None);
                     w.events.push(UiInput::Redraw);
                 }
+                w.collect_review_edges();
                 if w.events.len() != before {
                     if let Some(wake) = &w.wake {
                         wake();
@@ -732,6 +735,12 @@ impl Windows {
     }
 
     fn canvas(&mut self, f: &Frame) -> Result<(), OverlayError> {
+        if f.clear_canvas && !self.tiles.is_empty() {
+            // Release the views retaining the bitmaps and their backing store.
+            // Keep the same transparent panel ID for capture exclusion.
+            self.tiles.clear();
+            self.canvas.place(rect(0., 0., 1., 1.), null_mut());
+        }
         if f.patches.is_empty() {
             return Ok(());
         }
@@ -980,6 +989,26 @@ impl Windows {
         (batch, self.editor.borrow().caret)
     }
 
+    fn collect_review_edges(&mut self) {
+        if !self.visible || self.face != FaceKind::Trusted || !self.pill.ordered {
+            return;
+        }
+        let mut hud = HUD.lock().unwrap();
+        while let Some(hit) = hud.review.take() {
+            self.events.push(UiInput::ReviewEdge {
+                presentation_id: hit.presentation_id,
+                local: hit.local,
+                pressed: hit.edge.pressed,
+                source: InputSource::Physical,
+                received_at: hit.received_at,
+                order: NativeEventOrder::MacOs {
+                    timestamp_ns: hit.edge.timestamp_ns,
+                    source_id: hit.edge.source_id,
+                },
+            });
+        }
+    }
+
     fn handle(&mut self, event: Id) -> bool {
         unsafe {
             if !self.visible {
@@ -1059,22 +1088,40 @@ impl Windows {
                         return false;
                     }
                     match kind {
-                        1 => {
+                        1 | 2 => {
                             let process = msg!(class(c"NSProcessInfo"), c"processInfo", Id);
+                            let seconds = msg!(event, c"timestamp", f64);
                             let captured_at = crate::overlay::native::appkit_event_instant(
                                 Instant::now(),
                                 msg!(process, c"systemUptime", f64),
-                                msg!(event, c"timestamp", f64),
+                                seconds,
                             );
+                            if inside
+                                && self.face == FaceKind::Trusted
+                                && let Some(edge) = review_edge(
+                                    msg!(event, c"CGEvent", CGEventRef),
+                                    kind == 1,
+                                    InputSource::Physical,
+                                )
+                                && edge.matches_appkit(
+                                    msg!(event, c"eventNumber", isize) as i64,
+                                    seconds,
+                                )
+                            {
+                                HUD.lock()
+                                    .unwrap()
+                                    .review
+                                    .appkit(edge, (lx, ly), captured_at);
+                            }
+                            if kind == 2 {
+                                self.events.push(UiInput::Release(gx, gy));
+                                return true;
+                            }
+                            // Ordinary down handling preserves Stop and Cancel.
+                            // confirms_on_release suppresses down-only approval.
                             self.events.push(UiInput::Press(gx, gy));
-                            UiInput::Click(
-                                lx,
-                                ly,
-                                crate::desktop::InputSource::Physical,
-                                captured_at,
-                            )
+                            UiInput::Click(lx, ly, InputSource::Physical, captured_at)
                         }
-                        2 => UiInput::Release(gx, gy),
                         4 => UiInput::TogglePanel,
                         9 => UiInput::Leave,
                         _ => UiInput::Motion(gx, gy),

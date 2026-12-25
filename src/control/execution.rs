@@ -1,5 +1,8 @@
 //! One Owner-issued step survives admission, review, dispatch and verification.
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use super::{
     policy::{BoundDecision, PolicyAction, PolicyGate, PolicyRequest, PolicyState},
@@ -13,6 +16,61 @@ use crate::desktop::{
 };
 
 pub(super) const EXTERNAL_EVIDENCE_MAX_AGE: Duration = Duration::from_millis(250);
+
+impl ResultMsg {
+    /// Settle a complete model response once, after all sibling calls have
+    /// returned. An inconclusive dispatch has its own verification budget.
+    pub fn check_refused_batch<'a>(
+        streak: &mut u8,
+        calls: impl IntoIterator<Item = (&'a Update, &'a Self)>,
+    ) -> Result<(), ModelError> {
+        let mut refused = false;
+        let mut dispatched = false;
+        for (update, result) in calls {
+            if !gate::effect(update).is_actuation()
+                || matches!(update, Update::Block(block) if block.steps().iter().all(|s| matches!(s, ActionBlockStep::Wait { .. })))
+            {
+                continue;
+            }
+            match result {
+                Self::Nack { .. } | Self::Failed(_) => refused = true,
+                Self::Block(BlockOutcome::Aborted {
+                    completed_steps, ..
+                }) => {
+                    // A completed wait advances the ordinal, never the actuator.
+                    if matches!(update, Update::Block(block) if block.steps().iter()
+                        .take(*completed_steps).any(|s| !matches!(s, ActionBlockStep::Wait { .. })))
+                    {
+                        dispatched = true;
+                    } else {
+                        refused = true;
+                    }
+                }
+                Self::Verified(Evidence {
+                    verdict: Verdict::Confirmed { .. },
+                    ..
+                })
+                | Self::Executed { .. }
+                | Self::Block(BlockOutcome::Completed {
+                    completed_steps: 1..,
+                }) => {
+                    *streak = 0;
+                    return Ok(());
+                }
+                _ => dispatched = true,
+            }
+        }
+        if refused && !dispatched {
+            *streak = streak.saturating_add(1);
+            if *streak >= 3 {
+                return Err(ModelError::NoProgress(
+                    "Three consecutive action batches were refused".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct Policy {
     pub gate: PolicyGate,
@@ -45,6 +103,43 @@ impl Policy {
         self.source == EntrySource::Ax || self.gate.settings.require_verified_non_protected_entry
     }
 
+    pub(super) fn remember_protected(&self, binding: SurfaceBindingRef, window: WindowIdentity) {
+        let sample = self.entry(&TextEntryEvidence::Protected, None).sample;
+        self.state.lock().unwrap().remember_protected(
+            binding,
+            Some(window),
+            sample.sampled_mono_us,
+        );
+    }
+
+    pub(super) async fn track_entry<T>(
+        &self,
+        binding: SurfaceBindingRef,
+        foreground: Option<WindowIdentity>,
+        dispatch: impl Future<Output = Result<T, DesktopError>>,
+    ) -> Result<T, DesktopError> {
+        TextEntryEvidence::with_probe(async {
+            let result = dispatch.await;
+            if matches!(
+                result,
+                Err(DesktopError::Preflight(RefusalCode::ProtectedEntry))
+            ) && let Some(window) = TextEntryEvidence::Protected.sampled_window(foreground)
+            {
+                self.remember_protected(binding, window);
+            }
+            result
+        })
+        .await
+    }
+
+    fn has_app_rules(&self) -> bool {
+        self.gate.has_app_rules(&self.state.lock().unwrap())
+    }
+
+    pub fn win32(&self) -> bool {
+        cfg!(windows) || self.source == EntrySource::Uia
+    }
+
     fn entry(&self, value: &TextEntryEvidence, window: Option<WindowIdentity>) -> EntryEvidence {
         let (state, reason) = match value {
             TextEntryEvidence::Unavailable => {
@@ -57,7 +152,7 @@ impl Policy {
             }
         };
         EntryEvidence {
-            window: TextEntryEvidence::sampled_window(window),
+            window: value.sampled_window(window),
             sample: EntryEvidenceRef {
                 source: self.source,
                 state,
@@ -71,25 +166,12 @@ impl Policy {
         &self,
         a: &Attempt,
         live: &TextEntryEvidence,
-        original: &TextEntryEvidence,
-    ) -> Result<(), ReviewRejection> {
-        let Some(bound) = a.bound.get() else {
-            return Err(ReviewRejection::EntryBlocked);
-        };
+    ) -> Result<PolicyDecision, RefusalCode> {
+        let bound = a.bound.get().ok_or(RefusalCode::EntryEvidenceRequired)?;
         let mut request = bound.request().clone();
         request.entry = Some(self.entry(live, request.target.evidence.foreground.clone()));
-        let result = self
-            .gate
-            .recheck(&mut self.state.lock().unwrap(), bound, &request);
-        match result {
-            Err(code @ (RefusalCode::ProtectedEntry | RefusalCode::EntryEvidenceRequired)) => {
-                a.refuse(code);
-                Err(ReviewRejection::EntryBlocked)
-            }
-            _ if live != original => Err(ReviewRejection::FocusChanged),
-            Ok(PolicyDecision::Pass | PolicyDecision::RequireReview { .. }) => Ok(()),
-            _ => Err(ReviewRejection::EntryBlocked),
-        }
+        self.gate
+            .recheck(&mut self.state.lock().unwrap(), bound, &request)
     }
 }
 
@@ -109,8 +191,13 @@ pub(super) struct Attempt {
     pub effect: Effect,
     pub deadline: Instant,
     pub progress: Mutex<Progress>,
+    pub elevated: Arc<AtomicBool>,
     pub bound: OnceLock<BoundDecision>,
+    drag_drop: OnceLock<BoundDecision>,
+    wheel: Mutex<Option<Result<BoundDecision, RefusalCode>>>,
     pub resolved: OnceLock<ResolvedAction>,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub launch: OnceLock<native::ResolvedLaunch>,
     pub semantic: Option<Arc<work::SemanticBinding>>,
     pub hold: Option<HoldSpec>,
     pub dispatch: OnceLock<crate::surface::external::Dispatch>,
@@ -131,8 +218,13 @@ impl Attempt {
             phase: Mutex::new(HoldState::Free),
             reconciled: Default::default(),
             bound: OnceLock::new(),
+            drag_drop: OnceLock::new(),
+            wheel: Mutex::default(),
             resolved: OnceLock::new(),
+            #[cfg(any(windows, target_os = "macos"))]
+            launch: OnceLock::new(),
             semantic: None,
+            elevated: Arc::default(),
             progress: Mutex::new(Progress {
                 evidence,
                 dispatch: DispatchDisposition::NotDispatched,
@@ -146,13 +238,44 @@ impl Attempt {
         }
     }
 
+    fn accept_sample(&self, bound: &BoundDecision) -> Result<(), ControlError> {
+        let decision = bound.decision();
+        self.progress.lock().unwrap().decision = Some(decision);
+        match decision {
+            PolicyDecision::Pass => Ok(()),
+            PolicyDecision::Deny(reason) => Err(self.refuse(reason.refusal_code())),
+            PolicyDecision::RequireReview { .. } => {
+                Err(self.refuse(RefusalCode::ConfirmationUnavailable))
+            }
+        }
+    }
+
+    pub(super) fn refuse_probe(&self, code: RefusalCode) -> ControlError {
+        if code == RefusalCode::InputUnavailable {
+            self.elevated.store(true, Ordering::Relaxed);
+        }
+        self.refuse(code)
+    }
+
+    pub(super) fn stage_wheel(&self, bound: Result<BoundDecision, RefusalCode>) {
+        *self.wheel.lock().unwrap() = Some(bound);
+    }
+
     pub fn refuse(&self, code: RefusalCode) -> ControlError {
         let mut p = self.progress.lock().unwrap();
         let code = *p.refusal.get_or_insert(code);
         if p.dispatch == DispatchDisposition::Dispatched {
             p.dispatch = DispatchDisposition::Partial;
         }
-        ControlError::InvalidRequest(code.label().into())
+        ControlError::InvalidRequest(self.refusal_detail(code).into())
+    }
+
+    pub fn refusal_detail(&self, code: RefusalCode) -> &'static str {
+        if code == RefusalCode::InputUnavailable && self.elevated.load(Ordering::Relaxed) {
+            "elevated_target"
+        } else {
+            code.label()
+        }
     }
 
     pub fn mark(&self, id: u64, dispatch: DispatchDisposition) {
@@ -206,6 +329,41 @@ pub(super) fn window_geometry(
     })
 }
 
+impl PolicyRequest {
+    pub(super) fn drag_destination(&self, source: &TargetBinding) -> Option<TargetBinding> {
+        let PolicyAction::Native(ResolvedStep::Drag { to, .. }) = &self.action else {
+            return None;
+        };
+        let mut pin = source.clone();
+        pin.anchor = Some(to.point);
+        pin.evidence.hit.clone_from(&self.destination);
+        Some(pin)
+    }
+}
+
+// Owned by playback until the corresponding row is due. A discarded probe
+// must not publish a policy decision or bind a later drop to this point.
+pub(super) struct DragSample {
+    bound: Option<BoundDecision>,
+    source: TargetBinding,
+    pub destination: TargetBinding,
+}
+
+impl DragSample {
+    pub fn permitted(&self) -> bool {
+        self.bound
+            .as_ref()
+            .is_none_or(|bound| bound.decision() == PolicyDecision::Pass)
+    }
+
+    pub fn accept(&self, attempt: &Attempt) -> Result<(), ControlError> {
+        if let Some(bound) = &self.bound {
+            attempt.accept_sample(bound)?;
+        }
+        Ok(())
+    }
+}
+
 impl Work {
     pub(super) async fn hit_window(
         &self,
@@ -227,15 +385,35 @@ impl Work {
         frame: &Observation,
         anchor: Option<(i32, i32)>,
     ) -> Result<TargetBinding, ControlError> {
+        self.probe_target(frame, anchor)
+            .await
+            .map_err(|code| match code {
+                RefusalCode::StaleContext if frame.observation_id == 0 => {
+                    DesktopError::StaleObservation(0).into()
+                }
+                _ => self.attempt.as_ref().unwrap().refuse(code),
+            })
+    }
+
+    async fn probe_target(
+        &self,
+        frame: &Observation,
+        anchor: Option<(i32, i32)>,
+    ) -> Result<TargetBinding, RefusalCode> {
         let foreground = self.desktop.window_identity(frame);
         let geometry = window_geometry(self.desktop.as_ref(), frame);
         let hit = if let (Some(point), Some(window)) = (anchor, foreground.as_ref()) {
-            self.hit_window(point, window)
-                .await
-                .map_err(|code| self.attempt.as_ref().unwrap().refuse(code))?
+            self.hit_window(point, window).await?
         } else {
             None
         };
+        if anchor.is_some()
+            && let Some(a) = &self.attempt
+            && let Some(binding) = &a.semantic
+            && hit.as_ref() != Some(&binding.sample.window)
+        {
+            return Err(RefusalCode::StaleTarget);
+        }
         let binding = self.binding.reference;
         Ok(TargetBinding {
             observation: ObservationRef {
@@ -243,7 +421,7 @@ impl Work {
                 observation_id: frame
                     .observation_id
                     .try_into()
-                    .map_err(|_| DesktopError::StaleObservation(0))?,
+                    .map_err(|_| RefusalCode::StaleContext)?,
             },
             evidence: SurfaceEvidence {
                 binding,
@@ -259,6 +437,41 @@ impl Work {
             },
             anchor,
         })
+    }
+
+    async fn policy_target(
+        &self,
+        frame: &Observation,
+        anchor: Option<(i32, i32)>,
+        action: &PolicyAction,
+    ) -> Result<(TargetBinding, Option<WindowIdentity>), ControlError> {
+        let target = self.target(frame, anchor).await?;
+        let destination = if let PolicyAction::Native(ResolvedStep::FocusWindow(query)) = action
+            && (self.policy.has_app_rules() || self.policy.gate.settings.external.is_some())
+            && let Some(windows) = self.wait(self.desktop.list_windows()).await?
+            && let crate::desktop::FocusMatch::Unique(w) =
+                crate::desktop::focus::pick_focus_window(&windows, query)
+        {
+            Some(WindowIdentity {
+                id: w.id.clone(),
+                app: w.app.clone(),
+                process_id: None,
+                lifetime: None,
+            })
+        } else if let Some(point) = action.drag_to(frame.bounds)?
+            && let Some(window) = target.evidence.foreground.as_ref()
+        {
+            if Some(point) == anchor {
+                target.evidence.hit.clone()
+            } else {
+                self.hit_window(point, window)
+                    .await
+                    .map_err(|code| self.attempt.as_ref().unwrap().refuse(code))?
+            }
+        } else {
+            None
+        };
+        Ok((target, destination))
     }
 
     pub async fn evaluate(
@@ -277,7 +490,6 @@ impl Work {
             | ResolvedStep::Drag { from: t, .. } => Some(t.point),
             _ => None,
         };
-        let target = self.target(frame, anchor).await?;
         let action = if a.effect == Effect::ExternalInput {
             PolicyAction::External(
                 pin.gesture(a.hold.as_ref())
@@ -288,6 +500,7 @@ impl Work {
         } else {
             PolicyAction::Native(pin.step.clone())
         };
+        let (target, destination) = self.policy_target(frame, anchor, &action).await?;
         let entry = self
             .entry
             .as_ref()
@@ -304,22 +517,6 @@ impl Work {
         {
             return Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged));
         }
-        let destination = if let ResolvedStep::FocusWindow(query) = &pin.step
-            && (!self.policy.gate.settings.allowed_apps.is_empty()
-                || self.policy.gate.settings.external.is_some())
-            && let Some(windows) = self.wait(self.desktop.list_windows()).await?
-            && let crate::desktop::FocusMatch::Unique(w) =
-                crate::desktop::focus::pick_focus_window(&windows, query)
-        {
-            Some(WindowIdentity {
-                id: w.id.clone(),
-                app: w.app.clone(),
-                process_id: None,
-                lifetime: None,
-            })
-        } else {
-            None
-        };
         {
             let mut p = a.progress.lock().unwrap();
             p.evidence.entry = entry.as_ref().map(|v| v.sample);
@@ -333,20 +530,204 @@ impl Work {
             entry,
             expires_at: a.deadline,
         };
+        let bound = self.bind_policy(a, request).await?;
+        let decision = bound.decision();
+        let _ = a.bound.set(bound);
+        Ok(decision)
+    }
+
+    async fn probe_policy(&self, request: PolicyRequest) -> BoundDecision {
         let decision = self.policy.gate.evaluate(
             &mut self.policy.state.lock().unwrap(),
             request,
             Some(Arc::new(crate::subprocess::OsSupervisor)),
             self.ctx.cancellation_token.clone(),
         );
-        let bound = decision.await;
+        decision.await
+    }
+
+    async fn bind_policy(
+        &self,
+        a: &Attempt,
+        request: PolicyRequest,
+    ) -> Result<BoundDecision, ControlError> {
+        let bound = self.probe_policy(request).await;
         let decision = bound.decision();
-        let _ = a.bound.set(bound);
         a.progress.lock().unwrap().decision = Some(decision);
         if let PolicyDecision::Deny(reason) = decision {
             return Err(a.refuse(reason.refusal_code()));
         }
-        Ok(decision)
+        Ok(bound)
+    }
+
+    pub(super) fn probe_drag<'a>(
+        &'a self,
+        frame: &'a Observation,
+        to: ResolvedTarget,
+        bound_at_pickup: bool,
+    ) -> futures::future::BoxFuture<'a, Result<DragSample, RefusalCode>> {
+        Box::pin(async move {
+            let a = self.attempt.as_ref().expect("admitted drag");
+            let pickup = a.bound.get().expect("bound pickup").request();
+            if bound_at_pickup {
+                return Ok(DragSample {
+                    bound: None,
+                    source: pickup.target.clone(),
+                    destination: pickup
+                        .drag_destination(&pickup.target)
+                        .ok_or(RefusalCode::StaleTarget)?,
+                });
+            }
+            let mut request = pickup.clone();
+            let PolicyAction::Native(ResolvedStep::Drag { to: end, .. }) = &mut request.action
+            else {
+                return Err(RefusalCode::StaleTarget);
+            };
+            *end = to;
+            let destination = self.probe_target(frame, Some(to.point)).await?;
+            request.destination.clone_from(&destination.evidence.hit);
+            let bound = self.probe_policy(request).await;
+            let source = if bound.decision() == PolicyDecision::Pass {
+                let source = self.probe_target(frame, pickup.target.anchor).await?;
+                self.check_pins(&source, Some(&destination)).await?;
+                let mut live = bound.request().clone();
+                live.target.evidence.clone_from(&source.evidence);
+                self.policy
+                    .gate
+                    .recheck(&mut self.policy.state.lock().unwrap(), &bound, &live)?;
+                source
+            } else {
+                pickup.target.clone()
+            };
+            Ok(DragSample {
+                bound: Some(bound),
+                source,
+                destination,
+            })
+        })
+    }
+
+    async fn check_pins(
+        &self,
+        source: &TargetBinding,
+        destination: Option<&TargetBinding>,
+    ) -> Result<(), RefusalCode> {
+        let distinct = destination.filter(|pin| pin.anchor != source.anchor);
+        for pin in std::iter::once(source).chain(distinct) {
+            match self.desktop.preflight(pin).await {
+                CheckResult::Matched => {}
+                CheckResult::Changed => return Err(RefusalCode::StaleTarget),
+                CheckResult::Unavailable => return Err(RefusalCode::PreflightUnavailable),
+                CheckResult::Elevated => return Err(RefusalCode::InputUnavailable),
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn probe_wheel<'a>(
+        &'a self,
+        sample: &'a DragSample,
+        target: ResolvedTarget,
+        delta: i32,
+        approach: Instant,
+    ) -> futures::future::BoxFuture<'a, Result<BoundDecision, RefusalCode>> {
+        Box::pin(async move {
+            let a = self.attempt.as_ref().expect("admitted drag");
+            let bound = self
+                .probe_policy(PolicyRequest {
+                    step: a.step.clone(),
+                    action: PolicyAction::Native(ResolvedStep::Scroll { target, delta }),
+                    target: sample.destination.clone(),
+                    destination: None,
+                    entry: None,
+                    expires_at: a.deadline,
+                })
+                .await;
+            if bound.decision() == PolicyDecision::Pass {
+                if Instant::now() < approach {
+                    tokio::time::sleep_until(approach).await;
+                }
+                self.check_pins(&sample.source, Some(&sample.destination))
+                    .await?;
+            }
+            Ok(bound)
+        })
+    }
+
+    pub(super) fn consume_drag(
+        &self,
+        frame: &Observation,
+        point: (i32, i32),
+        sample: DragSample,
+        release: bool,
+    ) -> Result<(), ControlError> {
+        let a = self.attempt.as_ref().expect("admitted drag");
+        if self.desktop.binding() != self.binding {
+            return Err(a.refuse(RefusalCode::SurfaceRevoked));
+        }
+        if sample.destination.observation.observation_id.get() != frame.observation_id
+            || sample.destination.anchor != Some(point)
+            || Instant::now() >= a.deadline
+        {
+            return Err(a.refuse(RefusalCode::StaleTarget));
+        }
+        sample.accept(a)?;
+        if release && let Some(bound) = sample.bound {
+            let _ = a.drag_drop.set(bound);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn sampled_scroll(
+        &self,
+        frame: &Observation,
+        target: ResolvedTarget,
+        delta: i32,
+    ) -> Result<TargetBinding, ControlError> {
+        let a = self.attempt.as_ref().expect("admitted drag");
+        if let Some(bound) = a.wheel.lock().unwrap().take() {
+            let bound = bound.map_err(|code| a.refuse_probe(code))?;
+            let request = bound.request();
+            if request.target.observation.observation_id.get() != frame.observation_id
+                || request.action != PolicyAction::Native(ResolvedStep::Scroll { target, delta })
+                || self.desktop.binding() != self.binding
+            {
+                return Err(a.refuse(RefusalCode::StaleTarget));
+            }
+            a.accept_sample(&bound)?;
+            return Ok(request.target.clone());
+        }
+        let anchor = Some(target.point);
+        let drag = a
+            .drag_drop
+            .get()
+            .or_else(|| a.bound.get())
+            .expect("bound drag");
+        let pin = self.target(frame, anchor).await?;
+        let request = PolicyRequest {
+            step: a.step.clone(),
+            action: PolicyAction::Native(ResolvedStep::Scroll { target, delta }),
+            target: pin,
+            destination: None,
+            entry: None,
+            expires_at: a.deadline,
+        };
+        let bound = self.bind_policy(a, request).await?;
+        if bound.decision() != PolicyDecision::Pass {
+            return Err(a.refuse(RefusalCode::ConfirmationUnavailable));
+        }
+        if matches!(&drag.request().action,
+            PolicyAction::Native(ResolvedStep::Drag { to, .. }) if Some(to.point) == anchor)
+        {
+            // The drop check already includes a native probe at the wheel anchor.
+            let (live, _) = self.preflight_bound(frame, anchor, drag).await?;
+            if live != bound.request().target {
+                return Err(a.refuse(RefusalCode::StaleTarget));
+            }
+            Ok(live)
+        } else {
+            Ok(self.preflight_bound(frame, anchor, &bound).await?.0)
+        }
     }
 
     pub async fn recheck_policy_target(&self, frame: &Observation) -> Result<(), ControlError> {
@@ -357,7 +738,11 @@ impl Work {
             ReviewRejection::EvidenceUnavailable,
         ))?;
         let mut live = bound.request().clone();
-        live.target.evidence = self.target(frame, live.target.anchor).await?.evidence;
+        let (target, destination) = self
+            .policy_target(frame, live.target.anchor, &live.action)
+            .await?;
+        live.target.evidence = target.evidence;
+        live.destination = destination;
         self.policy
             .gate
             .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
@@ -379,32 +764,60 @@ impl Work {
         frame: &Observation,
         anchor: Option<(i32, i32)>,
     ) -> Result<TargetBinding, ControlError> {
+        self.preflight_edge(frame, anchor)
+            .await
+            .map(|(source, _)| source)
+    }
+
+    pub(super) async fn preflight_edge(
+        &self,
+        frame: &Observation,
+        anchor: Option<(i32, i32)>,
+    ) -> Result<(TargetBinding, Option<TargetBinding>), ControlError> {
         let a = self.attempt.as_ref().expect("admitted step");
         let bound = a
             .bound
             .get()
             .ok_or_else(|| a.refuse(RefusalCode::StaleContext))?;
+        self.preflight_bound(frame, anchor, bound).await
+    }
+
+    async fn preflight_bound(
+        &self,
+        frame: &Observation,
+        anchor: Option<(i32, i32)>,
+        bound: &BoundDecision,
+    ) -> Result<(TargetBinding, Option<TargetBinding>), ControlError> {
+        let a = self.attempt.as_ref().expect("admitted step");
         let mut live = bound.request().clone();
-        let target = self.target(frame, anchor).await?;
+        // A sampled release can carry a scroll at the destination. Recheck
+        // both original windows, then give the scroll its own dispatch pin.
+        let at_drop = self.continuous
+            && matches!(&live.action,
+            PolicyAction::Native(ResolvedStep::Drag { to, .. }) if Some(to.point) == anchor);
+        let source = if at_drop { live.target.anchor } else { anchor };
+        let (target, destination) = self.policy_target(frame, source, &live.action).await?;
         if self.desktop.binding() != self.binding {
             return Err(a.refuse(RefusalCode::SurfaceRevoked));
         }
         // Captures used to recheck a pin are not new proposals.
         live.target.evidence.clone_from(&target.evidence);
+        live.destination = destination;
         if self.binding.kind != SurfaceKind::Native
             && frame.captured_at.elapsed() > EXTERNAL_EVIDENCE_MAX_AGE
         {
             return Err(a.refuse(RefusalCode::ObservationExpired));
         }
+        // Both endpoints share the observed foreground and layout. Only the
+        // physical anchor and the client hit there differ.
+        let drop_target = live.drag_destination(&target);
         if a.effect.requires_target_preflight() && self.binding.kind == SurfaceKind::Native {
-            match self
-                .wait(async { Ok::<_, DesktopError>(self.desktop.preflight(&target).await) })
-                .await?
-            {
-                CheckResult::Changed => return Err(a.refuse(RefusalCode::StaleTarget)),
-                CheckResult::Unavailable => return Err(a.refuse(RefusalCode::PreflightUnavailable)),
-                CheckResult::Matched => {}
-            }
+            self.wait(async {
+                self.check_pins(&target, drop_target.as_ref())
+                    .await
+                    .map_err(|code| a.refuse_probe(code))
+            })
+            .await?;
         }
         if live.action.requires_entry_check() {
             live.entry = Some(
@@ -425,7 +838,10 @@ impl Work {
             .gate
             .recheck(&mut self.policy.state.lock().unwrap(), bound, &live)
             .map_err(|code| a.refuse(code))?;
-        Ok(target)
+        if at_drop {
+            return Ok((drop_target.expect("drag endpoint"), None));
+        }
+        Ok((target, drop_target))
     }
 }
 

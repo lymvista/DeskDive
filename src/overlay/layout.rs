@@ -1,6 +1,5 @@
 use super::*;
 use crate::config::HudAnchor;
-use crate::daemon::{AgentPermissionDecision, AgentPermissionRequest};
 use crate::i18n::{I18nCatalog, Locale, MsgKey};
 use crate::recording::{RecordingState, RecordingStatus};
 use crate::ui_copy::*;
@@ -213,9 +212,10 @@ pub struct PillLayout {
     pub confirm: Option<Rect>,
     pub cancel: Option<Rect>,
     pub(super) card: Option<CardLayout>,
-    pub(super) permission: Option<(u64, AgentPermissionRequest)>,
     pub(super) status: Rect,
     pub(super) notice: Option<MsgKey>,
+    pub(super) review: Option<(Rect, String)>,
+    pub(super) review_unknown: bool,
     pub(super) host: Rect,
     pub(super) locale: Locale,
     pub(super) muted: bool,
@@ -271,7 +271,6 @@ pub(super) struct InteractiveLayout {
     pub stop: Option<(Rect, Rect)>,
     pub confirm: Option<(Rect, Rect)>,
     cancel: Option<Rect>,
-    pub permission_id: Option<u64>,
     pub review: Option<(u64, u64)>,
 }
 
@@ -361,13 +360,14 @@ impl PillLayout {
             orb: empty,
             status: empty,
             notice,
+            review: None,
+            review_unknown: false,
             editor: None,
             stop: None,
             resume: None,
             confirm: None,
             cancel: None,
             card: None,
-            permission: None,
             locale: options.locale,
             muted: false,
             sharing: false,
@@ -544,6 +544,62 @@ impl PillLayout {
         width < cap
     }
 
+    /// Keep posture on a separate baseline from controls, live speech and recording.
+    pub(super) fn reserve_review(&mut self, context: &HudContext, fonts: &mut FontSystem) {
+        if context.review.is_none() && self.card.is_none() {
+            self.review_unknown = true;
+            return;
+        }
+        let catalog = I18nCatalog::new(self.locale);
+        let mut text = context
+            .review_messages()
+            .map(|key| catalog.text(key))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if context
+            .review
+            .is_some_and(|r| r.require_verified_non_protected_entry)
+        {
+            text.push_str(" · ");
+            text.push_str(catalog.text(MsgKey::ReviewStrictEntry));
+        }
+        if text.is_empty() {
+            return;
+        }
+        let px = |n: f32| (self.scale * n).round() as u32;
+        if self.card.is_none() && context.review.is_some_and(|r| r.local_resume_required) {
+            let extra = px(480.)
+                .min(self.host.width)
+                .saturating_sub(self.bounds.width);
+            self.bounds.width += extra;
+            self.live_width += extra;
+            self.status.width += extra;
+            for control in self.resume.iter_mut().chain(&mut self.stop) {
+                control.x += extra as i32;
+            }
+        }
+        let margin = px(18.);
+        let width = self.bounds.width.saturating_sub(2 * margin).max(1);
+        let height =
+            render::measure_text(fonts, &text, Some(width), self.scale, Weight::SEMIBOLD).1;
+        let room = self.host.height.saturating_sub(self.bounds.height);
+        let extra = (height + px(8.)).min(room);
+        let area = rect(margin, self.bounds.height, width, height.min(extra));
+        self.review = Some((area, text));
+        self.bounds.height += extra;
+        self.bounds.y = self.bounds.y.min(
+            self.host
+                .y
+                .saturating_add_unsigned(self.host.height - self.bounds.height),
+        );
+    }
+
+    pub(super) fn face_height(&self) -> u32 {
+        self.review
+            .as_ref()
+            .map_or(self.bounds.height, |(row, _)| row.y as u32)
+    }
+
     pub(super) fn update_recording(&mut self, recording: &RecordingStatus) {
         self.recording = recording.is_active().then(|| RecordingMark {
             elapsed: recording.formatted_elapsed(),
@@ -612,45 +668,19 @@ impl PillLayout {
         let c = I18nCatalog::new(self.locale);
         let s = self.scale;
         let px = |n: u32| (s * n as f32).round() as u32;
-        let (title, detail, accept, decline, allow) =
-            if let HudPresentation::Trusted(TrustedPresentation::AgentPermission {
-                presentation_id,
-                uplink_name,
-                request,
-            }) = presentation
-            {
-                self.permission = Some((*presentation_id, request.clone()));
-                let title = c.text(ReviewUplink).replace("{name}", &line(uplink_name));
-                let mut detail = line(&request.title);
-                if detail.is_empty() {
-                    detail = c.text(ReviewRequestUntitled).into();
-                }
-                (
-                    title,
-                    detail,
-                    BtnAllowOnce,
-                    BtnDeny,
-                    request.allow_once.as_ref().is_some_and(|id| {
-                        !id.trim().is_empty() && Some(id) != request.reject_once.as_ref()
-                    }),
-                )
-            } else {
-                let (prompt, preview) = match presentation {
-                    HudPresentation::Trusted(TrustedPresentation::DesktopReview {
-                        prompt,
-                        preview,
-                    }) => (prompt, preview.as_ref()),
-                    _ => {
-                        let PillState::Reviewing(prompt) = state else {
-                            unreachable!()
-                        };
-                        (prompt, None)
-                    }
+        let (prompt, preview) = match presentation {
+            HudPresentation::Trusted(TrustedPresentation::DesktopReview { prompt, preview }) => {
+                (prompt, preview.as_ref())
+            }
+            _ => {
+                let PillState::Reviewing(prompt) = state else {
+                    unreachable!()
                 };
-                let (title, detail) = review_text(c, &prompt.details, preview);
-                (title, detail, BtnConfirm, BtnCancel, true)
-            };
-        let (accept, decline) = (c.text(accept), c.text(decline));
+                (prompt, None)
+            }
+        };
+        let (title, detail) = review_text(c, &prompt.details, preview);
+        let (accept, decline) = (c.text(BtnConfirm), c.text(BtnCancel));
         let margin = px(18);
         let gap = px(8);
         let header_scale = s * 16. / 14.;
@@ -667,10 +697,10 @@ impl PillLayout {
         let mut button_w =
             |t| (render::measure_text(fonts, t, None, s, Weight::SEMIBOLD).0 + px(28)).max(px(80));
         let (yes, no) = (button_w(accept), button_w(decline));
-        let stack = allow && yes + gap + no > inner;
-        let buttons = if allow { yes + gap + no } else { no };
+        let stack = yes + gap + no > inner;
+        let buttons = yes + gap + no;
         let row_h = px(36);
-        let timer_w = if self.permission.is_none() {
+        let timer_w = {
             let seconds = state
                 .review_seconds(Instant::now())
                 .unwrap_or_default()
@@ -683,8 +713,6 @@ impl PillLayout {
                 Weight::MEDIUM,
             )
             .0 + px(4)
-        } else {
-            0
         };
         let separate = timer_w > 0 && buttons + px(12) + timer_w > inner;
         let footer =
@@ -715,7 +743,7 @@ impl PillLayout {
         self.bounds = rect(0, 0, w, height);
         self.status = rect(margin, px(14) + (head_h - title_h) / 2, title_w, title_h);
         self.stop = Some(rect(right - stop_w, px(14), stop_w, px(32)));
-        self.confirm = allow.then(|| {
+        self.confirm = Some({
             if stack {
                 rect(margin, bottom, inner, row_h)
             } else {
@@ -801,7 +829,6 @@ impl PillLayout {
             stop: self.stop.map(local_and_screen),
             confirm: self.confirm.map(local_and_screen),
             cancel: self.cancel,
-            permission_id: self.permission.as_ref().map(|(id, _)| *id),
             review: match state {
                 PillState::Reviewing(p) => Some((p.review_id, p.presentation_id)),
                 _ => None,
@@ -825,32 +852,6 @@ impl PillLayout {
         if hit(self.stop) {
             return Some(StopClicked);
         }
-        if let Some((presentation_id, request)) = &self.permission {
-            if source != crate::desktop::InputSource::Physical {
-                return None;
-            }
-            let decision = if hit(self.confirm) {
-                AgentPermissionDecision::AllowOnce {
-                    option_id: request.allow_once.clone()?,
-                }
-            } else if hit(self.cancel) {
-                request
-                    .reject_once
-                    .as_ref()
-                    .filter(|id| !id.trim().is_empty())
-                    .map_or(AgentPermissionDecision::Cancelled, |id| {
-                        AgentPermissionDecision::RejectOnce {
-                            option_id: id.clone(),
-                        }
-                    })
-            } else {
-                return None;
-            };
-            return Some(AgentPermissionDecided {
-                presentation_id: *presentation_id,
-                decision,
-            });
-        }
         if let PillState::Reviewing(p) = state {
             if hit(self.cancel) || (hit(self.confirm) && p.deadline <= now) {
                 return (source == crate::desktop::InputSource::Physical)
@@ -860,6 +861,7 @@ impl PillLayout {
                 return Some(ConfirmClicked(ReviewActivation {
                     review_id: p.review_id,
                     presentation_id: p.presentation_id,
+                    released_at: now,
                     verified_origin: source == crate::desktop::InputSource::Physical,
                 }));
             }
@@ -869,7 +871,9 @@ impl PillLayout {
         // It has no editor, resume control or standalone Stop button.
         self.stop?;
         if hit(self.resume) {
-            return Some(ResumeClicked);
+            return Some(ResumeClicked {
+                verified_origin: source == crate::desktop::InputSource::Physical,
+            });
         }
         if *state != PillState::Editing && hit(self.editor) {
             return Some(BeginEdit);

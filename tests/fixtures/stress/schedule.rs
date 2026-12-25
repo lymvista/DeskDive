@@ -50,10 +50,21 @@ impl Mcp {
             .unwrap();
     }
     async fn reply(&mut self, id: u64, mut line: String) {
-        self.stream.read_line(&mut line).await.unwrap();
+        // The midpoint races a physical interruption. A revoked controller
+        // can close before reading this request. finish() verifies its EOF.
+        if self.stream.read_line(&mut line).await.unwrap() == 0 && id == 750 {
+            return;
+        }
         assert!(line.ends_with('\n'));
         let frame: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(frame["id"], id);
+        if id == 750 && frame["error"]["code"] == -32000 {
+            assert_eq!(
+                frame["error"]["message"],
+                "Host unavailable: control unavailable"
+            );
+            return;
+        }
         assert!(
             frame["result"].is_object() && frame["result"]["isError"] != true,
             "{frame}"
@@ -61,6 +72,10 @@ impl Mcp {
     }
     async fn close(mut self) {
         self.stream.get_mut().shutdown().await.unwrap();
+        self.retired().await;
+    }
+
+    async fn retired(mut self) {
         assert_eq!(
             self.stream.read_u8().await.unwrap_err().kind(),
             std::io::ErrorKind::UnexpectedEof
@@ -160,16 +175,17 @@ impl<'a> Burst<'a> {
     }
 
     pub async fn finish(mut self) -> std::time::Instant {
+        // Pause revokes each negotiated controller, including the one whose
+        // text response is still blocked. Resume requires fresh registrations.
+        let retired = std::mem::replace(
+            &mut self.sessions,
+            std::array::from_fn(|_| Mcp::open(self.rig.client.clone(), 16384)),
+        );
         let drain = self.through(1500).await;
         self.barrier().await;
         self.stalled.reply(0, "{".into()).await;
-        join_all(
-            self.sessions
-                .into_iter()
-                .chain([self.stalled])
-                .map(Mcp::close),
-        )
-        .await;
+        join_all(retired.into_iter().chain([self.stalled]).map(Mcp::retired)).await;
+        join_all(self.sessions.into_iter().map(Mcp::close)).await;
         drain
     }
 }

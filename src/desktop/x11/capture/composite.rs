@@ -63,16 +63,17 @@ impl Layer {
 }
 
 impl CompositeCapture {
-    pub(super) fn new(c: &RustConnection, screen: usize) -> XResult<Self> {
+    pub(super) fn new(
+        c: &RustConnection,
+        screen: usize,
+        formats: &render::QueryPictFormatsReply,
+        root_format: Pictformat,
+    ) -> XResult<Self> {
         let version = c.composite_query_version(0, 4)?.reply()?;
         if (version.major_version, version.minor_version) < (0, 2) {
             return Err("Composite 0.2".into());
         }
-        c.render_query_version(0, 11)?.reply()?;
         c.shape_query_version()?.reply()?;
-        let root = &c.setup().roots[screen];
-        let formats = c.render_query_pict_formats()?.reply()?;
-        let mut root_format = None;
         let mut argb = Vec::new();
         for v in formats.screens[screen]
             .depths
@@ -87,9 +88,7 @@ impl CompositeCapture {
                 continue;
             };
             let d = f.direct;
-            if v.visual == root.root_visual && f.depth == root.root_depth && d.alpha_mask == 0 {
-                root_format = Some(f.id);
-            } else if f.depth == 32
+            if f.depth == 32
                 && (d.red_shift, d.green_shift, d.blue_shift, d.alpha_shift) == (16, 8, 0, 24)
                 && (d.red_mask, d.green_mask, d.blue_mask, d.alpha_mask) == (255, 255, 255, 255)
             {
@@ -101,7 +100,7 @@ impl CompositeCapture {
             screen,
             manager: atom(format!("_NET_WM_CM_S{screen}").as_bytes())?,
             opacity: atom(b"_NET_WM_WINDOW_OPACITY")?,
-            root_format: root_format.ok_or("opaque XRender root visual")?,
+            root_format,
             argb,
             scratch: None,
         })
@@ -113,6 +112,7 @@ impl CompositeCapture {
         readback: &mut Readback,
         huds: &[HudWindows],
         bounds: Rect,
+        output: (u32, u32),
     ) -> XResult<RgbaImage> {
         let region = IntRect::from_xywh(bounds.x, bounds.y, bounds.width, bounds.height)
             .ok_or("capture bounds")?;
@@ -127,7 +127,7 @@ impl CompositeCapture {
                 y: bounds.y - layer.area.y(),
                 ..bounds
             };
-            readback.read_drawable(c, named.pixmap(), local)?
+            readback.read_drawable(c, named.pixmap(), local, output)?
         } else {
             if self
                 .scratch
@@ -149,6 +149,7 @@ impl CompositeCapture {
                     y: 0,
                     ..bounds
                 },
+                output,
             )?
         };
         // A retained name can outlive its original window. Recheck the

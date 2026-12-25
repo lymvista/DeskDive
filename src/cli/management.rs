@@ -7,52 +7,28 @@ use crate::config::{
 use crate::models::ModelError;
 use serde_json::{Value, json, to_value};
 
-impl crate::daemon::SteerDelivery {
-    pub(crate) fn message(self) -> MsgKey {
-        match self {
-            Self::Queued => MsgKey::UplinkSteerQueued,
-            Self::Forwarded => MsgKey::UplinkSteerForwarded,
+impl Cli {
+    /// Resolve review only after establishing that this invocation owns the session.
+    pub fn activate_review(&self, app: &mut AppConfig) -> Result<(), ModelError> {
+        use crate::control::ReviewPolicy;
+        if let Some(requested) = self.review_policy {
+            app.control.review_policy = requested;
+        } else if app.control.review_policy == ReviewPolicy::Unattended {
+            let ui = I18nCatalog::new(Locale::En);
+            return Err(ModelError::Config(
+                ui.text(MsgKey::ReviewUnattendedStartupError).into(),
+            ));
         }
+        Ok(())
     }
-}
 
-pub(super) fn print_uplink(
-    out: &mut impl Write,
-    response: IpcResponse,
-    catalog: I18nCatalog,
-) -> io::Result<()> {
-    use MsgKey::*;
-    let t = |key| catalog.text(key);
-    match response {
-        IpcResponse::Steered(receipt) => {
-            writeln!(out, "{}  {}", t(CliLabelJob), receipt.job_ref.0)?;
-            writeln!(out, "{}", t(receipt.delivery.message()))
-        }
-        IpcResponse::UplinkProgress(page) => {
-            writeln!(out, "{}  {}", t(CliLabelJob), page.job_ref.0)?;
-            let state = if page.finished {
-                StatusStopped
-            } else {
-                StatusRunning
-            };
-            writeln!(
-                out,
-                "{}  {}  #{}",
-                t(UplinkProgress),
-                t(state),
-                page.next_cursor
-            )?;
-            for entry in page.entries {
-                writeln!(
-                    out,
-                    "  #{}  {}",
-                    entry.seq,
-                    entry.message.replace(char::is_control, " ")
-                )?;
-            }
-            Ok(())
-        }
-        _ => Err(io::ErrorKind::InvalidData.into()),
+    pub fn review_argument(&self) -> Option<&'static str> {
+        use crate::control::ReviewPolicy::*;
+        Some(match self.review_policy? {
+            Standard => "standard",
+            Reduced => "reduced",
+            Unattended => "unattended",
+        })
     }
 }
 
@@ -141,23 +117,26 @@ pub trait DaemonProcess {
     fn start(&self) -> io::Result<u32>;
     fn logs(&self) -> io::Result<Vec<String>>;
 }
+
+fn io_error_exit(kind: io::ErrorKind) -> ExitStatusCode {
+    match kind {
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => ExitStatusCode::Config,
+        io::ErrorKind::AlreadyExists => ExitStatusCode::Blocked,
+        io::ErrorKind::PermissionDenied => ExitStatusCode::Runtime,
+        _ => ExitStatusCode::Unavailable,
+    }
+}
+
 pub fn ipc_output(result: io::Result<IpcResponse>) -> Result<Value, ExitStatusCode> {
     match result.map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => ExitStatusCode::Config,
-        io::ErrorKind::AlreadyExists | io::ErrorKind::PermissionDenied => ExitStatusCode::Blocked,
-        _ => ExitStatusCode::Unavailable,
+        io::ErrorKind::PermissionDenied => ExitStatusCode::Blocked,
+        kind => io_error_exit(kind),
     })? {
         IpcResponse::Busy { .. } => Err(ExitStatusCode::Blocked),
-        IpcResponse::Reset(
-            crate::control::SessionResetOutcome::ReviewActive
-            | crate::control::SessionResetOutcome::AgentPermissionActive,
-        ) => Err(ExitStatusCode::Blocked),
-        IpcResponse::Error { code, message } => {
-            if code == "steer_timeout" {
-                eprintln!("{}", message.replace(char::is_control, " "));
-            }
-            Err(ipc_error_exit(&code))
+        IpcResponse::Reset(crate::control::SessionResetOutcome::ReviewActive) => {
+            Err(ExitStatusCode::Blocked)
         }
+        IpcResponse::Error { code, .. } => Err(ipc_error_exit(&code)),
         response => to_value(response).map_err(|_| ExitStatusCode::Runtime),
     }
 }
@@ -255,10 +234,11 @@ pub async fn dispatch_management(
     let output = match cmd {
         Command::Daemon(action) => dispatch_daemon(ipc, process, action).await?,
         Command::Memory { action } => {
-            ipc_management_output(dispatch_memory(ipc, store, action.unwrap_or_default()).await)?
-        }
-        Command::Uplink { action } => {
-            ipc_management_output(dispatch_uplink(ipc, action.unwrap_or_default()).await)?
+            match memory_request(ipc, store, action.unwrap_or_default()).await {
+                Ok(response) => ipc_output(Ok(response))?,
+                Err(MemoryError::Ipc(error)) => ipc_management_output(Err(error))?,
+                Err(MemoryError::Local(error)) => return Err(io_error_exit(error.kind()).into()),
+            }
         }
         Command::Session(action) => ipc_management_output(dispatch_session(ipc, action).await)?,
         Command::Record { action } => ipc_management_output(dispatch_record(ipc, action).await)?,

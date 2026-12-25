@@ -30,7 +30,7 @@ futures = { version = "0.3", default-features = false, features = ["std", "async
 hyper-util = { version = "0.1.22", default-features = false, features = ["client-proxy"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks", "system-proxy"] }
 rmp-serde = "1"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
@@ -71,6 +71,8 @@ cpal = "0.18.2"
 # UIA's GetCurrentPropertyValueEx and CheckNotSupported also require Ole.
 windows = { version = "0.62.2", default-features = false, features = [
     "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_Storage_EnhancedStorage",
     "Win32_System_Com",
     "Win32_System_Variant",
     "Win32_Foundation",

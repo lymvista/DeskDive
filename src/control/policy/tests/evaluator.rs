@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Clone)]
-enum Mock {
+pub(super) enum Mock {
     Reply(&'static [u8]),
     SpawnFailed,
     Disconnect,
@@ -46,6 +46,7 @@ impl Helper for Mock {
         assert_eq!(body["policy_revision"], "7");
         assert_eq!(body["effect"], "desktop_input");
         assert_eq!(body["action"], "open_url");
+        assert_eq!(body.get("app"), Some(&serde_json::Value::Null));
         assert_eq!(body["url_host"], "docs.example");
         assert!(!body.to_string().contains("private"));
         Box::pin(async { Ok(()) })
@@ -69,7 +70,7 @@ impl Helper for Mock {
     fn cancel(&self) {}
 }
 
-fn configured() -> PolicyGate {
+pub(super) fn configured() -> PolicyGate {
     let mut policy = gate();
     policy.settings.external = Some(ExternalPolicy {
         program: "evaluator".into(),
@@ -86,8 +87,13 @@ fn open_url() -> PolicyRequest {
 
 #[tokio::test]
 async fn evaluator_can_escalate_or_deny_but_never_waive_review() {
-    let gate = configured();
+    let mut gate = configured();
+    gate.settings.allowed_apps.push("other".into());
+    gate.settings.denied_apps.push("editor".into());
+    gate.settings.allowed_url_hosts.push("docs.example".into());
     let mut state = PolicyState::default();
+    let mut req = open_url();
+    req.destination = Some(window("private"));
     for (line, expected) in [
         (b"{\"verdict\":\"pass\"}\n".as_slice(), Pass),
         (
@@ -100,14 +106,14 @@ async fn evaluator_can_escalate_or_deny_but_never_waive_review() {
         let result = gate
             .evaluate(
                 &mut state,
-                open_url(),
+                req.clone(),
                 Some(Arc::new(mock)),
                 CancellationToken::new(),
             )
             .await;
         assert_eq!(result.decision(), expected);
     }
-    state.config.review_actions.push(ActionClass::OpenUrl);
+    gate.settings.review_actions.push(ActionClass::OpenUrl);
     let pass = Mock::Reply(b"{\"verdict\":\"pass\"}\n");
     let result = gate
         .evaluate(
@@ -236,6 +242,9 @@ async fn priority_paths_bypass_rules_and_io_while_an_evaluator_is_stalled() {
     assert!(!Hold(hold()).bypasses_policy());
     let start = Instant::now();
     gate.settings.allowed_apps.push("other".into());
+    gate.settings.denied_apps.push("editor".into());
+    gate.settings.denied_actions.push(ActionClass::Hold);
+    gate.settings.review_actions.push(ActionClass::Key);
     for action in [Stop, Pause, Revoke, Release, ReleaseAll, HeldInputCleanup] {
         assert!(action.bypasses_policy());
         let mut req = request(action);

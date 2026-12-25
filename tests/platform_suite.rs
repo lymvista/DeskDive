@@ -6,7 +6,7 @@ use deskdive::{
     overlay::*,
     ui_copy::*,
 };
-use futures::{StreamExt, poll};
+use futures::{FutureExt, StreamExt, poll};
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -399,7 +399,7 @@ fn review(id: u64, deadline: Instant) -> PillState {
     })
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     let overlay = FakeOverlay::new();
     let mut events = overlay.events();
@@ -446,20 +446,27 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
     overlay.click(x, y);
     assert_eq!(
         events.next().await.unwrap().unwrap(),
-        OverlayEvent::ResumeClicked
+        OverlayEvent::ResumeClicked {
+            verified_origin: true,
+        }
     );
     s.pill = review(23, Instant::now() + Duration::from_secs(5));
     overlay.present(s.clone()).await.unwrap();
-    let (x, y) = center(PillLayout::new(&s, WORKSPACE).confirm.unwrap());
-    overlay.click(x, y);
-    assert_eq!(
+    let layout = PillLayout::new(&s, WORKSPACE);
+    let (x, y) = center(layout.confirm.unwrap());
+    tokio::time::advance(Duration::from_millis(250)).await;
+    overlay.press(layout.bounds.x + x, layout.bounds.y + y);
+    assert!(events.next().now_or_never().is_none());
+    overlay.release(layout.bounds.x + x, layout.bounds.y + y);
+    assert!(matches!(
         events.next().await.unwrap().unwrap(),
         OverlayEvent::ConfirmClicked(ReviewActivation {
             review_id: 23,
             presentation_id: 123,
             verified_origin: true,
+            ..
         })
-    );
+    ));
     let noop = NoopOverlay::new();
     assert!(!noop.supports_confirmation());
     noop.present(s).await.unwrap();
@@ -467,6 +474,63 @@ async fn overlay_rasterizes_four_shapes_and_hides_nested_captures() {
         timeout(Duration::from_millis(5), noop.events().next())
             .await
             .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fake_review_needs_a_settled_press_and_matching_release_on_the_same_card() {
+    let hud = FakeOverlay::new();
+    let mut events = hud.events();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first = scene(review(3, deadline));
+    hud.present(first.clone()).await.unwrap();
+    let l = PillLayout::new(&first, WORKSPACE);
+    let screen = |r: Rect| {
+        let (x, y) = center(r);
+        (x + l.bounds.x, y + l.bounds.y)
+    };
+    let (x, y) = screen(l.confirm.unwrap());
+    let (cx, cy) = screen(l.cancel.unwrap());
+    let (sx, sy) = screen(l.stop.unwrap());
+    tokio::time::advance(Duration::from_millis(249)).await;
+    hud.press(x, y);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    hud.release(x, y);
+    hud.press(x, y);
+    hud.release(cx, cy);
+    hud.release(x, y);
+    let (lx, ly) = center(l.confirm.unwrap());
+    hud.click(lx, ly);
+    hud.press(x, y);
+    hud.present(scene(review(4, deadline))).await.unwrap();
+    tokio::time::advance(Duration::from_millis(250)).await;
+    hud.release(x, y);
+    hud.press(x, y);
+    hud.focus_lost();
+    hud.release(x, y);
+    hud.press(x, y);
+    assert!(events.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(30)).await;
+    hud.release(x, y);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: 4,
+            presentation_id: 104,
+            verified_origin: true,
+            released_at: Instant::now()
+        })
+    );
+    hud.release(x, y);
+    hud.press(cx, cy);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::CancelClicked(4)
+    );
+    hud.press(sx, sy);
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::StopClicked
     );
 }
 
@@ -495,10 +559,11 @@ fn review_countdown_and_buttons_never_confirm_a_timeout() {
         layout.hit_test(&s.pill, x, y, when, InputSource::Physical)
     };
     assert_eq!(
-        hit(layout.confirm.unwrap(), now),
+        hit(layout.confirm.unwrap(), now + Duration::from_millis(350)),
         Some(OverlayEvent::ConfirmClicked(ReviewActivation {
             review_id: 23,
             presentation_id: 123,
+            released_at: now + Duration::from_millis(350),
             verified_origin: true
         }))
     );
@@ -1014,7 +1079,9 @@ mod x11_tests {
         assert!(devices.infos.iter().any(|d| d.name == b"Xvfb mouse"));
         let d = X11Desktop::new().unwrap();
         let mut events = d.events();
+        let target = test_window(&conn, root);
         let obs = d.observe(Default::default()).await.unwrap();
+        assert_eq!(obs.active_window.as_ref().unwrap().title, STATUS_READY);
         assert_eq!(d.uses_shm(), shm);
         assert_eq!(obs.frame.dimensions(), (960, 540));
         assert!(d.capabilities().physical_input_monitoring && d.capabilities().input_injection);
@@ -1122,6 +1189,7 @@ mod x11_tests {
             }
         }
         assert_eq!(scroll, -2);
+        conn.destroy_window(target).unwrap().check().unwrap();
         foreign_hud_blocks_root_capture(&conn, root, &d).await;
         isolated_hud(&conn, root, &d).await;
         split_displays(&conn, root, &d).await;
@@ -1616,8 +1684,10 @@ mod x11_tests {
         s.pill = PillState::Editing;
         overlay.present(s.clone()).await.unwrap();
         assert_eq!(focus(), pill);
+        // Editing moves keyboard focus from the test client to the pill.
+        let editor_id = d.observe(Default::default()).await.unwrap().observation_id;
         X11Desktop::set_repeat_key_gap_ms(25);
-        let prefix = grouped_text(conn, pill, d, id).await;
+        let prefix = grouped_text(conn, pill, d, editor_id).await;
         let map = || {
             conn.get_keyboard_mapping(8, 248)
                 .unwrap()
@@ -1628,7 +1698,7 @@ mod x11_tests {
         let initial_map = map();
         let started = Instant::now();
         let message = "hello bookkeeper Ab界界面操作测试😀字Ω";
-        apply(d, id, Primitive::Text(format!("{message}!")))
+        apply(d, editor_id, Primitive::Text(format!("{message}!")))
             .await
             .unwrap();
         // ll, oo, kk, ee and the temporary Unicode keycode for 界.
@@ -1636,7 +1706,7 @@ mod x11_tests {
         for key in ["Backspace", "Enter"] {
             apply(
                 d,
-                id,
+                editor_id,
                 Primitive::Key {
                     chord: vec![key.into()],
                 },
@@ -1670,22 +1740,23 @@ mod x11_tests {
         overlay.present(s.clone()).await.unwrap();
         let paused = PillLayout::new(&s, WORKSPACE);
         check(&paused, paused.resume.unwrap()).await;
-        assert_eq!(next_overlay(&mut events).await, OverlayEvent::ResumeClicked);
+        assert_eq!(
+            next_overlay(&mut events).await,
+            OverlayEvent::ResumeClicked {
+                verified_origin: false,
+            }
+        );
         assert_eq!(focus(), target);
-        // XTest cannot dismiss a review. The next event still refers to the
-        // same presentation and carries no physical evidence.
+        // XTest cannot dismiss or activate a review.
         s.pill = review(41, Instant::now() + Duration::from_secs(4));
         overlay.present(s.clone()).await.unwrap();
         let controls = PillLayout::new(&s, WORKSPACE);
         check(&controls, controls.cancel.unwrap()).await;
         check(&controls, controls.confirm.unwrap()).await;
-        assert_eq!(
-            next_overlay(&mut events).await,
-            OverlayEvent::ConfirmClicked(ReviewActivation {
-                review_id: 41,
-                presentation_id: 141,
-                verified_origin: false
-            })
+        assert!(
+            timeout(Duration::from_millis(100), events.next())
+                .await
+                .is_err()
         );
         assert_eq!(focus(), target);
         s.pill = review(43, Instant::now() + Duration::from_millis(40));

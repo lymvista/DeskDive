@@ -1,6 +1,7 @@
 //! Quartz desktop. Screen capture, input monitoring and posting have separate
 //! macOS permissions. Construction never opens a permission prompt.
-use super::*;
+use super::{driver::Action, *};
+use crate::control::RefusalCode;
 use core_graphics::{
     access::ScreenCaptureAccess,
     display::{CGPoint, CGRect},
@@ -11,17 +12,35 @@ use core_graphics::{
     event_source::{CGEventSource, CGEventSourceStateID as Source},
     sys::{CGEventRef, CGEventSourceRef},
 };
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{LazyLock, Mutex, OnceLock, RwLock};
 
 pub(super) mod accessibility;
+pub(super) mod ax_worker;
 mod filter;
+mod launcher;
 mod monitor;
 pub(crate) mod objc;
 pub(crate) mod protected;
+pub(crate) mod review;
 mod screen;
+pub(crate) mod voice;
 pub(crate) use filter::valid_hud;
+pub(crate) use launcher::ResolvedLaunch;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{capture_capabilities, screens};
+
+/// Aliases carry a bundle identifier. Never resolve them by display name or path.
+pub(crate) async fn resolve_alias_app_id(id: &str) -> Result<ResolvedLaunch, DesktopError> {
+    launcher::resolve_launch_target(id, true).await
+}
+
+pub(crate) async fn resolve_launch_target(target: &str) -> Result<ResolvedLaunch, DesktopError> {
+    let name = target.trim();
+    if name.contains('.') && !name.ends_with(".app") && filter::valid_bundle_id(name) {
+        return resolve_alias_app_id(name).await;
+    }
+    launcher::resolve_launch_target(name, false).await
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Hud {
@@ -37,6 +56,7 @@ pub(crate) struct Hud {
 #[derive(Default)]
 pub(crate) struct HudState {
     pub(crate) visible: Option<Hud>,
+    pub(crate) review: review::Evidence,
     generation: u64,
     // Keep the IDs published at the start of this generation as windows hide.
     shown_ids: [u32; 3],
@@ -45,6 +65,8 @@ pub(crate) struct HudState {
 
 impl HudState {
     pub(crate) fn begin_show(&mut self) {
+        self.review.present(None);
+        screen::retire_streams();
         self.show_pending = true;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -52,6 +74,14 @@ impl HudState {
     pub(crate) fn publish(&mut self, visible: Option<Hud>) {
         let previous = self.visible.as_ref().map_or([0; 3], |hud| hud.ids);
         let next = visible.as_ref().map_or([0; 3], |hud| hud.ids);
+        if previous[1] != next[1] || visible.is_none_or(|hud| !hud.ids_complete) {
+            self.review.present(None);
+        }
+        if !self.show_pending
+            && (previous != next || visible.as_ref().is_some_and(|hud| !hud.ids_complete))
+        {
+            screen::retire_streams();
+        }
         if self.show_pending
             || visible.as_ref().is_some_and(|hud| !hud.ids_complete)
             || !filter::covers_ids(previous, next)
@@ -88,14 +118,12 @@ impl HudState {
     }
 }
 
-pub(crate) static HUD: Mutex<HudState> = Mutex::new(HudState {
-    visible: None,
-    generation: 0,
-    shown_ids: [0; 3],
-    show_pending: false,
-});
+pub(crate) static HUD: LazyLock<Mutex<HudState>> = LazyLock::new(Mutex::default);
 
 unsafe extern "C" {
+    fn CGEventGetTimestamp(event: CGEventRef) -> u64;
+    fn CGEventGetType(event: CGEventRef) -> u32;
+    fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGPreflightPostEventAccess() -> bool;
     fn CGPreflightListenEventAccess() -> bool;
     fn CGEventSourceButtonState(source: Source, button: Button) -> bool;
@@ -111,6 +139,32 @@ unsafe extern "C" {
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     fn CGEventPost(tap: Tap, event: CGEventRef);
+}
+
+// Both the listen-only tap and NSEvent.CGEvent must attest the same left
+// edge. The native timestamp never becomes the takeover clock.
+pub(crate) unsafe fn review_edge(
+    cg: CGEventRef,
+    pressed: bool,
+    source: InputSource,
+) -> Option<review::Edge> {
+    let kind = if pressed {
+        Event::LeftMouseDown
+    } else {
+        Event::LeftMouseUp
+    };
+    if cg.is_null() || unsafe { CGEventGetType(cg) } != kind as u32 {
+        return None;
+    }
+    let edge = unsafe {
+        review::Edge {
+            pressed,
+            timestamp_ns: CGEventGetTimestamp(cg),
+            source_id: CGEventGetIntegerValueField(cg, Field::EVENT_SOURCE_STATE_ID),
+            number: CGEventGetIntegerValueField(cg, Field::MOUSE_EVENT_NUMBER),
+        }
+    };
+    edge.physical(source).then_some(edge)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,10 +221,10 @@ impl Input {
 #[derive(Clone)]
 pub struct MacDesktop {
     core: Arc<DesktopCore>,
+    stream: Arc<screen::ObservationStream>,
     screens: Arc<RwLock<Vec<Screen>>>,
     input: Arc<Mutex<Input>>,
-    // Driver::active_window has no policy parameter. The pre-capture probe
-    // binds the same immutable policy for metadata on every display.
+    // Share the capture exclusions with hit tests, preflight and AX entry.
     exclusions: Arc<OnceLock<Vec<String>>>,
     capabilities: Capabilities,
 }
@@ -197,6 +251,7 @@ impl MacDesktop {
         Ok(Self {
             capabilities: Self::initial_capabilities(),
             core: Arc::default(),
+            stream: Arc::default(),
             screens: Arc::new(RwLock::new(screens()?)),
             input: Arc::default(),
             exclusions: Arc::default(),
@@ -272,13 +327,21 @@ impl Drop for OwnedCF {
     }
 }
 const UTF8: u32 = 0x08000100;
+
+// Keep diagnostics independent of the control's value, title and application.
+fn ax_failure(stage: &'static str) -> impl FnOnce(&ProtectedEntryReason) {
+    move |reason| tracing::debug!(stage, ?reason, "AX entry check failed")
+}
+
 impl OwnedCF {
     fn system() -> Result<Self, ProtectedEntryReason> {
         let system = unsafe { AXUIElementCreateSystemWide() };
         if system.is_null() {
-            return Err(QueryFailed);
+            return Err(QueryFailed).inspect_err(ax_failure("system_element"));
         }
-        Self(system).element()
+        Self(system)
+            .element()
+            .inspect_err(ax_failure("system_element"))
     }
 
     fn element(self) -> Result<Self, ProtectedEntryReason> {
@@ -344,33 +407,47 @@ impl OwnedCF {
         &self,
         foreground: &Foreground<Self>,
     ) -> Result<Option<Self>, ProtectedEntryReason> {
-        let Some(control) = self.attribute(c"AXFocusedUIElement")? else {
+        let Some(control) = self
+            .attribute(c"AXFocusedUIElement")
+            .and_then(|value| value.map(Self::element).transpose())
+            .inspect_err(ax_failure("focused_element"))?
+        else {
             return Ok(None);
         };
-        let control = control.element()?;
-        let role = control.string(c"AXRole")?;
+        let role = control.string(c"AXRole").inspect_err(ax_failure("role"))?;
         let subrole = control.string(c"AXSubrole");
         protected::check_roles(
             role.as_deref(),
             subrole.as_ref().map(|s| s.as_deref()).map_err(|e| *e),
-        )?;
-        if control.pid()? != foreground.pid
-            || control.required_element(c"AXWindow")? != foreground.window
+        )
+        .inspect_err(ax_failure("role_protection"))?;
+        if control.pid().inspect_err(ax_failure("control_pid"))? != foreground.pid
+            || control
+                .required_element(c"AXWindow")
+                .inspect_err(ax_failure("control_window"))?
+                != foreground.window
         {
-            return Err(QueryFailed);
+            return Err(QueryFailed).inspect_err(ax_failure("control_owner"));
         }
         Ok(Some(control))
     }
 
     fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
-        let (status, value) = self.copy_attribute(c"AXFocusedApplication")?;
-        let app = protected::ax_focused_application(status, value)?.element()?;
-        let pid = app.pid()?;
-        let window = app.required_element(c"AXFocusedWindow")?;
-        if window.pid()? != pid {
-            return Err(QueryFailed);
+        let app = self
+            .copy_attribute(c"AXFocusedApplication")
+            .and_then(|(status, value)| protected::ax_focused_application(status, value))
+            .and_then(Self::element)
+            .inspect_err(ax_failure("focused_application"))?;
+        let pid = app.pid().inspect_err(ax_failure("application_pid"))?;
+        let window = app
+            .required_element(c"AXFocusedWindow")
+            .inspect_err(ax_failure("focused_window"))?;
+        if window.pid().inspect_err(ax_failure("window_pid"))? != pid {
+            return Err(QueryFailed).inspect_err(ax_failure("window_owner"));
         }
-        let (application, window_id) = window.quartz_identity(pid)?;
+        let (application, window_id) = window
+            .quartz_identity(pid)
+            .inspect_err(ax_failure("quartz_identity"))?;
         Ok((
             app,
             Foreground {
@@ -460,6 +537,16 @@ impl OwnedCF {
             }
         }
         Err(QueryFailed)
+    }
+}
+
+// Quartz and AX must identify the same window even without an exclusion list.
+fn window_identity(pid: i32, window_id: u32) -> WindowIdentity {
+    WindowIdentity {
+        id: window_id.to_string(),
+        app: screen::bundle_id(pid),
+        process_id: Some(pid as u32),
+        lifetime: None,
     }
 }
 
@@ -634,18 +721,25 @@ impl Driver for MacDesktop {
         Ok(monitors)
     }
 
-    fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
-        let current = self.screens.read().unwrap().clone();
-        screen::capture(&current, bounds)
+    fn set_stream_idle_timeout(&self, idle: std::time::Duration) {
+        self.stream.configure(idle);
     }
 
-    fn capture_scaled(
-        &self,
-        bounds: Rect,
-        target_size: (u32, u32),
-    ) -> Result<RgbaImage, DesktopError> {
+    fn retire_native_captures(&self) {
+        self.stream.retire();
+    }
+
+    fn native_captures_idle(&self) -> bool {
+        self.stream.idle() && screen::captures_idle()
+    }
+
+    fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+        self.capture_scaled(bounds, (bounds.width, bounds.height))
+    }
+
+    fn capture_scaled(&self, bounds: Rect, output: (u32, u32)) -> Result<RgbaImage, DesktopError> {
         let current = self.screens.read().unwrap().clone();
-        screen::capture_scaled(&current, bounds, target_size)
+        screen::capture_scaled(&current, bounds, output, &self.stream)
     }
 
     fn probe_app_exclusion(&self, source: Rect, apps: &[String]) -> AppCoverage {
@@ -774,7 +868,13 @@ impl Driver for MacDesktop {
     }
 
     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
-        Ok(semantic::ax::text_entry(self.exclusions()).await)
+        let (evidence, window) = semantic::ax::text_entry(self.exclusions()).await;
+        // Secure Input can block the probe before AX supplies an identity.
+        Ok(if window.is_some() {
+            evidence.sampled_in(window)
+        } else {
+            evidence
+        })
     }
 
     async fn before_key_down(
@@ -817,10 +917,28 @@ impl Driver for MacDesktop {
         self.input.lock().unwrap().keys.held(key)
     }
 
-    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+    async fn type_text(&self, text: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        let expected = edge.text_window()?;
         protected::type_text(
             text,
-            || Driver::text_entry_evidence(self),
+            || async {
+                edge.check()?;
+                let (evidence, window) = semantic::ax::text_entry(self.exclusions()).await;
+                edge.check()?;
+                if evidence == TextEntryEvidence::Protected && window.is_some() {
+                    return Ok(evidence.sampled_in(window));
+                }
+                if matches!(
+                    evidence,
+                    TextEntryEvidence::Clear | TextEntryEvidence::UnknownFocus { .. }
+                ) && window.as_ref() != Some(&expected)
+                {
+                    return Err(DesktopError::Preflight(
+                        crate::control::RefusalCode::StaleTarget,
+                    ));
+                }
+                Ok(evidence)
+            },
             |ch| {
                 // Only the probe may outlive cancellation. Post both edges together
                 // on the applying task after it regains control.
@@ -830,10 +948,12 @@ impl Driver for MacDesktop {
                 let up = CGEvent::new_keyboard_event(source, 0, false).map_err(event_error)?;
                 let mut buf = [0; 2];
                 let text = ch.encode_utf16(&mut buf);
-                for event in [down, up] {
-                    event.set_string_from_utf16_unchecked(text);
-                    post(&event);
-                }
+                down.set_string_from_utf16_unchecked(text);
+                up.set_string_from_utf16_unchecked(text);
+                edge.check()?;
+                edge.dispatched();
+                post(&down);
+                post(&up);
                 Ok(())
             },
         )

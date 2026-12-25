@@ -2,10 +2,11 @@ use super::{Effect, ResolvedStep};
 use crate::control::{
     Action, HeldGroup, HeldKeys, HoldSpec, Modifier, SurfaceGesture, Update, gate,
 };
-use serde::Serialize;
+use crate::desktop::{DesktopError, Rect};
+use serde::{Deserialize, Serialize};
 
 /// The only action information disclosed to an evaluator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionClass {
     ReadOnly,
@@ -20,6 +21,12 @@ pub enum ActionClass {
     LaunchApp,
     OpenUrl,
     StillExport,
+}
+
+impl ActionClass {
+    pub const fn is_public_rule(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
 }
 
 /// Chosen by Owner after resolution and capability checks. External gestures
@@ -39,6 +46,17 @@ pub enum PolicyAction {
 }
 
 impl PolicyAction {
+    pub(in crate::control) fn drag_to(
+        &self,
+        bounds: Rect,
+    ) -> Result<Option<(i32, i32)>, DesktopError> {
+        match self {
+            Self::Native(ResolvedStep::Drag { to, .. }) => Ok(Some(to.point)),
+            Self::External(SurfaceGesture::Drag { to, .. }) => to.to_pixel(bounds).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn targets_point(&self) -> bool {
         match self {
             Self::Hold(hold) | Self::External(SurfaceGesture::Hold(hold)) => {

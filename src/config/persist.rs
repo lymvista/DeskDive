@@ -88,9 +88,18 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
     if let Some(style) = p.hud_style {
         field(&mut doc, "ui", "hud_style", style)?;
     }
+    save_document(path, doc, io::ErrorKind::InvalidData).map(drop)
+}
+
+// Edit only requested fields, preserving the original spelling and comments of
+// session-only settings, including alias phrases normalized by the runtime.
+fn save_document(path: &Path, mut doc: DocumentMut, kind: io::ErrorKind) -> io::Result<AppConfig> {
+    let invalid = |e: crate::models::ModelError| io::Error::new(kind, e.to_string());
+    super::migrate::remove_empty_uplinks(&mut doc).map_err(invalid)?;
     let output = doc.to_string();
-    AppConfig::from_toml_str(&output).map_err(|_| io::ErrorKind::InvalidData)?;
-    credentials::replace(path, output.as_bytes())
+    let updated = AppConfig::from_toml_str(&output).map_err(invalid)?;
+    credentials::replace(path, output.as_bytes())?;
+    Ok(updated)
 }
 
 fn valid_provider_name(name: &str) -> bool {
@@ -323,11 +332,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
         }
     }
 
-    let output = doc.to_string();
-    let updated = AppConfig::from_toml_str(&output)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    credentials::replace(path, output.as_bytes())?;
-    Ok(updated)
+    save_document(path, doc, io::ErrorKind::InvalidInput)
 }
 
 /// Persist operator recording settings without rewriting untouched sections or comments.
@@ -388,16 +393,72 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
             table.remove("max_disk_mb");
         }
     }
-    let output = doc.to_string();
-    let updated = AppConfig::from_toml_str(&output)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-    credentials::replace(path, output.as_bytes())?;
-    Ok(updated)
+    save_document(path, doc, io::ErrorKind::InvalidInput)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_settings_survive_edits_and_migration_without_rewriting_private_phrases() {
+        let source = r#"version = 1
+[routing]
+prompt_target = "agent_shell"
+[shell]
+selected = "work"
+timeout_secs = 60
+[shells.work]
+kind = "codex"
+desktop = "required"
+[aliases.apps.editor]
+macos = "com.microsoft.VSCode"
+linux = "code"
+[aliases.phrases]
+"Open editor" = { launch_app = "editor" } # keep this phrase
+"show docs" = { open_url = "https://example.org/docs" }
+[ui]
+voice_transcript = true
+native_ocr = true
+[screenshots]
+macos_stream_idle_secs = 3
+[uplinks]
+"#;
+        let app = AppConfig::from_toml_str(source).unwrap();
+        assert_eq!(app.routing.iter().count(), 5);
+        assert!(!app.control.action_block_enabled);
+        assert!(app.ui.voice_transcript && app.ui.native_ocr);
+        assert_eq!(app.screenshots.macos_stream_idle_secs, 3);
+        assert_eq!(
+            AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+            app
+        );
+        let migrated = crate::config::migrate::preview_legacy_toml(source).unwrap();
+        assert!(!migrated.toml.contains("uplinks"));
+        assert_eq!(AppConfig::from_toml_str(&migrated.toml).unwrap(), app);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, source).unwrap();
+        save_runtime_settings_patch(
+            &path,
+            &RuntimeSettingsPatch {
+                motion_trail: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains(r#""Open editor" = { launch_app = "editor" } # keep this phrase"#));
+        assert!(!after.contains("uplinks"));
+        let mut updated = AppConfig::from_file(&path).unwrap();
+        assert!(updated.ui.motion_trail);
+        updated.ui.motion_trail = false;
+        assert_eq!(updated, app);
+        let bad = format!("{source}old = {{ program = 'agent' }}\n");
+        fs::write(&path, &bad).unwrap();
+        assert!(save_recording_settings(&path, &RecordingSettings::default()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad);
+    }
 
     #[test]
     fn model_edits_preserve_comments_update_bindings_and_reject_legacy() {

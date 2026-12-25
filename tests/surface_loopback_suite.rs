@@ -18,7 +18,7 @@ use deskdive::{
         MouseButton, NormPoint, ObservationRef, Primitive, Rect, WindowInfo,
     },
     host::{
-        AnnotationRequest, ClientId, CompanionSignal, ExternalAction, ExternalReply,
+        AnnotationRequest, Assessment, ClientId, CompanionSignal, ExternalAction, ExternalReply,
         ExternalRequest as R, ObserveResult, Rejection, RequestId, RequestState, SubmissionOutcome,
     },
     models::{ModelCapabilities, Target},
@@ -495,7 +495,8 @@ async fn gate_05_companion_status_and_stop(path: Path) {
     assert_eq!(status.state, SessionState::Reviewing);
     assert!(status.pending_review);
     let object = serde_json::to_value(status).unwrap();
-    assert_eq!(object.as_object().unwrap().len(), 6);
+    assert_eq!(object.as_object().unwrap().len(), 7);
+    assert!(object.get("review").is_some());
     assert!(
         serde_json::from_value::<CompanionSignal>(serde_json::json!({"confirm":{"review_id":1}}))
             .is_err()
@@ -585,35 +586,39 @@ async fn gate_06_sampled_press(path: Path) {
         },
         ..Default::default()
     });
+    let move0 = NormPoint { x: 0.2, ..POINT };
+    let middle = NormPoint { x: 0.4, ..POINT };
+    let sample = |ms, point, left| TimedPointerState {
+        offset: Duration::from_millis(ms),
+        state: deskdive::desktop::PointerState {
+            point,
+            left,
+            right: false,
+            scroll: 0,
+        },
+    };
     *io.motor_events.lock().unwrap() = Some(vec![
+        // Separate bursts keep the first move from coalescing with the next tick.
+        MotorEvent::Samples {
+            observation_id: 1,
+            timed_pointer_states: vec![sample(0, move0, false)],
+        },
         MotorEvent::Samples {
             observation_id: 1,
             timed_pointer_states: vec![
-                TimedPointerState {
-                    offset: Duration::ZERO,
-                    state: deskdive::desktop::PointerState {
-                        point: POINT,
-                        left: true,
-                        right: false,
-                        scroll: 0,
-                    },
-                },
-                TimedPointerState {
-                    offset: Duration::from_millis(500),
-                    state: deskdive::desktop::PointerState {
-                        point: POINT,
-                        left: false,
-                        right: false,
-                        scroll: 0,
-                    },
-                },
+                sample(10, middle, false),
+                sample(20, POINT, true),
+                sample(500, POINT, false),
             ],
         },
         MotorEvent::Finished {
             status: MotorStatus::Completed,
         },
     ]);
-    io.preflight.lock().unwrap().push_back(CheckResult::Changed);
+    io.preflight
+        .lock()
+        .unwrap()
+        .extend([CheckResult::Matched, CheckResult::Changed]);
     let rig = Rig::start(
         path,
         app(ExecutionMode::Standard),
@@ -629,15 +634,20 @@ async fn gate_06_sampled_press(path: Path) {
             to: Target::Query("panel".into()),
         }))
         .await;
-    assert_eq!(
-        result,
-        SubmissionOutcome::Rejected(Rejection::Failed("stale_target".into()))
-    );
-    assert_eq!(*io.probes.lock().unwrap(), [Some((300, 250))]);
     assert!(matches!(
-        io.applied.lock().unwrap().as_slice(),
-        [(_, Primitive::Move { .. })]
+        result,
+        SubmissionOutcome::Applied { verification: Assessment::Unavailable(reason), .. }
+            if reason == "stale_target"
     ));
+    // Both the approach move preflight and the press recheck target the bound pickup anchor.
+    assert_eq!(
+        *io.probes.lock().unwrap(),
+        [Some((300, 250)), Some((300, 250))]
+    );
+    assert_eq!(
+        *io.applied.lock().unwrap(),
+        [move0, middle, POINT].map(|point| (1, Primitive::Move { point }))
+    );
     rig.close().await;
 }
 
@@ -664,10 +674,11 @@ async fn gate_07_partial_second_click(path: Path) {
     .unwrap();
     desktop.set_active_window(Some(window("popup", monitor("primary", 0).bounds)));
     let result = timeout(WAIT, job).await.unwrap().unwrap().unwrap();
-    assert_eq!(
+    assert!(matches!(
         result,
-        SubmissionOutcome::Rejected(Rejection::Failed("stale_target".into()))
-    );
+        SubmissionOutcome::Applied { verification: Assessment::Unavailable(reason), .. }
+            if reason == "stale_target"
+    ));
     let mut releases = 0;
     while let Ok(Some(Ok(event))) = timeout(Duration::from_millis(10), stream.next()).await {
         match event.kind {
@@ -837,6 +848,8 @@ host_gates!(real: [
     gate_01_crop_confirm_post_action_finish,
     gate_02_allowlist,
     gate_02_evaluator_escalates,
+    unattended_local_review_actions_require_confirmation,
+    unattended_evaluator_review_without_local_confirmation,
     gate_02_focus_shift_during_review,
     gate_03_local_duplex_without_tools,
     gate_03_tool_free_unsolicited_click_refused,
@@ -848,6 +861,7 @@ host_gates!(real: [
     gate_09_eviction_and_restart,
     gate_10_semantic_selectors_and_stale_node,
     gate_10_blocked_snapshot_crash_and_protection,
+    protected_entry_retires_the_payload_and_redacts_client_reports,
     gate_11_persistent_guide_annotations,
     gate_12_pointer_hint_f8_precedence,
     gate_12_expired_hint_repaints_clean,
@@ -1962,13 +1976,19 @@ async fn gate_25_stalled_tap_and_live_host_observations(path: Path) {
     use deskdive::surface::ConnectionScope;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (rig, _, _) = tap_rig(path).await;
+    let (rig, _, desktop) = tap_rig(path).await;
     let client = rig.register().await.client_scope;
+    let mut source = desktop.observe(Default::default()).await.unwrap();
+    let rgba = Arc::make_mut(&mut source.frame);
+    rgba.put_pixel(0, 0, image::Rgba([1, 5, 9, 255]));
+    rgba.put_pixel(1, 0, image::Rgba([17, 33, 65, 0]));
+    desktop.io.observations.lock().unwrap().push_back(source);
     let mut tap = fixtures::tap::connect(rig.client.endpoint(), ConnectionScope::FrameTap).await;
     let budget = FrameBudget::default();
     let mut stalled = FrameChannel::new(budget.clone());
     stalled.decode(&read_tap_record(&mut tap).await).unwrap();
     let first = stalled.take_next().unwrap().unwrap();
+    assert_eq!(&first.payload[..6], &[1, 5, 9, 17, 33, 65]);
     let id = first.metadata.frame;
     assert_eq!(id.sequence, 1);
 
@@ -2352,25 +2372,93 @@ async fn gate_28_frozen_external_stream(path: Path) {
     rig.close().await;
 }
 
-#[test]
-fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
-    use deskdive::{
-        config::PrivacySettings,
-        desktop::EntryState,
-        models::FrameView,
-        surface::{
-            ConnectionBinding, ConnectionScope,
-            tap::{FrameTap, FrameTapState, TapEvidence},
-        },
-    };
-    let peer = ConnectionBinding {
+fn tap_peer() -> deskdive::surface::ConnectionBinding {
+    use deskdive::surface::{ConnectionBinding, ConnectionScope};
+    ConnectionBinding {
         instance_id: uuid::Uuid::nil(),
         session_id: "offline".into(),
         registration_id: ClientId(uuid::Uuid::nil()),
         surface: BINDING,
         connection_id: 1,
         scope: ConnectionScope::FrameTap,
+    }
+}
+
+#[test]
+fn gate_29_frame_tap_fits_one_wire_record_without_copying_pixels() {
+    use deskdive::{
+        config::PrivacySettings,
+        desktop::EntryState,
+        models::FrameView,
+        surface::{
+            frame::SESSION_FRAME_BYTES,
+            tap::{FrameTap, TapEvidence},
+        },
     };
+    let clear = || {
+        TapEvidence::check(
+            adapter::BOUNDS,
+            CheckResult::Matched,
+            EntryState::Clear,
+            &PrivacySettings::default(),
+            |_, _| unreachable!(),
+        )
+    };
+    let peer = tap_peer();
+    for format in [
+        FrameFormat::Rgb3,
+        FrameFormat::I420,
+        FrameFormat::Jpeg,
+        FrameFormat::Rept,
+    ] {
+        let budget = FrameBudget::default();
+        let mut tap = FrameTap::new(budget.clone());
+        tap.enable();
+        tap.subscribe(peer.clone(), clear()).unwrap();
+        let frame = if format == FrameFormat::Rept {
+            tap.enqueue(rgb(1), FrameView::Clean, clear()).unwrap();
+            drop(tap.next_record(&peer, clear()).unwrap().unwrap());
+            tap.acknowledge(&peer, FrameAck::Delivered(seq(1))).unwrap();
+            repeat(2, 1)
+        } else {
+            adapter::frame(
+                BINDING,
+                1,
+                1,
+                &Plan {
+                    format,
+                    ..Plan::default()
+                },
+            )
+        };
+        let wire = adapter::frame_record(&frame);
+        let pixels = Arc::downgrade(&frame.payload);
+        tap.enqueue(frame, FrameView::Clean, clear()).unwrap();
+        // JPEG validation has its own transient decode budget. Constrain the write.
+        let pressure = budget.reserve(SESSION_FRAME_BYTES - wire.len()).unwrap();
+        let record = tap.next_record(&peer, clear()).unwrap().unwrap();
+        drop(pressure);
+        assert_eq!(budget.used(), wire.len());
+        assert_eq!(record.segments().concat(), wire);
+        assert_eq!(record.segments()[1].as_ptr(), pixels.as_ptr().cast::<u8>());
+        tap.revoke();
+        assert!(pixels.upgrade().is_some());
+        assert_eq!(budget.used(), wire.len());
+        drop(record);
+        assert!(pixels.upgrade().is_none());
+        assert_eq!(budget.used(), 0);
+    }
+}
+
+#[test]
+fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
+    use deskdive::{
+        config::PrivacySettings,
+        desktop::EntryState,
+        models::FrameView,
+        surface::tap::{FrameTap, FrameTapState, TapError, TapEvidence},
+    };
+    let peer = tap_peer();
     let evidence = |entry, exclusion| {
         TapEvidence::check(
             adapter::BOUNDS,
@@ -2380,7 +2468,7 @@ fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
             |_, _| panic!("empty privacy policy must not probe"),
         )
     };
-    for cause in 0..4 {
+    for cause in 0..5 {
         let budget = FrameBudget::default();
         let mut tap = FrameTap::new(budget.clone());
         assert_eq!(tap.state(), FrameTapState::Disabled);
@@ -2410,11 +2498,37 @@ fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
         );
         tap.acknowledge(&peer, FrameAck::Delivered(seq(1))).unwrap();
         tap.enqueue(
-            repeat(2, 1),
+            if cause == 1 { rgb(2) } else { repeat(2, 1) },
             FrameView::Clean,
             evidence(EntryState::Clear, CheckResult::Matched),
         )
         .unwrap();
+        // Hold the clean frame ACK while a successor still owns sensitive
+        // pixels. Revocation must discard both slots and the clean base.
+        let queued = (cause == 1).then(|| {
+            let in_flight = tap
+                .next_record(&peer, evidence(EntryState::Clear, CheckResult::Matched))
+                .unwrap()
+                .unwrap();
+            assert_no_entry_canary(&in_flight.segments().concat());
+            let mut next = rgb(3);
+            let markers = entry_markers().concat();
+            Arc::make_mut(&mut next.payload)[..markers.len()].copy_from_slice(&markers);
+            let payload = Arc::downgrade(&next.payload);
+            tap.enqueue(
+                next,
+                FrameView::Clean,
+                evidence(EntryState::Clear, CheckResult::Matched),
+            )
+            .unwrap();
+            assert!(payload.upgrade().is_some());
+            assert!(
+                tap.next_record(&peer, evidence(EntryState::Clear, CheckResult::Matched))
+                    .unwrap()
+                    .is_none()
+            );
+            payload
+        });
         match cause {
             0 => tap.on_session_state(SessionState::Reviewing),
             1 => assert!(
@@ -2425,21 +2539,58 @@ fn gate_29_frame_tap_revocation_discards_successor_and_repeat_base() {
                 tap.next_record(&peer, evidence(EntryState::Clear, CheckResult::Unavailable))
                     .is_err()
             ),
-            _ => assert!(
+            3 => assert!(
                 tap.next_record(
                     &peer,
                     evidence(EntryState::Unavailable, CheckResult::Matched)
                 )
                 .is_err()
             ),
+            _ => {
+                let coverage = TapEvidence::check(
+                    adapter::BOUNDS,
+                    CheckResult::Matched,
+                    EntryState::Clear,
+                    &PrivacySettings {
+                        excluded_apps: vec!["private".into()],
+                    },
+                    |source, apps| {
+                        assert_eq!(source, adapter::BOUNDS);
+                        assert_eq!(apps, ["private"]);
+                        CheckResult::Unavailable
+                    },
+                );
+                assert!(tap.next_record(&peer, coverage).is_err());
+            }
         }
         assert_eq!(tap.state(), FrameTapState::Revoked);
         assert_eq!(budget.used(), 0);
+        if let Some(payload) = queued {
+            assert!(
+                payload.upgrade().is_none(),
+                "queued private frame survived handoff"
+            );
+        }
         assert!(
             tap.next_record(&peer, evidence(EntryState::Clear, CheckResult::Matched))
                 .is_err()
         );
         assert!(tap.acknowledge(&peer, FrameAck::Delivered(seq(2))).is_err());
+        tap.on_session_state(SessionState::Running);
+        tap.enable();
+        tap.subscribe(
+            peer.clone(),
+            evidence(EntryState::Clear, CheckResult::Matched),
+        )
+        .unwrap();
+        assert_eq!(
+            tap.enqueue(
+                repeat(4, 1),
+                FrameView::Clean,
+                evidence(EntryState::Clear, CheckResult::Matched)
+            ),
+            Err(TapError::Frame(FrameError::FullFrameRequired))
+        );
     }
 }
 
@@ -2471,6 +2622,8 @@ async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
         SubmissionOutcome::Rejected(Rejection::Failed("protected_entry".into()))
     );
     snapshot.await.unwrap();
+    assert!(rig.host.resume().await.is_err());
+    rig.owner.resume_local().await.unwrap();
     // A timed-out follow-up entry probe must not downgrade positive protection
     // for the same binding/window, even in Standard mode without strict policy.
     provider.entry_mode.store(1, Ordering::SeqCst);
@@ -2479,6 +2632,10 @@ async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
         SubmissionOutcome::Rejected(Rejection::Failed("protected_entry".into()))
     );
     assert!(rig.io.applied.lock().unwrap().is_empty());
+    rig.owner.resume_local().await.unwrap();
+    assert_eq!(rig.host.status().await.unwrap().observation_id, None);
+    let fresh = rig.observe(client).await;
+    assert!(fresh.source.observation_id > source.source.observation_id);
     sleep(Duration::from_millis(260)).await;
     provider.snapshot_mode.store(1, Ordering::SeqCst);
     let host = rig.host.external().unwrap();
@@ -2495,13 +2652,274 @@ async fn gate_10_blocked_snapshot_crash_and_protection(path: Path) {
     assert_eq!(sample.nodes.len(), 2);
     assert!(sample.nodes[0].protected && sample.nodes[0].name.is_none());
     assert_eq!(sample.nodes[1].id, 7);
-    assert_eq!(rig.server.host().jpeg_encodes(), 1);
+    assert_eq!(rig.server.host().jpeg_encodes(), 2);
     assert_eq!(
         rig.host.status().await.unwrap().observation_id,
-        Some(source.source.observation_id.get())
+        Some(fresh.source.observation_id.get())
     );
     let next = rig.observe(client).await;
-    assert!(next.source.observation_id > source.source.observation_id);
+    assert!(next.source.observation_id > fresh.source.observation_id);
+    rig.close().await;
+}
+
+#[tokio::test]
+async fn explicit_review_actions_require_a_local_confirmation() {
+    use deskdive::{
+        control::{
+            AdmissionDecision, ExecutionEpoch, ProposalOrigin, ResolvedStep, StepRef,
+            policy::{ActionClass, PolicyAction, PolicyGate, PolicyRequest, PolicyState},
+        },
+        desktop::{SurfaceEvidence, TargetBinding},
+    };
+    let mut state = PolicyState::default();
+    state.config.review_actions.push(ActionClass::Key);
+    let gate = PolicyGate {
+        settings: Default::default(),
+        revision: 1,
+    };
+    let request = PolicyRequest {
+        step: StepRef {
+            origin: ProposalOrigin {
+                session_id: "local".into(),
+                epoch: ExecutionEpoch(1),
+                generation_id: 1,
+                turn_id: 1,
+            },
+            proposal_id: 1,
+            step_index: 0,
+        },
+        action: PolicyAction::Native(ResolvedStep::Key {
+            chord: vec!["Left".into()],
+        }),
+        target: TargetBinding {
+            observation: ObservationRef {
+                surface_id: BINDING.surface_id,
+                observation_id: 1.try_into().unwrap(),
+            },
+            evidence: SurfaceEvidence {
+                binding: BINDING,
+                topology_revision: 1,
+                layout_revision: 1,
+                source_revision: 1,
+                foreground: None,
+                geometry: None,
+                hit: None,
+            },
+            anchor: None,
+        },
+        destination: None,
+        entry: None,
+        expires_at: Instant::now() + WAIT,
+    };
+    let decision = gate
+        .evaluate(&mut state, request, None, Default::default())
+        .await
+        .decision();
+    assert_eq!(
+        decision.restrict(AdmissionDecision::Allow, None),
+        Err(RefusalCode::ConfirmationUnavailable)
+    );
+    assert_eq!(
+        decision.restrict(AdmissionDecision::Allow, Some(23)),
+        Ok(AdmissionDecision::Review { review_id: 23 })
+    );
+}
+
+async fn unattended_local_review_actions_require_confirmation(path: Path) {
+    use deskdive::{
+        control::{
+            PolicyDecision, ReviewPolicy,
+            policy::{ActionClass, ReviewReason, ReviewSource},
+        },
+        overlay::{NoopOverlay, Overlay},
+    };
+    for confirmation in [true, false] {
+        let mut settings = app(ExecutionMode::Standard);
+        settings.control.review_policy = ReviewPolicy::Unattended;
+        settings.policy.review_actions.push(ActionClass::Key);
+        let io = Arc::new(Harness::default());
+        let overlay: Arc<dyn Overlay> = if confirmation {
+            io.clone()
+        } else {
+            Arc::new(NoopOverlay::new())
+        };
+        let rig = Rig::start(path, settings, io.clone(), io.clone(), overlay, models(&io)).await;
+        let caps = rig.register().await;
+        assert_eq!(caps.confirmation, confirmation);
+        assert_eq!(caps.review.unwrap().review_policy, ReviewPolicy::Unattended);
+        let client = caps.client_scope;
+        let view = rig.observe(client).await;
+        let action = ExternalAction::Update(Update::Ready(Action::Key {
+            chord: vec!["Left".into()],
+        }));
+        let reply = timeout(
+            Duration::from_secs(1),
+            rig.request(act(client, 1, view.source, action)),
+        )
+        .await
+        .expect("local rule must decide without waiting for the review deadline");
+        assert!(rig.facts(client).await.iter().any(|e| matches!(
+            e,
+            Fact::PolicyEvaluated {
+                decision: PolicyDecision::RequireReview {
+                    source: ReviewSource::LocalPolicy,
+                    reason: ReviewReason::ActionRestricted,
+                },
+                ..
+            }
+        )));
+        assert!(io.applied.lock().unwrap().is_empty());
+        if confirmation {
+            let SubmissionOutcome::Reviewing(id) = submitted(reply) else {
+                panic!("local policy must require review in Unattended");
+            };
+            assert_eq!(rig.host.status().await.unwrap().review_id, Some(id.0));
+            let result = rig.confirm(id.0).await;
+            let applied = io.applied.lock().unwrap();
+            assert!(
+                matches!(applied.as_slice(),
+                [(_, Primitive::Key { chord })] if chord == &["left"]),
+                "{result:?} {applied:?}"
+            );
+        } else {
+            refused(reply, RefusalCode::ConfirmationUnavailable);
+        }
+        let status = rig.host.status().await.unwrap();
+        assert!(status.review_id.is_none() && status.grant_owner.is_none());
+        rig.close().await;
+    }
+}
+
+async fn unattended_evaluator_review_without_local_confirmation(path: Path) {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, args) = adapter::worker_command(dir.path(), "require_review");
+    let mut settings = app(ExecutionMode::Standard);
+    settings.control.review_policy = deskdive::control::ReviewPolicy::Unattended;
+    settings.policy.external = Some(ExternalPolicy { program, args });
+    let desktop = fake();
+    let io = Arc::new(Harness::default());
+    let rig = Rig::start(
+        path,
+        settings,
+        desktop.clone(),
+        io.clone(),
+        Arc::new(deskdive::overlay::NoopOverlay::new()),
+        models(&io),
+    )
+    .await;
+    let caps = rig.register().await;
+    assert!(caps.action_admission && !caps.confirmation);
+    assert_eq!(
+        caps.review.unwrap().review_policy,
+        deskdive::control::ReviewPolicy::Unattended
+    );
+    let client = caps.client_scope;
+    let view = rig.observe(client).await;
+    let request = act(client, 1, view.source, ExternalAction::Update(click(1)));
+    let reply = timeout(Duration::from_secs(1), rig.request(request))
+        .await
+        .expect("missing confirmation must not wait for a review deadline");
+    refused(reply, RefusalCode::ConfirmationUnavailable);
+    assert!(!adapter::entries(dir.path()).is_empty());
+    assert!(rig.facts(client).await.iter().any(|fact| matches!(
+        fact,
+        Fact::PolicyEvaluated {
+            decision: deskdive::control::PolicyDecision::RequireReview,
+            ..
+        }
+    )));
+    let status = rig.host.status().await.unwrap();
+    assert!(status.review_id.is_none() && status.grant_owner.is_none());
+    assert!(desktop.recorded().is_empty());
+    rig.close().await;
+}
+
+const ENTRY_CANARY: &str = "private-entry-canary";
+
+fn entry_markers() -> [Vec<u8>; 4] {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let plain = ENTRY_CANARY.as_bytes().to_vec();
+    let wide: Vec<_> = ENTRY_CANARY
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    [
+        STANDARD.encode(&plain).into_bytes(),
+        STANDARD.encode(&wide).into_bytes(),
+        plain,
+        wide,
+    ]
+}
+
+fn assert_no_entry_canary(bytes: &[u8]) {
+    for marker in entry_markers() {
+        assert!(
+            !bytes.windows(marker.len()).any(|part| part == marker),
+            "protected entry escaped"
+        );
+    }
+}
+
+async fn assert_protected_isolation(rig: &Rig, client: ClientId, reply: &ExternalReply) {
+    let status = rig.host.status().await.unwrap();
+    let events = rig.events(client, 0).await;
+    assert!(!events.is_empty());
+    assert_eq!(status.state, SessionState::Paused);
+    assert!(
+        status
+            .supervision
+            .as_ref()
+            .unwrap()
+            .review
+            .unwrap()
+            .local_resume_required
+    );
+    assert!(rig.host.resume().await.is_err());
+    assert!(status.review_id.is_none() && status.grant_owner.is_none());
+    assert!(rig.io.applied.lock().unwrap().is_empty());
+    let reports = (reply, status, events);
+    assert_no_entry_canary(&serde_json::to_vec(&reports).unwrap());
+    assert_no_entry_canary(&rmp_serde::to_vec_named(&reports).unwrap());
+}
+
+async fn protected_entry_retires_the_payload_and_redacts_client_reports(path: Path) {
+    let (rig, _provider) = semantic_rig(path).await;
+    let client = rig.register().await.client_scope;
+    let view = rig.observe(client).await;
+    let action = ExternalAction::Update(Update::Ready(Action::Text(ENTRY_CANARY.into())));
+    let reply = rig.request(act(client, 1, view.source, action)).await;
+    assert_protected_isolation(&rig, client, &reply).await;
+    refused(reply, RefusalCode::ProtectedEntry);
+    let retained = rig
+        .request(R::GetResult {
+            client,
+            request_id: RequestId(1),
+        })
+        .await;
+    assert_no_entry_canary(&rmp_serde::to_vec_named(&retained).unwrap());
+    refused(retained, RefusalCode::ResultUnavailable);
+    let before = rig.io.captures.load(Ordering::SeqCst);
+    assert!(
+        rig.host
+            .external()
+            .unwrap()
+            .request(observe(client))
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.io.captures.load(Ordering::SeqCst), before);
+    rig.owner.resume_local().await.unwrap();
+    let ExternalReply::Image {
+        result: ObserveResult::Full(image),
+        viewport,
+    } = rig.request(observe(client)).await
+    else {
+        panic!("fresh observation required")
+    };
+    assert!(viewport.source.observation_id > view.source.observation_id);
+    assert_no_entry_canary(&image.image);
+    let pixels = image::load_from_memory(&image.image).unwrap().into_rgb8();
+    assert_no_entry_canary(pixels.as_raw());
     rig.close().await;
 }
 

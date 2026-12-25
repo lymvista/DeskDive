@@ -91,13 +91,6 @@ pub(super) fn card_scroll_hit(
             matches!(pill, PillState::Reviewing(shown) if shown == prompt)
                 && prompt.deadline > Instant::now()
         }
-        TrustedPresentation::AgentPermission {
-            presentation_id,
-            request,
-            ..
-        } => {
-            matches!(&layout.permission, Some((id, shown)) if id == presentation_id && shown == request)
-        }
     };
     if !current || card.overflow == 0 {
         return None;

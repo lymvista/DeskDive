@@ -1,6 +1,7 @@
 //! Only the owner may turn a physical hold into a conversational cue.
 use super::*;
 use crate::desktop::F8Edge;
+use crate::models::BrainVisual;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum InputUse {
@@ -9,8 +10,31 @@ pub(super) enum InputUse {
     Actuating,
 }
 
+/// Input and HUD activation are separate streams. Keep exact timestamps until
+/// the matching release arrives, then replay the surviving displacement.
+#[derive(Default)]
+struct ReviewMotion {
+    events: VecDeque<InputEvent>,
+    overflow: Option<(Instant, InputSource)>,
+}
+
+impl ReviewMotion {
+    fn push(&mut self, event: InputEvent) {
+        const CAPACITY: usize = 1024;
+        if self.events.len() == CAPACITY {
+            let old = self.events.pop_front().unwrap();
+            if self.overflow.is_none_or(|(at, _)| at < old.at) {
+                self.overflow = Some((old.at, old.source));
+            }
+        }
+        self.events.push_back(event);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MotionWindow {
+    review: ReviewMotion,
+    released_at: Option<Instant>,
     physical: MotionRing,
     external: MotionRing,
 }
@@ -20,7 +44,30 @@ impl MotionWindow {
         *self = Self::default();
     }
 
+    pub(super) fn activate(
+        &mut self,
+        released_at: Instant,
+        deadband_px: f64,
+    ) -> Option<InputSource> {
+        let review = std::mem::take(&mut self.review);
+        self.clear();
+        self.released_at = Some(released_at);
+        // If post-release evidence overflowed, accepting would lose a possible takeover.
+        if let Some((at, source)) = review.overflow
+            && at > released_at
+        {
+            return Some(source);
+        }
+        review.events.into_iter().find_map(|event| {
+            let source = event.source;
+            self.exceeds(event, deadband_px).then_some(source)
+        })
+    }
+
     fn exceeds(&mut self, event: InputEvent, deadband_px: f64) -> bool {
+        if self.released_at.is_some_and(|at| event.at <= at) {
+            return false;
+        }
         let ring = match event.source {
             InputSource::Physical => &mut self.physical,
             InputSource::ExternalInjected => &mut self.external,
@@ -86,7 +133,7 @@ pub(super) struct Takeover {
 impl Owner {
     // Never sample a backend input mutex on the release path. A down still
     // in flight has no trustworthy count until its driver settles.
-    fn begin_takeover(
+    pub(super) fn begin_takeover(
         &mut self,
         source: InputSource,
         input_class: &'static str,
@@ -177,13 +224,12 @@ impl Owner {
             && let Some(frame) = &self.last
             && cue.observation_id == frame.observation_id
         {
+            let visual = BrainVisual {
+                source: frame,
+                scene_revision: self.status.scene_revision,
+            };
             brain.enqueue(
-                BrainInput::Pointing {
-                    epoch,
-                    observation: frame.clone(),
-                    scene_revision: self.status.scene_revision,
-                    cue,
-                },
+                visual.pointing(epoch, cue),
                 None,
                 self.status.scene_revision,
             );
@@ -362,22 +408,35 @@ impl Owner {
         true
     }
 
-    fn active_automated_control(&self, at: Instant) -> bool {
+    pub(super) fn active_automated_control(&self, at: Instant) -> bool {
         if let Some(p) = &self.pending {
             return p.rechecking();
         }
-        if self.input_use == InputUse::Actuating || !self.held.clear() {
+        // A wait between workflow inputs still belongs to the active grant.
+        if self.input_use == InputUse::Actuating
+            || !self.held.clear()
+            || (self.block.is_some() && self.authority.current_owner().is_some())
+        {
             return true;
         }
         if self.config.execution_mode == ExecutionMode::Guide {
             return false;
+        }
+        if self.shell.running() {
+            return self.attempt.is_some()
+                || self.holding.is_some()
+                || self
+                    .remote
+                    .registry
+                    .turn()
+                    .is_some_and(|t| t.state == crate::host::ExternalTurnState::Executing);
         }
         self.attempt.is_some()
             || (self.status.state == Running
                 && (self.dialogue.as_ref().is_some_and(|d| !d.dormant)
                     || self.command_origin.is_some()))
             || (matches!(self.status.state, Ready | Listening)
-                && (self.authority.current_owner().is_some() || self.browser_check.is_some()))
+                && (self.authority.current_owner().is_some() || self.shortcut_check.is_some()))
             || (self.status.state == Listening
                 && self.takeover_until.is_some_and(|until| at <= until))
     }
@@ -386,6 +445,14 @@ impl Owner {
         if !event
             .source
             .may_interrupt(self.config.interrupt_on_external_input)
+        {
+            return;
+        }
+        // Manual input during a handoff must never become a pointing cue.
+        if matches!(
+            self.resume_gate,
+            ResumeGate::HandoffPending | ResumeGate::HandoffReady
+        ) && !event.is_interrupting_escape(self.config.interrupt_on_external_input)
         {
             return;
         }
@@ -443,6 +510,7 @@ impl Owner {
                         self.activate_review(
                             self.status.review_id.unwrap(),
                             ReviewOrigin::PhysicalShortcut,
+                            event.at,
                         )
                         .await;
                         return;
@@ -453,6 +521,10 @@ impl Owner {
             InputKind::Key { pressed, .. } => pressed,
             // The user must be able to move the pointer to a trusted decision.
             InputKind::Motion { .. } => {
+                if self.pending.as_ref().is_some_and(|p| !p.rechecking()) {
+                    self.motion.review.push(event);
+                    return;
+                }
                 if running
                     && (self.pending.as_ref().is_some_and(Pending::rechecking)
                         || self.overlay.active_trusted().is_none())
@@ -483,6 +555,7 @@ impl Owner {
         let key_takeover = key_down
             && self.status.state == Running
             && !self.remote.active()
+            && !self.shell.running()
             && self.config.execution_mode != ExecutionMode::Guide;
         if takeover && (running || key_takeover || self.status.state == Reviewing) {
             self.begin_takeover(source, input_class, running);

@@ -65,6 +65,76 @@ fn text(value: &str) -> Update {
 }
 
 #[tokio::test]
+async fn lost_explicit_capture_monitor_never_falls_back_to_another_output() {
+    for full_desktop in [false, true] {
+        let io = Arc::new(Harness::default());
+        let mut cfg = config();
+        cfg.capture.monitor_id = Some("missing".into());
+        let mut frame = io.observe(Default::default()).await.unwrap();
+        frame.monitors.push(MonitorInfo {
+            id: "remaining".into(),
+            bounds: Rect {
+                width: if full_desktop {
+                    frame.bounds.width / 2
+                } else {
+                    frame.bounds.width
+                },
+                ..frame.bounds
+            },
+            scale_factor: 1.,
+            primary: true,
+            work_area: None,
+        });
+        io.observations.lock().unwrap().push_back(frame);
+        let owner = io.start_with_config(cfg).await;
+        owner.observe(Default::default()).await.unwrap();
+        let result = owner
+            .submit(
+                envelope(&owner.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Tab".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, ResultMsg::AppliedUnverified { reason, .. } if reason.contains("missing monitor"))
+        );
+        assert_eq!(owner.status().await.unwrap().observation_id, None);
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn elevated_target_uses_the_input_unavailable_wire_code_with_specific_detail() {
+    use deskdive::session_events::{SessionEventStream, SessionFact};
+    let io = Arc::new(Harness::default());
+    io.preflight
+        .lock()
+        .unwrap()
+        .push_back(CheckResult::Elevated);
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    let owner = io.start_with_config(cfg).await;
+    let result = owner
+        .submit(envelope(&owner.status().await.unwrap()), text("private"))
+        .await
+        .unwrap();
+    assert_eq!(result, ResultMsg::Failed("elevated_target".into()));
+    assert_eq!(result.wire_payload()["code"], "input_unavailable");
+    assert!(io.applied.lock().unwrap().is_empty());
+    let events = owner.session_events().await.unwrap().read_after(0);
+    assert!(events.iter().any(|e| matches!(
+        e.fact,
+        SessionFact::ActuationSettled {
+            dispatch: DispatchDisposition::NotDispatched,
+            reason: Some(RefusalCode::InputUnavailable),
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
 async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoch_13() {
     let io = Arc::new(Harness::default());
     let owner = io.start().await;
@@ -124,7 +194,7 @@ async fn epoch_12_physical_takeover_permanently_rejects_delayed_proposal_in_epoc
             .submit_with_owner(GrantOwner::Mcp, fresh, text("fresh"))
             .await
             .unwrap(),
-        ResultMsg::Executed { .. }
+        ResultMsg::AppliedUnverified { .. }
     ));
     assert_eq!(io.applied.lock().unwrap().len(), 1);
 }
@@ -199,6 +269,7 @@ async fn old_confirmation_cannot_spend_the_new_review_grant() {
     let fresh = open_review().await;
     assert_ne!(old.presentation_id, fresh.presentation_id);
     io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+        released_at: tokio::time::Instant::now(),
         review_id: fresh.review_id,
         presentation_id: old.presentation_id,
         verified_origin: true,
@@ -249,6 +320,7 @@ async fn client_managed_review_keeps_its_pin_and_deadline_after_the_caller_leave
         );
         assert!(reply.observation.is_none());
         io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            released_at: tokio::time::Instant::now(),
             review_id: prompt.review_id,
             presentation_id: prompt.presentation_id,
             verified_origin: false,
@@ -1037,7 +1109,7 @@ async fn disabled_brain_preserves_browser_shortcuts_only_with_live_browser_focus
             .command_with_origin(CommandOrigin::Cli, "next tab".into())
             .await
             .unwrap(),
-        CommandOutcome::Completed
+        CommandOutcome::AppliedUnverified
     );
     assert!(matches!(
         desktop.recorded().as_slice(),
@@ -1407,6 +1479,146 @@ mod pointer_hints {
             .await
             .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn companion_signals_and_unverified_clicks_cannot_approve_a_required_review() {
+        struct VoiceGate;
+        impl Speech for VoiceGate {
+            fn voice_gate_hint(&self, _: VoiceGateHint) -> bool {
+                true
+            }
+            fn open(&self, _: Ctx, _: Input<Pcm>) -> Output<SpeechEvent> {
+                unreachable!()
+            }
+        }
+
+        let io = Arc::new(Harness::default());
+        let mut cfg = ControlConfig {
+            execution_mode: ExecutionMode::StepConfirm,
+            review_policy: ReviewPolicy::Unattended,
+            conversational_pointing: true,
+            ..config()
+        };
+        cfg.companion.enabled = true;
+        cfg.companion.allow_prompts = true;
+        cfg.companion.allow_pointer_hint = true;
+        cfg.companion.voice_gate = true;
+        cfg.session_events.enabled = true;
+        let mut bundle = models(&io);
+        bundle.speech = Arc::new(VoiceGate);
+        let owner = start_control(cfg, io.clone(), io.clone(), None, bundle)
+            .await
+            .unwrap();
+        let ExternalReply::Registered(caps) = owner
+            .request(ExternalRequest::RegisterClient)
+            .await
+            .unwrap()
+        else {
+            panic!("missing registration")
+        };
+        let request = |sequence, signal| ExternalRequest::Companion {
+            client: caps.client_scope,
+            sequence,
+            signal,
+        };
+        let voice = CompanionSignal::VoiceGateHint { open: true };
+        let initial = owner.status().await.unwrap();
+        assert_eq!(
+            owner.request(request(1, voice.clone())).await.unwrap(),
+            ExternalReply::Acknowledged
+        );
+        assert!(
+            owner
+                .request(request(1, CompanionSignal::Pause))
+                .await
+                .is_err()
+        );
+        let ready = owner.status().await.unwrap();
+        assert_eq!(ready.state, SessionState::Ready);
+        assert_eq!(ready.grant_owner, None);
+        assert_eq!(ready.execution_epoch, initial.execution_epoch);
+
+        let frame = owner.observe(Default::default()).await.unwrap();
+        let hint = PointerHint {
+            source: ObservationRef {
+                surface_id: io.binding().reference.surface_id,
+                observation_id: frame.observation_id.try_into().unwrap(),
+            },
+            bounds: frame.bounds,
+            display_id: "main".into(),
+            topology_revision: 1,
+            point: NormPoint { x: 0.5, y: 0.5 },
+            ttl_ms: 500,
+        };
+        let result = owner
+            .submit_with_owner(
+                GrantOwner::Mcp,
+                envelope(&owner.status().await.unwrap()),
+                text("draft"),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Nack { .. }));
+        let prompt = io.last_review();
+        let mut outcomes = owner.review_outcomes();
+        for (sequence, signal) in [
+            (2, CompanionSignal::PointerHint(hint)),
+            (3, voice),
+            (
+                4,
+                CompanionSignal::SubmitPrompt {
+                    text: format!("confirm {}", prompt.review_id),
+                },
+            ),
+        ] {
+            assert!(owner.request(request(sequence, signal)).await.is_err());
+        }
+        owner
+            .request(ExternalRequest::RetireClient {
+                client: caps.client_scope,
+            })
+            .await
+            .unwrap();
+        assert!(
+            owner
+                .request(request(5, CompanionSignal::Pause))
+                .await
+                .is_err()
+        );
+        assert!(serde_json::from_value::<CompanionSignal>(serde_json::json!({
+            "confirm": { "review_id": prompt.review_id, "presentation_id": prompt.presentation_id, "verified_origin": true }
+        })).is_err());
+        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            released_at: tokio::time::Instant::now(),
+            review_id: prompt.review_id,
+            presentation_id: prompt.presentation_id,
+            verified_origin: false,
+        }));
+        let pending = owner.status().await.unwrap();
+        assert_eq!(pending.state, SessionState::Reviewing);
+        assert_eq!(pending.review_id, Some(prompt.review_id));
+        assert_eq!(pending.grant_owner, Some(GrantOwner::Mcp));
+        assert_eq!(pending.execution_epoch, initial.execution_epoch);
+        assert!(outcomes.is_empty());
+        assert!(io.applied.lock().unwrap().is_empty());
+        assert!(
+            !owner
+                .session_events()
+                .await
+                .unwrap()
+                .read_after(0)
+                .iter()
+                .any(|e| matches!(e.fact, SessionFact::ReviewSettled { .. }))
+        );
+        io.confirm(prompt.review_id);
+        let (id, result) = timeout(Duration::from_secs(2), outcomes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, prompt.review_id);
+        assert!(result.is_ok());
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1788,6 +2000,43 @@ mod bounded_hold {
         }
     }
 
+    #[tokio::test]
+    async fn reduced_still_reviews_a_held_edit_key_before_any_down_edge() {
+        let desktop = Arc::new(HoldDesktop::default());
+        let owner = start(
+            &desktop,
+            ControlConfig {
+                review_policy: ReviewPolicy::Reduced,
+                ..config()
+            },
+        )
+        .await;
+        let (client, observation) = client(&owner).await;
+        let mut request = hold(client, 2, observation, 20);
+        let ExternalRequest::Act {
+            action:
+                ActRequest {
+                    action: ExternalAction::Hold(spec),
+                    ..
+                },
+            ..
+        } = &mut request
+        else {
+            unreachable!()
+        };
+        spec.inputs = HeldGroup::Keys {
+            keys: HeldKeys::One(["Enter".into()]),
+            modifier: None,
+        };
+        let response = owner.request(request).await.unwrap();
+        assert!(
+            matches!(response, ExternalReply::Result(RequestState::Submitted(reply))
+            if matches!(reply.outcome, SubmissionOutcome::Reviewing(_)))
+        );
+        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+        assert_eq!(desktop.downs.load(Ordering::SeqCst), 0);
+    }
+
     async fn wait_phase(owner: &ControlHandle, phase: HoldState) -> ControlStatus {
         timeout(Duration::from_secs(2), async {
             loop {
@@ -2012,7 +2261,7 @@ mod bounded_hold {
                 )
                 .await
                 .unwrap(),
-            ResultMsg::Executed { .. }
+            ResultMsg::AppliedUnverified { .. }
         ));
         assert_eq!(desktop.io.applied.lock().unwrap().len(), 1);
         guard.shutdown();
@@ -2562,4 +2811,52 @@ async fn telemetry_counts_only_acknowledged_skips_and_bypassed_risk_calls() {
     };
     assert_eq!(usage.bytes_avoided, 64 * 48 * 4);
     assert_eq!(usage.decider_calls_saved, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn review_motion_keeps_only_post_release_samples_before_hud_activation() {
+    use tokio::time::Instant;
+    for (dx, takeover) in [(3.0, false), (3.1, true)] {
+        let io = Arc::new(Harness::default());
+        let owner = io.start().await;
+        let result = owner
+            .submit(
+                envelope(&owner.status().await.unwrap()),
+                Update::Ready(Action::Key {
+                    chord: vec!["Enter".into()],
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Nack { .. }));
+        let prompt = io.last_review();
+        let released_at = Instant::now();
+        for (ms, x) in [(0, 50.0), (1, 3.0), (2, dx)] {
+            io.input.push(InputEvent {
+                at: released_at + Duration::from_millis(ms),
+                source: InputSource::Physical,
+                server_time_ms: None,
+                kind: InputKind::Motion { dx: x, dy: 0.0 },
+            });
+        }
+        tokio::time::advance(Duration::from_millis(3)).await;
+        assert_eq!(owner.status().await.unwrap().state, SessionState::Reviewing);
+        let mut outcomes = owner.review_outcomes();
+        io.hud.push(OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: prompt.review_id,
+            presentation_id: prompt.presentation_id,
+            verified_origin: true,
+            released_at,
+        }));
+        if takeover {
+            assert_eq!(
+                wait_for(SessionState::Paused, &owner).await.pause_cause,
+                Some(PauseCause::PhysicalTakeover)
+            );
+        } else {
+            outcomes.recv().await.unwrap().1.unwrap();
+        }
+        assert_eq!(io.applied.lock().unwrap().len(), usize::from(!takeover));
+        owner.stop().await.unwrap();
+    }
 }

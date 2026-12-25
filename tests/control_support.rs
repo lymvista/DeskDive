@@ -45,6 +45,10 @@ impl<T> Events<T> {
         self.tx.unbounded_send(value).unwrap();
     }
 
+    pub fn disconnect(&self) {
+        self.tx.close_channel();
+    }
+
     pub fn stream(&self) -> UnboundedReceiver<T> {
         self.rx.lock().unwrap().take().unwrap()
     }
@@ -76,6 +80,9 @@ pub struct Harness {
     pub captures: AtomicU64,
     /// Explicit samples run first. Subsequent captures use the live controls below.
     pub observations: Mutex<VecDeque<Observation>>,
+    pub geometry: Mutex<std::collections::HashMap<u64, WindowGeometry>>,
+    /// Stamp queued images at capture time when they represent future samples.
+    pub timestamp_on_capture: bool,
     pub pixel: AtomicU8,
     pub window: AtomicU64,
     pub entry: Option<TextEntryEvidence>,
@@ -153,6 +160,7 @@ impl Harness {
     pub fn confirm(&self, review_id: u64) {
         self.hud
             .push(OverlayEvent::ConfirmClicked(ReviewActivation {
+                released_at: tokio::time::Instant::now(),
                 review_id,
                 presentation_id: self.last_review().presentation_id,
                 verified_origin: true,
@@ -185,6 +193,10 @@ pub fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl DesktopBackend for Harness {
+    fn window_geometry(&self, id: u64) -> Option<WindowGeometry> {
+        self.geometry.lock().unwrap().get(&id).copied()
+    }
+
     fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
         Box::pin(async { Ok(self.entry.clone().unwrap_or(TextEntryEvidence::Clear)) })
     }
@@ -205,6 +217,9 @@ impl DesktopBackend for Harness {
             self.log("observe");
             if let Some(mut observation) = self.observations.lock().unwrap().pop_front() {
                 observation.observation_id = self.captures.fetch_add(1, Ordering::Relaxed) + 1;
+                if self.timestamp_on_capture {
+                    observation.captured_at = Instant::now();
+                }
                 return Ok(observation);
             }
             if self.fail_capture.load(Ordering::Relaxed)
@@ -652,13 +667,34 @@ impl Recorder {
         self.start_with(self.io.clone(), self.io.clone()).await
     }
 
+    pub async fn start_with_voice_transcript(self: &Arc<Self>) -> ControlHandle {
+        self.start_configured(
+            self.io.clone(),
+            self.io.clone(),
+            ControlConfig {
+                voice_transcript: true,
+                ..config()
+            },
+        )
+        .await
+    }
+
     pub async fn start_with(
         self: &Arc<Self>,
         desktop: Arc<dyn DesktopBackend>,
         verify: Arc<dyn Verify>,
     ) -> ControlHandle {
+        self.start_configured(desktop, verify, config()).await
+    }
+
+    async fn start_configured(
+        self: &Arc<Self>,
+        desktop: Arc<dyn DesktopBackend>,
+        verify: Arc<dyn Verify>,
+        config: ControlConfig,
+    ) -> ControlHandle {
         start_control(
-            config(),
+            config,
             desktop,
             self.clone(),
             Some(self.io.clone()),
@@ -685,7 +721,16 @@ impl Recorder {
             .unwrap()
             .iter()
             .filter_map(|cue| match &cue.kind {
-                HudCueKind::Partial(text) => Some(text.clone()),
+                HudCueKind::Voice(Some(line))
+                    if line.phase == deskdive::overlay::VoicePhase::Draft =>
+                {
+                    Some(
+                        line.label(deskdive::i18n::Locale::En)
+                            .unwrap_or_default()
+                            .into(),
+                    )
+                }
+                HudCueKind::Voice(None) => Some(String::new()),
                 _ => None,
             })
             .collect()

@@ -1,6 +1,10 @@
 //! Linux AT-SPI2. The parent module gates this file on `tray` or `wayland`.
 
-use std::{collections::HashMap, ops::Range, os::unix::fs::FileTypeExt};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    os::unix::fs::FileTypeExt,
+};
 
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::{timeout, timeout_at};
@@ -31,7 +35,10 @@ const DEFUNCT: u32 = 1 << 6;
 const EDITABLE: u32 = 1 << 7;
 const ENABLED: u32 = 1 << 8;
 const FOCUSED: u32 = 1 << 12;
+const SHOWING: u32 = 1 << 25;
 const STALE: u32 = 1 << 27;
+const VISIBLE: u32 = 1 << 30;
+const ON_SCREEN: u32 = VISIBLE | SHOWING;
 
 struct AtSpi {
     clock_origin: Instant,
@@ -204,17 +211,23 @@ impl Accessible {
 struct Walk {
     root: Option<Accessible>,
     parents: Vec<(Accessible, u32, Range<i32>)>,
+    visited: HashSet<(String, OwnedObjectPath)>,
+    remaining: usize,
+    truncated: bool,
 }
 
 impl Walk {
-    fn new(root: Accessible) -> Self {
+    fn new(root: Accessible, limit: usize) -> Self {
         Self {
             root: Some(root),
             parents: Vec::new(),
+            visited: HashSet::new(),
+            remaining: limit,
+            truncated: false,
         }
     }
 
-    async fn next(&mut self) -> zbus::Result<Option<(Accessible, Option<u32>)>> {
+    async fn next_ref(&mut self) -> zbus::Result<Option<(Accessible, Option<u32>)>> {
         if let Some(root) = self.root.take() {
             return Ok(Some((root, None)));
         }
@@ -224,6 +237,32 @@ impl Walk {
             }
             self.parents.pop();
         }
+        Ok(None)
+    }
+
+    async fn next(&mut self) -> zbus::Result<Option<(Accessible, Option<u32>, u32)>> {
+        // Hidden and repeated references consume the same traversal budget.
+        while self.remaining > 0 {
+            let Some((node, parent)) = self.next_ref().await? else {
+                return Ok(None);
+            };
+            self.remaining -= 1;
+            if !self
+                .visited
+                .insert((node.destination.clone(), node.path.clone()))
+            {
+                self.truncated = true;
+                continue;
+            }
+            let flags = node.state().await?;
+            if parent.is_none() && flags & (ACTIVE | ON_SCREEN) != ACTIVE | ON_SCREEN {
+                return Err(zbus::Error::InvalidReply);
+            }
+            if flags & ON_SCREEN == ON_SCREEN {
+                return Ok(Some((node, parent, flags)));
+            }
+        }
+        self.truncated = true;
         Ok(None)
     }
 
@@ -267,7 +306,7 @@ impl AtSpi {
             let app = registry.child(i).await?;
             for j in app.children().await? {
                 let window = app.child(j).await?;
-                if window.state().await? & ACTIVE == 0 {
+                if window.state().await? & (ACTIVE | ON_SCREEN) != ACTIVE | ON_SCREEN {
                     continue;
                 }
                 let identity = WindowIdentity {
@@ -288,16 +327,12 @@ impl AtSpi {
     }
 
     async fn traverse(root: Accessible, builder: &mut SnapshotBuilder) -> zbus::Result<()> {
-        let mut walk = Walk::new(root);
+        let mut walk = Walk::new(root, builder.limits.nodes);
         let mut id = 0;
         while builder.can_continue() {
-            let Some((node, parent)) = walk.next().await? else {
+            let Some((node, parent, flags)) = walk.next().await? else {
                 break;
             };
-            let flags = node.state().await?;
-            if parent.is_none() && flags & ACTIVE == 0 {
-                return Err(zbus::Error::InvalidReply);
-            }
             let (_, protected) = node.protection().await?;
             let role = node.call(ACCESSIBLE, "GetRoleName", &()).await?;
             let name = if protected || flags & EDITABLE != 0 {
@@ -323,14 +358,14 @@ impl AtSpi {
                 walk.descend(node, id).await?;
             }
         }
+        builder.snapshot.truncated |= walk.truncated;
         Ok(())
     }
 
     async fn probe(&self) -> zbus::Result<Option<(Option<WindowIdentity>, EntryState)>> {
         let (root, window) = self.active_window(false).await?;
-        let mut walk = Walk::new(root.clone());
-        while let Some((node, _)) = walk.next().await? {
-            let flags = node.state().await?;
+        let mut walk = Walk::new(root.clone(), 256);
+        while let Some((node, _, flags)) = walk.next().await? {
             let (role, protected) = node.protection().await?;
             if flags & FOCUSED != 0 {
                 if protected {
@@ -341,10 +376,10 @@ impl AtSpi {
                 }
                 // The top-level window can lose activation while a toolkit
                 // still reports focus on its last editable child.
-                const REQUIRED: u32 = FOCUSED | EDITABLE | ENABLED;
+                const REQUIRED: u32 = FOCUSED | EDITABLE | ENABLED | ON_SCREEN;
                 if matches!(role, TEXT | ENTRY)
                     && flags & REQUIRED == REQUIRED
-                    && root.state().await? & ACTIVE != 0
+                    && root.state().await? & (ACTIVE | ON_SCREEN) == ACTIVE | ON_SCREEN
                     && node.state().await? & REQUIRED == REQUIRED
                 {
                     let window = if self.x11 {
@@ -498,6 +533,7 @@ mod tests {
             forbidden_reads: AtomicUsize,
             unidentified: AtomicBool,
             lose_focus: AtomicBool,
+            cyclic: AtomicBool,
             stall: AtomicBool,
             stalled: Notify,
         }
@@ -509,6 +545,9 @@ mod tests {
                 match self.0 {
                     ROOT => &["/app"],
                     "/app" => &["/window"],
+                    "/window" if self.1.cyclic.load(Relaxed) => {
+                        &["/window", "/hidden", "/offscreen", "/label", "/label"]
+                    }
                     "/window" => &CONTROLS,
                     "/password" | "/masked" => {
                         self.1.forbidden_reads.fetch_add(1, Relaxed);
@@ -567,7 +606,12 @@ mod tests {
                     _ => 0,
                 };
                 let focused = CONTROLS.get(self.1.focus.load(Relaxed)) == Some(&self.0);
-                vec![flags | if focused { FOCUSED } else { 0 }, 0]
+                let visibility = match self.0 {
+                    "/hidden" => 1 << 25,
+                    "/offscreen" => 1 << 30,
+                    _ => (1 << 25) | (1 << 30),
+                };
+                vec![flags | visibility | if focused { FOCUSED } else { 0 }, 0]
             }
 
             fn get_role(&self) -> u32 {
@@ -603,6 +647,10 @@ mod tests {
         async fn fixture() -> Option<(tokio::process::Child, Connection, Arc<State>, AtSpi)> {
             let mut daemon = match Command::new("dbus-daemon")
                 .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!(
+                    "--address=unix:tmpdir={}",
+                    std::env::temp_dir().display()
+                ))
                 .stdout(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
@@ -619,7 +667,10 @@ mod tests {
             let mut service = Builder::address(address.trim())
                 .name(REGISTRY)
                 .name("org.example.App");
-            for path in [ROOT, "/app", "/window"].into_iter().chain(CONTROLS) {
+            for path in [ROOT, "/app", "/window", "/hidden", "/offscreen"]
+                .into_iter()
+                .chain(CONTROLS)
+            {
                 service = service.serve_at(path, Item(path, state.clone()));
             }
             let bus = service.build().await.unwrap();
@@ -629,6 +680,20 @@ mod tests {
                 x11: false,
             };
             Some((daemon, bus, state, provider))
+        }
+
+        #[tokio::test]
+        async fn cycles_and_duplicates_do_not_hide_visible_siblings_or_expose_hidden_names() {
+            let Some((_daemon, _bus, state, provider)) = fixture().await else {
+                return;
+            };
+            state.cyclic.store(true, Relaxed);
+            let sample = provider.snapshot(BINDING, 8, &[], LIMITS).await.unwrap();
+            assert!(sample.truncated);
+            assert_eq!(sample.nodes.len(), 2);
+            assert_eq!(sample.nodes[1].name.as_deref(), Some("Done"));
+            assert_eq!(state.window_reads.load(Relaxed), 1);
+            assert_eq!(state.forbidden_reads.load(Relaxed), 0);
         }
 
         #[tokio::test]

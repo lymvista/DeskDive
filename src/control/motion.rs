@@ -7,7 +7,7 @@ use crate::models::{
 use crate::models::{
     MotorEvent, MotorGoal, MotorStatus, RerankInput, RerankVerdict, TimedPointerState,
 };
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::BoxFuture, stream};
 use std::{collections::VecDeque, sync::Mutex};
 use tokio::sync::mpsc;
 use tokio::time::sleep_until;
@@ -57,7 +57,15 @@ pub(super) fn goal(action: Action) -> Result<MotorGoal, ControlError> {
 
 pub(super) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_333);
 const EXPIRE_TOLERANCE: Duration = Duration::from_millis(120);
-type FrameTimes = Mutex<VecDeque<(u64, Instant)>>;
+// Keep the burst's window and capture identity without retaining 16 rasters.
+type FrameTimes = Mutex<VecDeque<Observation>>;
+
+fn sample_metadata(frame: &Observation) -> Observation {
+    Observation {
+        frame: Default::default(),
+        ..frame.clone()
+    }
+}
 
 pub(super) fn needs_continuous_samples(goal: &MotorGoal) -> bool {
     match goal {
@@ -114,6 +122,37 @@ pub(super) fn target_roi(screen: Rect, start: HudTarget, end: Option<HudTarget>)
     })
 }
 
+// Candidate lists are ordered. A terminal miss can precede *all* drag
+// output, even if only the second endpoint failed to resolve.
+fn target_not_found(
+    goal: &MotorGoal,
+    locate_as: Option<&'static str>,
+    empty_at: Option<usize>,
+    observation: u64,
+) -> ModelError {
+    let kind = |target: &Target| match target {
+        Target::Query(_) => "query",
+        Target::Node(_) => "node",
+        Target::Point(_) => "point",
+    };
+    let (op, target) = match goal {
+        MotorGoal::Move { query } => ("move", kind(query)),
+        MotorGoal::Click { query, .. } => ("click", kind(query)),
+        MotorGoal::Scroll { target, .. } => ("scroll", kind(target)),
+        MotorGoal::Locate { query } => (locate_as.unwrap_or("locate"), kind(query)),
+        MotorGoal::Drag { from, to } => match empty_at {
+            Some(0) => ("drag.from", kind(from)),
+            Some(1) => ("drag.to", kind(to)),
+            _ if kind(from) == kind(to) => ("drag", kind(from)),
+            _ => ("drag", "mixed"),
+        },
+    };
+    let reason = if empty_at.is_some() { "empty" } else { "miss" };
+    ModelError::Protocol(format!(
+        "Target not found ({op}/{target}, {reason}, obs={observation})."
+    ))
+}
+
 impl Work {
     pub async fn drive(
         &mut self,
@@ -136,18 +175,20 @@ impl Work {
                 StreamOutcome::Targets(targets) => targets,
             }
         } else if !self.continuous || matches!(goal, MotorGoal::Locate { .. }) {
-            self.targets(before, goal.clone(), false).await?
+            self.targets(before, goal.clone(), false, None).await?
         } else {
             let mut list = Vec::with_capacity(2);
             match &goal {
                 MotorGoal::Drag { from, to } => {
-                    list.push(self.endpoint(before, from).await?);
-                    list.push(self.endpoint(before, to).await?);
+                    list.push(self.endpoint(before, from, "drag.from").await?);
+                    list.push(self.endpoint(before, to, "drag.to").await?);
                 }
-                MotorGoal::Move { query }
-                | MotorGoal::Click { query, .. }
-                | MotorGoal::Scroll { target: query, .. } => {
-                    list.push(self.endpoint(before, query).await?);
+                MotorGoal::Move { query } => list.push(self.endpoint(before, query, "move").await?),
+                MotorGoal::Click { query, .. } => {
+                    list.push(self.endpoint(before, query, "click").await?)
+                }
+                MotorGoal::Scroll { target, .. } => {
+                    list.push(self.endpoint(before, target, "scroll").await?)
                 }
                 MotorGoal::Locate { .. } => unreachable!(),
             }
@@ -223,6 +264,7 @@ impl Work {
         frame: &Observation,
         source: Rect,
         target: &Target,
+        operation: &'static str,
     ) -> Result<HudTarget, ControlError> {
         if let Target::Node(id) = target {
             let (center, bounds) = self
@@ -244,6 +286,7 @@ impl Work {
                             query: target.clone(),
                         },
                         true,
+                        Some(operation),
                     )
                     .await?;
                 let [(point, bounds)] = targets.as_slice() else {
@@ -267,6 +310,7 @@ impl Work {
         &self,
         before: &Observation,
         target: &Target,
+        operation: &'static str,
     ) -> Result<(NormPoint, Option<Rect>), ControlError> {
         if let Some(location) = motor::resolve_explicit(target, before.bounds)? {
             return Ok(location);
@@ -277,6 +321,7 @@ impl Work {
                 query: target.clone(),
             },
             false,
+            Some(operation),
         )
         .await?
         .first()
@@ -289,6 +334,7 @@ impl Work {
         before: &Observation,
         goal: MotorGoal,
         for_preview: bool,
+        locate_as: Option<&'static str>,
     ) -> Result<Vec<(NormPoint, Option<Rect>)>, ControlError> {
         let continuous_locate =
             for_preview && self.continuous && matches!(goal, MotorGoal::Locate { .. });
@@ -296,7 +342,7 @@ impl Work {
         let mut events = self.motor.run(self.ctx.clone(), goal.clone(), frames);
         let mut targets = Vec::new();
         while let Some(event) = self
-            .next_event(&mut events, before, &goal, targets.len())
+            .next_event(&mut events, before, &goal, targets.len(), locate_as)
             .await?
         {
             let (observation_id, point, bounds) = match event {
@@ -339,6 +385,7 @@ impl Work {
         frame: &Observation,
         goal: &MotorGoal,
         endpoint: usize,
+        locate_as: Option<&'static str>,
     ) -> Result<Option<MotorEvent>, ControlError> {
         match self.wait(async { events.next().await.transpose() }).await? {
             Some(MotorEvent::Candidates {
@@ -367,7 +414,15 @@ impl Work {
                     );
                 };
                 let index = match candidates.len() {
-                    0 => return Err(ModelError::Protocol("Target not found".into()).into()),
+                    0 => {
+                        return Err(target_not_found(
+                            goal,
+                            locate_as,
+                            Some(endpoint),
+                            observation_id,
+                        )
+                        .into());
+                    }
                     _ => {
                         let input = RerankInput::grounded(query, frame, &candidates);
                         match self
@@ -395,7 +450,7 @@ impl Work {
             Some(MotorEvent::Finished { status }) => match status {
                 MotorStatus::Completed => Ok(None),
                 MotorStatus::TargetNotFound => {
-                    Err(ModelError::Protocol("Target not found".into()).into())
+                    Err(target_not_found(goal, locate_as, None, frame.observation_id).into())
                 }
                 MotorStatus::Cancelled => Err(ModelError::Cancelled.into()),
             },
@@ -408,10 +463,7 @@ impl Work {
         before: &Observation,
         goal: &MotorGoal,
     ) -> Result<StreamOutcome, ControlError> {
-        let frames_at = Mutex::new(VecDeque::from([(
-            before.observation_id,
-            before.captured_at,
-        )]));
+        let frames_at = Mutex::new(VecDeque::from([sample_metadata(before)]));
         let latest = Mutex::new(None);
         let stop = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(1);
@@ -537,16 +589,16 @@ impl Work {
             }
             {
                 let mut times = times.lock().unwrap();
-                if times
-                    .back()
-                    .is_some_and(|&(id, at)| frame.observation_id <= id || frame.captured_at < at)
-                {
+                if times.back().is_some_and(|prev| {
+                    frame.observation_id <= prev.observation_id
+                        || frame.captured_at < prev.captured_at
+                }) {
                     return Err(DesktopError::StaleObservation(frame.observation_id).into());
                 }
                 if times.len() == 16 {
                     times.pop_front();
                 }
-                times.push_back((frame.observation_id, frame.captured_at));
+                times.push_back(sample_metadata(&frame));
             }
             *latest.lock().unwrap() = Some(frame.clone());
             slot.send(frame);
@@ -564,9 +616,8 @@ impl Work {
         Trajectory,
     ) {
         let mut trajectory = Trajectory::default();
-        let result = self
-            .play_inner(before, goal, frames, times, &mut trajectory)
-            .await;
+        // Keep playback off the Owner stack with one allocation per trajectory.
+        let result = Box::pin(self.play_inner(before, goal, frames, times, &mut trajectory)).await;
         (result, trajectory)
     }
 
@@ -580,6 +631,7 @@ impl Work {
     ) -> Result<Vec<(NormPoint, Option<Rect>)>, ControlError> {
         let mut events = self.motor.run(self.ctx.clone(), goal.clone(), frames);
         let mut targets = Vec::new();
+        let mut approach = Vec::new();
         loop {
             let next = if matches!(goal, MotorGoal::Click { .. })
                 && trajectory.completed_clicks > 0
@@ -592,10 +644,10 @@ impl Work {
                     _ = sleep_until(limit) => {
                         return Err(ModelError::Protocol("Click interval exceeded".into()).into());
                     }
-                    event = self.next_event(&mut events, before, goal, targets.len()) => event?,
+                    event = self.next_event(&mut events, before, goal, targets.len(), None) => event?,
                 }
             } else {
-                self.next_event(&mut events, before, goal, targets.len())
+                self.next_event(&mut events, before, goal, targets.len(), None)
                     .await?
             };
             let Some(event) = next else {
@@ -626,18 +678,28 @@ impl Work {
                         return Err(ModelError::Protocol("Expected motor samples".into()).into());
                     }
                     trajectory.saw_samples = true;
-                    let captured = times
+                    let frame = times
                         .lock()
                         .unwrap()
                         .iter()
-                        .find(|&&(source, _)| source == id && id >= trajectory.last_sample_obs_id)
-                        .map(|&(_, at)| at)
+                        .find(|frame| {
+                            frame.observation_id == id && id >= trajectory.last_sample_obs_id
+                        })
+                        .cloned()
                         .ok_or(DesktopError::StaleObservation(id))?;
                     trajectory.last_sample_obs_id = id;
-                    if let ApplyOutcome::Complete = trajectory
-                        .apply(self, goal, id, captured, timed_pointer_states)
-                        .await?
-                    {
+                    preflight(goal, frame.captured_at, &timed_pointer_states)?;
+                    let outcome = if matches!(goal, MotorGoal::Drag { .. }) {
+                        let burst = (frame, timed_pointer_states);
+                        trajectory
+                            .apply_drag(self, goal, &mut approach, burst)
+                            .await?
+                    } else {
+                        trajectory
+                            .apply(self, goal, &frame, &timed_pointer_states)
+                            .await?
+                    };
+                    if let ApplyOutcome::Complete = outcome {
                         return Ok(Vec::new());
                     }
                 }
@@ -652,9 +714,7 @@ impl Work {
         {
             return Err(ModelError::Protocol("Incomplete click trajectory".into()).into());
         }
-        if matches!(goal, MotorGoal::Drag { .. })
-            && (trajectory.buttons.contains(&true) || trajectory.drag_release.is_none())
-        {
+        if matches!(goal, MotorGoal::Drag { .. }) {
             return Err(ModelError::Protocol("Incomplete drag trajectory".into()).into());
         }
         Ok(Vec::new())
@@ -670,6 +730,8 @@ enum ApplyOutcome {
     Continue,
     Complete,
 }
+
+type Burst = (Observation, Vec<TimedPointerState>);
 
 #[derive(Default)]
 struct Trajectory {
@@ -727,10 +789,14 @@ fn preflight(
     Ok(())
 }
 
+fn expired_edge() -> ModelError {
+    telemetry::record_expired_edge();
+    ModelError::Protocol("Expired trajectory input".into())
+}
+
 fn check_expiry(drift: Duration) -> Result<(), ModelError> {
     if drift > EXPIRE_TOLERANCE {
-        telemetry::record_expired_edge();
-        return Err(ModelError::Protocol("Expired trajectory input".into()));
+        return Err(expired_edge());
     }
     Ok(())
 }
@@ -748,174 +814,382 @@ fn superseded_move(
             .is_some_and(|next| is_pure_move(next, buttons) && now >= captured + next.offset)
 }
 
+// Probe only during the lead time. The timer wins ties, and a late wake
+// cannot turn an unfinished probe into authorization for a missed tick.
+fn lookahead<'a, T: Send + 'a>(
+    work: &'a Work,
+    due: Instant,
+    probe: impl Future<Output = Result<T, RefusalCode>> + Send + 'a,
+) -> BoxFuture<'a, Result<Result<T, RefusalCode>, ControlError>> {
+    Box::pin(async move {
+        work.wait(async {
+            let missing = Err(RefusalCode::PreflightUnavailable);
+            if Instant::now() >= due {
+                return Ok::<_, ControlError>(missing);
+            }
+            tokio::select! {
+                biased;
+                _ = sleep_until(due) => Ok(missing),
+                result = probe => Ok(if Instant::now() < due { result } else { missing }),
+            }
+        })
+        .await
+    })
+}
+
 impl Trajectory {
-    async fn apply(
-        &mut self,
-        work: &Work,
-        goal: &MotorGoal,
-        id: u64,
-        captured: Instant,
-        rows: Vec<TimedPointerState>,
-    ) -> Result<ApplyOutcome, ControlError> {
-        preflight(goal, captured, &rows)?;
-        let click = matches!(goal, MotorGoal::Click { .. });
-        let click_deadline = |completed_clicks: u8, last_press_at: Option<Instant>| {
-            (click && completed_clicks > 0)
-                .then(|| last_press_at.map(|t| t + Duration::from_millis(300)))
-                .flatten()
-        };
-        for (idx, row) in rows.iter().enumerate() {
-            let due = captured + row.offset;
-            let mut now = Instant::now();
-            if let Some(limit) = click_deadline(self.completed_clicks, self.last_press_at)
-                && now > limit
-                && !self.buttons.contains(&true)
-            {
-                return Err(ModelError::Protocol("Click interval exceeded".into()).into());
-            }
-            let edge = !is_pure_move(row, &self.buttons);
-            if superseded_move(&rows, idx, captured, &self.buttons, now) {
-                telemetry::record_coalesced();
-                continue;
-            }
-            if now < due {
-                if let Some(limit) = click_deadline(self.completed_clicks, self.last_press_at)
-                    && due > limit
-                    && !self.buttons.contains(&true)
-                {
-                    work.wait(async {
-                        sleep_until(limit).await;
-                        Ok::<_, ModelError>(())
-                    })
+    fn apply_drag<'a>(
+        &'a mut self,
+        work: &'a Work,
+        goal: &'a MotorGoal,
+        approach: &'a mut Vec<Burst>,
+        (frame, rows): Burst,
+    ) -> BoxFuture<'a, Result<ApplyOutcome, ControlError>> {
+        Box::pin(async move {
+            // Only approach rows need to wait for the pickup anchor. A closed-loop
+            // Motor may wait for the press before producing another burst.
+            let pickup = if self.press_anchor.is_none() {
+                let Some(index) = rows.iter().position(|row| row.state.left) else {
+                    approach.push((frame, rows));
+                    return Ok(ApplyOutcome::Continue);
+                };
+                Some(index)
+            } else {
+                None
+            };
+            let target = |point: NormPoint| -> Result<HudTarget, DesktopError> {
+                Ok(HudTarget {
+                    point: point.to_pixel(frame.bounds)?,
+                    bounds: None,
+                })
+            };
+            let (start, held) = rows.split_at(pickup.map_or(0, |i| i + 1));
+            let release = held.iter().position(|row| !row.state.left);
+            if let Some(index) = pickup {
+                let from = target(rows[index].state.point)?;
+                let to = release.map_or(Ok(from), |i| target(held[i].state.point))?;
+                Box::pin(work.evaluate_at_dispatch(&frame, ResolvedStep::Drag { from, to }))
                     .await?;
-                    return Err(ModelError::Protocol("Click interval exceeded".into()).into());
+                for (earlier, rows) in approach.drain(..) {
+                    self.apply(work, goal, &earlier, &rows).await?;
                 }
+                self.apply(work, goal, &frame, start).await?;
+            }
+            let Some(index) = release else {
+                return self.apply(work, goal, &frame, held).await;
+            };
+            let (travel, drop_rows) = held.split_at(index);
+            let release = drop_rows[0];
+            let attempt = work.attempt.as_ref().expect("admitted drag");
+            let due = frame.captured_at + held[0].offset;
+            let arrival = frame.captured_at + release.offset;
+            let to = target(release.state.point)?;
+            let drop = lookahead(work, due, work.probe_drag(&frame, to, pickup.is_some())).await?;
+            if Instant::now() >= due {
+                tokio::task::yield_now().await;
+                check_expiry(Instant::now().saturating_duration_since(due))?;
+            }
+            let drop = drop.map_err(|code| attempt.refuse_probe(code))?;
+            if !drop.permitted() {
+                // A denied destination vetoes the first held row. Do not publish
+                // its decision if the trajectory is cancelled before that row.
                 work.wait(async {
                     sleep_until(due).await;
                     Ok::<_, ModelError>(())
                 })
                 .await?;
-                now = Instant::now();
-                if superseded_move(&rows, idx, captured, &self.buttons, now) {
+                drop.accept(attempt)?;
+            }
+
+            let checkpoints = crate::desktop::TargetBinding::drag_checkpoints(arrival);
+            let deadlines = checkpoints.map(|at| {
+                // A checkpoint starting on a tick guards the next tick. The
+                // coincident row still needs its own completed travel decision.
+                let due = travel
+                    .iter()
+                    .map(|row| frame.captured_at + row.offset)
+                    .find(|tick| *tick > at)
+                    .unwrap_or(arrival);
+                (at, due)
+            });
+            let mut checked = false;
+            let mut travelled = false;
+            let mut wheel = None;
+            // Playback owns the release clock. Neither a checkpoint nor a wheel
+            // probe can extend the hold, even if the last travel row stalls.
+            {
+                let mut travel = self.apply(work, goal, &frame, travel);
+                let mut checks = Box::pin(
+                    drop.destination
+                        .check_drag_destination(work.desktop.as_ref(), deadlines),
+                );
+                let mut scroll = work.probe_wheel(&drop, to, release.state.scroll, checkpoints[2]);
+                work.wait(async {
+                    while Instant::now() < arrival {
+                        tokio::select! {
+                            biased;
+                            _ = sleep_until(arrival) => break,
+                            result = &mut checks, if !checked => {
+                                result.map_err(|_| attempt.refuse(RefusalCode::StaleTarget))?;
+                                checked = Instant::now() < arrival;
+                            }
+                            result = &mut scroll, if release.state.scroll != 0 && wheel.is_none() => {
+                                wheel = (Instant::now() < arrival).then_some(result);
+                            }
+                            result = &mut travel, if !travelled => {
+                                result?;
+                                travelled = true;
+                            }
+                        }
+                    }
+                    Ok::<_, ControlError>(())
+                })
+                .await?;
+            }
+            if !checked || !travelled {
+                return Err(attempt.refuse(RefusalCode::StaleTarget));
+            }
+            work.consume_drag(&frame, to.point, drop, true)?;
+            if release.state.scroll != 0 {
+                attempt.stage_wheel(wheel.unwrap_or(Err(RefusalCode::PreflightUnavailable)));
+            }
+            self.apply(work, goal, &frame, drop_rows).await
+        })
+    }
+
+    fn apply<'a>(
+        &'a mut self,
+        work: &'a Work,
+        goal: &'a MotorGoal,
+        frame: &'a Observation,
+        rows: &'a [TimedPointerState],
+    ) -> BoxFuture<'a, Result<ApplyOutcome, ControlError>> {
+        Box::pin(async move {
+            let captured = frame.captured_at;
+            let click = matches!(goal, MotorGoal::Click { .. });
+            let click_deadline = |completed_clicks: u8, last_press_at: Option<Instant>| {
+                (click && completed_clicks > 0)
+                    .then(|| last_press_at.map(|t| t + Duration::from_millis(300)))
+                    .flatten()
+            };
+            for (idx, row) in rows.iter().enumerate() {
+                let due = captured + row.offset;
+                let mut now = Instant::now();
+                if let Some(limit) = click_deadline(self.completed_clicks, self.last_press_at)
+                    && now > limit
+                    && !self.buttons.contains(&true)
+                {
+                    return Err(ModelError::Protocol("Click interval exceeded".into()).into());
+                }
+                let edge = !is_pure_move(row, &self.buttons);
+                if superseded_move(rows, idx, captured, &self.buttons, now) {
                     telemetry::record_coalesced();
                     continue;
                 }
-            }
-            tokio::task::yield_now().await;
-            now = Instant::now();
-            if superseded_move(&rows, idx, captured, &self.buttons, now) {
-                telemetry::record_coalesced();
-                continue;
-            }
-            if let Some(limit) = click_deadline(self.completed_clicks, self.last_press_at)
-                && now > limit
-                && !self.buttons.contains(&true)
-            {
-                return Err(ModelError::Protocol("Click interval exceeded".into()).into());
-            }
-            if edge || self.buttons.contains(&true) {
-                check_expiry(now.saturating_duration_since(due))?;
-            }
-            let state = row.state;
-            let point = if click && (state.left || state.right || self.buttons.contains(&true)) {
-                self.press_anchor.unwrap_or(state.point)
-            } else {
-                state.point
-            };
-            let mut receipt = work.apply_now(id, Primitive::Move { point }).await?;
-            self.last_point = Some(point);
-            let started_at = self.receipt.unwrap_or(receipt).started_at;
-            telemetry::record_schedule_drift(
-                receipt.started_at.saturating_duration_since(due),
-                false,
-            );
-            for ((held, pressed), button) in self
-                .buttons
-                .iter_mut()
-                .zip([state.left, state.right])
-                .zip([MouseButton::Left, MouseButton::Right])
-            {
-                if *held == pressed {
-                    continue;
-                }
-                tokio::task::yield_now().await;
-                let now = Instant::now();
-                check_expiry(now.saturating_duration_since(due))?;
-                if pressed {
-                    if click
-                        && self.completed_clicks > 0
-                        && self.last_press_at.is_none_or(|t| {
-                            now.saturating_duration_since(t) > Duration::from_millis(300)
+                // Only the next held row is speculative. Coalescing or cancellation
+                // drops the prepared result without touching the attempt.
+                let authorization = if self.buttons[0]
+                    && row.state.left
+                    && matches!(goal, MotorGoal::Drag { .. })
+                {
+                    let to = HudTarget {
+                        point: row.state.point.to_pixel(frame.bounds)?,
+                        bounds: None,
+                    };
+                    Some(
+                        lookahead(work, due, async move {
+                            let sample = work.probe_drag(frame, to, false).await?;
+                            let wheel = if row.state.scroll != 0 && sample.permitted() {
+                                Some(work.probe_wheel(&sample, to, row.state.scroll, now).await)
+                            } else {
+                                None
+                            };
+                            Ok((sample, wheel))
                         })
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+                if now < due {
+                    if let Some(limit) = click_deadline(self.completed_clicks, self.last_press_at)
+                        && due > limit
+                        && !self.buttons.contains(&true)
                     {
+                        work.wait(async {
+                            sleep_until(limit).await;
+                            Ok::<_, ModelError>(())
+                        })
+                        .await?;
                         return Err(ModelError::Protocol("Click interval exceeded".into()).into());
                     }
-                    receipt = work
-                        .apply_edge(
-                            id,
+                    work.wait(async {
+                        sleep_until(due).await;
+                        Ok::<_, ModelError>(())
+                    })
+                    .await?;
+                    now = Instant::now();
+                    if superseded_move(rows, idx, captured, &self.buttons, now) {
+                        telemetry::record_coalesced();
+                        continue;
+                    }
+                }
+                tokio::task::yield_now().await;
+                now = Instant::now();
+                if superseded_move(rows, idx, captured, &self.buttons, now) {
+                    telemetry::record_coalesced();
+                    continue;
+                }
+                if let Some(limit) = click_deadline(self.completed_clicks, self.last_press_at)
+                    && now > limit
+                    && !self.buttons.contains(&true)
+                {
+                    return Err(ModelError::Protocol("Click interval exceeded".into()).into());
+                }
+                if edge || self.buttons.contains(&true) {
+                    check_expiry(now.saturating_duration_since(due))?;
+                }
+                let state = row.state;
+                let point = if click && (state.left || state.right || self.buttons.contains(&true))
+                {
+                    self.press_anchor.unwrap_or(state.point)
+                } else {
+                    state.point
+                };
+                if let Some(authorization) = authorization {
+                    let a = work.attempt.as_ref().expect("admitted drag");
+                    let (sample, wheel) = authorization.map_err(|code| a.refuse_probe(code))?;
+                    work.consume_drag(frame, point.to_pixel(frame.bounds)?, sample, false)?;
+                    if let Some(wheel) = wheel {
+                        a.stage_wheel(wheel);
+                    }
+                }
+                let mut receipt =
+                    Box::pin(work.apply_now(frame, Primitive::Move { point })).await?;
+                self.last_point = Some(point);
+                let started_at = self.receipt.unwrap_or(receipt).started_at;
+                telemetry::record_schedule_drift(
+                    receipt.started_at.saturating_duration_since(due),
+                    false,
+                );
+                for ((held, pressed), button) in self
+                    .buttons
+                    .iter_mut()
+                    .zip([state.left, state.right])
+                    .zip([MouseButton::Left, MouseButton::Right])
+                {
+                    if *held == pressed {
+                        continue;
+                    }
+                    tokio::task::yield_now().await;
+                    let now = Instant::now();
+                    check_expiry(now.saturating_duration_since(due))?;
+                    if pressed {
+                        if click
+                            && self.completed_clicks > 0
+                            && self.last_press_at.is_none_or(|t| {
+                                now.saturating_duration_since(t) > Duration::from_millis(300)
+                            })
+                        {
+                            return Err(
+                                ModelError::Protocol("Click interval exceeded".into()).into()
+                            );
+                        }
+                        receipt = Box::pin(work.apply_edge(
+                            frame,
                             Primitive::Press { button },
                             Some(point),
                             due + EXPIRE_TOLERANCE,
-                        )
+                        ))
                         .await?;
-                    *held = true;
-                    telemetry::record_schedule_drift(
-                        receipt.started_at.saturating_duration_since(due),
-                        true,
-                    );
-                    self.press_anchor = Some(point);
-                    if click {
-                        self.last_press_at = Some(now);
-                    }
-                } else {
-                    receipt = work.apply_now(id, Primitive::Release { button }).await?;
-                    *held = false;
-                    telemetry::record_schedule_drift(
-                        receipt.started_at.saturating_duration_since(due),
-                        true,
-                    );
-                    if matches!(goal, MotorGoal::Drag { .. }) && button == MouseButton::Left {
-                        self.drag_release = Some(point);
-                    }
-                    if let MotorGoal::Click { count, .. } = goal {
-                        self.completed_clicks += 1;
-                        if self.completed_clicks >= *count {
-                            self.receipt = Some(Receipt {
-                                started_at,
-                                ..receipt
-                            });
-                            return Ok(ApplyOutcome::Complete);
+                        *held = true;
+                        telemetry::record_schedule_drift(
+                            receipt.started_at.saturating_duration_since(due),
+                            true,
+                        );
+                        self.press_anchor = Some(point);
+                        if click {
+                            self.last_press_at = Some(now);
+                        }
+                    } else {
+                        receipt =
+                            Box::pin(work.apply_now(frame, Primitive::Release { button })).await?;
+                        *held = false;
+                        telemetry::record_schedule_drift(
+                            receipt.started_at.saturating_duration_since(due),
+                            true,
+                        );
+                        if matches!(goal, MotorGoal::Drag { .. }) && button == MouseButton::Left {
+                            self.drag_release = Some(point);
+                        }
+                        if let MotorGoal::Click { count, .. } = goal {
+                            self.completed_clicks += 1;
+                            if self.completed_clicks >= *count {
+                                self.receipt = Some(Receipt {
+                                    started_at,
+                                    ..receipt
+                                });
+                                return Ok(ApplyOutcome::Complete);
+                            }
                         }
                     }
                 }
-            }
-            if state.scroll != 0 {
-                tokio::task::yield_now().await;
-                check_expiry(Instant::now().saturating_duration_since(due))?;
-                receipt = work
-                    .apply_edge(
-                        id,
+                if state.scroll != 0 {
+                    tokio::task::yield_now().await;
+                    check_expiry(Instant::now().saturating_duration_since(due))?;
+                    receipt = Box::pin(work.apply_edge(
+                        frame,
                         Primitive::Scroll {
                             target: point,
                             delta: state.scroll,
                         },
                         None,
                         due + EXPIRE_TOLERANCE,
-                    )
+                    ))
                     .await?;
-                telemetry::record_schedule_drift(
-                    receipt.started_at.saturating_duration_since(due),
-                    true,
-                );
+                    telemetry::record_schedule_drift(
+                        receipt.started_at.saturating_duration_since(due),
+                        true,
+                    );
+                }
+                self.receipt = Some(Receipt {
+                    started_at,
+                    ..receipt
+                });
+                if self.drag_release.is_some() {
+                    return Ok(ApplyOutcome::Complete);
+                }
             }
-            self.receipt = Some(Receipt {
-                started_at,
-                ..receipt
-            });
-            if self.drag_release.is_some() {
-                return Ok(ApplyOutcome::Complete);
-            }
+            Ok(ApplyOutcome::Continue)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_misses_never_quote_private_targets_or_guess_a_drag_endpoint() {
+        let private = Target::Query("AX title / OCR confidential".repeat(100));
+        let goal = MotorGoal::Drag {
+            from: private.clone(),
+            to: private,
+        };
+        for (index, operation, reason) in [
+            (Some(0), "drag.from", "empty"),
+            (Some(1), "drag.to", "empty"),
+            (None, "drag", "miss"),
+        ] {
+            let err = target_not_found(&goal, None, index, u64::MAX).to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "Invalid model response: Target not found ({operation}/query, {reason}, obs={}).",
+                    u64::MAX
+                )
+            );
+            assert!(err.is_ascii() && err.len() <= 96);
         }
-        Ok(ApplyOutcome::Continue)
     }
 }

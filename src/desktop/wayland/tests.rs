@@ -12,13 +12,13 @@ fn desktop() -> CaptureDriver {
         width: 1,
         height: 1,
     };
-    CaptureDriver {
-        core: Arc::default(),
-        capture: Arc::new(Mutex::new(CaptureSession::Single {
+    CaptureDriver::new(
+        Arc::default(),
+        CaptureSession::Single {
             tool: CaptureTool::Grim,
             bounds,
-        })),
-    }
+        },
+    )
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn gnome_sessions_use_the_portal_unless_nested_in_wlroots() {
             CaptureTool::Portal
         );
         assert_eq!(
-            CaptureTool::detect_from(Some(current), None, None, Some("nested"), None),
+            CaptureTool::detect_from(Some(current), None, None, Some("nested"), None, None),
             CaptureTool::Grim
         );
     }
@@ -53,7 +53,7 @@ fn cosmic_sessions_use_the_portal_because_smithay_lacks_wlr_screencopy() {
     );
     // A nested wlroots compositor still wins over the desktop declaration.
     assert_eq!(
-        CaptureTool::detect_from(Some("COSMIC"), None, None, Some("nested"), None),
+        CaptureTool::detect_from(Some("COSMIC"), None, None, Some("nested"), None, None),
         CaptureTool::Grim
     );
 }
@@ -272,6 +272,10 @@ async fn kwin_reuses_one_bus_connection_for_fresh_frames() {
 
     let mut daemon = match tokio::process::Command::new("dbus-daemon")
         .args(["--session", "--nofork", "--print-address=1"])
+        .arg(format!(
+            "--address=unix:abstract=deskdive-{}",
+            uuid::Uuid::new_v4()
+        ))
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
@@ -667,7 +671,7 @@ fn spectacle_capture_is_remapped_onto_the_native_monitor_grid() {
         }
     }
     let bounds = monitor_union(&monitors).unwrap();
-    let mapped = map_spectacle_frame(&spectacled, &monitors, bounds).unwrap();
+    let mapped = map_spectacle_frame(spectacled, &monitors, bounds).unwrap();
     assert_eq!(mapped.dimensions(), (9, 3));
     assert_eq!(mapped.get_pixel(0, 0), &image::Rgba([10, 20, 30, 255]));
     assert_eq!(mapped.get_pixel(3, 1), &image::Rgba([10, 20, 30, 255]));
@@ -699,7 +703,7 @@ fn fractional_desktop_crop_does_not_borrow_a_neighbours_pixel() {
     )
     .unwrap();
     let shot = RgbaImage::from_fn(6, 3, |x, _| image::Rgba([x as u8, 0, 0, 255]));
-    let middle = map_spectacle_frame(&shot, &monitors, monitors[1].info.bounds).unwrap();
+    let middle = map_spectacle_frame(shot, &monitors, monitors[1].info.bounds).unwrap();
     assert_eq!(middle.dimensions(), (2, 3));
     assert!(middle.pixels().all(|pixel| pixel[0] == 2));
 }
@@ -826,6 +830,7 @@ fn nested_compositor_markers_take_priority_over_inherited_kde_vars() {
             Some("true"),
             Some("hyprland-token"),
             None,
+            None,
         ),
         Grim
     );
@@ -836,11 +841,12 @@ fn nested_compositor_markers_take_priority_over_inherited_kde_vars() {
             Some("true"),
             None,
             Some("/run/user/1000/sway.sock"),
+            None,
         ),
         Grim
     );
     assert_eq!(
-        CaptureTool::detect_from(Some("KDE"), None, None, None, Some(" ")),
+        CaptureTool::detect_from(Some("KDE"), None, None, None, Some(" "), None),
         KWin
     );
 }
@@ -938,10 +944,10 @@ fn only_availability_failures_trigger_runtime_fallback() {
 fn lazy_portal() -> WaylandDesktop {
     WaylandDesktop {
         tool: CaptureTool::Portal,
-        monitor: true,
-        wayland_input: true,
-        restore_token: true,
-        driver: Arc::default(),
+        monitor: tokio::sync::watch::channel(MonitorHealth::Starting).0,
+        purpose: PortalPurpose::RemoteDesktop,
+        core: Arc::default(),
+        current: Arc::default(),
     }
 }
 
@@ -988,8 +994,11 @@ fn app_coverage_skips_empty_lists_and_never_opens_the_portal() {
         portal.configure_exclusions(&apps),
         Err(DesktopError::Unavailable(_))
     ));
-    assert!(portal.driver.get().is_none());
+    assert!(portal.epoch().driver.get().is_none());
 }
+
+#[path = "../../../tests/fixtures/wayland_remote/capture.rs"]
+mod capture;
 
 #[test]
 fn stage_three_and_four_require_independent_compositor_proofs() {

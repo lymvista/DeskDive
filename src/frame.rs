@@ -22,6 +22,21 @@ pub struct OsDelta {
     pub geometry_changed: bool,
 }
 
+impl OsDelta {
+    pub(crate) fn between(
+        before: Option<&WindowInfo>,
+        after: Option<&WindowInfo>,
+        geometry_changed: bool,
+    ) -> Self {
+        Self {
+            focus_changed: before.map(|w| (&w.id, &w.app)) != after.map(|w| (&w.id, &w.app)),
+            title_changed: before.map(|w| &w.title) != after.map(|w| &w.title),
+            geometry_changed: geometry_changed
+                || before.and_then(|w| w.bounds) != after.and_then(|w| w.bounds),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoiComparison {
     MeaningfulChange,
@@ -261,14 +276,9 @@ impl FrameGate {
                 os_delta: OsDelta::default(),
             };
         };
-        let (a, b) = (prev.window.as_ref(), next.window.as_ref());
         let geometry = prev.bounds != next.bounds || prev.size != next.size;
         let monitors = prev.monitors != next.monitors;
-        let os_delta = OsDelta {
-            focus_changed: a.map(|w| (&w.id, &w.app)) != b.map(|w| (&w.id, &w.app)),
-            title_changed: a.map(|w| &w.title) != b.map(|w| &w.title),
-            geometry_changed: geometry || a.and_then(|w| w.bounds) != b.and_then(|w| w.bounds),
-        };
+        let os_delta = OsDelta::between(prev.window.as_ref(), next.window.as_ref(), geometry);
         let dirty_rect = if geometry || monitors {
             Some(next.bounds)
         } else {
@@ -300,88 +310,185 @@ impl FrameGate {
         after: &Observation,
         roi: Rect,
     ) -> RoiComparison {
-        if before.bounds != after.bounds
-            || before.frame.dimensions() != after.frame.dimensions()
-            || before.monitors != after.monitors
-        {
-            return RoiComparison::Inconclusive;
-        }
-        let Some((x, y, w, h)) = frame_roi(before, roi) else {
-            return RoiComparison::Inconclusive;
+        compare_roi(before, after, roi, CaretContext::Public)
+    }
+}
+
+pub(crate) enum CaretContext {
+    Public,
+    Progress,
+    Review {
+        plain_enter: bool,
+        text_action: bool,
+        outside_checked_spatial_pins: bool,
+    },
+}
+
+pub(crate) fn display_scale(frame: &Observation, roi: Rect) -> Option<f64> {
+    let right = roi.x.checked_add_unsigned(roi.width.checked_sub(1)?)?;
+    let bottom = roi.y.checked_add_unsigned(roi.height.checked_sub(1)?)?;
+    let mut displays = frame
+        .monitors
+        .iter()
+        .filter(|m| m.bounds.contains(roi.x, roi.y) && m.bounds.contains(right, bottom));
+    let scale = displays.next()?.scale_factor;
+    (displays.next().is_none() && scale.is_finite() && scale > 0.).then_some(scale)
+}
+
+impl CaretContext {
+    fn limits(
+        self,
+        frame: &Observation,
+        left: u32,
+        top: u32,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32) {
+        let bounds = frame.bounds;
+        let (w, h) = frame.frame.dimensions();
+        let ratio =
+            |pixels: u32, source: u32| f64::from(pixels - 1) / f64::from((source - 1).max(1));
+        let (rx, ry) = (ratio(w, bounds.width), ratio(h, bounds.height));
+        let narrow = (2. * rx).ceil().clamp(1., 2.) as u32;
+        let (plain_enter, text_action, spatial) = match self {
+            Self::Public => return (4, 48),
+            Self::Progress => return (narrow, (48. * ry.min(1.)).ceil() as u32),
+            Self::Review {
+                plain_enter,
+                text_action,
+                outside_checked_spatial_pins,
+            } => (plain_enter, text_action, outside_checked_spatial_pins),
         };
-        // Ignore rounding noise and alpha. A blinking text caret forms a narrow,
-        // contiguous vertical stroke. The width bound leaves room for a caret
-        // rendered on a scaled display (a 2-logical-pixel caret at 2x is 4 frame
-        // pixels wide), and the stroke only has to be dense rather than solid,
-        // so antialiased edge pixels that fall under the noise floor do not turn
-        // a blink into a change.
-        //
-        // Density over the bounding box alone is not enough: a solid 4x4 dot is
-        // 100% dense, and two bars separated by blank rows can still reach 75%.
-        // So the stroke must also be genuinely vertical and contiguous:
-        // - at least 4x taller than wide and at least 8px tall, which excludes
-        //   dots, bullets, periods and other near-square marks;
-        // - every row inside the box carries at least half the stroke width in
-        //   changed pixels, so there is no blank gap row (the dot of an i or !,
-        //   or separated bars) and no row narrows to a stray pixel;
-        // - no blank column inside the box, so side-by-side marks do not pass.
-        // A plain vertical glyph stroke (l, I, |) is geometrically the same
-        // shape as a caret and still reads as flicker; shape alone cannot
-        // separate those, and this check does not pretend otherwise.
-        const CARET_MAX_WIDTH: u32 = 4;
-        const CARET_MAX_HEIGHT: u32 = 48;
-        const CARET_MIN_HEIGHT: u32 = 8;
-        let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
-        let mut changed = 0;
-        // Changed-pixel count per row, indexed from the first changed row.
-        // Scanning top-down keeps `top` fixed once set, and the height bound
-        // below returns before any index can leave the array.
-        let mut row_changed = [0u32; CARET_MAX_HEIGHT as usize];
-        // Distinct changed columns; at most CARET_MAX_WIDTH can exist before
-        // the width bound below returns.
-        let mut columns = [(0u32, 0u32); CARET_MAX_WIDTH as usize];
-        let mut column_count = 0;
-        for row in 0..h {
-            for col in 0..w {
-                let a = before.frame.get_pixel(x + col, y + row);
-                let b = after.frame.get_pixel(x + col, y + row);
-                if (0..3).all(|i| a[i].abs_diff(b[i]) <= 3) {
-                    continue;
+        // Project the stroke endpoints, including the ROI offset, back to the source.
+        let axis = |origin: i32, start: u32, size: u32, r: f64| {
+            let offset = |p: u32| {
+                if r == 0. {
+                    0
+                } else {
+                    (f64::from(p) / r).round() as u32
                 }
-                changed += 1;
-                left = left.min(col);
-                right = right.max(col + 1);
-                top = top.min(row);
-                bottom = bottom.max(row + 1);
-                if right - left > CARET_MAX_WIDTH || bottom - top > CARET_MAX_HEIGHT {
-                    return RoiComparison::MeaningfulChange;
-                }
-                row_changed[(row - top) as usize] += 1;
-                match columns[..column_count].iter_mut().find(|(c, _)| *c == col) {
-                    Some((_, count)) => *count += 1,
-                    None => {
-                        columns[column_count] = (col, 1);
-                        column_count += 1;
-                    }
-                }
+            };
+            let first = offset(start);
+            Some((
+                origin.checked_add_unsigned(first)?,
+                offset(start + size - 1) - first + 1,
+            ))
+        };
+        let scale = axis(bounds.x, left, width, rx)
+            .zip(axis(bounds.y, top, height, ry))
+            .and_then(|((x, width), (y, height))| {
+                display_scale(
+                    frame,
+                    Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                )
+            });
+        let wide = (w, h) == (bounds.width, bounds.height)
+            && scale.is_some_and(|s| s >= 2.)
+            && (plain_enter || spatial);
+        let source_height = match scale {
+            Some(s) if width == 1 && (plain_enter || text_action) => (50. * s).ceil().min(64.),
+            _ => 48.,
+        };
+        (
+            if wide { 4 } else { narrow },
+            (source_height * ry).ceil().min(64.) as u32,
+        )
+    }
+}
+
+pub(crate) fn compare_roi(
+    before: &Observation,
+    after: &Observation,
+    roi: Rect,
+    context: CaretContext,
+) -> RoiComparison {
+    use RoiComparison::*;
+    if before.bounds != after.bounds
+        || before.frame.dimensions() != after.frame.dimensions()
+        || before.monitors != after.monitors
+    {
+        return Inconclusive;
+    }
+    let Some((x, y, w, h)) = frame_roi(before, roi) else {
+        return Inconclusive;
+    };
+    if std::sync::Arc::ptr_eq(&before.frame, &after.frame) {
+        return Unchanged;
+    }
+    let stride = before.frame.width() as usize * 4;
+    let (mut left, mut top, mut right, mut bottom) = (x + w, y + h, 0, 0);
+    let mut previous = None;
+    let mut shortest = w;
+    let mut changed = 0;
+    for row in y..y + h {
+        let start = row as usize * stride + x as usize * 4;
+        let end = start + w as usize * 4;
+        let a = &before.frame.as_raw()[start..end];
+        let b = &after.frame.as_raw()[start..end];
+        if a == b {
+            continue;
+        }
+        let (mut first, mut last) = (x + w, 0);
+        for (i, (a, b)) in a
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if (0..3).all(|c| a[c].abs_diff(b[c]) <= 3) {
+                continue;
+            }
+            let col = x + i as u32;
+            if last != 0 && col != last {
+                return MeaningfulChange;
+            }
+            first = first.min(col);
+            last = col + 1;
+            if last - first > 4 {
+                return MeaningfulChange;
             }
         }
-        if changed == 0 {
-            return RoiComparison::Unchanged;
+        if last == 0 {
+            continue;
         }
-        let (width, height) = (right - left, bottom - top);
-        let min_row = width.div_ceil(2);
-        let contiguous_stroke = height >= CARET_MIN_HEIGHT
-            && height >= width * 4
-            && column_count as u32 == width
-            && row_changed[..height as usize]
-                .iter()
-                .all(|&count| count >= min_row);
-        if contiguous_stroke && changed * 4 >= width * height * 3 {
-            RoiComparison::CursorFlickerOnly
-        } else {
-            RoiComparison::MeaningfulChange
+        // Overlapping, contiguous runs also rule out empty columns. Keep the
+        // original row number so a skipped blank row still splits the stroke.
+        if let Some((prev_first, prev_last)) = previous
+            && (row != bottom || first >= prev_last || last <= prev_first)
+        {
+            return MeaningfulChange;
         }
+        previous = Some((first, last));
+        top = top.min(row);
+        bottom = row + 1;
+        left = left.min(first);
+        right = right.max(last);
+        if right - left > 4 || bottom - top > 64 {
+            return MeaningfulChange;
+        }
+        shortest = shortest.min(last - first);
+        changed += last - first;
+    }
+    if changed == 0 {
+        return Unchanged;
+    }
+    let (width, height) = (right - left, bottom - top);
+    let (max_width, max_height) = context.limits(before, left, top, width, height);
+    if width <= max_width
+        && (8..=max_height).contains(&height)
+        && height >= width * 4
+        && shortest >= width.div_ceil(2)
+        && changed * 4 >= width * height * 3
+    {
+        CursorFlickerOnly
+    } else {
+        MeaningfulChange
     }
 }
 
@@ -553,6 +660,20 @@ mod tests {
     }
 
     #[test]
+    fn a_split_row_or_disconnected_adjacent_rows_break_a_stroke() {
+        let before = observation(1, &[]);
+        for blocks in [
+            [(50, 40, 4, 15), (50, 55, 1, 1), (52, 55, 2, 1)],
+            [(50, 40, 4, 14), (50, 54, 2, 1), (52, 55, 2, 1)],
+        ] {
+            assert_eq!(
+                compare(&before, &observation(2, &blocks)),
+                RoiComparison::MeaningfulChange
+            );
+        }
+    }
+
+    #[test]
     fn side_by_side_marks_are_a_meaningful_change() {
         // Marks filling 75% of a 4x16 box but leaving a blank column inside
         // it are not one caret; only the blank column rejects this shape.
@@ -581,6 +702,38 @@ mod tests {
         let mut after = observation(2, &[]);
         after.bounds.width = 320;
         assert_eq!(compare(&before, &after), RoiComparison::Inconclusive);
+    }
+
+    #[test]
+    fn progress_uses_inclusive_raster_scale_and_handles_singleton_axes() {
+        for (width, height, expected) in [
+            (1, 24, RoiComparison::CursorFlickerOnly),
+            (1, 25, RoiComparison::MeaningfulChange),
+            (2, 16, RoiComparison::MeaningfulChange),
+        ] {
+            let mut before = observation(1, &[]);
+            before.bounds.width = 399;
+            before.bounds.height = 399;
+            let mut after = observation(2, &[(60, 10, width, height)]);
+            after.bounds = before.bounds;
+            assert_eq!(
+                compare_roi(&before, &after, before.bounds, CaretContext::Progress),
+                expected
+            );
+            assert_eq!(compare(&before, &after), RoiComparison::CursorFlickerOnly);
+        }
+        for (w, h) in [(1, 1), (1, 20), (20, 1)] {
+            let mut before = observation(1, &[]);
+            before.bounds.width = w;
+            before.bounds.height = h;
+            before.frame = Arc::new(RgbaImage::new(w, h));
+            let mut after = before.clone();
+            Arc::make_mut(&mut after.frame).put_pixel(0, 0, Rgba([4, 0, 0, 0]));
+            assert_eq!(
+                compare_roi(&before, &after, before.bounds, CaretContext::Progress),
+                RoiComparison::MeaningfulChange
+            );
+        }
     }
 
     #[test]

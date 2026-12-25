@@ -143,7 +143,7 @@ impl std::fmt::Debug for HeldInputs {
 
 use super::{
     Action, ControlError, DesktopBackend, DesktopError, DispatchDisposition, Instant, Observation,
-    Receipt, RefusalCode, ResultMsg, SurfaceKind, Target, Update,
+    Receipt, RefusalCode, ResultMsg, StepRef, SurfaceBinding, SurfaceKind, Target, Update,
     execution::{Attempt, EXTERNAL_EVIDENCE_MAX_AGE},
     work::{self, Work},
 };
@@ -335,6 +335,7 @@ impl Work {
         &self,
         frame: &Observation,
         a: &Arc<Attempt>,
+        late_protected: impl FnOnce(StepRef, SurfaceBinding) + Send + 'static,
     ) -> Result<ResultMsg, ControlError> {
         use DispatchDisposition::*;
         let bound = a
@@ -365,6 +366,9 @@ impl Work {
         let binding = self.binding;
         let cancel = self.ctx.cancellation_token.clone();
         let attempt = a.clone();
+        let policy = self.policy.clone();
+        #[cfg(target_os = "macos")]
+        let entry = self.entry.clone();
         tokio::spawn(async move {
             let a = &attempt;
             let bound = a.bound.get().unwrap();
@@ -470,12 +474,24 @@ impl Work {
                     return Err(a.refuse(RefusalCode::InputUnavailable));
                 }
                 let driver = desktop.clone();
+                let press_binding = desktop.binding();
                 let group = spec.inputs.clone();
                 let token = a.release.clone();
                 *a.phase.lock().unwrap() = HoldState::Pressing;
                 let pin = pin.clone();
-                let mut down =
-                    tokio::spawn(async move { driver.press_group(group, pin, token).await });
+                let press = async move {
+                    policy
+                        .track_entry(
+                            binding.reference,
+                            pin.evidence.foreground.clone(),
+                            driver.press_group(group, pin, token),
+                        )
+                        .await
+                };
+                #[cfg(target_os = "macos")]
+                let mut down = crate::desktop::macos::protected::spawn_press(entry, press);
+                #[cfg(not(target_os = "macos"))]
+                let mut down = tokio::spawn(press);
                 let result = tokio::select! {
                     biased;
                     reply=&mut down=>Some(reply),
@@ -505,8 +521,19 @@ impl Work {
                     other => {
                         failed = true;
                         if other.is_none() {
+                            // Report protection independently of the compensating up.
+                            // The original request can have settled before either one.
+                            let step = a.step.clone();
+                            let settled = tokio::spawn(async move {
+                                if matches!(
+                                    down.await,
+                                    Ok(Err(DesktopError::Preflight(RefusalCode::ProtectedEntry)))
+                                ) {
+                                    late_protected(step, press_binding);
+                                }
+                            });
                             late = Some(Box::pin(async move {
-                                let _ = down.await;
+                                let _ = settled.await;
                             }));
                         }
                         a.mark(id, Uncertain);

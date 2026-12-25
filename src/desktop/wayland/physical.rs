@@ -488,30 +488,73 @@ impl Monitor {
     }
 }
 
-fn monitor(dir: &Path, open: OpenDevice) -> Events {
-    let monitor = Monitor::start(dir, open)
-        .map_err(|e| DesktopError::Unavailable(format!("Wayland evdev: {e}")));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MonitorHealth {
+    Disabled,
+    Starting,
+    Live,
+    Lost,
+}
+
+type Health = tokio::sync::watch::Sender<MonitorHealth>;
+type Events = BoxStream<'static, Result<InputEvent, DesktopError>>;
+
+struct Live(Health);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.send_replace(MonitorHealth::Lost);
+    }
+}
+
+pub(super) fn monitored(health: &Health) -> Events {
+    if *health.borrow() == MonitorHealth::Disabled {
+        return stream::pending().boxed();
+    }
+    monitor_in(Path::new("/dev/input"), evdev, health.clone())
+}
+
+fn monitor_in(dir: &Path, open: OpenDevice, health: Health) -> Events {
+    health.send_replace(MonitorHealth::Starting);
+    let live = Live(health);
+    let monitor = match Monitor::start(dir, open) {
+        Ok(monitor) => monitor,
+        Err(error) => {
+            return stream::once(async move {
+                Err(DesktopError::Unavailable(format!("Wayland evdev: {error}")))
+            })
+            .boxed();
+        }
+    };
+    live.0.send_replace(MonitorHealth::Live);
     // The first loss is terminal. Drop all fds before delivering the error so
     // the owner can revoke and release without a silent reconnect.
-    stream::try_unfold(monitor, |state| async {
-        let mut monitor = state?;
+    stream::try_unfold((monitor, live), |(mut monitor, live)| async move {
         let event = monitor
             .next()
             .await
             .map_err(|e| DesktopError::Backend(format!("Wayland evdev: {e}")))?;
-        Ok(Some((event, Ok(monitor))))
+        Ok(Some((event, (monitor, live))))
     })
     .boxed()
 }
 
+// tests/native_linux_suite.rs also exercises the device stream in isolation.
+#[cfg(test)]
+fn monitor(dir: &Path, open: OpenDevice) -> Events {
+    monitor_in(
+        dir,
+        open,
+        tokio::sync::watch::channel(MonitorHealth::Starting).0,
+    )
+}
+
+#[cfg(test)]
 tokio::task_local! {
-    // At integration use WAYLAND_MONITOR.sync_scope(control.wayland_monitor, events).
-    // Only stream construction is scoped. Missing settings never start a scan.
     pub(super) static WAYLAND_MONITOR: bool;
 }
 
-type Events = BoxStream<'static, Result<InputEvent, DesktopError>>;
-
+#[cfg(test)]
 fn when_enabled(start: impl FnOnce() -> Events) -> Events {
     if WAYLAND_MONITOR
         .try_with(|enabled| *enabled)
@@ -524,9 +567,18 @@ fn when_enabled(start: impl FnOnce() -> Events) -> Events {
     }
 }
 
-#[allow(dead_code)] // Capture-only sessions do not start an intervention monitor.
+#[cfg(test)]
+#[allow(dead_code)] // Used by tests/native_linux_suite.rs.
 pub(super) fn events() -> BoxStream<'static, Result<InputEvent, DesktopError>> {
     when_enabled(|| monitor(Path::new("/dev/input"), evdev))
+}
+
+#[cfg(test)]
+mod health_tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/wayland_remote/health.rs"
+    ));
 }
 
 #[cfg(test)]

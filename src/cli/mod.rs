@@ -3,7 +3,7 @@
 use crate::{
     config::{AppConfig, HudAnchor, HudStyle, MemoryStore, SkinId},
     connect::{self, ConnectOutcome, HostKind},
-    daemon::{DaemonIpc, IpcRequest, IpcResponse, JobRef},
+    daemon::{DaemonIpc, IpcRequest, IpcResponse},
     desktop::DesktopBackend,
     diagnostics::{self, HudSelfCheck},
     i18n::{I18nCatalog, Locale, MsgKey},
@@ -56,6 +56,10 @@ pub struct Cli {
     pub hud_monitor: Option<String>,
     #[arg(long, global = true)]
     pub skin: Option<SkinId>,
+    /// Select review for a new Owner (run, daemon run/start, standalone mcp).
+    #[arg(long, global = true, value_name = "standard|reduced|unattended",
+        value_parser = parse_enum::<crate::control::ReviewPolicy>)]
+    pub review_policy: Option<crate::control::ReviewPolicy>,
     /// Load model routes and profiles from a TOML file.
     #[arg(long, global = true, value_name = "TOML")]
     pub config: Option<PathBuf>,
@@ -120,11 +124,6 @@ pub enum Command {
         #[command(subcommand)]
         action: RecordCommand,
     },
-    /// List agents, submit prompts and manage running jobs.
-    Uplink {
-        #[command(subcommand)]
-        action: Option<UplinkCommand>,
-    },
     /// Register DeskDive with a host.
     Connect {
         host: HostKind,
@@ -166,6 +165,9 @@ pub enum Command {
         /// Trace redacted model events to stderr in a standalone session.
         #[arg(long, conflicts_with = "json")]
         dev: bool,
+        /// Show draft, final and ignored speech on stderr in a standalone session.
+        #[arg(long, conflicts_with = "json")]
+        transcript: bool,
         /// Hide the HUD. With no display, only conversation is available.
         #[arg(long)]
         headless: bool,
@@ -173,9 +175,15 @@ pub enum Command {
     /// Check the desktop, audio tools, local workers and model configuration.
     #[command(after_help = examples!("doctor --all-routes", "doctor --json | jq .", "doctor --config deskdive.example.toml"))]
     Doctor {
-        /// Request an authenticated realtime handshake instead of the public probe.
+        /// Check active HTTP and realtime routes with their configured credentials.
         #[arg(long)]
         auth: bool,
+        /// List local microphone IDs without starting capture.
+        #[arg(long, conflicts_with_all = ["auth", "all_routes", "test_microphone"])]
+        list_microphones: bool,
+        /// Test a local microphone without saving or uploading audio.
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["auth", "all_routes"])]
+        test_microphone: Option<Option<String>>,
         /// Check inactive providers, audio tools, and local GPU workers in addition to active routes.
         #[arg(long)]
         all_routes: bool,
@@ -193,6 +201,9 @@ pub enum Command {
     /// Serve desktop tools over line-delimited JSON-RPC on standard I/O.
     #[command(after_help = examples!("mcp --print-config", "mcp --headless", "mcp --config deskdive.example.toml"))]
     Mcp {
+        /// Attach only to the active foreground shell's Owner.
+        #[arg(long, hide = true, conflicts_with = "print_config")]
+        attach_only: bool,
         /// Print an OpenCode stdio server configuration and exit.
         #[arg(long)]
         print_config: bool,
@@ -216,6 +227,18 @@ fn hud_scale(value: &str) -> Result<f32, &'static str> {
         .ok()
         .filter(|v| (0.5..=3.0).contains(v))
         .ok_or("expected a finite HUD scale from 0.5 to 3.0")
+}
+
+/// Keep redirected defaults readable without treating them as an explicit opt-in.
+pub fn owner_settings(path: Option<&Path>) -> Result<AppConfig, crate::models::ModelError> {
+    use crate::{config::ConfigOriginTrust, control::ReviewPolicy};
+    let (mut app, origin) = crate::config::load_with_trust(path)?;
+    if origin == ConfigOriginTrust::RedirectedDefault
+        && app.control.review_policy == ReviewPolicy::Reduced
+    {
+        app.control.review_policy = ReviewPolicy::Standard;
+    }
+    Ok(app)
 }
 
 impl Cli {
@@ -356,32 +379,6 @@ pub enum RecordCommand {
     #[command(about = I18nCatalog::detect().text(MsgKey::CliStatus))]
     Status,
 }
-#[derive(Subcommand, Default)]
-pub enum UplinkCommand {
-    #[default]
-    List,
-    Prompt {
-        name: String,
-        text: String,
-    },
-    Cancel {
-        job_ref: uuid::Uuid,
-    },
-    #[command(about = I18nCatalog::detect().text(MsgKey::UplinkSteer))]
-    Steer {
-        job_ref: uuid::Uuid,
-        text: String,
-    },
-    #[command(about = I18nCatalog::detect().text(MsgKey::UplinkProgress))]
-    Progress {
-        job_ref: uuid::Uuid,
-        #[arg(long, default_value_t = 0, value_name = "SEQ")]
-        after: u64,
-        #[arg(long, value_name = "N")]
-        limit: Option<usize>,
-    },
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum BareLaunchAction {
     Ui,
@@ -398,10 +395,7 @@ pub fn bare_command() -> Result<Command, ExitStatusCode> {
     use std::io::IsTerminal;
     match decide_bare_launch(io::stdin().is_terminal(), io::stdout().is_terminal()) {
         BareLaunchAction::Ui => Ok(Command::Ui),
-        BareLaunchAction::Usage => {
-            eprintln!("usage: deskdive <command> [options] (see --help)");
-            Err(ExitStatusCode::Usage)
-        }
+        BareLaunchAction::Usage => Err(ExitStatusCode::Usage),
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -474,7 +468,7 @@ pub fn print_result(data: &impl Serialize, json: bool) -> io::Result<()> {
 fn field_label(parent: &str, key: &str) -> Option<MsgKey> {
     use MsgKey::*;
     // Map entries here are operator-chosen names, even when one is "model".
-    if matches!(parent, "providers" | "uplinks") {
+    if parent == "providers" {
         return None;
     }
     Some(match key {
@@ -487,7 +481,6 @@ fn field_label(parent: &str, key: &str) -> Option<MsgKey> {
         "backup" => CliLabelBackup,
         "profile" => CliLabelProfile,
         "entries" => CliLabelEntries,
-        "job" | "job_ref" | "active_job" => CliLabelJob,
         "route" | "active_route" => CliLabelRoute,
         "recording" => CliLabelRecording,
         "elapsed_secs" => CliLabelElapsed,
@@ -516,7 +509,6 @@ fn field_label(parent: &str, key: &str) -> Option<MsgKey> {
         "name" => ModelsName,
         "endpoint" => ModelsEndpoint,
         "protocol" => ModelsProtocol,
-        "uplinks" => ModelsUplinks,
         "locale" => PanelLanguage,
         "mode" | "execution_mode" => PanelMode,
         "pacing" => PanelPacing,
@@ -524,6 +516,12 @@ fn field_label(parent: &str, key: &str) -> Option<MsgKey> {
         "hud_style" => HudStyle,
         "hud_anchor" => HudAnchor,
         "hud_scale" => DoctorCheckHudScale,
+        "microphones" => CliLabelMicrophones,
+        "device" => CliLabelDevice,
+        "id" if matches!(parent, "device" | "microphones") => CliLabelDeviceId,
+        "sample_rate_hz" => CliLabelSampleRateHz,
+        "packets" => CliLabelPackets,
+        "peak" => CliLabelPeak,
         _ => return None,
     })
 }
@@ -551,7 +549,15 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
                             crate::control::SupervisionStatus,
                         >(value.clone())
                     {
+                        let posture = details.review.map(|review| review.posture_labels());
+                        if let Some(keys) = posture {
+                            let [policy, scope, entry, state] = keys.map(|key| catalog.text(key));
+                            writeln!(out, "{:indent$}{policy} · {scope}   {entry}  {state}", "")?;
+                        }
                         for msg in details.messages() {
+                            if posture.is_some_and(|keys| keys.contains(&msg)) {
+                                continue;
+                            }
                             writeln!(out, "{:indent$}{}", "", catalog.text(msg))?;
                         }
                         writeln!(
@@ -573,16 +579,30 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
                     } else {
                         let pad = 24_usize.saturating_sub(label.width());
                         write!(out, "{:pad$} ", "")?;
+                        if matches!(
+                            (parent, key.as_str()),
+                            ("settings", "mode") | ("control", "execution_mode")
+                        ) && let Ok(mode) =
+                            serde_json::from_value::<crate::control::ExecutionMode>(value.clone())
+                        {
+                            writeln!(out, "{}", catalog.text(mode.label()))?;
+                            continue;
+                        }
                         fields(out, value, catalog, key, indent)?;
                     }
                 }
             }
             Value::Array(rows) => {
+                // List rows have schema fields, unlike the named config maps.
+                let parent = match parent {
+                    "providers" => "",
+                    _ => parent,
+                };
                 for row in rows {
                     if !row.is_object() {
                         write!(out, "{:indent$}", "")?;
                     }
-                    fields(out, row, catalog, "", indent)?;
+                    fields(out, row, catalog, parent, indent)?;
                 }
             }
             Value::Bool(b) => {
@@ -600,14 +620,11 @@ pub fn print_result_localized(data: &impl Serialize, json: bool, locale: Locale)
     }
     let value = serde_json::to_value(data)?;
     let catalog = I18nCatalog::new(locale);
-    if value.get("steered").is_some() || value.get("uplink_progress").is_some() {
-        return management::print_uplink(&mut out, serde_json::from_value(value)?, catalog);
-    }
     fields(&mut out, &value, catalog, "", 0)
 }
 
 pub fn report_error(code: ExitStatusCode) -> std::process::ExitCode {
-    eprintln!("{}", machine_error(code));
+    let _ = writeln!(io::stderr(), "{}", machine_error(code));
     code.into()
 }
 
@@ -635,37 +652,34 @@ pub async fn dispatch_record(
     })
     .await
 }
-pub async fn dispatch_uplink(
-    ipc: &dyn DaemonIpc,
-    action: UplinkCommand,
-) -> io::Result<IpcResponse> {
-    ipc.request(match action {
-        UplinkCommand::List => IpcRequest::UplinkList,
-        UplinkCommand::Prompt { name, text } => IpcRequest::UplinkPrompt { name, text },
-        UplinkCommand::Cancel { job_ref } => IpcRequest::UplinkCancel {
-            job_ref: JobRef(job_ref),
-        },
-        UplinkCommand::Steer { job_ref, text } => IpcRequest::UplinkSteer {
-            job_ref: JobRef(job_ref),
-            text,
-        },
-        UplinkCommand::Progress {
-            job_ref,
-            after,
-            limit,
-        } => IpcRequest::UplinkProgress {
-            job_ref: JobRef(job_ref),
-            after_seq: after,
-            limit,
-        },
-    })
-    .await
-}
 pub async fn dispatch_memory(
     ipc: &dyn DaemonIpc,
     store: &MemoryStore,
     action: MemoryCommand,
 ) -> io::Result<IpcResponse> {
+    memory_request(ipc, store, action)
+        .await
+        .map_err(|error| match error {
+            MemoryError::Local(e) | MemoryError::Ipc(e) => e,
+        })
+}
+
+enum MemoryError {
+    Local(io::Error),
+    Ipc(io::Error),
+}
+
+impl From<io::Error> for MemoryError {
+    fn from(error: io::Error) -> Self {
+        Self::Local(error)
+    }
+}
+
+async fn memory_request(
+    ipc: &dyn DaemonIpc,
+    store: &MemoryStore,
+    action: MemoryCommand,
+) -> Result<IpcResponse, MemoryError> {
     let snapshot = store.load()?;
     let profile = Some(snapshot.profile);
     let request = match action {
@@ -708,7 +722,7 @@ pub async fn dispatch_memory(
                 entries: saved.text.lines().map(str::to_owned).collect(),
             })
         }
-        result => result,
+        result => result.map_err(MemoryError::Ipc),
     }
 }
 pub fn dispatch_usage(ledger: &JsonlLedger, days: usize) -> io::Result<UsageSummary> {

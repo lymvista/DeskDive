@@ -301,88 +301,33 @@ impl LayoutState {
     }
 }
 
-fn send(conn: &RustConnection, code: u8, pressed: bool) -> Result<(), ReplyError> {
-    let event = if pressed {
-        xproto::KEY_PRESS_EVENT
-    } else {
-        xproto::KEY_RELEASE_EVENT
-    };
-    conn.xtest_fake_input(event, code, 0, x11rb::NONE, 0, 0, 0)?
-        .check()
+pub(super) fn strokes(desktop: &X11Desktop, key: &str) -> Result<(Option<u8>, u8), DesktopError> {
+    Layout::read(&desktop.conn, desktop.xkb)
+        .map_err(backend)?
+        .strokes(key)
 }
 
-pub(super) fn key(desktop: &X11Desktop, key: &str, pressed: bool) -> Result<(), DesktopError> {
-    let layout = || Layout::read(&desktop.conn, desktop.xkb).map_err(backend);
-    key_edge(&desktop.pressed, key, pressed, layout, |code, down| {
-        send(&desktop.conn, code, down)
-    })
-}
-
-fn key_edge(
-    ledger: &Mutex<PressedKeys<u8>>,
-    key: &str,
-    pressed: bool,
-    layout: impl FnOnce() -> Result<Layout, DesktopError>,
-    mut emit: impl FnMut(u8, bool) -> Result<(), ReplyError>,
-) -> Result<(), DesktopError> {
-    if !pressed {
-        return ledger
-            .lock()
-            .unwrap()
-            .release(key, |code| emit(code, false))
-            .map_err(backend);
-    }
-    let (shift, code) = layout()?.strokes(key)?;
-    let mut held = ledger.lock().unwrap();
-    if held.held(key) || held.strokes().any(|&c| c == code) {
-        return Err(DesktopError::InvalidInput(format!(
-            "duplicate keycode {code}"
-        )));
-    }
-    let shift = shift.filter(|s| !held.strokes().any(|c| c == s));
-    let mut uncertain = None;
-    held.press(key, shift.into_iter().chain([code]), |c, down| {
-        if down && let Some(error) = uncertain.take() {
-            return Err(error);
-        }
-        match emit(c, down) {
-            // A lost acknowledgement cannot prove that the server rejected
-            // the down. Keep its code for rollback or the next release.
-            Err(e @ ReplyError::ConnectionError(_)) if down => {
-                uncertain = Some(e);
-                Ok(())
-            }
-            result => result,
-        }
-    })
-    .map_err(backend)?;
-    uncertain.map_or(Ok(()), |e| Err(backend(e)))
-}
-
-fn latch(conn: &RustConnection, delta: i16) -> XResult<()> {
+fn latch(conn: &RustConnection, delta: i16) -> Result<(), ReplyError> {
     conn.send_trait_request_without_reply(xkb::LatchLockStateRequest {
         device_spec: xkb::ID::USE_CORE_KBD.into(),
         latch_group: true,
         group_latch: delta as u16,
         ..Default::default()
     })?
-    .check()?;
-    Ok(())
+    .check()
 }
 
-fn tap(conn: &RustConnection, code: u8, delta: i16) -> XResult<()> {
-    // A relative latch is consumed by the next key press without changing
-    // the user's group lock. Never yield between the latch and that press.
-    if delta != 0 {
-        latch(conn, delta)?;
-    }
-    if let Err(e) = send(conn, code, true) {
-        if delta != 0 {
-            let _ = latch(conn, -delta);
-        }
-        return Err(e.into());
-    }
-    Ok(send(conn, code, false)?)
+// A failed up must remain releasable by keycode without retaining typed text.
+const TEXT_KEY: &str = "X11 text";
+
+// The server normalizes keysyms, so read back the installed row while we
+// still own the grab. Flush the ungrab even on an early error.
+fn edit_mapping<T>(conn: &RustConnection, edit: impl FnOnce() -> XResult<T>) -> XResult<T> {
+    let guard = x11rb::wrapper::GrabServer::grab(conn)?;
+    let result = edit();
+    drop(guard);
+    conn.flush()?;
+    result
 }
 
 // X11 sends a keycode, not the keysym. Clients may decode several queued
@@ -391,13 +336,13 @@ fn tap(conn: &RustConnection, code: u8, delta: i16) -> XResult<()> {
 struct TemporaryKeys<'a> {
     conn: &'a RustConnection,
     available: Vec<u8>,
-    active: Vec<(u32, u8)>,
+    active: Vec<(u8, Vec<u32>)>,
     width: u8,
 }
 
 impl TemporaryKeys<'_> {
     async fn bind(&mut self, sym: u32) -> XResult<u8> {
-        if let Some((_, code)) = self.active.iter().find(|(s, _)| *s == sym) {
+        if let Some((code, _)) = self.active.iter().find(|(_, row)| row[0] == sym) {
             return Ok(*code);
         }
         if self.active.len() == self.available.len() {
@@ -407,12 +352,19 @@ impl TemporaryKeys<'_> {
             .available
             .get(self.active.len())
             .ok_or("X11 NoSymbol")?;
-        let mut row = vec![0; usize::from(self.width)];
-        row[0] = sym;
-        self.conn
-            .change_keyboard_mapping(1, code, self.width, &row)?
-            .check()?;
-        self.active.push((sym, code));
+        edit_mapping(self.conn, || {
+            let mut row = self.conn.get_keyboard_mapping(code, 1)?.reply()?;
+            if row.keysyms_per_keycode != self.width || row.keysyms.iter().any(|&v| v != 0) {
+                return Err("X11 keyboard mapping changed".into());
+            }
+            row.keysyms[0] = sym;
+            self.conn
+                .change_keyboard_mapping(1, code, self.width, &row.keysyms)?
+                .check()?;
+            let installed = self.conn.get_keyboard_mapping(code, 1)?.reply()?;
+            self.active.push((code, installed.keysyms));
+            Ok(())
+        })?;
         Ok(code)
     }
 
@@ -432,22 +384,27 @@ impl TemporaryKeys<'_> {
         if self.active.is_empty() {
             return Ok(());
         }
-        let current = Map::read(self.conn)?;
-        let blank = vec![0; usize::from(self.width)];
-        let mut error = None;
-        for (sym, code) in self.active.drain(..) {
-            // Do not overwrite a concurrent keyboard layout change.
-            if current.entries().any(|(c, row)| c == code && row[0] == sym)
-                && let Err(e) = self
-                    .conn
-                    .change_keyboard_mapping(1, code, self.width, &blank)?
-                    .check()
-            {
-                error = Some(e);
+        let pending = edit_mapping(self.conn, || {
+            let current = Map::read(self.conn)?;
+            let blank = vec![0; usize::from(self.width)];
+            let mut requests = Vec::new();
+            for (code, installed) in self.active.drain(..) {
+                if usize::from(current.reply.keysyms_per_keycode) == installed.len()
+                    && current
+                        .entries()
+                        .any(|(c, row)| c == code && row == installed)
+                {
+                    requests.push(
+                        self.conn
+                            .change_keyboard_mapping(1, code, self.width, &blank)?,
+                    );
+                }
             }
-        }
-        if let Some(e) = error {
-            return Err(e.into());
+            Ok(requests)
+        })?;
+        // All writes precede the ungrab. Wait for replies outside it.
+        for request in pending {
+            request.check()?;
         }
         Ok(())
     }
@@ -459,8 +416,19 @@ impl Drop for TemporaryKeys<'_> {
     }
 }
 
-pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -> XResult<()> {
-    let map = Map::read(conn)?;
+pub(super) async fn type_text(
+    desktop: &X11Desktop,
+    text: &str,
+    edge: &Action<'_, X11Desktop>,
+) -> Result<(), DesktopError> {
+    use crate::control::RefusalCode::{PreflightUnavailable, StaleTarget};
+    let conn = &*desktop.conn;
+    let client = edge
+        .text_window()?
+        .id
+        .parse()
+        .map_err(|_| DesktopError::Preflight(PreflightUnavailable))?;
+    let map = Map::read(conn).map_err(backend)?;
     let mut temporary = TemporaryKeys {
         conn,
         available: map
@@ -472,9 +440,14 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         active: Vec::new(),
         width: map.reply.keysyms_per_keycode,
     };
-    let (keys, active, caps) = if enable_xkb(conn) {
-        let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?;
-        let keys = keysyms(conn, map.first, conn.setup().max_keycode - map.first + 1)?;
+    let (keys, active, caps) = if desktop.xkb {
+        let state = conn
+            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?;
+        let keys =
+            keysyms(conn, map.first, conn.setup().max_keycode - map.first + 1).map_err(backend)?;
         (
             Some(keys),
             u8::from(state.group),
@@ -482,8 +455,10 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         )
     } else {
         let caps = conn
-            .query_pointer(root)?
-            .reply()?
+            .query_pointer(desktop.root)
+            .map_err(backend)?
+            .reply()
+            .map_err(backend)?
             .mask
             .contains(KeyButMask::LOCK);
         (None, 0, caps)
@@ -498,7 +473,11 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
         };
         let (code, shift, delta) = match stroke {
             Some((code, shift, delta)) => (code, shift ^ (ch.is_alphabetic() && caps), delta),
-            None => (temporary.bind(char_symbol(ch)).await?, false, 0),
+            None => (
+                temporary.bind(char_symbol(ch)).await.map_err(backend)?,
+                false,
+                0,
+            ),
         };
         // X clients can coalesce adjacent release/press pairs as autorepeat.
         // Wait before pressing Shift so cancellation cannot strand a modifier.
@@ -507,18 +486,42 @@ pub(super) async fn type_text(conn: &RustConnection, root: Window, text: &str) -
             tokio::time::sleep(std::time::Duration::from_millis(gap)).await;
         }
         previous = Some(code);
-        if shift {
-            let (modifier, _) = map.lookup(SHIFT).ok_or("XK_Shift_L")?;
-            send(conn, modifier, true)?;
-            let result = tap(conn, code, delta);
-            send(conn, modifier, false)?;
-            result?;
+        let modifier = if shift {
+            Some(map.lookup(SHIFT).ok_or_else(|| backend("XK_Shift_L"))?.0)
         } else {
-            tap(conn, code, delta)?;
+            None
+        };
+        edge.check()?;
+        let focus = desktop.windows().focus_within(client);
+        edge.check()?;
+        if !matches!(focus, Ok(true)) {
+            let code = if focus.is_err() {
+                PreflightUnavailable
+            } else {
+                StaleTarget
+            };
+            let _ = temporary.finish_batch().await;
+            return Err(DesktopError::Preflight(code));
         }
+        let worker = desktop.input()?;
+        if delta != 0 {
+            latch(conn, delta).map_err(backend)?;
+        }
+        let result = edge.check().and_then(|()| {
+            edge.dispatched();
+            worker.tap(TEXT_KEY, modifier, code)
+        });
+        if result.is_err() && delta != 0 {
+            let _ = latch(conn, -delta);
+        }
+        if result.is_err() && desktop.key_needs_release(TEXT_KEY) {
+            desktop.core.retain_key(TEXT_KEY);
+        }
+        result?;
         tokio::task::yield_now().await;
     }
-    temporary.finish_batch().await
+    edge.check()?;
+    temporary.finish_batch().await.map_err(backend)
 }
 
 /// Resolve the key right when the editor receives it, including remapped
@@ -567,69 +570,9 @@ mod tests {
     }
 
     #[test]
-    fn release_uses_the_original_key_and_modifier_after_remapping() {
-        let ledger = Mutex::default();
-        let mut sent = Vec::new();
-        let mut send = |code, down| {
-            sent.push((code, down));
-            Ok(())
-        };
-        key_edge(&ledger, "!", true, || layout(50), &mut send).unwrap();
+    fn shifted_strokes_follow_the_active_mapping() {
+        assert_eq!(layout(50).unwrap().strokes("!").unwrap(), (Some(50), 51));
         assert_eq!(layout(70).unwrap().strokes("!").unwrap(), (Some(70), 71));
-        key_edge(
-            &ledger,
-            "!",
-            false,
-            || panic!("up queried the map"),
-            &mut send,
-        )
-        .unwrap();
-        assert_eq!(sent, [(50, true), (51, true), (51, false), (50, false)]);
-        assert!(!ledger.lock().unwrap().held("!"));
-    }
-
-    #[test]
-    fn failed_rollback_and_uncertain_down_remain_releasable() {
-        use x11rb::errors::ConnectionError;
-        let lost = || ReplyError::ConnectionError(ConnectionError::UnknownError);
-        let ledger = Mutex::default();
-        let mut attempts = Vec::new();
-        let result = key_edge(
-            &ledger,
-            "!",
-            true,
-            || layout(50),
-            |code, down| {
-                attempts.push((code, down));
-                Err(lost())
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(attempts, [(50, true), (50, false)]);
-        assert!(ledger.lock().unwrap().held("!"));
-        let up = |code, down| {
-            assert_eq!((code, down), (50, false));
-            Ok(())
-        };
-        key_edge(&ledger, "!", false, || layout(70), up).unwrap();
-        assert!(!ledger.lock().unwrap().held("!"));
-
-        assert!(key_edge(&ledger, "1", true, || layout(50), |_, _| Err(lost())).is_err());
-        assert!(ledger.lock().unwrap().held("1"));
-        assert!(key_edge(&ledger, "1", false, || layout(70), |_, _| Err(lost())).is_err());
-        assert!(ledger.lock().unwrap().held("1"));
-        key_edge(
-            &ledger,
-            "1",
-            false,
-            || layout(70),
-            |code, down| {
-                assert_eq!((code, down), (51, false));
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(!ledger.lock().unwrap().held("1"));
     }
 
     #[test]

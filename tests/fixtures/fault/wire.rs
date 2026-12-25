@@ -25,10 +25,11 @@ impl Brain for LoseRefresh {
             .filter(move |item| {
                 let forward = if matches!(
                     item,
-                    Ok(BrainEvent::FrameDelivery {
-                        delivery: FrameDelivery::Sent(_),
-                        ..
-                    })
+                    Ok(BrainEvent::FrameReceipt { .. }
+                        | BrainEvent::FrameDelivery {
+                            delivery: FrameDelivery::Sent(_),
+                            ..
+                        })
                 ) {
                     sent += 1;
                     sent != 2
@@ -161,7 +162,8 @@ timeout_secs=5
         let last = request().await;
         let result = feedback(&last, "text");
         if ack {
-            assert_eq!(result["status"], "executed", "{result}");
+            assert_eq!(result["status"], "applied_unverified", "{result}");
+            assert_eq!(result["retryable"], false, "{result}");
             assert_eq!(result["observation_id"], current);
             assert_eq!(
                 *io.applied.lock().unwrap(),

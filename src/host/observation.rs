@@ -19,14 +19,23 @@ use crate::{
     surface::SurfaceKind,
 };
 
+#[cfg(any(all(test, unix), target_os = "macos"))]
+use crate::{
+    desktop::semantic::ocr,
+    host::{ExternalHost, ExternalRequest, ObserveResult},
+};
+#[cfg(any(all(test, unix), target_os = "macos"))]
+use tokio::time::{Instant, timeout_at};
+
 // Owner retains just the current client observation. A crop may borrow its
 // pixels while resident, but must never extend the lifetime of the raster pool.
 #[derive(Debug)]
 struct ClientImage {
     client: ClientId,
     source: ObservationRef,
-    generation: u64,
-    topology: u64,
+    access: ObservationAccess,
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    view_id: ViewId,
     captured_at: tokio::time::Instant,
     frame: Weak<RgbaImage>,
     monitors: Vec<MonitorInfo>,
@@ -114,6 +123,12 @@ pub(super) struct Observations {
     native: Option<Arc<dyn SemanticProvider>>,
     latest: Mutex<Option<ClientImage>>,
     next_view: AtomicU64,
+    // Installed on an opted-in host only. The writer sets the optional OCR
+    // field on this very image, never on the retained source or ObserveToken.
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    pub(super) native_ocr: Option<fn(&mut HostObservation, ocr::Ocr)>,
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    instance: std::sync::OnceLock<uuid::Uuid>,
 }
 
 impl std::fmt::Debug for Observations {
@@ -123,19 +138,22 @@ impl std::fmt::Debug for Observations {
 }
 
 impl Observations {
-    pub(super) fn with_provider(provider: Arc<dyn SemanticProvider>) -> Self {
+    pub(super) fn new(native: Option<Arc<dyn SemanticProvider>>, native_ocr: bool) -> Self {
+        #[cfg(not(any(all(test, unix), target_os = "macos")))]
+        let _ = native_ocr;
         Self {
-            native: Some(provider),
+            native,
+            #[cfg(any(all(test, unix), target_os = "macos"))]
+            native_ocr: native_ocr.then_some(|frame, rows| frame.ocr = Some(rows)),
             ..Self::default()
         }
     }
 
-    pub(super) fn cropped(&self, client: ClientId, source: ObservationRef) -> bool {
-        self.latest.lock().unwrap().as_ref().is_some_and(|view| {
-            view.client == client
-                && view.source == source
-                && view.token.roi.is_some_and(|roi| roi != view.token.bounds)
-        })
+    pub(super) fn cropped_source(&self, client: ClientId) -> Option<ObservationRef> {
+        let latest = self.latest.lock().unwrap();
+        let view = latest.as_ref()?;
+        (view.client == client && view.token.roi.is_some_and(|roi| roi != view.token.bounds))
+            .then_some(view.source)
     }
 
     fn provider(&self, access: &ObservationAccess) -> Option<Arc<SemanticCoordinator>> {
@@ -164,6 +182,8 @@ impl Observations {
         if caps.operations.observe
             && let Ok(access) = control.observation_access(caps.client_scope).await
         {
+            #[cfg(any(all(test, unix), target_os = "macos"))]
+            let _ = self.instance.set(caps.instance_id);
             caps.operations.crop =
                 access.binding.kind != SurfaceKind::Native || access.excluded_apps.is_empty();
             caps.operations.semantic_only = self.provider(&access).is_some();
@@ -210,11 +230,9 @@ impl Observations {
         let access = control.observation_access(client).await?;
         let (retained, since) = {
             let latest = self.latest.lock().unwrap();
-            let view = latest.as_ref().filter(|v| {
-                v.client == client
-                    && v.generation == access.generation_id
-                    && v.topology == access.topology_revision
-            });
+            let view = latest
+                .as_ref()
+                .filter(|v| v.client == client && v.access == access);
             if let (Some(source), Some(roi)) = (source, roi) {
                 // Only fresh native captures can re-prove app coverage.
                 if access.binding.kind == SurfaceKind::Native && !access.excluded_apps.is_empty() {
@@ -232,19 +250,26 @@ impl Observations {
                 (None, token)
             }
         };
-        // A retained crop uses the adapter's source raster, including its
-        // region seams. Apply client sizing only when rendering the view.
-        let size_at_delivery = access.binding.kind != SurfaceKind::Native
+        // Forward only the client's explicit full-display maximum. Fresh ROIs,
+        // OCR and adapter region seams need the original source until render.
+        #[cfg(any(all(test, unix), target_os = "macos"))]
+        let ocr_enabled = self.native_ocr.is_some()
+            && access.binding.kind == SurfaceKind::Native
+            && access.excluded_apps.is_empty();
+        #[cfg(not(any(all(test, unix), target_os = "macos")))]
+        let ocr_enabled = false;
+        let size_at_delivery = (access.binding.kind != SurfaceKind::Native || ocr_enabled)
             && roi.is_none()
             && request.max_size.is_some();
         let obs = match retained {
             Some(obs) => obs,
-            None if size_at_delivery => {
+            None => {
                 let mut capture = request.clone();
-                capture.max_size = None;
-                host.capture(capture, None).await?
+                if size_at_delivery || roi.is_some() {
+                    capture.max_size = None;
+                }
+                host.capture(capture, roi).await?
             }
-            None => host.capture_view(&request, roi).await?,
         };
         let render_roi = if size_at_delivery {
             Some(obs.bounds)
@@ -271,15 +296,136 @@ impl Observations {
         *self.latest.lock().unwrap() = Some(ClientImage {
             client,
             source: viewport.source,
-            generation: current.generation_id,
-            topology: viewport.topology_revision,
+            access: current.clone(),
+            #[cfg(any(all(test, unix), target_os = "macos"))]
+            view_id: viewport.view_id,
             captured_at: obs.captured_at,
             frame: Arc::downgrade(&obs.frame),
             monitors: obs.monitors,
             active_window: obs.active_window,
             token,
         });
+        #[cfg(any(all(test, unix), target_os = "macos"))]
+        let mut result = result;
+        #[cfg(any(all(test, unix), target_os = "macos"))]
+        if ocr_enabled
+            && current == access
+            && let Some(attach) = self.native_ocr
+            && let Some(&instance_id) = self.instance.get()
+            && let ObserveResult::Full(frame) = &mut result
+            && viewport.delivered_raster == raster
+            && viewport.source_raster == obs.frame.dimensions()
+        {
+            // Cover authorization, recognition and attachment. IPC/MCP hold
+            // their own delivery guards through the last byte of the reply.
+            let _delivery = control
+                .image_responses
+                .try_read()
+                .map_err(|_| HostError::Unavailable("stale_context".into()))?;
+            let image = ocr::Image {
+                client,
+                instance_id,
+                access: &access,
+                viewport: &viewport,
+                frame,
+                roi: delivered.roi,
+                crop: crop_bounds(&obs.frame, obs.bounds, delivered.roi),
+                captured_at: obs.captured_at,
+            };
+            if let Some(rows) = self.recognize(control, &image).await? {
+                attach(frame, rows);
+            }
+        }
         Ok(ExternalReply::Image { result, viewport })
+    }
+
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    async fn recognize(
+        &self,
+        control: &ControlHandle,
+        image: &ocr::Image<'_>,
+    ) -> Result<Option<ocr::Ocr>, HostError> {
+        let deadline = Instant::now() + ocr::BUDGET;
+        let stale = || HostError::Unavailable("stale_context".into());
+        let mut isolation = control.handoff_isolation();
+        if *isolation.borrow_and_update() {
+            return Err(stale());
+        }
+        let rows = tokio::select! {
+            biased;
+            _ = isolation.changed() => return Err(stale()),
+            result = timeout_at(deadline, self.vision_rows(control, image, deadline)) => {
+                result.ok().flatten()
+            }
+        };
+        // Even timeout/failure must not let an old image escape after a reset
+        // or registration retirement. The writer retires the whole image reply.
+        if control.observation_access(image.client).await? != *image.access
+            || isolation.has_changed().unwrap_or(true)
+        {
+            return Err(stale());
+        }
+        Ok(rows.filter(|_| Instant::now() < deadline && self.is_current(image)))
+    }
+
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    fn is_current(&self, image: &ocr::Image<'_>) -> bool {
+        self.latest.lock().unwrap().as_ref().is_some_and(|view| {
+            view.client == image.client
+                && view.source == image.viewport.source
+                && view.view_id == image.viewport.view_id
+                && view.access == *image.access
+        })
+    }
+
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    async fn vision_rows(
+        &self,
+        control: &ControlHandle,
+        image: &ocr::Image<'_>,
+        deadline: Instant,
+    ) -> Option<ocr::Ocr> {
+        let provider = self.provider(image.access)?;
+        let client = image.client;
+        let current = async || {
+            let ExternalReply::Registered(caps) = control
+                .request(ExternalRequest::Capabilities { client })
+                .await
+                .ok()?
+            else {
+                return None;
+            };
+            let access = control.observation_access(client).await.ok()?;
+            (image.matches(&caps, &access) && self.is_current(image)).then_some(())
+        };
+        current().await?;
+        // Neither query publishes semantic authority or captures a frame.
+        let (snapshot, entry) = tokio::try_join!(
+            provider.snapshot(
+                image.access.binding.reference,
+                image.access.topology_revision,
+                &[],
+                SnapshotLimits {
+                    nodes: 256,
+                    depth: 16,
+                    string_bytes: 16 * 1024,
+                    timeout: SEMANTIC_SNAPSHOT_TIMEOUT
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                },
+            ),
+            provider.focused_entry()
+        )
+        .ok()?;
+        if !image.eligible(&snapshot, &entry) {
+            return None;
+        }
+        current().await?;
+        let rows = ocr::recognize(image, deadline, control.image_responses.clone()).await?;
+        // A new positive clearance is required after recognition. A failed or
+        // protected entry never reaches the helper and is never retried.
+        let after = provider.focused_entry().await.ok()?;
+        current().await?;
+        image.clear(&after, &snapshot.window).then_some(rows)
     }
 }
 
@@ -362,12 +508,7 @@ impl HostObservation {
 
 // Source bounds are virtual pixels. Some capture backends return a smaller
 // raster, so project the two edges separately and include partial pixels.
-pub(super) fn crop(
-    frame: &RgbaImage,
-    bounds: Rect,
-    roi: Rect,
-    max_size: Option<(u32, u32)>,
-) -> RgbaImage {
+fn crop_bounds(frame: &RgbaImage, bounds: Rect, roi: Rect) -> Rect {
     let axis = |offset: u32, extent: u32, source: u32, pixels: u32| {
         let scale = |n| u64::from(n) * u64::from(pixels);
         let start = scale(offset) / u64::from(source);
@@ -386,7 +527,27 @@ pub(super) fn crop(
         bounds.height,
         frame.height(),
     );
-    let cropped = imageops::crop_imm(frame, x, y, width, height).to_image();
+    Rect {
+        x: x as i32,
+        y: y as i32,
+        width,
+        height,
+    }
+}
+
+pub(super) fn crop(
+    frame: &RgbaImage,
+    bounds: Rect,
+    roi: Rect,
+    max_size: Option<(u32, u32)>,
+) -> RgbaImage {
+    let Rect {
+        x,
+        y,
+        width,
+        height,
+    } = crop_bounds(frame, bounds, roi);
+    let cropped = imageops::crop_imm(frame, x as u32, y as u32, width, height).to_image();
     if let Some((w, h)) = max_size
         && (width > w || height > h)
     {
@@ -491,6 +652,86 @@ mod tests {
     }
 
     struct TimeoutProvider(Mutex<Option<std::time::Duration>>);
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opt_in_ocr_does_not_recapture_or_publish_on_retirement() {
+        use crate::desktop::{EntrySource, EntryState};
+        use std::time::Duration;
+        struct Probe(Notify);
+        impl SemanticProvider for Probe {
+            fn snapshot<'a>(
+                &'a self,
+                _: SurfaceBindingRef,
+                _: u64,
+                _: &'a [String],
+                _: SnapshotLimits,
+            ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
+                Box::pin(async {
+                    self.0.notify_one();
+                    std::future::pending().await
+                })
+            }
+
+            fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
+                Box::pin(async {
+                    Ok(EntryEvidence {
+                        window: None,
+                        sample: crate::control::EntryEvidenceRef {
+                            source: EntrySource::Ax,
+                            state: EntryState::Unavailable,
+                            sampled_mono_us: 0,
+                            reason: None,
+                        },
+                    })
+                })
+            }
+        }
+        let (host, desktop) = test_host().await;
+        let control = host.control();
+        let ExternalReply::Registered(mut caps) = control
+            .request(ExternalRequest::RegisterClient)
+            .await
+            .unwrap()
+        else {
+            panic!("registration")
+        };
+        let probe = Arc::new(Probe(Notify::new()));
+        let mut state = Observations::new(Some(probe.clone()), true);
+        state.native_ocr = Some(|_, _| panic!("no late attachment"));
+        state.negotiate(control, &mut caps).await;
+        let client = caps.client_scope;
+        let read = || {
+            state.image(
+                &host,
+                client,
+                CaptureRequest {
+                    monitor_id: None,
+                    max_size: Some((40, 30)),
+                },
+                None,
+                None,
+                None,
+            )
+        };
+        let (result, ()) = tokio::join!(read(), async {
+            tokio::time::timeout(Duration::from_secs(2), probe.0.notified())
+                .await
+                .unwrap();
+            assert!(control.image_responses.try_write().is_err());
+            control
+                .request(ExternalRequest::RetireClient { client })
+                .await
+                .unwrap();
+        });
+        assert!(result.is_err());
+        assert!(control.image_responses.try_write().is_ok());
+        let history = desktop.observation_metadata();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].frame_size, (80, 60));
+        assert_eq!(host.jpeg_encodes(), 1);
+        control.stop().await.unwrap();
+    }
 
     impl SemanticProvider for TimeoutProvider {
         fn snapshot<'a>(

@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use super::{GrantOwner, JobRef, UplinkCapabilities};
+use super::GrantOwner;
 use crate::{
-    config::{HudAnchor, HudStyle, SkinId, UplinkKind},
+    config::{HudAnchor, HudStyle, SkinId},
     control::{ActionPacing, ControlStatus, ExecutionMode},
     i18n::Locale,
 };
@@ -78,59 +78,40 @@ pub struct RuntimeSettingsPatch {
     pub muted: Option<bool>,
 }
 
+/// Additive fields on the current v2 status map. Legacy peers can keep
+/// decoding DaemonStatus and do not have to construct these fields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UplinkInfo {
-    pub name: String,
-    pub kind: UplinkKind,
-    pub capabilities: UplinkCapabilities,
-    pub active_job: Option<JobRef>,
-    pub permission_pending: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SteerDelivery {
-    Queued,
-    Forwarded,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SteerReceipt {
-    pub job_ref: JobRef,
-    pub delivery: SteerDelivery,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UplinkProgressEntry {
-    pub seq: u64,
-    pub timestamp_ms: u64,
-    pub message: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UplinkProgressPage {
-    pub job_ref: JobRef,
-    pub entries: Vec<UplinkProgressEntry>,
-    pub next_cursor: u64,
-    pub finished: bool,
+pub struct CurrentStatus {
+    #[serde(flatten)]
+    pub status: DaemonStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_stop_failed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::desktop::Capabilities>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
     #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub jpeg_bin_v1: bool,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub controller_v1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ShellStatus>,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
     pub prompt_report: bool,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub shell_v1: bool,
     pub session: ControlStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_export: Option<crate::control::StillExportNotice>,
+    #[serde(default, deserialize_with = "crate::control::status_grant_owner")]
     pub grant_owner: Option<GrantOwner>,
     #[serde(default)]
     pub settings: RuntimeSettings,
     #[serde(default)]
     pub active_route: Option<String>,
+    // Retained as inert fields for original v2 status readers.
     #[serde(default)]
     pub active_jobs: usize,
     #[serde(default)]
@@ -144,3 +125,14 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub voice_device: crate::audio::VoiceDeviceState,
 }
+
+/// General status never contains the read capability, prompt, reply or continuation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellStatus {
+    pub selected: Option<String>,
+    pub phase: String,
+    pub attachment: String,
+    pub error: Option<String>,
+}
+
+pub const SHELL_SCOPE: &str = "DeskDive reviews and interrupts desktop actions sent through its MCP tools. The agent's own shell, files and other tools follow its own permissions.";

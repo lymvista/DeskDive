@@ -86,25 +86,30 @@ fn action(a: &mut Action) -> Result<(), HostError> {
     Ok(())
 }
 
+fn normalize_steps(steps: &mut [ActionBlockStep]) -> Result<(), HostError> {
+    for step in steps {
+        match step {
+            ActionBlockStep::Move { target: t }
+            | ActionBlockStep::Click { target: t, .. }
+            | ActionBlockStep::Scroll { target: t, .. } => target(t)?,
+            ActionBlockStep::PressKey { chord } => keys(chord),
+            ActionBlockStep::TypeText { text } if text == "\x08" => {
+                *step = ActionBlockStep::PressKey {
+                    chord: vec!["Backspace".into()],
+                };
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn update(value: &mut Update) -> Result<(), HostError> {
     match value {
         Update::Ready(a) => action(a)?,
         Update::Block(block) => {
             let mut steps = block.steps().to_vec();
-            for step in &mut steps {
-                match step {
-                    ActionBlockStep::Move { target: t }
-                    | ActionBlockStep::Click { target: t, .. }
-                    | ActionBlockStep::Scroll { target: t, .. } => target(t)?,
-                    ActionBlockStep::PressKey { chord } => keys(chord),
-                    ActionBlockStep::TypeText { text } if text == "\x08" => {
-                        *step = ActionBlockStep::PressKey {
-                            chord: vec!["Backspace".into()],
-                        };
-                    }
-                    _ => {}
-                }
-            }
+            normalize_steps(&mut steps)?;
             *block = steps.try_into()?;
         }
         Update::SceneDelta { changes, .. } => shapes(changes)?,
@@ -129,6 +134,16 @@ impl CanonicalMutation {
         match &mut self {
             Self::Act(request) => match &mut request.action {
                 ExternalAction::Update(value) => update(value)?,
+                ExternalAction::Workflow(workflow) => {
+                    if request.coordinates != CoordinateSpace::SourceNormalized
+                        || request.options.post_action != crate::host::PostAction::Automatic
+                    {
+                        return Err(HostError::Invalid("Workflows require source_normalized coordinates and automatic post_action".into()));
+                    }
+                    ControlValidation::workflow(workflow)?;
+                    normalize_steps(&mut workflow.steps)?;
+                    requests::check_workflow_size(request)?;
+                }
                 ExternalAction::Hold(spec) => match &mut spec.inputs {
                     // Owner checks the range after reservation and conflicting Hold release.
                     HeldGroup::Button { anchor, .. } => finite_point(anchor)?,
@@ -139,6 +154,25 @@ impl CanonicalMutation {
                 },
             },
             Self::Annotate(request) => shapes(&mut request.changes)?,
+            Self::LegacySubmit {
+                update: value,
+                options,
+                ..
+            } => {
+                if !matches!(
+                    value,
+                    Update::Ready(_)
+                        | Update::Block(_)
+                        | Update::SemanticAction { .. }
+                        | Update::SceneDelta { .. }
+                ) {
+                    return Err(HostError::Invalid("unsupported legacy submission".into()));
+                }
+                // Legacy ordinals cannot be replayed. Validate the caller's
+                // original envelope without rewriting its key spelling.
+                options.validate(Some(crate::control::GrantOwner::Mcp), value)?;
+                ControlValidation::update(value)?;
+            }
             _ => {}
         }
         Ok(self)

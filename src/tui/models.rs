@@ -256,6 +256,15 @@ enum Input {
     Edit(Editor),
     Leave(usize),
 }
+impl Input {
+    fn paste(&mut self, line: &str) {
+        match self {
+            Self::Browse if !line.trim().is_empty() => *self = Self::Edit(Editor::new(line)),
+            Self::Edit(editor) => editor.insert(line),
+            _ => {}
+        }
+    }
+}
 #[derive(PartialEq)]
 pub(super) enum FormEvent {
     Continue,
@@ -435,9 +444,24 @@ impl ProviderForm {
         }
         Ok(())
     }
+    pub fn accepts_paste(&self) -> bool {
+        self.writing()
+            || matches!(self.input, Input::Browse)
+                && matches!(
+                    self.fields()[self.selected],
+                    K::ModelsName
+                        | K::ModelsEndpoint
+                        | K::ModelsModelId
+                        | K::ModelsWorkspace
+                        | TIMEOUT
+                        | K::ModelsApiKey
+                )
+    }
     pub fn paste(&mut self, text: &str) {
-        if let Input::Edit(editor) = &mut self.input {
-            editor.insert(text);
+        if let Some(line) = paste_line(text)
+            && self.accepts_paste()
+        {
+            self.input.paste(line)
         }
     }
     pub fn writing(&self) -> bool {
@@ -713,17 +737,41 @@ const ACTIONS: [Hint; 6] = [
     ("a", K::ModelsAdd),
 ];
 impl Models {
-    pub fn paste(&mut self, text: &str) {
-        match &mut self.view {
-            View::Form(form) => form.paste(text),
+    pub fn writing(&self) -> bool {
+        match &self.view {
+            View::Form(form) => form.writing(),
+            View::Binding { input, .. } => matches!(input, Input::Edit(_)),
+            View::Key { editor, .. } => editor.is_some(),
+            _ => false,
+        }
+    }
+    pub fn accepts_paste(&self) -> bool {
+        match &self.view {
+            View::Form(form) => form.accepts_paste(),
             View::Binding {
-                input: Input::Edit(editor),
+                choices,
+                selected,
+                field: 1,
+                input: Input::Browse | Input::Edit(_),
                 ..
-            }
-            | View::Key {
-                editor: Some(editor),
+            } => builtin(&choices[*selected]).is_none(),
+            View::Key {
+                selected: 0,
+                confirm: false,
                 ..
-            } => editor.insert(text),
+            } => true,
+            _ => false,
+        }
+    }
+    pub fn paste(&mut self, text: &str) {
+        let Some(line) = paste_line(text) else { return };
+        if !self.accepts_paste() {
+            return;
+        }
+        match &mut self.view {
+            View::Form(form) => form.input.paste(line),
+            View::Binding { input, .. } => input.paste(line),
+            View::Key { editor, .. } => editor.get_or_insert_default().insert(line),
             _ => {}
         }
     }
@@ -747,14 +795,6 @@ impl Models {
     }
     fn provider(&self) -> Option<&String> {
         self.cfg.providers.keys().nth(self.selected)
-    }
-    pub fn selected_uplink(&self) -> Option<&str> {
-        let first = self.cfg.providers.len() + 1 + ROLES.len();
-        self.cfg
-            .uplinks
-            .keys()
-            .nth(self.selected.checked_sub(first)?)
-            .map(String::as_str)
     }
     fn role(&self) -> Option<Role> {
         ROLES
@@ -891,12 +931,7 @@ impl Models {
         let mut input = key;
         match &mut self.view {
             View::List => {
-                if navigate(
-                    key,
-                    &mut self.selected,
-                    len + 1 + ROLES.len() + self.cfg.uplinks.len(),
-                    page,
-                ) {
+                if navigate(key, &mut self.selected, len + 1 + ROLES.len(), page) {
                     return Ok(Action::None);
                 }
                 if key == Enter {
@@ -1360,12 +1395,7 @@ impl Models {
             )
         }
     }
-    pub fn render<'a>(
-        &'a self,
-        page: &mut Page,
-        base: &'a Scroll,
-        uplink: Option<&UplinkJob>,
-    ) -> &'a Scroll {
+    pub fn render<'a>(&'a self, page: &mut Page, base: &'a Scroll) -> &'a Scroll {
         let ui = page.ui;
         let t = |k| ui.text(k);
         let name = self.provider().map_or("", String::as_str);
@@ -1411,36 +1441,7 @@ impl Models {
                         ui,
                     )
                 }
-                if !self.cfg.uplinks.is_empty() {
-                    body.blank();
-                    body.heading(t(K::ModelsUplinks));
-                    for (i, (name, u)) in self.cfg.uplinks.iter().enumerate() {
-                        let selected = self.selected == n + 1 + ROLES.len() + i;
-                        body.item(
-                            selected,
-                            format!(
-                                "{}    {}",
-                                ui.safe(name),
-                                t(if u.enabled { K::TuiOn } else { K::TuiOff })
-                            ),
-                        );
-                        if selected && let Some(job) = uplink.filter(|job| job.name == *name) {
-                            if let Some(detail) = &mut page.detail {
-                                detail.heading(ui.safe(name));
-                                detail.blank();
-                                job.render(detail, ui);
-                            } else {
-                                job.render(body, ui);
-                                body.focus = body.lines.len().checked_sub(1);
-                            }
-                        }
-                    }
-                }
-                if self.selected_uplink().is_some() {
-                    page.hints
-                        .extend([("a", K::ModelsAdd), ("b", K::ModelsBind)]);
-                    return base;
-                } else if let Some(detail) = &mut page.detail {
+                if let Some(detail) = &mut page.detail {
                     self.details(detail, ui)
                 } else if let Some((name, _)) = self.target() {
                     let mut p = self.cfg.providers[&name].clone();

@@ -24,6 +24,62 @@ What counts as a security report:
 
 If a model simply chooses a poor step inside allowed boundaries, file a normal bug report instead. If you believe an API key was exposed, revoke it directly at your model provider and never paste live keys into an issue or advisory.
 
+## What can go wrong and how to stop
+
+**To stop desktop actions, click Stop on the HUD or press physical Esc twice within 350 ms** where input monitoring is active. For a daemon session, run `deskdive session stop`. An MCP host can call `session_stop`. Stop cancels pending work and releases held input. It cannot undo an earlier click, recall sent data or cancel a command already running in another app.
+
+**To end the service**, run `deskdive daemon stop` from the owning account. For a standalone session, quit the local process. An ordinary pause can leave Watch or recording running. Use `deskdive record stop` for a daemon recording and check that sharing has stopped before typing private information.
+
+The [options reference](./docs/configuration.md#options-reference) lists defaults and valid settings. The Owner is the local process controlling the desktop. Only a [local launch choice](./docs/cli-and-tui.md#choosing-review-at-owner-startup) can enable Unattended. A client that joins later cannot change that choice.
+
+### Desktop actions and text entry
+
+| Setting | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
+| --- | --- | --- | --- | --- |
+| `execution_mode` | Standard can act. StepConfirm asks for each step. DryRun plans and Guide shows hints. | DryRun and Guide cannot send input, launch apps or save stills. | Planning can still send screenshots to a provider. | Use Stop. Quit the Owner to end capture. |
+| `review_policy` | Standard prompts for risky steps. Reduced skips prompts for routine edits. Unattended also skips built-in high-impact prompts. | Explicit reviews, denied actions and protected entry still apply. | Enter can send a message. An unattended click can confirm a purchase. | Take over or use Stop. A pause disarms Unattended and requires local Resume into Standard. |
+| `unknown_text_focus` | On macOS, `confirm` can offer one local decision when both focus queries report no value for the same stable window. | Secure fields, query errors and strict entry block that exception. | The wrong field could receive the text you approve. | Cancel the card with Esc and inspect focus. |
+| `action_block_enabled` | Up to three steps can run in sequence. | Each step must pass its own checks. | A later failure can leave earlier changes in place. | Use Stop and check what already ran before retrying. |
+| `max_hold_ms` | Hold a key group or button for a bounded time. | Over-limit requests cannot press. Release needs no approval. | A short hold can still repeat a key or drag an item. | Take over or press Esc twice to release input. |
+| `max_session_micro_usd` | Metered requests can start below the limit. Zero allows free local routes only. | A configured limit blocks unpriced cloud calls and new billable requests at the limit. | A request in progress may exceed the estimate. The MCP host has its own costs. | Stop DeskDive and cancel the host's job separately. |
+| `monitor_id` | Choose the default display for capture. Clients may still select another display per request. | Capture fails if the selected display disappears. | A notification can appear on that display. Other apps may still receive keys. | Use Stop and quit the Owner before rearranging displays. |
+| `conversational_pointing` | Hold F8 to show the assistant a location. | A pointing cue cannot click or approve. | The cue may draw attention to private content. | Release F8 and stop the turn. |
+| `require_verified_non_protected_entry` | When enabled, typing needs evidence that the field is unprotected. | Confirmed protected entry is always blocked. Missing evidence blocks strict entry. | A custom editor may supply no evidence. An ordinary text field can still contain secrets. | Stop. For a protected field, wait for [manual handoff](./docs/configuration.md#d-manual-credential-handoff). |
+
+### App, action and URL rules
+
+| Setting | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
+| --- | --- | --- | --- | --- |
+| `allowed_apps` | With a list, only matching app targets qualify. An empty list adds no limit. | Unknown or unlisted targets fail under an active allowlist. | An allowed IDE may include a terminal. Explicit URL opens ignore app lists. | Use Stop and cancel any terminal job in the IDE. |
+| `denied_apps` | Other apps remain eligible. | A matching app is refused even if also allowed. | The denied app can still appear in screenshots. | Stop capture by quitting the Owner. Hide the app. |
+| `allowed_url_hosts` | A nonempty list permits explicit `open_url` only for listed hostnames. | Unlisted hosts fail that check. | Links, redirects and typed addresses can lead elsewhere. | Use Stop and cancel navigation in the browser. |
+| `denied_actions` | Other classes still pass through normal checks. | A listed effect cannot run, even after review. | Blocking `text` alone leaves keyboard shortcuts available. | Use Stop and check which input reached the app. |
+| `review_actions` | A physical click can approve one reviewed effect. | A denial still wins. Without trusted Confirm the step fails. | You could approve the wrong target. | Press Esc to cancel or twice to stop. |
+| `policy.external` | A local helper can keep the decision, add review or refuse. | The helper cannot grant authority. Failure blocks the step. | A helper can see app and host metadata or delay an action. | Use Stop. Release never waits for the helper. |
+
+### Observation, sharing and diagnostics
+
+| Setting | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
+| --- | --- | --- | --- | --- |
+| `privacy.excluded_apps` | Observe sources with verified coverage when the list is active. | Excluded or unidentified apps prevent publication, even before cropping. | Another app may display a copy of the same information. | Stop and quit the Owner. Close sensitive views. |
+| `session_events.enabled` | Authorized readers can follow recent session facts. | The stream cannot control the session or approve actions. | Timing and action patterns can reveal activity. A reader can save a copy. | Stop the reader and shut down the daemon to end publication. |
+| `frame_tap.enabled` | A local subscriber can see clean screen frames with a visible indicator. | Review, pause, protected entry or loss of exclusion stops sharing. | A recipient can retain frames already delivered. | Pause or stop immediately and disconnect the subscriber. |
+| `surface.source` / `surface.external.allow_control` | Choose native capture or an external adapter. Control and literal text need separate opt-ins. | Capture alone cannot act. No automatic fallback to native input. | The adapter can send the wrong scene or apply an action before a disconnect. | Use Stop and the adapter's own stop control. Check for partial actions. |
+| `logging.level` / `logging.max_file_bytes` | Record filtered, size-limited operational diagnostics. | Zero size disables log file writes. Operational records omit raw prompts and images. | Existing files remain. History, recordings and redirected stderr are separate. | Quit the writing process and stop any output collection. |
+
+### Risks by recipe
+
+| Recipe | What is allowed? | What remains blocked? | What could go wrong? | How to stop immediately |
+| --- | --- | --- | --- | --- |
+| [A. Attended daily dev](./docs/configuration.md#a-attended-daily-dev) | Routine editor actions can run directly. | Explicit launches and URL opens need a local click. | Switching to Reduced lets plain Enter submit and Delete remove a file without asking. | Cancel a pending card or press Esc twice. |
+| [B. Trusted local sandbox](./docs/configuration.md#b-trusted-local-sandbox) | An autonomous agent can act in any reachable app when `app_scope` is `unrestricted`. | The example denies explicit launches, URL opens and still export. Strict entry remains on. | An IDE terminal can execute commands with the sandbox user's permissions. | Use Stop or MCP `session_stop`. Stop the agent and its terminal jobs too. |
+| [C. Shell and password manager](./docs/configuration.md#c-shell-and-password-manager) | Other apps can be used when the screen passes exclusion checks. | Matching targets are denied and observations containing excluded apps are withheld. | A browser extension or embedded terminal can share another app's identity. | Stop and close the sensitive view before resuming. |
+| [D. Manual credential handoff](./docs/configuration.md#d-manual-credential-handoff) | You can type directly once `handoff_ready` is `true`. | Automated entry and remote Resume stay blocked. | Typing while capture or recording is shutting down may expose a secret. | Stay paused. If readiness is uncertain, stop recording and quit the Owner before typing. |
+| [E. WSL2 and containers](./docs/configuration.md#e-wsl2-wslg-and-read-only-containers) | Use an authorized local display or chat without one. | No display means no desktop input. A hidden HUD cannot confirm. | A working `DISPLAY` still exposes that desktop in headless mode. | Quit the standalone session or stop the daemon. |
+| [F. Windows AppContainer and UAC](./docs/configuration.md#f-windows-appcontainer-and-uac) | A regular client can reach its own daemon and work with accessible windows. | The pipe can reject sandboxed clients. Input to higher-integrity windows is refused. | A denied client may be unable to send Stop to a running daemon. | Use physical Esc twice or the HUD, then stop the daemon from its owning session. |
+| [G. Air-gapped local LAN](./docs/configuration.md#g-air-gapped-local-lan) | Free local routes can receive prompts and images. | Zero budget blocks other metered calls. | A LAN service or proxy can forward data. A `Local` label cannot verify network isolation. | Quit the Owner and disconnect the affected host from the network. |
+| [DSH Connectors / Cordis patch](./docs/cli-and-tui.md#dsh-official-manual-recipes) | DeepSeek Harness can discover DeskDive MCP tools over stdio (`deskdive mcp`) and act under the Owner's active policy. | An attached daemon keeps its review policy, denied lists and `StepConfirm` floor. MCP requests cannot relax review, pass local-only Resume or write to stdout outside JSON-RPC. | A plugin or misconfigured patch can point at a different command, pass unintended arguments or forward screenshots already returned over stdio. End-to-end verification across all three desktop operating systems is still pending. | Use physical Esc twice or HUD `Stop`, call `session_stop`, and remove the DSH connector or launch without `./deskdive.cordis.yml`. |
+
 ## Three separate privacy statements
 
 These guarantees cover different paths and should never be conflated:
@@ -56,7 +112,7 @@ Ordinary configuration defaults are `speech = "disabled"`, `brain = "disabled"`,
 | --- | --- | --- |
 | **Brain (HTTP)** | Commands, conversation items, tool schemas/results, optional profile memory, and the current JPEG capture. | Turn-based. Prior screenshots are pruned from replay history, though retries can resend current pixels. `store: false` on OpenAI Responses is a request parameter, not proof of vendor retention. |
 | **Brain (Realtime)** | Session config, instructions, model, tools, text, eligible JPEG frames, microphone PCM when enabled, tool responses, and playback events. | Connections may stay dormant between turns. Pause, physical takeover, or Stop cancels active work and drops microphone capture. |
-| **Decide** | Transcript/context, action summaries, candidate labels/coordinates, optional PNG frames, and visual conditions. | Local-first Decide consults a configured remote secondary only when needed. Failed remote risk advice escalates to review. |
+| **Decide** | Transcript/context, action summaries, candidate labels/coordinates, optional PNG frames, and visual conditions. | Local-first Decide consults a configured remote secondary only when needed. Standard review can escalate failed risk advice. Reduced and Unattended skip optional risk advice. Other Decide tasks can still make calls. |
 | **Motor (`direct` / grounding / Dexter)** | `direct` makes zero network calls. Grounding sends target query and PNG. Dexter (`vla-msgpack`) sends geometry, warm-up/successive JPEGs, instruction, pointer state, and session IDs. | Dexter connections may stay warm for subsequent goals. |
 | **Verify (`os` / visual)** | `os` makes zero network calls (focus, title, clipboard digest, pixel diff stay local). Visual verifier sends before/after images and expected effect. | Hybrid verification can escalate to full before/after frames when local evidence is inconclusive. |
 | **Aggregate gateway** | Role payload plus session/generation/model, JPEG, monitor geometry, active-window metadata, and pointer. | Clipboard digest predicates are deliberately omitted from aggregate requests. |

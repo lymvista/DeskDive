@@ -15,6 +15,7 @@ pub(crate) const PILL_ATOM: &[u8] = b"_DESKDIVE_PILL";
 /// Raw events carry a master deviceid and, from XI 2.1, the actual sourceid.
 /// Only XTEST slave devices are synthetic. Unknown IDs count as human input.
 pub struct XInputSources {
+    hierarchy_generation: u64,
     synthetic: Vec<u16>,
     pointers: Vec<u16>,
     keyboards: Vec<u16>,
@@ -23,6 +24,7 @@ pub struct XInputSources {
 impl XInputSources {
     pub fn from_devices(devices: &[xinput::XIDeviceInfo]) -> Self {
         Self {
+            hierarchy_generation: 0,
             keyboards: devices
                 .iter()
                 .filter(|d| d.enabled && d.type_ == DeviceType::SLAVE_KEYBOARD)
@@ -66,15 +68,59 @@ impl XInputSources {
         }
     }
 
-    pub(crate) fn query(conn: &RustConnection) -> XResult<Self> {
+    fn verify_version(conn: &RustConnection) -> XResult<()> {
         let version = conn.xinput_xi_query_version(2, 1)?.reply()?;
         if (version.major_version, version.minor_version) < (2, 1) {
             return Err("XI 2.1".into());
         }
+        Ok(())
+    }
+
+    pub(crate) fn query(conn: &RustConnection) -> XResult<Self> {
+        Self::verify_version(conn)?;
         Self::devices(conn)
     }
 
-    pub(crate) fn devices(conn: &RustConnection) -> XResult<Self> {
+    pub(crate) fn watch(conn: &RustConnection, root: Window) -> XResult<Self> {
+        Self::verify_version(conn)?;
+        // Subscribe before taking the snapshot: slave IDs can be reused.
+        conn.xinput_xi_select_events(
+            root,
+            &[EventMask {
+                deviceid: Device::ALL.into(),
+                mask: vec![Mask::HIERARCHY],
+            }],
+        )?
+        .check()?;
+        Self::devices(conn)
+    }
+
+    pub(crate) fn hierarchy_changed(&mut self, conn: &RustConnection) -> XResult<()> {
+        let mut next = Self::devices(conn)?;
+        next.hierarchy_generation = self.hierarchy_generation.wrapping_add(1);
+        *self = next;
+        Ok(())
+    }
+
+    pub(crate) fn review_order(&self, source_id: u16, server_time_ms: u32) -> NativeEventOrder {
+        NativeEventOrder::X11 {
+            server_time_ms,
+            source_id,
+            hierarchy_generation: self.hierarchy_generation,
+        }
+    }
+
+    // Unproven edges must disarm a pending gesture. Unlike takeover, a
+    // positive physical identification is required for either review edge.
+    pub(crate) fn review_source(&self, source_id: u16) -> InputSource {
+        if self.physical_pointer(source_id) {
+            InputSource::Physical
+        } else {
+            InputSource::Synthetic
+        }
+    }
+
+    fn devices(conn: &RustConnection) -> XResult<Self> {
         Ok(Self::from_devices(
             &conn.xinput_xi_query_device(Device::ALL)?.reply()?.infos,
         ))
@@ -141,9 +187,9 @@ struct Subscription {
 
 impl Subscription {
     fn open() -> XResult<Self> {
-        let (conn, screen) = x11rb::connect(None)?;
+        let (conn, screen) = session::connect_x11()?;
         let root = conn.setup().roots[screen].root;
-        let sources = XInputSources::query(&conn)?;
+        let sources = XInputSources::watch(&conn, root)?;
         let xkb = keyboard::enable_xkb(&conn);
         if xkb {
             let group = xkb::StatePart::GROUP_STATE;
@@ -169,22 +215,16 @@ impl Subscription {
         let pill_atom = conn.intern_atom(false, PILL_ATOM)?.reply()?.atom;
         conn.xinput_xi_select_events(
             root,
-            &[
-                EventMask {
-                    deviceid: Device::ALL_MASTER.into(),
-                    mask: vec![
-                        Mask::RAW_MOTION
-                            | Mask::RAW_BUTTON_PRESS
-                            | Mask::RAW_BUTTON_RELEASE
-                            | Mask::RAW_KEY_PRESS
-                            | Mask::RAW_KEY_RELEASE,
-                    ],
-                },
-                EventMask {
-                    deviceid: Device::ALL.into(),
-                    mask: vec![Mask::HIERARCHY],
-                },
-            ],
+            &[EventMask {
+                deviceid: Device::ALL_MASTER.into(),
+                mask: vec![
+                    Mask::RAW_MOTION
+                        | Mask::RAW_BUTTON_PRESS
+                        | Mask::RAW_BUTTON_RELEASE
+                        | Mask::RAW_KEY_PRESS
+                        | Mask::RAW_KEY_RELEASE,
+                ],
+            }],
         )?
         .check()?;
         Ok(Self {
@@ -217,13 +257,14 @@ impl Subscription {
     }
 
     fn convert(&mut self, event: Event) -> XResult<Option<InputEvent>> {
+        let at = Instant::now();
         let pressed = matches!(
             &event,
             Event::XinputRawButtonPress(_) | Event::XinputRawKeyPress(_)
         );
         let (sourceid, server_ms, kind) = match event {
             Event::XinputHierarchy(_) => {
-                self.sources = XInputSources::devices(&self.conn)?;
+                self.sources.hierarchy_changed(&self.conn)?;
                 return Ok(None);
             }
             Event::XinputRawKeyPress(e) | Event::XinputRawKeyRelease(e) => {
@@ -262,7 +303,7 @@ impl Subscription {
         };
         Ok(Some(InputEvent {
             source: self.sources.classify(sourceid),
-            at: Instant::now(),
+            at,
             server_time_ms: Some(server_ms),
             kind,
         }))
@@ -415,7 +456,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_drifting_server_never_moves_takeover_into_the_future() {
-        if std::env::var_os("DISPLAY").is_none() {
+        if session::x11_display().is_none() {
             return;
         }
         let mut subscription = Subscription::open().unwrap();
@@ -432,6 +473,44 @@ mod tests {
             assert_eq!(event.at, Instant::now());
             assert_eq!(event.server_time_ms, Some(time));
         }
+    }
+
+    #[test]
+    fn review_order_retains_wrapping_time_and_invalidates_reused_slave_ids() -> XResult<()> {
+        if session::x11_display().is_none() {
+            return Ok(());
+        }
+        let mut subscription = Subscription::open()?;
+        let id = 42;
+        subscription.sources.allow_source_for_test(id);
+        let before = subscription.sources.review_order(id, u32::MAX - 1);
+        assert_eq!(
+            before,
+            NativeEventOrder::X11 {
+                server_time_ms: u32::MAX - 1,
+                source_id: id,
+                hierarchy_generation: 0,
+            }
+        );
+        assert!(
+            subscription
+                .convert(Event::XinputHierarchy(Default::default()))?
+                .is_none()
+        );
+        subscription.sources.allow_source_for_test(id);
+        assert_eq!(
+            subscription.sources.review_order(id, 3),
+            NativeEventOrder::X11 {
+                server_time_ms: 3,
+                source_id: id,
+                hierarchy_generation: 1,
+            }
+        );
+        assert_eq!(
+            subscription.sources.review_source(u16::MAX),
+            InputSource::Synthetic
+        );
+        Ok(())
     }
 
     #[test]

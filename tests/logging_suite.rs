@@ -1,12 +1,13 @@
 //! Exercise process-global filters and the real worker in fresh processes.
 //! No test changes HOME, subscriber state or panic hooks in the parent runner.
 use deskdive::{
-    config::{AppConfig, UplinkConfig, UplinkKind},
+    config::AppConfig,
     control::{self, Action, Update},
     daemon::{IpcRequest, IpcResponse},
     desktop::{self, InputKind},
     logging::{self, LogFormat, LogOverrides, LoggingSettings, ProcessRole},
     models::{BrainEvent, BrainInput, SpeechEvent, Target},
+    runtime_scope::{RuntimePaths, RuntimeScope},
 };
 use serde_json::Value;
 use std::{
@@ -166,10 +167,10 @@ fn rust_log_raw_targets() {
     let Some(log) = capture(
         "rust_log_raw_targets",
         "off",
-        Some("deskdive::daemon::uplink=debug"),
+        Some("deskdive::daemon::server=debug"),
         || {
-            tracing::debug!(target:"deskdive::daemon::uplink","visible");
-            tracing::debug!(target:"deskdive::daemon::server","different");
+            tracing::debug!(target:"deskdive::daemon::server","visible");
+            tracing::debug!(target:"deskdive::daemon::ipc","different");
         },
     ) else {
         return;
@@ -199,6 +200,48 @@ fn config(home: &Path, text: &str) -> PathBuf {
     let path = home.join("settings.toml");
     fs::write(&path, format!("version=1\n{text}")).unwrap();
     path
+}
+
+#[test]
+fn default_logs_follow_the_selected_runtime_but_config_paths_stay_shared() {
+    let paths = RuntimePaths::resolve().unwrap();
+    let role = ProcessRole::Daemon;
+    let mut settings = LoggingSettings::default();
+    let default = LogOverrides::default();
+    let target = |settings: &LoggingSettings, overrides: &LogOverrides| {
+        logging::resolve_target_path(settings, overrides, role)
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(target(&settings, &default), paths.scoped.join("daemon.log"));
+    settings.file = Some("worker.log".into());
+    assert_eq!(target(&settings, &default), paths.scoped.join("worker.log"));
+
+    let home = tempdir().unwrap();
+    let config = home.path().join("settings");
+    for (display, server) in [
+        (":91.1", "x11-91"),
+        ("unix/:91", "x11-91"),
+        (":092", "x11-92"),
+    ] {
+        let paths = RuntimePaths::for_root(config.join("run"), RuntimeScope::from_display(display));
+        let overrides = LogOverrides {
+            run_dir: Some(paths.scoped),
+            base_dir: Some(config.clone()),
+            ..Default::default()
+        };
+        settings.file = Some("worker.log".into());
+        assert_eq!(
+            target(&settings, &overrides),
+            paths.root.join(server).join("worker.log")
+        );
+        settings.file = Some("logs/shared.log".into());
+        assert_eq!(
+            target(&settings, &overrides),
+            config.join("logs/shared.log")
+        );
+    }
+    assert!(!config.exists());
 }
 
 #[test]
@@ -238,7 +281,7 @@ fn precedence_is_per_setting() {
             .unwrap(),
     );
     assert!(
-        fs::read_to_string(home.join(".config/deskdive/run/override.log"))
+        fs::read_to_string(RuntimePaths::resolve().unwrap().root.join("override.log"))
             .unwrap()
             .contains("DEBUG deskdive::cli")
     );
@@ -261,7 +304,11 @@ async fn ui_leaves_configured_log_available_for_daemon() {
             file: Some("daemon.log".into()),
             ..Default::default()
         };
-        logging::install(&settings, &LogOverrides::default(), ProcessRole::Daemon)
+        let overrides = LogOverrides {
+            run_dir: Some(deskdive::config::default_config_dir().unwrap().join("run")),
+            ..Default::default()
+        };
+        logging::install(&settings, &overrides, ProcessRole::Daemon)
             .unwrap()
             .shutdown();
         return;
@@ -327,7 +374,7 @@ async fn daemon_stop_reaches_ipc_even_if_the_log_cannot_open() {
         )
         .unwrap();
         let task = spawn_ipc_server(
-            home.join(".config/deskdive/run/deskdive.sock"),
+            RuntimePaths::resolve().unwrap().root.join("deskdive.sock"),
             server.clone(),
         )
         .unwrap();
@@ -401,15 +448,6 @@ fn safe(value: &dyn std::fmt::Debug) {
             "{text}"
         );
         assert!(text.len() < 512, "{text}");
-    }
-}
-
-fn uplink() -> UplinkConfig {
-    UplinkConfig {
-        kind: UplinkKind::Acp,
-        enabled: true,
-        executable: format!("missing-{PRIVATE}"),
-        argv: vec![PRIVATE.into()],
     }
 }
 
@@ -550,7 +588,10 @@ fn debug_sensitive_types() {
         &held,
         &app,
         &provider,
-        &uplink(),
+        &deskdive::daemon::ShellRequest::Start {
+            request_id: uuid::Uuid::nil(),
+            prompt: PRIVATE.into(),
+        },
         &helper,
         &ExternalPolicy {
             program: PRIVATE.into(),
@@ -659,27 +700,20 @@ fn path_canaries() {
 }
 
 #[test]
-fn acp_launch_canaries() {
-    let Some(log) = capture("acp_launch_canaries", "warn", None, || {
-        let agent = deskdive::daemon::uplink::from_config(&uplink()).unwrap();
-        let error = current()
-            .block_on(agent.prompt(PRIVATE.into()))
-            .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    }) else {
+fn empty_legacy_config_warns_without_echoing_the_source() {
+    let Some(log) = capture(
+        "empty_legacy_config_warns_without_echoing_the_source",
+        "warn",
+        None,
+        || {
+            AppConfig::from_toml_str(&format!("version = 1\n[uplinks] # {PRIVATE}\n")).unwrap();
+        },
+    ) else {
         return;
     };
+    assert_eq!(records(&log).len(), 1);
+    assert!(log.contains("[uplinks]") && log.contains("[shells.<name>]"));
     assert!(!log.contains(PRIVATE));
-    let lines = records(&log);
-    assert_eq!(lines.len(), 1);
-    let fields = &lines[0]["fields"];
-    assert_eq!(fields["message"], "acp_launch_failed");
-    assert_eq!(fields["stage"], "spawn");
-    assert_eq!(fields["kind"], "NotFound");
-    #[cfg(unix)]
-    assert!(fields["os_error"].is_number());
-    #[cfg(windows)]
-    assert!(fields["os_error"].is_null() || fields["os_error"].is_number());
 }
 
 #[test]
@@ -908,7 +942,8 @@ fn management_json_is_single_result() {
         );
         let result = json(&out);
         if action == ["daemon", "logs"] {
-            assert_eq!(result, serde_json::json!({"logs":[]}));
+            assert!(result["logs"].is_array(), "{result}");
+            assert_eq!(result.as_object().unwrap().len(), 1, "{result}");
         }
         assert!(String::from_utf8_lossy(&out.stderr).contains("logging_started"));
     }
@@ -1195,10 +1230,10 @@ fn shutdown_is_bounded() {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .as_mut()
-            .unwrap()
+        // Child::wait closes any attached stdin. Keep it open so EOF cannot
+        // race SIGINT and turn this test into a normal exit.
+        let mut input = child.stdin.take().unwrap();
+        input
             .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
             .unwrap();
         let mut line = String::new();
@@ -1347,6 +1382,8 @@ fn takeover_is_independent() {
             .await
             .unwrap();
         assert!(matches!(protected, control::ResultMsg::Failed(reason) if reason == "protected_entry"));
+        assert!(owner.resume().await.is_err());
+        owner.resume_local().await.unwrap();
         // Even an otherwise loggable refusal stays silent while entry is protected.
         let mut stale = support::envelope(&owner.status().await.unwrap());
         stale.observation_id = Some(987654);
@@ -1355,10 +1392,47 @@ fn takeover_is_independent() {
             .await
             .unwrap();
         assert!(matches!(rejected, control::ResultMsg::Nack { reason, .. } if reason == "Stale observation"));
+        assert!(io.applied.lock().unwrap().is_empty());
         owner.stop().await.unwrap();
     });
     guard.shutdown();
     let mut lock = path.as_os_str().to_owned();
     lock.push(".lock");
     fs::File::open(lock).unwrap().lock().unwrap();
+}
+
+#[test]
+fn protected_recording_stop_keeps_paths_out_of_trace_logs() {
+    use deskdive::{
+        config::RecordingSettings,
+        recording::{FakeRecordingBackend, RecordingController, RecordingErrorCode},
+    };
+
+    const NAME: &str = "protected_recording_stop_keeps_paths_out_of_trace_logs";
+    let Some(log) = capture(NAME, "trace", None, || {
+        current().block_on(async {
+            let root = tempdir().unwrap();
+            let path = root.path().join(PRIVATE).display().to_string();
+            let backend = FakeRecordingBackend::default()
+                .with_protected_pause(true)
+                .with_stop_error(RecordingErrorCode::EncoderFailed, path.clone());
+            let recording = RecordingController::with_backend(
+                RecordingSettings {
+                    output_dir: Some(path),
+                    ..Default::default()
+                },
+                None,
+                None,
+                Arc::new(backend),
+            );
+            recording.start().await.unwrap();
+            let failure = IpcResponse::from(recording.stop().await.unwrap_err());
+            let status = IpcResponse::Recording(recording.status());
+            tracing::debug!(target: "deskdive::daemon", ?failure, ?status, "recording_stopped");
+        });
+    }) else {
+        return;
+    };
+    assert!(log.contains("IpcResponse::Error") && log.contains("IpcResponse::Recording"));
+    assert!(!log.contains(PRIVATE) && !log.contains(".part.mp4"));
 }

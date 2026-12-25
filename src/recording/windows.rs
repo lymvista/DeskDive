@@ -2,7 +2,6 @@
 //! one recording thread. No observation handles or window affinities are used.
 
 use std::{
-    ffi::{CStr, c_void},
     fs, io,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -15,14 +14,10 @@ use std::{
 use tokio::sync::watch;
 use windows_sys::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE, POINT},
         Graphics::Gdi::*,
-        System::{
-            Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
-            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
-        },
+        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
     },
-    core::{GUID, IInspectable_Vtbl, IUnknown_Vtbl, w},
+    core::{GUID, IUnknown_Vtbl, w},
 };
 
 use super::{
@@ -37,12 +32,9 @@ use crate::{
     overlay::hud_snapshot::{self, HudSnapshot},
 };
 
+use win32::wgc::{self, Action, Com, Get, Key, Library, Out, Raw, Wgc};
+
 type Result<T> = std::result::Result<T, RecordingError>;
-type Raw = *mut c_void;
-type Out = *mut Raw;
-type Key = *const GUID;
-type Action = unsafe extern "system" fn(Raw) -> i32;
-type Get = unsafe extern "system" fn(Raw, Out) -> i32;
 const FPS: u32 = 30;
 const SECOND: i64 = 10_000_000; // MF times are in 100 ns units.
 
@@ -50,81 +42,24 @@ fn unavailable(e: impl ToString) -> RecordingError {
     RecordingError::new(Code::Unavailable, e.to_string())
 }
 
-fn check(hr: i32, operation: &str) -> Result<()> {
-    if hr >= 0 {
-        return Ok(());
-    }
-    let code = match hr as u32 {
-        0x80070005 => Code::PermissionDenied,
-        0x80070070 | 0x80030070 => Code::DiskFull,
-        _ => Code::EncoderFailed,
-    };
-    Err(RecordingError::new(
-        code,
-        format!("{operation} failed ({hr:#010x})"),
-    ))
-}
-
-struct Library(HMODULE);
-impl Library {
-    fn load(name: *const u16) -> Result<Self> {
-        let handle = unsafe { LoadLibraryExW(name, null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if handle.is_null() {
-            return Err(unavailable(io::Error::last_os_error()));
-        }
-        Ok(Self(handle))
-    }
-
-    // The caller supplies the exact ABI of a named system export and retains
-    // the library until all calls and COM objects from that export are done.
-    unsafe fn symbol<T: Copy>(&self, name: &CStr) -> Result<T> {
-        let address = unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }.ok_or_else(|| {
-            unavailable(format!("Missing Windows export {}", name.to_string_lossy()))
-        })?;
-        Ok(unsafe { std::mem::transmute_copy(&address) })
+impl From<wgc::Error> for RecordingError {
+    fn from(error: wgc::Error) -> Self {
+        use wgc::Error;
+        let code = match error {
+            Error::Api(_, hr) => match hr as u32 {
+                0x80070005 | 0x887a002b | 0x887a0026 | 0x887a0028 => Code::PermissionDenied,
+                0x80070070 | 0x80030070 => Code::DiskFull,
+                _ => Code::EncoderFailed,
+            },
+            Error::Protected => Code::CleanUnsupported,
+            _ => Code::Unavailable,
+        };
+        RecordingError::new(code, error.to_string())
     }
 }
 
-impl Drop for Library {
-    fn drop(&mut self) {
-        unsafe {
-            FreeLibrary(self.0);
-        }
-    }
-}
-
-// Each non-null interface owns one reference. Only the used prefix of each
-// vtable is declared below. Skipped slots are pointer-sized on both ABIs.
-struct Com<V>(Raw, std::marker::PhantomData<V>);
-
-impl<V> Com<V> {
-    fn new(name: &str, get: impl FnOnce(Out) -> i32) -> Result<Self> {
-        let mut p = null_mut();
-        check(get(&mut p), name)?;
-        if p.is_null() {
-            return Err(unavailable(format!("{name} returned no interface")));
-        }
-        Ok(Self(p, std::marker::PhantomData))
-    }
-
-    fn v(&self) -> &V {
-        unsafe { &**self.0.cast::<*const V>() }
-    }
-
-    fn query<T>(&self, iid: GUID) -> Result<Com<T>> {
-        let base = unsafe { &**self.0.cast::<*const IUnknown_Vtbl>() };
-        Com::new("QueryInterface", |out| unsafe {
-            (base.QueryInterface)(self.0, &iid, out)
-        })
-    }
-}
-
-impl<V> Drop for Com<V> {
-    fn drop(&mut self) {
-        unsafe {
-            ((**self.0.cast::<*const IUnknown_Vtbl>()).Release)(self.0);
-        }
-    }
+fn check(hr: i32, operation: &'static str) -> Result<()> {
+    wgc::check(hr, operation).map_err(Into::into)
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -241,9 +176,9 @@ impl Mf {
             (self.attributes)(out, 1)
         })?;
         attrs.set(0xa634a91c_822b_41b9_a494_4de4643612b0, u32::from(hardware))?;
-        Com::new("MFCreateSinkWriterFromURL", |out| unsafe {
+        Ok(Com::new("MFCreateSinkWriterFromURL", |out| unsafe {
             (self.writer)(wide(path).as_ptr(), null_mut(), attrs.0, out)
-        })
+        })?)
     }
 
     fn format(&self, major: u32, subtype: u32) -> Result<Com<Attributes>> {
@@ -323,7 +258,7 @@ impl Mf {
             let dst = std::slice::from_raw_parts_mut(data, bytes.len());
             dst.copy_from_slice(bytes);
             if let Some((area, hud)) = hud {
-                hud_snapshot::composite(dst, area, hud);
+                composite(dst, area, hud);
             }
             check((buffer.v().unlock)(buffer.0), "Unlock")?;
             check((buffer.v().set_length)(buffer.0, len), "SetCurrentLength")?;
@@ -336,6 +271,18 @@ impl Mf {
         }
         Ok(sample)
     }
+}
+
+fn composite(dst: &mut [u8], area: Rect, hud: &HudSnapshot) {
+    // One immutable snapshot per packet. Never mix canvas generations, or
+    // paint the passive annotation layer already present in the source.
+    if let Some(grid) = &hud.tiles
+        && grid.workspace == hud.workspace
+        && hud.canvas.is_none()
+    {
+        win32::pixels::composite_tiles(dst, area, grid.workspace, &grid.tiles);
+    }
+    hud_snapshot::composite(dst, area, hud);
 }
 
 impl Drop for Mf {
@@ -527,7 +474,7 @@ impl Track {
                 "ReadSample",
             )?;
             if !ptr.is_null() {
-                let sample = Com::<Sample>(ptr, std::marker::PhantomData);
+                let sample = unsafe { Com::<Sample>::from_raw(ptr) };
                 if self.offset != 0 {
                     time += self.offset;
                     check(
@@ -574,338 +521,27 @@ fn mux(mf: &Mf, video: &Path, audio: &Path, offset: i64, movie: &Path) -> Result
     writer.finish()
 }
 
-// Windows.Graphics.Capture and D3D11. CreateFreeThreaded needs no dispatcher
-// or event callbacks. Poll the two-frame pool at the recording cadence.
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq)]
-struct Size {
-    width: i32,
-    height: i32,
+// Keep recording cadence, crop and clean-stream reservations local to
+// recording. No reservation is held across a poll sleep or encoder call.
+fn read_frame(capture: &mut Wgc, area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<bool> {
+    let _guard = reserve_frame(include_hud)?;
+    Ok(capture.read(pixels, (area.width, area.height))?)
 }
 
-#[repr(C)]
-struct ItemFactory {
-    base: IUnknown_Vtbl,
-    for_window: usize,
-    for_monitor: unsafe extern "system" fn(Raw, HMONITOR, Key, Out) -> i32,
-}
-
-#[repr(C)]
-struct PoolFactory {
-    base: IInspectable_Vtbl,
-    free_threaded: unsafe extern "system" fn(Raw, Raw, i32, i32, Size, Out) -> i32,
-}
-
-#[repr(C)]
-struct Pool {
-    base: IInspectable_Vtbl,
-    recreate: usize,
-    next: Get,
-    events: [usize; 2],
-    session: unsafe extern "system" fn(Raw, Raw, Out) -> i32,
-}
-
-#[repr(C)]
-struct Frame {
-    base: IInspectable_Vtbl,
-    surface: Get,
-    time: usize,
-    size: unsafe extern "system" fn(Raw, *mut Size) -> i32,
-}
-
-#[repr(C)]
-struct CaptureSession {
-    base: IInspectable_Vtbl,
-    start: Action,
-}
-
-#[repr(C)]
-struct Closable {
-    base: IInspectable_Vtbl,
-    close: Action,
-}
-
-fn close<V>(object: &Com<V>) {
-    if let Ok(c) = object.query::<Closable>(GUID::from_u128(0x30d5a829_7fa4_4026_83bb_d75bae4ea99e))
+fn start_wgc(monitor: Rect, area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<Wgc> {
+    let mut capture = Wgc::new(monitor)?;
     {
-        unsafe {
-            (c.v().close)(c.0);
-        }
-    }
-}
-
-#[repr(C)]
-struct DxgiAccess {
-    base: IUnknown_Vtbl,
-    interface: unsafe extern "system" fn(Raw, Key, Out) -> i32,
-}
-
-#[repr(C)]
-struct TextureDesc {
-    width: u32,
-    height: u32,
-    mip_levels: u32,
-    array_size: u32,
-    format: u32,
-    sample: [u32; 2],
-    usage: u32,
-    bind: u32,
-    cpu_access: u32,
-    misc: u32,
-}
-
-#[repr(C)]
-struct Device {
-    base: IUnknown_Vtbl,
-    buffer_and_texture_1d: [usize; 2],
-    texture_2d: unsafe extern "system" fn(Raw, *const TextureDesc, Raw, Out) -> i32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Mapped {
-    data: *const u8,
-    pitch: u32,
-    depth: u32,
-}
-
-#[repr(C)]
-struct Context {
-    device_child: [usize; 7],
-    setters_and_draw: [usize; 7],
-    map: unsafe extern "system" fn(Raw, Raw, u32, i32, u32, *mut Mapped) -> i32,
-    unmap: unsafe extern "system" fn(Raw, Raw, u32),
-    through_copy_subresource_region: [usize; 31],
-    copy_resource: unsafe extern "system" fn(Raw, Raw, Raw),
-}
-
-struct WinRt {
-    base: Library,
-    uninitialize: unsafe extern "system" fn(),
-}
-
-impl WinRt {
-    fn new() -> Result<Self> {
-        let base = Library::load(w!("combase.dll"))?;
-        unsafe {
-            let init: unsafe extern "system" fn(u32) -> i32 = base.symbol(c"RoInitialize")?;
-            let uninitialize = base.symbol(c"RoUninitialize")?;
-            check(init(1), "RoInitialize")?;
-            Ok(Self { base, uninitialize })
-        }
-    }
-
-    fn factory<T>(&self, class: &str, iid: GUID) -> Result<Com<T>> {
-        type CreateString = unsafe extern "system" fn(*const u16, u32, Out) -> i32;
-        type Activate = unsafe extern "system" fn(Raw, Key, Out) -> i32;
-        let name: Vec<_> = class.encode_utf16().collect();
-        let mut string = null_mut();
-        unsafe {
-            let create: CreateString = self.base.symbol(c"WindowsCreateString")?;
-            let delete: Action = self.base.symbol(c"WindowsDeleteString")?;
-            let activate: Activate = self.base.symbol(c"RoGetActivationFactory")?;
-            check(
-                create(name.as_ptr(), name.len() as u32, &mut string),
-                "WindowsCreateString",
-            )?;
-            let factory = Com::new(class, |out| activate(string, &iid, out));
-            delete(string);
-            factory
-        }
-    }
-}
-
-impl Drop for WinRt {
-    fn drop(&mut self) {
-        unsafe {
-            (self.uninitialize)();
-        }
-    }
-}
-
-struct Wgc {
-    session: Com<CaptureSession>,
-    pool: Com<Pool>,
-    staging: Com<IUnknown_Vtbl>,
-    context: Com<Context>,
-    size: Size,
-    _d3d: Library,
-    _rt: WinRt,
-}
-
-impl Drop for Wgc {
-    fn drop(&mut self) {
-        close(&self.session);
-        close(&self.pool);
-    }
-}
-
-impl Wgc {
-    fn start(area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<Self> {
-        let rt = WinRt::new()?;
-        let factory = rt.factory::<ItemFactory>(
-            "Windows.Graphics.Capture.GraphicsCaptureItem",
-            GUID::from_u128(0x3628e81b_3cac_4c60_b7f4_23ce0e0c3356),
-        )?;
-        let monitor = unsafe {
-            MonitorFromPoint(
-                POINT {
-                    x: area.x,
-                    y: area.y,
-                },
-                MONITOR_DEFAULTTONULL,
-            )
-        };
-        let item_id = GUID::from_u128(0x79c3f95b_31f7_4ec2_a464_632ef5d30760);
-        let item = Com::<IInspectable_Vtbl>::new("CreateForMonitor", |out| unsafe {
-            (factory.v().for_monitor)(factory.0, monitor, &item_id, out)
-        })?;
-
-        type CreateDevice = unsafe extern "system" fn(
-            Raw,
-            i32,
-            HMODULE,
-            u32,
-            *const i32,
-            u32,
-            u32,
-            Out,
-            *mut i32,
-            Out,
-        ) -> i32;
-        let d3d = Library::load(w!("d3d11.dll"))?;
-        let create: CreateDevice = unsafe { d3d.symbol(c"D3D11CreateDevice")? };
-        let wrap: Get = unsafe { d3d.symbol(c"CreateDirect3D11DeviceFromDXGIDevice")? };
-        let mut immediate = null_mut();
-        let device = Com::<Device>::new("D3D11CreateDevice", |out| unsafe {
-            // D3D_DRIVER_TYPE_HARDWARE, BGRA_SUPPORT, D3D11_SDK_VERSION
-            create(
-                null_mut(),
-                1,
-                null_mut(),
-                32,
-                null(),
-                0,
-                7,
-                out,
-                null_mut(),
-                &mut immediate,
-            )
-        })?;
-        let context = Com::<Context>(immediate, std::marker::PhantomData);
-        let dxgi = device
-            .query::<IUnknown_Vtbl>(GUID::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c))?;
-        let inspectable =
-            Com::<IInspectable_Vtbl>::new("CreateDirect3D11DeviceFromDXGIDevice", |out| unsafe {
-                wrap(dxgi.0, out)
-            })?;
-        let direct = inspectable
-            .query::<IInspectable_Vtbl>(GUID::from_u128(0xa37624ab_8d5f_4650_9d3e_9eae3d9bc670))?;
-        const BGRA8: u32 = 87;
-        let desc = TextureDesc {
-            width: area.width,
-            height: area.height,
-            mip_levels: 1,
-            array_size: 1,
-            format: BGRA8,
-            sample: [1, 0],
-            usage: 3,
-            bind: 0,
-            cpu_access: 0x20000,
-            misc: 0,
-        };
-        let staging = Com::new("CreateTexture2D", |out| unsafe {
-            (device.v().texture_2d)(device.0, &desc, null_mut(), out)
-        })?;
-        let pools = rt.factory::<PoolFactory>(
-            "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
-            GUID::from_u128(0x589b103f_6bbc_5df5_a991_02e28b3b66d5),
-        )?;
-        let size = Size {
-            width: area.width as i32,
-            height: area.height as i32,
-        };
-        let pool = Com::<Pool>::new("CreateFreeThreaded", |out| unsafe {
-            (pools.v().free_threaded)(pools.0, direct.0, BGRA8 as i32, 2, size, out)
-        })?;
-        let session = Com::<CaptureSession>::new("CreateCaptureSession", |out| unsafe {
-            (pool.v().session)(pool.0, item.0, out)
-        })?;
-        // Release creation interfaces before transferring the DLLs and
-        // apartment guard to the capture, including on StartCapture failure.
-        drop((pools, direct, inspectable, dxgi, device, item, factory));
-        let capture = Self {
-            session,
-            pool,
-            staging,
-            context,
-            size,
-            _d3d: d3d,
-            _rt: rt,
-        };
-        {
-            let _guard = reserve_frame(include_hud)?;
-            check(
-                unsafe { (capture.session.v().start)(capture.session.0) },
-                "StartCapture",
-            )?;
-        }
-        let start = Instant::now();
-        while !capture.read(pixels, include_hud)? {
-            if start.elapsed() > Duration::from_secs(1) {
-                return Err(unavailable("Windows Graphics Capture delivered no frames"));
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        Ok(capture)
-    }
-
-    fn read(&self, pixels: &mut [u8], include_hud: bool) -> Result<bool> {
         let _guard = reserve_frame(include_hud)?;
-        let mut raw = null_mut();
-        check(
-            unsafe { (self.pool.v().next)(self.pool.0, &mut raw) },
-            "TryGetNextFrame",
-        )?;
-        if raw.is_null() {
-            return Ok(false);
-        }
-        let frame = Com::<Frame>(raw, std::marker::PhantomData);
-        let mut size = self.size;
-        check(
-            unsafe { (frame.v().size)(frame.0, &mut size) },
-            "ContentSize",
-        )?;
-        if size != self.size {
-            return Err(unavailable("Monitor dimensions changed during recording"));
-        }
-        let surface = Com::<IInspectable_Vtbl>::new("Surface", |out| unsafe {
-            (frame.v().surface)(frame.0, out)
-        })?;
-        let access =
-            surface.query::<DxgiAccess>(GUID::from_u128(0xa9b3d012_3df2_4ee3_b8d1_8695f457d3c1))?;
-        let texture_id = GUID::from_u128(0x6f15aaf2_d208_4e89_9ab4_489535d34f9c);
-        let texture = Com::<IUnknown_Vtbl>::new("GetInterface", |out| unsafe {
-            (access.v().interface)(access.0, &texture_id, out)
-        })?;
-        let context = &self.context;
-        let mut mapped = Mapped::default();
-        unsafe {
-            (context.v().copy_resource)(context.0, self.staging.0, texture.0);
-            check(
-                (context.v().map)(context.0, self.staging.0, 0, 1, 0, &mut mapped),
-                "Map",
-            )?;
-            let width = (self.size.width as usize & !1) * 4;
-            for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
-                row.as_mut_ptr()
-                    .copy_from_nonoverlapping(mapped.data.add(y * mapped.pitch as usize), width);
-            }
-            (context.v().unmap)(context.0, self.staging.0, 0);
-        }
-        close(&frame);
-        Ok(true)
+        capture.start()?;
     }
+    let start = Instant::now();
+    while !read_frame(&mut capture, area, pixels, include_hud)? {
+        if start.elapsed() > Duration::from_secs(1) {
+            return Err(unavailable("Windows Graphics Capture delivered no frames"));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(capture)
 }
 
 // Virtual displays without a working WGC/D3D device use a persistent
@@ -1023,7 +659,7 @@ enum Capture {
 
 impl Capture {
     fn start(monitor: Rect, area: Rect, pixels: &mut [u8], include_hud: bool) -> Result<Self> {
-        match Wgc::start(monitor, pixels, include_hud) {
+        match start_wgc(monitor, area, pixels, include_hud) {
             Ok(capture) => Ok(Self::Wgc(capture)),
             Err(e) if matches!(e.code, Code::PermissionDenied | Code::CleanUnsupported) => Err(e),
             Err(e) => {
@@ -1078,13 +714,20 @@ impl RecordingBackend for WinRecorder {
         status: watch::Sender<RecordingStatus>,
     ) -> Result<Box<dyn ActiveRecordingSession>> {
         hud_snapshot::for_recording(req.settings.include_hud)?;
+        // The operator recording can composite the retained pill even when
+        // WDA excludes the native HWND. Suppress before the first snapshot.
+        let voice = crate::overlay::VoiceGuard::acquire()?;
         let (stop, rx) = mpsc::channel();
         let (ready, started) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("recording-win".into())
             .spawn(move || {
-                let _recording = hud_snapshot::begin_recording(req.settings.include_hud);
-                let result = record(req, temp_path, tap, &status, rx, ready);
+                let _voice = voice;
+                let include_hud = req.settings.include_hud;
+                let _recording = hud_snapshot::begin_recording(include_hud);
+                // Recheck after latching exposure, before WGC can queue its first frame.
+                let result = hud_snapshot::for_recording(include_hud)
+                    .and_then(|_| record(req, temp_path, tap, &status, rx, ready));
                 if let Err(err) = &result {
                     status.send_modify(|s| {
                         s.error_code = Some(err.code);
@@ -1145,7 +788,7 @@ fn record(
         ));
     }
     let include_hud = req.settings.include_hud;
-    let capture = Capture::start(monitor, area, &mut pixels, include_hud)?;
+    let mut capture = Capture::start(monitor, area, &mut pixels, include_hud)?;
     let source = match capture {
         Capture::Wgc(_) => "Windows Graphics Capture",
         Capture::Gdi(_) => "GDI BitBlt fallback",
@@ -1184,9 +827,9 @@ fn record(
                     (start.elapsed().as_nanos() / 100) as i64
                 };
                 if !first {
-                    match &capture {
+                    match &mut capture {
                         Capture::Wgc(c) => {
-                            c.read(&mut pixels, include_hud)?;
+                            read_frame(c, area, &mut pixels, include_hud)?;
                         }
                         Capture::Gdi(c) => c.read(area, &mut pixels, include_hud)?,
                     }
@@ -1285,6 +928,68 @@ mod tests {
     use tiny_skia::Pixmap;
 
     #[test]
+    fn tiled_packets_keep_one_generation_below_chrome_and_clear_on_reuse() {
+        use crate::overlay::TileSnapshot;
+        let workspace = Rect {
+            x: -129,
+            y: -1,
+            width: 129,
+            height: 1,
+        };
+        let area = Rect {
+            x: -2,
+            width: 2,
+            ..workspace
+        };
+        let mut tile = [0u8; 65536];
+        tile[..4].copy_from_slice(&[128, 0, 0, 128]);
+        let mut pill = Pixmap::new(1, 1).unwrap();
+        pill.data_mut().copy_from_slice(&[0, 128, 0, 128]);
+        let first = HudSnapshot {
+            workspace,
+            tiles: Some(TileSnapshot {
+                workspace,
+                layout_generation: 1,
+                tiles: Arc::from([None, Some(Arc::new(tile))]),
+            }),
+            canvas: None,
+            pill: Some((
+                Rect {
+                    x: -1,
+                    width: 1,
+                    ..workspace
+                },
+                pill,
+            )),
+            panel: None,
+        };
+        let next = HudSnapshot {
+            tiles: Some(TileSnapshot {
+                workspace,
+                layout_generation: 2,
+                tiles: Arc::from([None, None]),
+            }),
+            pill: None,
+            ..first.clone()
+        };
+        let clean = [0, 0, 0, 255].repeat(2);
+        let packet = |hud: &HudSnapshot| {
+            let mut dst = clean.clone();
+            composite(&mut dst, area, hud);
+            dst
+        };
+        assert_eq!(&packet(&first)[4..], &[0, 128, 64, 255]);
+        assert_eq!(packet(&next), clean);
+        assert_eq!(&packet(&first)[4..], &[0, 128, 64, 255]);
+        let moved = HudSnapshot {
+            workspace: Rect { x: 1, ..workspace },
+            pill: None,
+            ..first
+        };
+        assert_eq!(packet(&moved), clean);
+    }
+
+    #[test]
     fn hud_clips_premultiplied_layers_at_negative_monitor_origin() {
         let area = Rect {
             x: -2,
@@ -1307,6 +1012,7 @@ mod tests {
         panel.data_mut().copy_from_slice(&[0, 0, 128, 128]);
         let hud = HudSnapshot {
             workspace,
+            tiles: None,
             canvas: Some((workspace, canvas)),
             pill: Some((
                 Rect {
@@ -1328,7 +1034,7 @@ mod tests {
             )),
         };
         let mut frame = [100, 80, 60, 255].repeat(6);
-        hud_snapshot::composite(&mut frame, area, &hud);
+        composite(&mut frame, area, &hud);
         let pixels = frame.as_chunks::<4>().0;
         assert_eq!(pixels[0], [50, 40, 158, 255]);
         assert_eq!(pixels[1..5], [[100, 80, 60, 255]; 4]);

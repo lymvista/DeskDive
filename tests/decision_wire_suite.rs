@@ -249,7 +249,10 @@ async fn rerank_tracks_same_name_targets_on_the_full_frame_and_never_guesses() {
         None,
     )
     .unwrap();
-    let io = Arc::new(support::Harness::default());
+    let io = Arc::new(support::Harness {
+        timestamp_on_capture: true,
+        ..Default::default()
+    });
     io.observations
         .lock()
         .unwrap()
@@ -797,6 +800,66 @@ async fn generative_conditions_send_one_frame_in_each_native_format() {
 }
 
 #[tokio::test]
+async fn local_risk_distinguishes_prose_from_commands_and_keys() {
+    use RiskEscalation::{Allow, Review};
+    use deskdive::{
+        control::{ActionBlock, ActionBlockStep},
+        models::{Decider, LocalDecider},
+    };
+
+    let decider = LocalDecider::default();
+    let semantic = |intent: &str, target: &str, effect: &str| Update::SemanticAction {
+        intent: intent.into(),
+        target: target.into(),
+        expected_effect: effect.into(),
+    };
+    let block = |steps| Update::Block(ActionBlock::new(steps).unwrap());
+    let text = |s: &str| ActionBlockStep::TypeText { text: s.into() };
+    let chord = vec!["Ctrl".into(), "DEL".into()];
+    let mut cases = vec![
+        (Update::Ready(Action::Text("del file".into())), Review),
+        (
+            Update::Ready(Action::Key {
+                chord: chord.clone(),
+            }),
+            Review,
+        ),
+        (block(vec![text("Del archivo")]), Review),
+        (block(vec![ActionBlockStep::PressKey { chord }]), Review),
+        (block(vec![text("hello"), text("world")]), Review),
+        (block(vec![text("delta")]), Allow),
+        (semantic("clipboard_paste", "DEL file", "pasted"), Review),
+        (semantic("other", "del", "visible"), Review),
+    ];
+    for intent in ["open_url", "launch_app", "focus_window", "clipboard_paste"] {
+        if intent != "clipboard_paste" {
+            cases.push((semantic(intent, "Mapa del mundo", "visible"), Allow));
+        }
+        cases.push((semantic(intent, "Mapa", "Vista Del mapa"), Allow));
+        cases.push((semantic(intent, " ", "visible"), Review));
+        for effect in ["rm file", "mkfs.ext4", "delete", "删除", "удалить"] {
+            cases.push((semantic(intent, "Mapa", effect), Review));
+        }
+    }
+    for (update, expected) in cases {
+        let input = RiskInput {
+            update: update.clone(),
+            frame: None,
+        };
+        assert_eq!(
+            decider.risk_escalation(ctx(), input).await.unwrap(),
+            expected,
+            "{update:?}"
+        );
+    }
+    let input = RiskInput {
+        update: semantic("focus_window", "Mapa del mundo", "visible"),
+        frame: Some(Arc::new(image::RgbaImage::new(8, 8))),
+    };
+    assert_eq!(decider.risk_escalation(ctx(), input).await.unwrap(), Review);
+}
+
+#[tokio::test]
 async fn standard_shortcuts_need_valid_movement_or_positive_editable_focus() {
     use deskdive::{control::ExecutionMode, desktop::NormPoint};
     let (url, requests) = fixture::http(vec![json!({"verdict":"review"}); 3]).await;
@@ -906,7 +969,15 @@ async fn standard_text_admission_skips_a_stalled_check_only_with_fresh_editable_
                 _ = listener.accept() => panic!("editable literal reached the secondary Decider"),
                 _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("editable literal exceeded the secondary check budget"),
             };
-            assert!(matches!(result, ResultMsg::Executed { .. }));
+            assert!(
+                matches!(
+                    &result,
+                    ResultMsg::AppliedUnverified { receipt, .. }
+                        if receipt.observation_id == frame.observation_id
+                ),
+                "{result:?}"
+            );
+            assert_eq!(result.wire_payload()["retryable"], false);
             assert_eq!(desktop.recorded(), [Primitive::Text("hello".into())]);
         } else {
             let (result, _stalled) = tokio::time::timeout(Duration::from_secs(2), async {

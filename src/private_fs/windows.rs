@@ -1,12 +1,13 @@
 use std::{
+    ffi::OsString,
     fs::File,
     io,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
         io::{AsRawHandle, FromRawHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr::null_mut,
 };
 
@@ -35,9 +36,28 @@ use windows_sys::Win32::{
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
         GetFileInformationByHandle, GetFileType, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
+    System::Com::CoTaskMemFree,
+    UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath},
 };
 
 use crate::daemon::ipc::Listener;
+
+pub(super) fn account_home_dir() -> io::Result<PathBuf> {
+    let mut raw = null_mut();
+    // SAFETY: a null token selects the current user. Copy the NUL-terminated
+    // profile path before freeing the shell allocation, including on failure.
+    unsafe {
+        let status = SHGetKnownFolderPath(&FOLDERID_Profile, 0, null_mut(), &mut raw);
+        let home = if status >= 0 && !raw.is_null() {
+            let wide = ::windows::core::PCWSTR::from_raw(raw);
+            Ok(PathBuf::from(OsString::from_wide(wide.as_wide())))
+        } else {
+            Err(io::ErrorKind::NotFound.into())
+        };
+        CoTaskMemFree(raw.cast());
+        home
+    }
+}
 
 struct Local(HLOCAL);
 
@@ -265,6 +285,23 @@ fn has_private_acl(file: &File) -> io::Result<bool> {
             }
         }
         Ok(true)
+    })
+}
+
+pub(super) fn verify_owned(file: &File) -> io::Result<()> {
+    if disk_info(file)?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    with_acl(file, |user, owner, _, _| {
+        // Elevated tokens default new files to their token owner (for example,
+        // BUILTIN\Administrators) rather than TokenUser.
+        // SAFETY: with_acl and with_token_owner_sid keep both SIDs live.
+        if unsafe { EqualSid(owner, user) == 0 }
+            && !Listener::with_token_owner_sid(|sid| Ok(unsafe { EqualSid(owner, sid) != 0 }))?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
     })
 }
 
@@ -589,6 +626,10 @@ fn rejects_unprotected_dacl_and_access_granted_to_everyone() -> io::Result<()> {
     )?;
     let control = dacl_control(&unprotected)?;
     assert_eq!(control & SE_DACL_PROTECTED, 0);
+    let owner = owner_sid(&unprotected)?;
+    super::open_owned(&path)?;
+    assert_eq!(owner_sid(&unprotected)?, owner);
+    assert_eq!(dacl_control(&unprotected)?, control);
 
     let user = Listener::user_sid()?;
     let shared = create_file(
@@ -617,5 +658,23 @@ fn rejects_unexpected_owner_access_mask() -> io::Result<()> {
         verify_private(&file, true).unwrap_err().kind(),
         io::ErrorKind::PermissionDenied
     );
+    Ok(())
+}
+
+#[test]
+fn ordinary_default_owner_files_open_without_modifying_acl() -> io::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("ordinary.toml");
+    std::fs::write(&path, b"version = 1\n")?;
+    let inspect = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | READ_CONTROL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    let before_owner = owner_sid(&inspect)?;
+    let before_control = dacl_control(&inspect)?;
+    let file = super::open_owned(&path)?;
+    assert_eq!(io::read_to_string(file)?, "version = 1\n");
+    assert_eq!(owner_sid(&inspect)?, before_owner);
+    assert_eq!(dacl_control(&inspect)?, before_control);
     Ok(())
 }

@@ -1,7 +1,9 @@
 //! Persistent local adapter and tap transport, separate from request IPC.
 use super::{
     AdapterMessage, RuntimeMessage, SurfaceBindingRef,
-    frame::{EncodedFrame, FrameAck, FrameBudget, FrameChannel, MAX_METADATA_BYTES, record_length},
+    frame::{
+        FrameAck, FrameBudget, FrameChannel, FrameSegments, MAX_METADATA_BYTES, record_length,
+    },
     tap::{FrameTap, TapEvidence},
 };
 use crate::{
@@ -36,6 +38,23 @@ pub struct ConnectionBinding {
     pub scope: ConnectionScope,
 }
 
+// Clients opt in only after StatusCurrent advertises controller_v1.
+// Old controllers still receive the same ConnectionBinding and send no bytes.
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ControllerRequest {
+    Subscribe { nonce: uuid::Uuid },
+    Retired,
+    Closed,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ControllerSignal {
+    Ready,
+    Revoke,
+}
+
 /// Use a separate listener per scope. Accept only after checking the peer UID
 /// in a 0700 directory with a 0600 socket, or a current-user-only named pipe.
 /// The runtime issues ConnectionBinding after authentication, never the peer.
@@ -47,7 +66,6 @@ pub trait OwnerRestrictedListener: Send {
 /// Each scope owns a distinct endpoint with the same OS access checks as IPC.
 pub struct LocalListener {
     listener: ipc::Listener,
-    scope: ConnectionScope,
 }
 
 impl LocalListener {
@@ -70,18 +88,7 @@ impl LocalListener {
         instance: &InstanceMetadata,
     ) -> io::Result<Self> {
         let listener = ipc::Listener::bind(Self::endpoint(base, scope), instance)?;
-        Ok(Self { listener, scope })
-    }
-
-    pub async fn accept_bound(
-        &mut self,
-        binding: ConnectionBinding,
-    ) -> io::Result<(LocalConnection, <Self as OwnerRestrictedListener>::Stream)> {
-        if binding.scope != self.scope {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let stream = self.accept().await?;
-        Ok((LocalConnection::new(binding), stream))
+        Ok(Self { listener })
     }
 }
 
@@ -157,6 +164,14 @@ impl LocalConnection {
             _ = self.cancelled() => return Ok(()),
             read = stream.read(&mut byte) => read,
         };
+        self.retire_controller(owner).await?;
+        if read? != 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn retire_controller(&self, owner: &dyn ExternalHost) -> io::Result<()> {
         self.revoke();
         owner
             .request(ExternalRequest::RetireClient {
@@ -164,9 +179,6 @@ impl LocalConnection {
             })
             .await
             .map_err(io::Error::other)?;
-        if read? != 0 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         Ok(())
     }
 
@@ -222,7 +234,7 @@ fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> i
 }
 
 // Persistent control messages and tap ACKs are one bounded, length-prefixed
-// MessagePack value. EncodedFrame already includes its own length prefix.
+// MessagePack value. Frame records already include their own length prefix.
 pub(crate) async fn write_message(
     writer: &mut (impl AsyncWrite + Unpin),
     message: &impl Serialize,
@@ -236,7 +248,9 @@ pub(crate) async fn write_message(
     writer.flush().await
 }
 
-async fn read_message<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<T> {
+pub(crate) async fn read_message<T: DeserializeOwned>(
+    reader: &mut (impl AsyncRead + Unpin),
+) -> io::Result<T> {
     let len = reader.read_u32().await? as usize;
     if !(1..=MAX_METADATA_BYTES).contains(&len) {
         return Err(io::ErrorKind::InvalidData.into());
@@ -251,12 +265,12 @@ async fn read_message<T: DeserializeOwned>(reader: &mut (impl AsyncRead + Unpin)
     Ok(message)
 }
 
-/// One owner-authenticated FrameTap connection. Keep the EncodedFrame budget
+/// One owner-authenticated FrameTap connection. Keep the FrameSegments budget
 /// reservation through the write. Race I/O against revocation, then return
 /// the ACK only to FrameTap::acknowledge for this same binding.
 pub trait TapTransport: Send {
     fn connection(&self) -> &LocalConnection;
-    fn send(&mut self, record: EncodedFrame) -> BoxFuture<'_, io::Result<()>>;
+    fn send(&mut self, record: FrameSegments) -> BoxFuture<'_, io::Result<()>>;
     fn receive_ack(&mut self) -> BoxFuture<'_, io::Result<FrameAck>>;
 }
 
@@ -340,11 +354,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TapTransport for TapStream<S> {
         &self.connection
     }
 
-    fn send(&mut self, record: EncodedFrame) -> BoxFuture<'_, io::Result<()>> {
+    fn send(&mut self, record: FrameSegments) -> BoxFuture<'_, io::Result<()>> {
         Box::pin(async move {
             self.connection
                 .io(async {
-                    self.stream.write_all(record.as_ref()).await?;
+                    for segment in record.segments() {
+                        let mut write = std::pin::pin!(self.stream.write_all(segment));
+                        // A stalled write can resume after this tap was retired.
+                        std::future::poll_fn(|cx| {
+                            self.connection.require(ConnectionScope::FrameTap)?;
+                            if !self
+                                .tap
+                                .lock()
+                                .unwrap()
+                                .permits_write(self.connection.binding(), &record)
+                            {
+                                return std::task::Poll::Ready(Err(
+                                    io::ErrorKind::PermissionDenied.into(),
+                                ));
+                            }
+                            write.as_mut().poll(cx)
+                        })
+                        .await?;
+                    }
                     self.stream.flush().await
                 })
                 .await
@@ -421,7 +453,7 @@ mod tests {
         height: 2,
     };
     const FIRST: FrameSequence = FrameSequence {
-        stream_generation: 1,
+        stream_generation: 3,
         sequence: 1,
     };
 
@@ -497,6 +529,30 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert_eq!(tap.lock().unwrap().state(), FrameTapState::Available);
         assert!(controller.accepts(controller.binding()));
+    }
+
+    #[tokio::test]
+    async fn tap_revoked_at_the_header_never_resumes_the_payload() {
+        let budget = FrameBudget::default();
+        let tap = subscriber(budget.clone());
+        let link = LocalConnection::new(binding(ConnectionScope::FrameTap));
+        let record = tap
+            .lock()
+            .unwrap()
+            .next_record(link.binding(), clear())
+            .unwrap()
+            .unwrap();
+        let mut header = vec![0; record.segments()[0].len()];
+        let (stream, mut peer) = tokio::io::duplex(header.len());
+        let mut transport = TapStream::new(link, stream, tap.clone()).unwrap();
+        let mut send = transport.send(record);
+        assert!(futures::poll!(&mut send).is_pending());
+        tap.lock().unwrap().revoke();
+        peer.read_exact(&mut header).await.unwrap();
+        assert!(send.await.is_err());
+        drop(transport);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+        assert_eq!(budget.used(), 0);
     }
 
     #[tokio::test]
@@ -652,17 +708,7 @@ mod tests {
             endpoint.metadata().unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(
-            listener
-                .accept_bound(binding(ConnectionScope::Controller))
-                .await
-                .is_err()
-        );
         let _peer = tokio::net::UnixStream::connect(&endpoint).await.unwrap();
-        let (connection, _stream) = listener
-            .accept_bound(binding(ConnectionScope::FrameTap))
-            .await
-            .unwrap();
-        assert_eq!(connection.binding().scope, ConnectionScope::FrameTap);
+        let _stream = listener.accept().await.unwrap();
     }
 }

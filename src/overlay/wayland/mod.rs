@@ -306,6 +306,12 @@ impl Surfaces for Windows {
     fn draw_update(&mut self, update: DrawUpdate<'_>) -> ResultOf<()> {
         if let Some(image) = update.canvas {
             self.stage_canvas(image, update.workspace, update.damage)?;
+        } else if !update.damage.is_some_and(<[Rect]>::is_empty) {
+            // Empty partial damage means a pill-only repaint. An absent
+            // replacement canvas retires the planes, including their wl_shm
+            // slots, so no old marks reappear on the next show.
+            self.canvases.clear();
+            self.canvas_reset = false;
         }
         let screen = self
             .screens

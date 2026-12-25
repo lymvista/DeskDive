@@ -13,6 +13,197 @@ use tokio::{
 
 const BLOCK: usize = 320;
 const PAUSE: usize = 20 * BLOCK;
+const CHUNK_SIZES: [usize; 5] = [160, 320, 480, 960, 113];
+
+// The standalone console belongs to the binary, outside the session API.
+type Error = Box<dyn std::error::Error + Send + Sync>;
+#[path = "../src/interactive.rs"]
+pub mod interactive;
+
+#[test]
+fn transcript_escapes_controls_and_bidi_in_text_and_reasons() {
+    use interactive::transcript::{Entry, Sink};
+    use std::io::Read;
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let (sink, worker) = Sink::with_writer(writer).unwrap();
+    sink.emit(Entry::Partial("Die\topen\x1b[31m\n记事本\u{202e}"));
+    sink.emit(Entry::Final("Hello\r\u{061c}\u{200e}\u{200f}"));
+    sink.emit(Entry::Ignored {
+        reason: "check_failed\n\u{202e}",
+        text: "\u{202a}\u{202b}\u{202c}\u{202d}\u{2066}\u{2067}\u{2068}\u{2069}",
+    });
+    drop(sink);
+    let mut lines = String::new();
+    reader.read_to_string(&mut lines).unwrap();
+    worker.join().unwrap();
+    assert_eq!(
+        lines,
+        concat!(
+            "Draft: Die\\topen\\u{1b}[31m\\n记事本\\u{202e}\n",
+            "Final: Hello\\r\\u{61c}\\u{200e}\\u{200f}\n",
+            "Ignored (check_failed\\n\\u{202e}): ",
+            "\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{2066}\\u{2067}\\u{2068}\\u{2069}\n"
+        )
+    );
+}
+
+#[test]
+fn transcript_broken_pipe_does_not_panic() {
+    use interactive::transcript::{Entry, Sink};
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let (sink, worker) = Sink::with_writer(writer).unwrap();
+    sink.emit(Entry::Final("open Notepad"));
+    drop(sink);
+    worker.join().unwrap();
+}
+
+#[test]
+fn transcript_slow_reader_never_blocks_the_producer() {
+    use interactive::transcript::{Entry, Sink};
+    use std::{io::Read, sync::mpsc, thread};
+
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let (sink, worker) = Sink::with_writer(writer).unwrap();
+    let (done, finished) = mpsc::channel();
+    let producer = thread::spawn(move || {
+        let long = "界".repeat(4096);
+        for _ in 0..4096 {
+            sink.emit(Entry::Partial(&long));
+        }
+        done.send(()).unwrap();
+    });
+    let before_read = finished.recv_timeout(Duration::from_secs(2));
+    let mut lines = String::new();
+    reader.read_to_string(&mut lines).unwrap();
+    producer.join().unwrap();
+    worker.join().unwrap();
+    before_read.expect("emitting a transcript waited for stderr");
+    assert!((1..4096).contains(&lines.lines().count()));
+    let expected = format!("Draft: {}…", "界".repeat(512));
+    assert!(lines.lines().all(|line| line == expected));
+}
+
+#[cfg(target_os = "linux")]
+fn recorder(script: &str) -> tempfile::TempDir {
+    use std::{fs, os::unix::fs::symlink, path::Path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Path::new("src/audio/test_tool.sh").canonicalize().unwrap();
+    symlink(fixture, dir.path().join("arecord")).unwrap();
+    fs::write(dir.path().join("arecord.sh"), script).unwrap();
+    dir
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn microphone_selection_and_local_packet_report() {
+    use deskdive::audio::{self, MicrophoneStatus};
+    use std::{env, process::Command};
+
+    // Give only the child this arecord. Other tests can run concurrently.
+    let Some(dir) = env::var_os("DESKDIVE_TEST_ARECORD") else {
+        let dir = recorder(
+            r#"
+            if [ "$1" = -L ]; then
+                printf 'hw:2,1\n    Desk mic\n    Other details\ndup\ndup\nempty\nstall\n'
+                exit 0
+            fi
+            echo "$*" >> captures
+            case "$*" in
+                *"-D hw:2,1") printf '\000\200'; head -c 640 /dev/zero ;;
+                *"-D empty") head -c 638 /dev/zero; exec sleep 30 ;;
+                *"-D stall") head -c 640 /dev/zero; exec sleep 30 ;;
+                *"-D "*) exit 10 ;;
+                *) echo $$ > pid; exec cat /dev/zero ;;
+            esac
+        "#,
+        );
+        let mut paths = vec![dir.path().to_owned()];
+        paths.extend(env::split_paths(&env::var_os("PATH").unwrap()));
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "microphone_selection_and_local_packet_report"])
+            .env("DESKDIVE_TEST_ARECORD", dir.path())
+            .env("PATH", env::join_paths(paths).unwrap())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let captures = std::fs::read_to_string(dir.path().join("captures")).unwrap();
+        assert_eq!(captures.lines().count(), 4);
+        return;
+    };
+
+    let devices = audio::list_microphones().await.unwrap();
+    assert_eq!(devices.len(), 5);
+    assert_eq!(devices[0].id, "hw:2,1");
+    assert_eq!(devices[0].name, "Desk mic");
+    for (id, reason) in [
+        ("missing", "not found"),
+        ("Desk mic", "not found"),
+        ("dup", "ambiguous"),
+    ] {
+        let error = audio::platform_audio_with_microphone(Some(id), None)
+            .await
+            .err()
+            .expect("explicit binding silently succeeded");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    let report = audio::test_microphone(Some("hw:2,1"), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(report.device, devices[0]);
+    assert_eq!(report.sample_rate_hz, 16_000);
+    assert_eq!(report.packets, 1);
+    assert_eq!(report.peak, 32_768);
+    assert_eq!(report.status, MicrophoneStatus::Active);
+    let silent = audio::test_microphone(None, Duration::from_millis(150))
+        .await
+        .unwrap();
+    assert_eq!(silent.device.id, "default");
+    assert!(silent.packets > 0);
+    assert_eq!(silent.peak, 0);
+    assert_eq!(silent.status, MicrophoneStatus::Silent);
+    let pid = std::fs::read_to_string(std::path::Path::new(&dir).join("pid")).unwrap();
+    assert!(!std::path::Path::new("/proc").join(pid.trim()).exists());
+
+    let (empty, stalled) = tokio::join!(
+        audio::test_microphone(Some("empty"), Duration::from_secs(5)),
+        audio::test_microphone(Some("stall"), Duration::from_secs(5)),
+    );
+    assert_eq!(empty.unwrap().status, MicrophoneStatus::NoPackets);
+    assert_eq!(stalled.unwrap().status, MicrophoneStatus::Stalled);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn capture_requires_a_complete_packet_every_two_seconds_even_on_silence() {
+    use deskdive::audio::{AudioBackend, AudioError, LinuxAudio};
+    use std::{fs, path::Path};
+
+    for (bytes, reason) in [(638, "first"), (640, "stalled")] {
+        let dir = recorder(&format!(
+            "echo $$ > pid\nhead -c {bytes} /dev/zero\nexec sleep 30"
+        ));
+        let audio = LinuxAudio::with_programs(dir.path().join("arecord"), "/unused");
+        let mut stream = audio.capture_16k();
+        if bytes == 640 {
+            assert_eq!(stream.try_next().await.unwrap().unwrap(), [0; BLOCK]);
+        }
+        let start = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .expect("capture did not time out");
+        assert!(
+            matches!(result, Some(Err(AudioError::Capture(ref e))) if e.contains(reason)),
+            "{result:?}"
+        );
+        assert!(start.elapsed() >= Duration::from_millis(1900));
+        assert!(stream.next().await.is_none());
+        let pid = fs::read_to_string(dir.path().join("pid")).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+}
 
 fn context() -> Ctx {
     Ctx {
@@ -240,7 +431,7 @@ async fn packet_size_does_not_turn_a_single_spike_into_speech_or_clip_a_short_bu
         burst.clone(),
     ]
     .concat();
-    for size in [320, 160, 113] {
+    for size in CHUNK_SIZES {
         let (stt, listener) = local_base().await;
         let server =
             tokio::spawn(async move { reply(&listener, true, "200 OK", r#"{"text":"go"}"#).await });
@@ -868,15 +1059,23 @@ async fn live_deltas_produce_one_latest_preview_and_one_final() {
 }
 
 #[tokio::test]
-async fn raw_pcm_stop_is_a_distinct_event_without_an_owner() {
+async fn raw_pcm_stop_requires_three_claps_regardless_of_chunk_size() {
     let (stt, _listener) = routed_base(Some("en")).await;
     let clap = [vec![12000; 320], vec![0; 1920]].concat();
-    let pcm = stream::iter([clap.repeat(3)]).boxed();
-    let mut events = speech::open_controlled(stt.as_ref(), context(), pcm, &Default::default());
-    assert_eq!(
-        events.try_next().await.unwrap(),
-        Some(SpeechEvent::EmergencyStop)
-    );
+    for count in [2, 3] {
+        let clip = clap.repeat(count);
+        for size in CHUNK_SIZES.into_iter().chain([clip.len()]) {
+            let frames: Vec<_> = clip.chunks(size).map(<[_]>::to_vec).collect();
+            let pcm = stream::iter(frames).boxed();
+            let mut events =
+                speech::open_controlled(stt.as_ref(), context(), pcm, &Default::default());
+            assert_eq!(
+                events.try_next().await.unwrap(),
+                (count == 3).then_some(SpeechEvent::EmergencyStop),
+                "{count} claps in {size}-sample chunks"
+            );
+        }
+    }
 }
 
 #[tokio::test]

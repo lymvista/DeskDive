@@ -174,40 +174,41 @@ pub struct PolicyRequest {
     pub step: StepRef,
     pub action: PolicyAction,
     pub target: TargetBinding,
-    /// Resolved focus_window target or open_url handler, never a window title.
+    /// Resolved `focus_window` target or `drag` destination (`to`), `None` for `OpenUrl`.
     pub destination: Option<WindowIdentity>,
     pub entry: Option<EntryEvidence>,
     pub expires_at: Instant,
+}
+
+fn identity(value: &str) -> Option<&str> {
+    let id = value.trim();
+    (!id.is_empty() && !value.contains(crate::config::policy::prohibited_identity_char))
+        .then_some(id)
+}
+
+fn window_app(window: &WindowIdentity) -> Option<&str> {
+    identity(&window.id)?;
+    identity(window.app.as_deref()?)
 }
 
 impl PolicyRequest {
     fn app(&self) -> Option<&str> {
         let evidence = &self.target.evidence;
         let window = match &self.action {
-            PolicyAction::Native(ResolvedStep::LaunchApp(app)) => {
-                return (!app.trim().is_empty()).then_some(app);
-            }
-            PolicyAction::Native(ResolvedStep::FocusWindow(_) | ResolvedStep::OpenUrl(_)) => {
-                self.destination.as_ref()
-            }
+            PolicyAction::Native(ResolvedStep::LaunchApp(app)) => return identity(app),
+            PolicyAction::Native(ResolvedStep::OpenUrl(_)) => return None,
+            PolicyAction::Native(ResolvedStep::FocusWindow(_)) => self.destination.as_ref(),
             _ if self.action.targets_point() => evidence.hit.as_ref(),
             _ => evidence.foreground.as_ref(),
         }?;
-        if window.id.trim().is_empty() {
-            return None;
-        }
-        window.app.as_deref().filter(|app| !app.trim().is_empty())
+        window_app(window)
     }
 
     fn url_host(&self) -> Option<String> {
         let PolicyAction::Native(ResolvedStep::OpenUrl(url)) = &self.action else {
             return None;
         };
-        let url = url::Url::parse(url).ok()?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return None;
-        }
-        url.host_str().map(str::to_owned)
+        super::native::http_url(url)?.host_str().map(str::to_owned)
     }
 }
 
@@ -239,6 +240,48 @@ impl BoundDecision {
 }
 
 impl PolicyGate {
+    pub(super) fn has_app_rules(&self, state: &PolicyState) -> bool {
+        !self.settings.allowed_apps.is_empty()
+            || !self.settings.denied_apps.is_empty()
+            || !state.config.denied_apps.is_empty()
+    }
+
+    fn denies_app(
+        &self,
+        state: &PolicyState,
+        class: ActionClass,
+        app: &str,
+    ) -> Result<bool, PolicyReason> {
+        use crate::desktop::win32_plan::{AppTarget, app_target};
+
+        let mut rules = self
+            .settings
+            .denied_apps
+            .iter()
+            .chain(&state.config.denied_apps);
+        if state.platform != EntryPlatform::Windows {
+            return Ok(rules.any(|rule| rule == app));
+        }
+        // Registered application IDs can contain backslashes. Only an explicit
+        // executable path has a filename distinct from its application ID.
+        let filename = if class == ActionClass::LaunchApp {
+            match app_target(app).map_err(|_| PolicyReason::IdentityUnavailable)? {
+                AppTarget::Name(name) => name,
+                AppTarget::Executable(path) => path.rsplit(['\\', '/']).next().unwrap_or(path),
+            }
+        } else {
+            app
+        };
+        let stem = filename
+            .rsplit_once('.')
+            .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"));
+        Ok(rules.any(|rule| {
+            app.eq_ignore_ascii_case(rule)
+                || filename.eq_ignore_ascii_case(rule)
+                || stem.is_some_and(|(name, _)| name.eq_ignore_ascii_case(rule))
+        }))
+    }
+
     /// Apply local restrictions now. The returned future owns its inputs and
     /// can run outside Owner's intervention loop without borrowing state.
     pub fn evaluate(
@@ -343,40 +386,62 @@ impl PolicyGate {
         if request.target.observation.surface_id != request.target.evidence.binding.surface_id {
             return Err(PolicyReason::IdentityUnavailable);
         }
-        let entry =
-            state.check_entry(request, self.settings.require_verified_non_protected_entry)?;
-        let config = &state.config;
-        if config.denied_actions.contains(&class) {
-            return Err(PolicyReason::ActionNotAllowed);
+        // Record positive protection even if a missing identity takes precedence.
+        let entry = state.check_entry(request, self.settings.require_verified_non_protected_entry);
+        let mut apps = [None; 2];
+        let mut host = None;
+        if class == ActionClass::OpenUrl {
+            host = Some(
+                request
+                    .url_host()
+                    .ok_or(PolicyReason::IdentityUnavailable)?,
+            );
+        } else if self.has_app_rules(state) {
+            apps[0] = Some(request.app().ok_or(PolicyReason::IdentityUnavailable)?);
+            if class == ActionClass::Drag {
+                apps[1] = Some(
+                    request
+                        .destination
+                        .as_ref()
+                        .and_then(window_app)
+                        .ok_or(PolicyReason::IdentityUnavailable)?,
+                );
+            }
         }
-        let allowed = &self.settings.allowed_apps;
-        if !allowed.is_empty() || !config.denied_apps.is_empty() {
-            let app = request.app().ok_or(PolicyReason::IdentityUnavailable)?;
-            if config.denied_apps.iter().any(|denied| denied == app)
-                || (!allowed.is_empty() && !allowed.iter().any(|allowed| allowed == app))
-            {
+        let entry = entry?;
+        let config = &state.config;
+        for app in apps.into_iter().flatten() {
+            if self.denies_app(state, class, app)? {
                 return Err(PolicyReason::AppNotAllowed);
             }
         }
+        if self.settings.denied_actions.contains(&class) || config.denied_actions.contains(&class) {
+            return Err(PolicyReason::ActionNotAllowed);
+        }
+        let allowed = &self.settings.allowed_apps;
+        if !allowed.is_empty()
+            && apps
+                .into_iter()
+                .flatten()
+                .any(|app| !allowed.iter().any(|rule| rule == app))
+        {
+            return Err(PolicyReason::AppNotAllowed);
+        }
         let hosts = &self.settings.allowed_url_hosts;
-        if !hosts.is_empty() && class == ActionClass::OpenUrl {
-            let host = request
-                .url_host()
-                .ok_or(PolicyReason::IdentityUnavailable)?;
-            if !hosts
+        if let Some(host) = host
+            && !hosts.is_empty()
+            && !hosts
                 .iter()
                 .any(|allowed| allowed.eq_ignore_ascii_case(&host))
-            {
-                return Err(PolicyReason::UrlHostNotAllowed);
-            }
+        {
+            return Err(PolicyReason::UrlHostNotAllowed);
         }
-        Ok(if config.review_actions.contains(&class) {
-            PolicyDecision::RequireReview {
+        if self.settings.review_actions.contains(&class) || config.review_actions.contains(&class) {
+            return Ok(PolicyDecision::RequireReview {
                 source: ReviewSource::LocalPolicy,
                 reason: ReviewReason::ActionRestricted,
-            }
-        } else {
-            entry
-        })
+            });
+        }
+        Ok(entry)
     }
 }

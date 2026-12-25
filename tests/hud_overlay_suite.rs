@@ -25,6 +25,29 @@ async fn until(mut done: impl FnMut() -> bool) {
 }
 
 #[test]
+fn private_voice_is_optional_bounded_localized_and_redacted() {
+    use deskdive::i18n::{I18nCatalog, MsgKey};
+    use unicode_segmentation::UnicodeSegmentation;
+    assert!(HudContext::default().voice_line.is_none());
+    let cluster = "👩🏽‍💻";
+    let line = VoiceLine::final_command(1, 2, &format!("secret{}", cluster.repeat(97)));
+    let label = line.label(Locale::En).unwrap();
+    assert_eq!(label.graphemes(true).count(), 96);
+    assert_eq!(label, cluster.repeat(96));
+    assert!(!format!("{line:?}").contains(cluster));
+    let draft = VoiceLine::draft(1, 3, Some("open\r\n  calendar"));
+    assert_eq!(draft.label(Locale::En), Some("open calendar"));
+    assert!(VoiceLine::draft(1, 4, None).label(Locale::En).is_none());
+    let ignored = VoiceLine::ignored(1, 5, MsgKey::SpeechGateClosed);
+    for locale in Locale::ALL {
+        assert_eq!(
+            ignored.label(locale),
+            Some(I18nCatalog::new(locale).text(MsgKey::SpeechGateClosed))
+        );
+    }
+}
+
+#[test]
 fn annotation_sharing_is_opt_in_and_a_noop_surface_cannot_attest_a_still_notice() {
     use deskdive::config::UiSettings;
     assert!(!UiSettings::default().share_annotations);
@@ -46,7 +69,7 @@ async fn attached_hud_auto_reports_resident_visibility_even_with_local_headless_
     use tokio::{io::AsyncWriteExt, process::Command};
 
     for visible in [false, true] {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join(".config/deskdive");
         std::fs::create_dir_all(&root).unwrap();
         let config = root.join("deskdive.toml");
@@ -67,7 +90,14 @@ async fn attached_hud_auto_reports_resident_visibility_even_with_local_headless_
             JsonlLedger::new(root.join("logs")).unwrap(),
         )
         .unwrap();
-        let task = spawn_ipc_server(root.join("run/deskdive.sock"), server.clone()).unwrap();
+        let task = spawn_ipc_server(
+            deskdive::runtime_scope::RuntimePaths::resolve()
+                .unwrap()
+                .root
+                .join("deskdive.sock"),
+            server.clone(),
+        )
+        .unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
         cmd.args(["--hud", "auto", "--locale", "de", "mcp"])
             .env("HOME", dir.path())
@@ -468,13 +498,13 @@ async fn accepted_editor_command_survives_annotations_and_retires_with_the_turn(
 #[tokio::test]
 async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_brain() {
     let hud = Recorder::listening(false);
-    let control = hud.start().await;
+    let control = hud.start_with_voice_transcript().await;
     let listening = control.status().await.unwrap();
     for text in ["scroll down", "", "open in"] {
         hud.recognition.push(Ok(SpeechEvent::Partial(text.into())));
     }
     until(|| hud.partials().len() == 3).await;
-    assert_eq!(hud.partials(), ["scroll down", "", "open in"]);
+    assert_eq!(hud.partials(), ["scroll down", "", ""]);
     assert_eq!(control.status().await.unwrap(), listening);
     assert_eq!(hud.shown.lock().unwrap().len(), 1);
     assert!(hud.io.brains.lock().unwrap().is_empty());
@@ -483,7 +513,7 @@ async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_bra
     hud.recognition
         .push(Ok(SpeechEvent::Final("open inbox".into())));
     until(|| hud.io.brain_inputs.lock().unwrap().len() == 2).await;
-    assert_eq!(hud.last().1.command.as_deref(), Some("open inbox"));
+    assert!(hud.last().1.command.is_none());
     assert_eq!(hud.last().0.pill, PillState::Running);
     hud.recognition
         .push(Ok(SpeechEvent::Partial("ignored".into())));
@@ -494,7 +524,7 @@ async fn partials_only_replace_listening_text_and_only_the_final_reaches_the_bra
     tokio::time::timeout(Duration::from_secs(2), mic.cancelled())
         .await
         .unwrap();
-    assert_eq!(hud.partials(), ["scroll down", "", "open in", ""]);
+    assert_eq!(hud.partials(), ["scroll down", "", "", ""]);
     let inputs = hud.io.brain_inputs.lock().unwrap();
     assert!(
         matches!(inputs.as_slice(), [BrainInput::Text(text), BrainInput::Observation {..}] if text == "open inbox")
@@ -794,9 +824,9 @@ async fn typing_and_printable_key_sequences_never_become_shortcut_badges() {
 }
 
 #[tokio::test]
-async fn instant_speech_final_is_shown_once_and_clears_on_listening() {
+async fn uncertain_speech_never_enters_a_retained_hud_command() {
     let hud = Recorder::listening(false);
-    let _control = hud.start().await;
+    let _control = hud.start_with_voice_transcript().await;
     hud.recognition
         .push(Ok(SpeechEvent::Partial("scroll".into())));
     hud.recognition
@@ -804,10 +834,10 @@ async fn instant_speech_final_is_shown_once_and_clears_on_listening() {
     until(|| hud.shown.lock().unwrap().len() >= 3).await;
     assert!(hud.io.brains.lock().unwrap().is_empty());
     assert_eq!(hud.io.applied.lock().unwrap().len(), 1);
-    assert_eq!(hud.partials(), ["scroll", ""]);
+    assert_eq!(hud.partials(), ["", ""]);
     let shown = hud.shown.lock().unwrap();
     assert_eq!(shown[1].0.pill, PillState::Running);
-    assert_eq!(shown[1].1.command.as_deref(), Some("scroll down"));
+    assert!(shown[1].1.command.is_none());
     assert_eq!(shown[2].0.pill, PillState::Listening);
     assert!(shown[2].1.command.is_none());
 }
@@ -826,7 +856,14 @@ async fn duplex_onset_has_no_transcript_and_the_final_owns_the_next_generation()
         .push(Ok(SpeechEvent::Final("check the inbox".into())));
     until(|| hud.io.brains.lock().unwrap().len() == 2).await;
     let (_, accepted) = hud.last();
-    assert_eq!(accepted.command.as_deref(), Some("check the inbox"));
+    assert!(accepted.command.is_none());
+    assert!(
+        hud.cues
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|cue| !matches!(cue.kind, HudCueKind::Voice(_) | HudCueKind::Partial(_)))
+    );
     assert!(accepted.generation_id > onset.generation_id);
     let cues = hud.cues.lock().unwrap().clone();
     assert_eq!(cues.last().unwrap().generation_id, accepted.generation_id);
@@ -838,7 +875,7 @@ async fn duplex_onset_has_no_transcript_and_the_final_owns_the_next_generation()
 #[tokio::test]
 async fn stopping_clears_an_active_transcript_before_queued_partials_can_replace_it() {
     let hud = Recorder::listening(false);
-    let control = hud.start().await;
+    let control = hud.start_with_voice_transcript().await;
     hud.recognition
         .push(Ok(SpeechEvent::Partial("inbox".into())));
     until(|| !hud.cues.lock().unwrap().is_empty()).await;
@@ -848,7 +885,7 @@ async fn stopping_clears_an_active_transcript_before_queued_partials_can_replace
     }
     control.stop().await.unwrap();
     assert_eq!(hud.last().0.pill, PillState::Terminated);
-    assert_eq!(hud.partials(), ["inbox", ""]);
+    assert_eq!(hud.partials(), ["", ""]);
     assert!(hud.io.brains.lock().unwrap().is_empty());
 }
 
@@ -1308,8 +1345,8 @@ async fn native_panel_updates_redraw_the_closed_pill_and_restore_tray_only() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
-    if !isolated_x11("native_speech_preview_expands_once_and_clears_without_a_new_scene") {
+async fn native_voice_line_expands_once_and_clears_without_a_new_scene() {
+    if !isolated_x11("native_voice_line_expands_once_and_clears_without_a_new_scene") {
         return;
     }
     let overlay = NativeOverlay::with_options(HudOptions {
@@ -1328,7 +1365,7 @@ async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
             generation_id: 0,
             seq,
             at: tokio::time::Instant::now(),
-            kind: HudCueKind::Partial(text.into()),
+            kind: HudCueKind::Voice(Some(VoiceLine::draft(0, seq, Some(text)))),
         })
     };
     partial(1, "open\nthe inbox");
@@ -1353,8 +1390,31 @@ async fn native_speech_preview_expands_once_and_clears_without_a_new_scene() {
     partial(5, "latest");
     overlay.clear_trusted(0).await.unwrap();
     assert!(quiet != pixels());
+    let dir = tempfile::tempdir().unwrap();
+    let recording = deskdive::recording::RecordingController::with_backend(
+        deskdive::config::RecordingSettings {
+            output_dir: Some(dir.path().display().to_string()),
+            include_hud: true,
+            ..Default::default()
+        },
+        None,
+        None,
+        Arc::new(deskdive::recording::FakeRecordingBackend::default()),
+    );
+    recording.start().await.unwrap();
+    assert!(
+        quiet == pixels(),
+        "recording began before the clear was displayed"
+    );
+    partial(6, "suppressed");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet == pixels());
+    recording.stop().await.unwrap();
+    partial(7, "after recording");
+    overlay.clear_trusted(0).await.unwrap();
+    assert!(quiet != pixels());
     overlay.invalidate_feedback(0);
-    partial(6, "retired");
+    partial(8, "retired");
     overlay.clear_trusted(0).await.unwrap();
     assert!(quiet == pixels());
 }
@@ -1410,7 +1470,7 @@ async fn native_feedback_contention_does_not_starve_presentations() {
                     generation_id: 1,
                     seq,
                     at: tokio::time::Instant::now(),
-                    kind: HudCueKind::Partial("live".into()),
+                    kind: HudCueKind::Voice(Some(VoiceLine::draft(1, seq, Some("live")))),
                 });
             };
             send();
@@ -1430,7 +1490,7 @@ async fn native_feedback_contention_does_not_starve_presentations() {
         generation_id: 1,
         seq: u64::MAX,
         at: tokio::time::Instant::now(),
-        kind: HudCueKind::Partial(String::new()),
+        kind: HudCueKind::Voice(None),
     });
     overlay.clear_trusted(0).await.unwrap();
     let cleared = pixels();
@@ -1597,82 +1657,6 @@ async fn dry_run_draws_distinct_numbered_badges_and_a_label_without_confirm() {
     }
 }
 
-#[tokio::test]
-async fn agent_permission_paints_only_offered_actions_and_dismisses_cleanly() {
-    use deskdive::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
-    use futures::{FutureExt, StreamExt};
-    let hud = FakeOverlay::new();
-    let mut events = hud.events();
-    let scene = Scene {
-        revision: 1,
-        bounds: Rect {
-            x: 0,
-            y: 0,
-            width: 280,
-            height: 400,
-        },
-        pill: PillState::Running,
-        shapes: vec![],
-    };
-    let mut request = AgentPermissionRequest {
-        job_ref: JobRef(uuid::Uuid::new_v4()),
-        request_id: "req".into(),
-        title: "Run tests".into(),
-        allow_once: Some("once".into()),
-        reject_once: None,
-    };
-    for presentation_id in [1, 2] {
-        let card = TrustedPresentation::AgentPermission {
-            presentation_id,
-            uplink_name: "codex".into(),
-            request: request.clone(),
-        };
-        hud.present_trusted(scene.clone(), HudContext::default(), card)
-            .await
-            .unwrap();
-        assert!(
-            hud.present_dry_run(scene.clone(), HudContext::default(), vec![])
-                .await
-                .is_err()
-        );
-        let frame = hud.render().unwrap().unwrap();
-        let click_button = |r: Rect, decision| {
-            let x = r.x + r.width as i32 / 2;
-            let y = r.y + r.height as i32 / 2;
-            assert_eq!(frame.pill.pixel(x as u32, y as u32).unwrap().alpha(), 255);
-            hud.click(x, y);
-            OverlayEvent::AgentPermissionDecided {
-                presentation_id,
-                decision,
-            }
-        };
-        assert_eq!(frame.layout.confirm.is_some(), presentation_id == 1);
-        if let Some(allow) = frame.layout.confirm {
-            let expected = click_button(
-                allow,
-                AgentPermissionDecision::AllowOnce {
-                    option_id: "once".into(),
-                },
-            );
-            assert_eq!(
-                events.next().now_or_never().unwrap().unwrap().unwrap(),
-                expected
-            );
-        }
-        let expected = click_button(
-            frame.layout.cancel.unwrap(),
-            AgentPermissionDecision::Cancelled,
-        );
-        assert_eq!(
-            events.next().now_or_never().unwrap().unwrap().unwrap(),
-            expected
-        );
-        hud.present(scene.clone()).await.unwrap();
-        assert!(hud.active_trusted().is_none());
-        request.allow_once = None;
-    }
-}
-
 #[test]
 fn overlay_edge_grip_tracks_all_six_docks_at_fractional_dpi() {
     use deskdive::config::HudAnchor::*;
@@ -1771,42 +1755,28 @@ async fn overlay_companion_opens_without_resume_and_yields_to_trusted_cards() {
         Some(Some(PanelAction::Resume))
     );
     assert!(!overlay.panel_open());
-    for card in [
-        TrustedPresentation::DesktopReview {
-            prompt: ReviewPrompt {
-                review_id: 8,
-                presentation_id: 7,
-                details: deskdive::overlay::ReviewDetails::from_summary("Review"),
-                deadline: tokio::time::Instant::now() + Duration::from_secs(60),
-            },
-            preview: None,
+    let card = TrustedPresentation::DesktopReview {
+        prompt: ReviewPrompt {
+            review_id: 8,
+            presentation_id: 7,
+            details: deskdive::overlay::ReviewDetails::from_summary("Review"),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         },
-        TrustedPresentation::AgentPermission {
-            presentation_id: 9,
-            uplink_name: "codex".into(),
-            request: deskdive::daemon::AgentPermissionRequest {
-                job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
-                request_id: "request".into(),
-                title: "Read".into(),
-                allow_once: Some("yes".into()),
-                reject_once: None,
-            },
-        },
-    ] {
-        overlay.click(48, 48);
-        assert!(overlay.panel_open());
-        overlay
-            .present_trusted(paused.clone(), HudContext::default(), card)
-            .await
-            .unwrap();
-        assert!(!overlay.panel_open());
-        assert!(overlay.panel_targets().is_empty());
-        assert!(actions.next().now_or_never().is_none());
-        overlay
-            .present_hud(paused.clone(), HudContext::default())
-            .await
-            .unwrap();
-    }
+        preview: None,
+    };
+    overlay.click(48, 48);
+    assert!(overlay.panel_open());
+    overlay
+        .present_trusted(paused.clone(), HudContext::default(), card)
+        .await
+        .unwrap();
+    assert!(!overlay.panel_open());
+    assert!(overlay.panel_targets().is_empty());
+    assert!(actions.next().now_or_never().is_none());
+    overlay
+        .present_hud(paused.clone(), HudContext::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1887,12 +1857,14 @@ async fn overlay_custom_art_cannot_change_trusted_decisions() {
     assert!((15..46).any(|y| (18..66).any(|x| frame.pill.pixel(x, y).unwrap().green() > 190)));
     custom.click(40, 38);
     assert!(events.next().now_or_never().is_none());
+    tokio::time::advance(Duration::from_millis(250)).await;
     for (button, expected) in [
         (
             frame.layout.confirm,
             OverlayEvent::ConfirmClicked(ReviewActivation {
                 review_id: 42,
                 presentation_id: 41,
+                released_at: tokio::time::Instant::now(),
                 verified_origin: true,
             }),
         ),
@@ -1900,7 +1872,13 @@ async fn overlay_custom_art_cannot_change_trusted_decisions() {
         (frame.layout.stop, OverlayEvent::StopClicked),
     ] {
         let b = button.unwrap();
-        custom.click(b.x + (b.width / 2) as i32, b.y + (b.height / 2) as i32);
+        let x = frame.layout.bounds.x + b.x + (b.width / 2) as i32;
+        let y = frame.layout.bounds.y + b.y + (b.height / 2) as i32;
+        custom.press(x, y);
+        if matches!(expected, OverlayEvent::ConfirmClicked(_)) {
+            assert!(events.next().now_or_never().is_none());
+            custom.release(x, y);
+        }
         assert_eq!(
             events.next().now_or_never().unwrap().unwrap().unwrap(),
             expected
@@ -1920,16 +1898,16 @@ async fn overlay_localized_decision_regions_scale_with_the_display() {
                 ..Default::default()
             });
             let scene = companion_scene(PillState::Running);
-            let card = TrustedPresentation::AgentPermission {
-                presentation_id: 3,
-                uplink_name: "codex".into(),
-                request: deskdive::daemon::AgentPermissionRequest {
-                    job_ref: deskdive::daemon::JobRef(uuid::Uuid::new_v4()),
-                    request_id: "request".into(),
-                    title: "保存当前文档 · Guardar el documento actual".into(),
-                    allow_once: Some("once".into()),
-                    reject_once: None,
+            let card = TrustedPresentation::DesktopReview {
+                prompt: ReviewPrompt {
+                    review_id: 3,
+                    presentation_id: 3,
+                    details: ReviewDetails::from_summary(
+                        "保存当前文档 · Guardar el documento actual",
+                    ),
+                    deadline: tokio::time::Instant::now() + Duration::from_secs(60),
                 },
+                preview: None,
             };
             hud.present_trusted(scene, HudContext::default(), card)
                 .await
@@ -2056,9 +2034,8 @@ async fn pill_stop_stays_live_at_all_six_fractional_scale_docks() {
     }
 }
 
-#[tokio::test]
-async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
-    use deskdive::daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef};
+#[tokio::test(start_paused = true)]
+async fn pill_cancellation_stop_and_review_discard_the_pending_release() {
     use futures::{FutureExt, StreamExt};
     let hud = FakeOverlay::new();
     let mut actions = hud.panel_actions();
@@ -2091,16 +2068,14 @@ async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
     hud.release(30, 540);
 
     start();
-    let card = TrustedPresentation::AgentPermission {
-        presentation_id: 9,
-        uplink_name: "codex".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "req".into(),
-            title: "Run tests".into(),
-            allow_once: Some("once".into()),
-            reject_once: None,
+    let card = TrustedPresentation::DesktopReview {
+        prompt: ReviewPrompt {
+            review_id: 9,
+            presentation_id: 9,
+            details: ReviewDetails::from_summary("Run tests"),
+            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         },
+        preview: None,
     };
     hud.present_trusted(scene, HudContext::default(), card.clone())
         .await
@@ -2119,16 +2094,21 @@ async fn pill_cancellation_stop_and_acp_takeover_discard_the_pending_release() {
     assert!(!hud.panel_open());
     assert!(events.next().now_or_never().is_none());
     assert!(actions.next().now_or_never().is_none());
-    hud.click(allow.x + 10, allow.y + 10);
-    assert_eq!(
+    tokio::time::advance(Duration::from_millis(250)).await;
+    let x = review.bounds.x + allow.x + 10;
+    let y = review.bounds.y + allow.y + 10;
+    hud.press(x, y);
+    assert!(events.next().now_or_never().is_none());
+    hud.release(x, y);
+    assert!(matches!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
-        OverlayEvent::AgentPermissionDecided {
+        OverlayEvent::ConfirmClicked(ReviewActivation {
+            review_id: 9,
             presentation_id: 9,
-            decision: AgentPermissionDecision::AllowOnce {
-                option_id: "once".into()
-            },
-        }
-    );
+            verified_origin: true,
+            ..
+        })
+    ));
 }
 
 #[tokio::test]
@@ -2182,6 +2162,75 @@ fn gesture(overlay: &FakeOverlay, target: panel::PanelTarget) {
         .find(|(_, t)| *t == target)
         .unwrap_or_else(|| panic!("missing {target:?}: {targets:?}"));
     overlay.click_panel(r.x + r.width as i32 / 2, r.y + r.height as i32 / 2);
+}
+
+#[tokio::test]
+async fn destination_and_reply_are_bound_to_the_owner_and_do_not_authorize_tools() {
+    use deskdive::{
+        config::PromptTarget,
+        daemon::{IpcResponse, ShellStatus},
+        overlay::panel::PanelTarget,
+    };
+    let (select, mut choices) = tokio::sync::mpsc::channel(1);
+    let status = ShellStatus {
+        selected: Some("work".into()),
+        phase: "idle".into(),
+        attachment: "retired".into(),
+        error: None,
+    };
+    let response = |text: &str, error| IpcResponse::Shell {
+        outcome: Some(CommandOutcome::Completed),
+        text: Some(text.into()),
+        error,
+    };
+    let mut text = "reply".repeat(6553);
+    text.push_str("👩🏽‍💻");
+    let reply = AssistantReply::from_response(&response(&text, None)).unwrap();
+    assert_eq!(reply.text().len(), 32765);
+    assert!(!format!("{reply:?}").contains("reply"));
+    assert!(
+        AssistantReply::from_response(&response("unsafe", Some("tool arguments".into()))).is_none()
+    );
+    let hud = FakeOverlay::new();
+    let scene = companion_scene(PillState::Ready);
+    let present = |reply| {
+        hud.present_hud(
+            scene.clone(),
+            HudContext {
+                foreground: Some(Foreground::new(&status, select.clone(), reply)),
+                ..Default::default()
+            },
+        )
+    };
+    present(None).await.unwrap();
+    let before = hud.render().unwrap().unwrap();
+    present(Some(
+        AssistantReply::from_response(&response("done", None)).unwrap(),
+    ))
+    .await
+    .unwrap();
+    let after = hud.render().unwrap().unwrap();
+    assert_eq!(before.layout.stop, after.layout.stop);
+    assert!(before.pill.data() != after.pill.data());
+    hud.toggle_quick_panel();
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Assistant);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Back);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Destination);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::SelectTarget(PromptTarget::LocalBrain));
+    assert_eq!(choices.try_recv().unwrap(), PromptTarget::LocalBrain);
+    assert!(choices.try_recv().is_err());
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::Destination);
+    hud.render().unwrap();
+    gesture(&hud, PanelTarget::SelectTarget(PromptTarget::AgentShell));
+    assert!(
+        choices.try_recv().is_err(),
+        "target was changed without Owner confirmation"
+    );
 }
 
 fn recording_panel(state: RecordingState, seconds: u64) -> panel::QuickPanel {
@@ -2455,7 +2504,6 @@ async fn tray_only_temporarily_shows_a_recording_pill_and_restores_on_stop() {
 
 #[tokio::test]
 async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recording() {
-    use deskdive::daemon::{AgentPermissionRequest, JobRef};
     let title = "Ёжик, Йод, Щука, Ъъ, Ыы, ёйщ — сохранить документ";
     let prompt = ReviewPrompt {
         review_id: 8,
@@ -2463,58 +2511,39 @@ async fn russian_trusted_cards_keep_one_slot_and_fixed_decisions_during_recordin
         details: ReviewDetails::from_summary(title),
         deadline: tokio::time::Instant::now() + Duration::from_secs(60),
     };
-    for (state, card) in [
-        (
-            PillState::Reviewing(prompt.clone()),
-            TrustedPresentation::DesktopReview {
-                prompt,
-                preview: None,
-            },
-        ),
-        (
-            PillState::Running,
-            TrustedPresentation::AgentPermission {
-                presentation_id: 10,
-                uplink_name: "Агент".into(),
-                request: AgentPermissionRequest {
-                    job_ref: JobRef(uuid::Uuid::new_v4()),
-                    request_id: "9".into(),
-                    title: title.into(),
-                    allow_once: Some("once".into()),
-                    reject_once: None,
-                },
-            },
-        ),
-    ] {
-        let hud = FakeOverlay::with_options(HudOptions {
-            scale: Some(2.),
-            locale: Locale::Ru,
-            ..Default::default()
-        });
-        hud.present_trusted(companion_scene(state), HudContext::default(), card.clone())
-            .await
-            .unwrap();
-        let baseline = hud.render().unwrap().unwrap();
-        hud.set_quick_panel(recording_panel(RecordingState::Recording, 3661));
-        hud.toggle_quick_panel();
-        let rec = hud.render().unwrap().unwrap();
-        assert!(!hud.panel_open());
-        assert_eq!(hud.active_trusted(), Some(card));
-        assert_eq!(baseline.layout.bounds, rec.layout.bounds);
-        assert_eq!(baseline.layout.stop, rec.layout.stop);
-        assert_eq!(baseline.layout.confirm, rec.layout.confirm);
-        assert_eq!(baseline.layout.cancel, rec.layout.cancel);
-        let red = [217, 78, 40, 255];
-        let stop = rec.layout.stop.unwrap();
-        let top = stop.y as u32 + stop.height;
-        let bottom = rec.layout.cancel.unwrap().y as u32;
-        let dot = (top..bottom).any(|y| {
-            (24..rec.pill.width() - 24)
-                .any(|x| ink(&rec.pill, x, y) == red && ink(&baseline.pill, x, y) != red)
-        });
-        assert!(dot);
-        assert!(baseline.canvas.data() == rec.canvas.data());
-    }
+    let state = PillState::Reviewing(prompt.clone());
+    let card = TrustedPresentation::DesktopReview {
+        prompt,
+        preview: None,
+    };
+    let hud = FakeOverlay::with_options(HudOptions {
+        scale: Some(2.),
+        locale: Locale::Ru,
+        ..Default::default()
+    });
+    hud.present_trusted(companion_scene(state), HudContext::default(), card.clone())
+        .await
+        .unwrap();
+    let baseline = hud.render().unwrap().unwrap();
+    hud.set_quick_panel(recording_panel(RecordingState::Recording, 3661));
+    hud.toggle_quick_panel();
+    let rec = hud.render().unwrap().unwrap();
+    assert!(!hud.panel_open());
+    assert_eq!(hud.active_trusted(), Some(card));
+    assert_eq!(baseline.layout.bounds, rec.layout.bounds);
+    assert_eq!(baseline.layout.stop, rec.layout.stop);
+    assert_eq!(baseline.layout.confirm, rec.layout.confirm);
+    assert_eq!(baseline.layout.cancel, rec.layout.cancel);
+    let red = [217, 78, 40, 255];
+    let stop = rec.layout.stop.unwrap();
+    let top = stop.y as u32 + stop.height;
+    let bottom = rec.layout.cancel.unwrap().y as u32;
+    let dot = (top..bottom).any(|y| {
+        (24..rec.pill.width() - 24)
+            .any(|x| ink(&rec.pill, x, y) == red && ink(&baseline.pill, x, y) != red)
+    });
+    assert!(dot);
+    assert!(baseline.canvas.data() == rec.canvas.data());
 }
 
 #[tokio::test]

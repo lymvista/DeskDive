@@ -4,10 +4,11 @@ DeskDive aims to remain usable across keyboard-only terminals, assistive environ
 
 ## Keyboard navigation and pointing alternatives
 
-- The terminal console (`deskdive ui`) is fully operable from the keyboard (`1`-`4` or `Tab` to switch views, arrow keys and Vim-style navigation within lists, `Enter` to activate, `Esc` to back out, `q` to quit).
-- All 19 CLI subcommands work non-interactively over stdin/stdout with `--json` output, and `deskdive run --text-only --headless` operates without voice input or floating desktop overlays.
+- In `deskdive ui`, use `1`-`4` or `Tab` to switch views, arrow keys or Vim-style keys for lists, `Enter` to select, `Esc` to go back and `q` to quit. The review summary is read-only and includes the config path and a restart hint.
+- `deskdive daemon status --json` offers a text alternative to HUD status. Missing review information means unknown. Standalone `deskdive run --text-only --headless` skips audio and the HUD. A connected desktop can still be observed and controlled.
 - The ordinary HUD Pill starts at the top center until you reposition it. `[ui] hud_anchor` or `--hud-anchor` sets the docking anchor when the Pill is docked or dragged.
-- Native backends disable keyboard confirmation shortcuts. To approve, click `Confirm` directly with the pointer. Press `Esc` to cancel a confirmation or pause automation. Press `Esc` twice in quick succession for an immediate emergency Stop.
+- Native approval requires a verified physical pointer click on `Confirm`. Keyboard, voice and MCP approval are unavailable. Without a trusted HUD, a required review returns `confirmation_unavailable`. With physical input monitoring active, press `Esc` to cancel or pause and twice within 350 ms to stop.
+- For a [local-only Resume](./docs/configuration.md#runtime-matrix), use the physical HUD or type `/resume` in the Owner's own interactive console. An attached TUI cannot do this. During [credential handoff](./docs/configuration.md#d-manual-credential-handoff), wait for `handoff_ready: true` before typing.
 
 ## Languages, contrast, and text rendering
 
@@ -22,7 +23,7 @@ DeskDive aims to remain usable across keyboard-only terminals, assistive environ
 - DeskDive does not bundle a screen reader or standalone text-to-speech synthesizer.
 - On Windows, `overlay_annotate` labels are currently visual-only. DeskDive does not expose them as a screen-reader live region or announce them automatically to NVDA. The overlay passes pointer events through to the underlying app, so hovering over a label exposes no separate screen-reader target. Ask the connected assistant to include equivalent hints in its text reply. [Issue #255](https://github.com/lymvista/DeskDive/issues/255) remains open for future opt-in accessibility work.
 - Hardware testing of floating HUD announcements and live IME accessibility is still pending on macOS and Windows.
-- On macOS, `UnknownFocus` text-entry confirmation requires explicit opt-in (`[control] unknown_text_focus = "confirm"`) and still blocks secure fields.
+- On macOS, `UnknownFocus` review needs [explicit opt-in](./docs/macos.md#focused-text-entry-checks-and-ime). Strict entry overrides it. Secure fields always block automated entry.
 
 ## Reporting accessibility barriers
 

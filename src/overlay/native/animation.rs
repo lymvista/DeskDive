@@ -158,12 +158,15 @@ impl VisualReplay {
     }
 }
 
-/// One pending sample per kind, in sequence order. The producer only tries
-/// the lock once. Wake notifications coalesce independently of the samples.
+/// One pending sample per kind, in sequence order. Voice retirements cannot
+/// be dropped. Wake notifications coalesce independently of the samples.
 #[derive(Default)]
 pub(super) struct FeedbackInbox {
     generation: u64,
     seq: Option<u64>,
+    // Retain only the revision across coalesced clears. HUD event sequence
+    // numbers also include unrelated action and pointer feedback.
+    pub(super) voice_revision: Option<u64>,
     pending: Vec<HudCue>,
 }
 
@@ -175,6 +178,16 @@ impl FeedbackInbox {
         if cue.generation_id != self.generation || self.seq.is_some_and(|seq| seq >= cue.seq) {
             return;
         }
+        if let HudCueKind::Voice(Some(line)) = &cue.kind {
+            if line.generation != cue.generation_id
+                || self
+                    .voice_revision
+                    .is_some_and(|last| line.revision <= last)
+            {
+                return;
+            }
+            self.voice_revision = Some(line.revision);
+        }
         self.seq = Some(cue.seq);
         self.pending
             .retain(|old| std::mem::discriminant(&old.kind) != std::mem::discriminant(&cue.kind));
@@ -185,6 +198,7 @@ impl FeedbackInbox {
         if generation != self.generation {
             self.generation = generation;
             self.seq = None;
+            self.voice_revision = None;
             self.pending.clear();
         }
         std::mem::take(&mut self.pending)
@@ -206,7 +220,6 @@ pub(in crate::overlay) struct Cues {
 
 #[derive(Default)]
 pub(in crate::overlay) struct Animation {
-    pub partial: String,
     phase: Option<(HudPhase, Instant)>,
     target: Option<(HudTarget, Instant)>,
     finished: Option<Instant>,
@@ -217,17 +230,11 @@ pub(in crate::overlay) struct Animation {
 
 impl Animation {
     pub(super) fn accept(&mut self, state: &PillState, cue: HudCue, partial_canvas: bool) {
-        if *state == PillState::Listening {
-            if let HudCueKind::Partial(text) = cue.kind {
-                self.partial = text;
-            }
-            return;
-        }
         if *state != PillState::Running {
             return;
         }
         match cue.kind {
-            HudCueKind::Partial(_) | HudCueKind::Pointer { .. } => {}
+            HudCueKind::Voice(_) | HudCueKind::Partial(_) | HudCueKind::Pointer { .. } => {}
             HudCueKind::Phase(p) => {
                 self.phase = Some((p, cue.at));
                 if p != HudPhase::Dragging {
@@ -386,7 +393,8 @@ fn shadow(
 /// painting any new marks. A distant jump never dirties the gap between them.
 pub(super) struct Canvas {
     base: Pixmap,
-    pub pixels: Pixmap,
+    // Only transient ink needs a second workspace-sized raster.
+    pub(super) pixels: Option<Pixmap>,
     previous: Vec<Rect>,
     cues: Cues,
     geometry: Option<(Rect, Rect, f32)>,
@@ -395,12 +403,20 @@ pub(super) struct Canvas {
 }
 
 impl Canvas {
+    pub(super) fn has_ink(&self) -> bool {
+        self.pixels.is_some() || !self.clean.is_empty()
+    }
+
+    pub(super) fn image(&self) -> &Pixmap {
+        self.pixels.as_ref().unwrap_or(&self.base)
+    }
+
     #[cfg(any(windows, test))]
     pub(super) fn recording_pixels(&self) -> &Pixmap {
         if self.cues.pointing.is_some() {
             &self.base
         } else {
-            &self.pixels
+            self.image()
         }
     }
 
@@ -435,7 +451,7 @@ impl Canvas {
 
     pub(super) fn new(base: Pixmap) -> Self {
         Self {
-            pixels: base.clone(),
+            pixels: None,
             base,
             previous: Vec::new(),
             cues: Cues::default(),
@@ -500,21 +516,31 @@ impl Canvas {
             }
             self.shadows = shadows;
         }
-        let stride = self.base.width() as usize;
-        for r in &damage {
-            for y in r.y as usize..r.y as usize + r.height as usize {
-                let start = y * stride + r.x as usize;
-                let range = start..start + r.width as usize;
-                self.pixels.pixels_mut()[range.clone()].copy_from_slice(&self.base.pixels()[range]);
-            }
+        self.cues = cues;
+        if self.cues == Cues::default() {
+            // The base already contains the restored pixels for the old damage.
+            self.pixels = None;
+            return damage;
         }
-        self.previous = renderer.cues(&mut self.pixels, &cues, workspace, layout);
+        let pixels = if let Some(pixels) = &mut self.pixels {
+            let stride = self.base.width() as usize;
+            for r in &damage {
+                for y in r.y as usize..r.y as usize + r.height as usize {
+                    let start = y * stride + r.x as usize;
+                    let range = start..start + r.width as usize;
+                    pixels.pixels_mut()[range.clone()].copy_from_slice(&self.base.pixels()[range]);
+                }
+            }
+            pixels
+        } else {
+            self.pixels.insert(self.base.clone())
+        };
+        self.previous = renderer.cues(pixels, &self.cues, workspace, layout);
         for r in &self.previous {
             if !damage.contains(r) {
                 damage.push(*r);
             }
         }
-        self.cues = cues;
         damage
     }
 }

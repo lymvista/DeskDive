@@ -11,6 +11,10 @@ use super::{
 mod uia;
 
 #[cfg(any(windows, test))]
+#[path = "text.rs"]
+pub(crate) mod text;
+
+#[cfg(any(windows, test))]
 use crate::control::DispatchDisposition;
 
 #[cfg(any(windows, test))]
@@ -231,6 +235,11 @@ pub(super) mod overlay_presses {
 pub struct Keys<T>(Vec<(String, Vec<T>)>);
 
 impl<T: Copy> Keys<T> {
+    #[cfg(any(windows, test))]
+    pub(crate) fn reserve(&mut self, key: &str, strokes: impl Iterator<Item = T>) {
+        self.0.push((key.to_owned(), strokes.collect()));
+    }
+
     pub fn held(&self, key: &str) -> bool {
         self.0.iter().any(|(name, _)| name == key)
     }
@@ -495,6 +504,44 @@ pub fn executable(
         .or_else(|| registered(&exe))
 }
 
+#[cfg(any(windows, test))]
+pub(super) async fn resolve_executable(
+    target: AppTarget<'_>,
+    search: &[PathBuf],
+    registered: impl FnOnce(&str) -> Option<PathBuf> + Send + 'static,
+) -> Result<Option<PathBuf>, DesktopError> {
+    // PATH entries and links may cross slow volumes. Only discovery can
+    // outlive cancelled admission. The worker never dispatches a launch.
+    let canonical = |file: Option<PathBuf>| file.map(|path| path.canonicalize()).transpose();
+    match target {
+        AppTarget::Executable(path) => {
+            let path = PathBuf::from(path);
+            tokio::task::spawn_blocking(move || canonical(path.is_file().then_some(path)))
+        }
+        AppTarget::Name(name) => {
+            let search = search.to_vec();
+            let name = name.to_owned();
+            tokio::task::spawn_blocking(move || {
+                let roots = [
+                    "LOCALAPPDATA",
+                    "ProgramFiles",
+                    "ProgramFiles(x86)",
+                    "ProgramW6432",
+                ]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from);
+                let file = executable(&name, &search, registered)
+                    .or_else(|| installed_browser(&name, roots));
+                canonical(file)
+            })
+        }
+    }
+    .await
+    .map_err(|error| DesktopError::Backend(error.to_string()))?
+    .map_err(|error| DesktopError::Unavailable(error.to_string()))
+}
+
 /// Identify launch candidates by process, never by a page title or shared
 /// window class. A unique candidate still needs a foreground ID check.
 pub fn pick_launch_window<'a>(
@@ -518,6 +565,26 @@ pub fn pick_launch_window<'a>(
         })
         .collect();
     Ok(FocusMatch::from_candidates(matches))
+}
+
+/// A Start entry has no inferred executable. Without a unique registered
+/// identity in the current window list there is no safe activation target.
+#[cfg(any(windows, test))]
+pub(super) fn registered_launch_window(
+    windows: &[FocusCandidate],
+    app_id: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, DesktopError> {
+    let mut matches = windows
+        .iter()
+        .filter(|window| lookup(&window.id).is_some_and(|id| id.eq_ignore_ascii_case(app_id)));
+    let Some(window) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(DesktopError::Backend("Ambiguous launch window".into()));
+    }
+    Ok(Some(window.id.clone()))
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -596,6 +663,82 @@ pub fn resolve_start_app<'a>(
 mod tests {
     use super::*;
     use crate::desktop::{CoordinateMapper, LogicalPoint, MonitorInfo, Rect};
+
+    #[tokio::test]
+    async fn takeover_cancels_admission_while_app_paths_is_stalled() {
+        use tokio_util::sync::CancellationToken;
+
+        let (entered, stalled) = tokio::sync::oneshot::channel();
+        let (resume, blocked) = std::sync::mpsc::channel();
+        let takeover = CancellationToken::new();
+        let cancel = takeover.clone();
+        let admission = tokio::spawn(async move {
+            let lookup = resolve_executable(AppTarget::Name("Viewer"), &[], move |exe| {
+                assert_eq!(exe, "Viewer.exe");
+                entered.send(()).unwrap();
+                let _ = blocked.recv_timeout(std::time::Duration::from_secs(2));
+                None
+            });
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(DesktopError::Cancelled),
+                result = lookup => result,
+            }
+        });
+        stalled.await.unwrap();
+        takeover.cancel();
+        assert!(matches!(
+            admission.await.unwrap(),
+            Err(DesktopError::Cancelled)
+        ));
+        resume.send(()).unwrap();
+    }
+
+    #[test]
+    fn registered_launch_never_invents_an_executable_name() {
+        let id = "Contoso.Terminal!App";
+        let windows = [FocusCandidate {
+            id: "0x10".into(),
+            title: id.into(),
+            app: Some(format!("{id}.exe")),
+            class: None,
+        }];
+        assert!(matches!(
+            registered_launch_window(&windows, id, |_| None),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn registered_launch_requires_a_unique_app_id_on_the_window_owner() {
+        let window = |id: &str| FocusCandidate {
+            id: id.into(),
+            title: "Console".into(),
+            app: Some("ApplicationFrameHost.exe".into()),
+            class: None,
+        };
+        let windows = [window("0x10"), window("0x20")];
+        for id in [
+            "Contoso.Terminal!App",
+            r"{12345678-1234-1234-1234-123456789ABC}\Console.exe",
+        ] {
+            let lookup = |hwnd: &str| match hwnd {
+                "0x20" => Some(id.to_lowercase()),
+                _ => Some("Other!App".into()),
+            };
+            assert_eq!(registered_launch_window(&[], id, lookup).unwrap(), None);
+            assert_eq!(
+                registered_launch_window(&windows, id, lookup)
+                    .unwrap()
+                    .as_deref(),
+                Some("0x20")
+            );
+            assert!(matches!(
+                registered_launch_window(&windows, id, |_| Some(id.into())),
+                Err(DesktopError::Backend(_))
+            ));
+        }
+    }
 
     #[test]
     fn exact_foreground_wins_even_when_the_shell_won_the_activation_race() {
@@ -832,6 +975,29 @@ mod tests {
         );
         assert!(symbol_keys(-1, |_| false).is_none());
         assert!(symbol_keys(0x0841, |_| false).is_none());
+    }
+
+    #[test]
+    fn reserved_batch_unwinds_in_reverse_and_retains_only_failed_ups() {
+        let mut keys = Keys::default();
+        keys.reserve("break", ["Shift", "Return"].into_iter());
+        let mut released = Vec::new();
+        assert_eq!(
+            keys.release("break", |key| {
+                released.push(key);
+                if key == "Return" { Err(()) } else { Ok(()) }
+            }),
+            Err(())
+        );
+        assert_eq!(released, ["Return", "Shift"]);
+        assert_eq!(keys.strokes().copied().collect::<Vec<_>>(), ["Return"]);
+        keys.release("break", |key| {
+            released.push(key);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(released, ["Return", "Shift", "Return"]);
+        assert!(!keys.held("break"));
     }
 
     #[test]

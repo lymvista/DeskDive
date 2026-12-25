@@ -16,6 +16,8 @@ use crate::{
 pub mod atspi;
 #[cfg(target_os = "macos")]
 pub mod ax;
+#[cfg(any(all(test, unix), target_os = "macos"))]
+pub mod ocr;
 #[cfg(target_os = "windows")]
 pub mod uia;
 

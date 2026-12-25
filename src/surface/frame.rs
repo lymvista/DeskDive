@@ -109,6 +109,7 @@ pub enum FrameError {
 }
 
 const RECORD_OVERHEAD: usize = 2 + 4;
+const MAX_HEADER_BYTES: usize = 4 + RECORD_OVERHEAD + MAX_METADATA_BYTES;
 
 /// Validate a transport prefix before reserving any space for the body.
 pub fn record_length(prefix: [u8; 4]) -> Result<usize, FrameError> {
@@ -143,7 +144,7 @@ impl FrameFormat {
 }
 
 impl FrameMetadata {
-    fn pixels(&self) -> Result<usize, FrameError> {
+    pub(crate) fn pixels(&self) -> Result<usize, FrameError> {
         let Rect {
             x,
             y,
@@ -239,7 +240,7 @@ pub struct FrameChannel {
     mailbox: FrameMailbox,
     budget: FrameBudget,
     queued: Option<FrameReservation>,
-    sent: Option<(FrameMetadata, FrameReservation)>,
+    sent: Option<(FrameMetadata, Arc<FrameReservation>)>,
     base: Option<FrameMetadata>,
     latest: Option<FrameSequence>,
     skipped: u64,
@@ -321,7 +322,7 @@ impl FrameChannel {
             return Err(FrameError::FullFrameRequired);
         }
         self.mailbox.in_flight = Some(frame.metadata.frame);
-        self.sent = Some((frame.metadata.clone(), charge));
+        self.sent = Some((frame.metadata.clone(), Arc::new(charge)));
         Ok(Some(frame))
     }
 
@@ -407,27 +408,56 @@ impl FrameChannel {
 
     pub fn encode(&self, frame: &LocalFrame) -> Result<EncodedFrame, FrameError> {
         self.validate(&frame.metadata, frame.format, &frame.payload)?;
-        self.encode_validated(frame)
+        let mut buf = [0; MAX_HEADER_BYTES];
+        let header = Self::header(frame, &mut buf)?;
+        let total = header.len() + frame.payload.len();
+        let charge = self.budget.reserve(total)?;
+        let mut record = Vec::with_capacity(total);
+        record.extend_from_slice(header);
+        record.extend_from_slice(&frame.payload);
+        Ok(EncodedFrame {
+            record,
+            _charge: charge,
+        })
     }
 
     /// The queued frame was validated on insertion. Avoid decoding a JPEG a
-    /// second time on the send path and release credit if encoding fails.
-    pub fn encode_next(&mut self) -> Result<Option<EncodedFrame>, FrameError> {
+    /// second time or copying the payload into a second wire buffer.
+    pub fn encode_next(&mut self) -> Result<Option<FrameSegments>, FrameError> {
         let Some(frame) = self.take_next()? else {
             return Ok(None);
         };
-        match self.encode_validated(&frame) {
-            Ok(record) => Ok(Some(record)),
+        let mut buf = [0; MAX_HEADER_BYTES];
+        let header = Self::header(&frame, &mut buf)
+            .and_then(|bytes| Ok((bytes, self.budget.reserve(bytes.len())?)));
+        let (header, charge) = match header {
+            Ok(header) => header,
             Err(error) => {
                 self.acknowledge(FrameAck::Skipped(frame.metadata.frame))?;
-                Err(error)
+                return Err(error);
             }
-        }
+        };
+        Ok(Some(FrameSegments {
+            header: header.into(),
+            payload: frame.payload,
+            _header_charge: charge,
+            payload_charge: self.sent.as_ref().unwrap().1.clone(),
+        }))
     }
 
-    fn encode_validated(&self, frame: &LocalFrame) -> Result<EncodedFrame, FrameError> {
-        let mut buf = [0; MAX_METADATA_BYTES];
-        let mut writer = Cursor::new(&mut buf[..]);
+    // Each handoff has a distinct charge, even if a new recipient starts at
+    // the same sequence. Retiring the mailbox invalidates pending writes.
+    pub(super) fn is_in_flight(&self, record: &FrameSegments) -> bool {
+        self.sent
+            .as_ref()
+            .is_some_and(|(_, charge)| Arc::ptr_eq(charge, &record.payload_charge))
+    }
+
+    fn header<'a>(
+        frame: &LocalFrame,
+        buf: &'a mut [u8; MAX_HEADER_BYTES],
+    ) -> Result<&'a [u8], FrameError> {
+        let mut writer = Cursor::new(&mut buf[6..6 + MAX_METADATA_BYTES]);
         rmp_serde::encode::write_named(&mut writer, &frame.metadata)
             .map_err(|_| FrameError::Metadata)?;
         let meta_len = writer.position() as usize;
@@ -435,18 +465,11 @@ impl FrameChannel {
             .checked_add(meta_len)
             .and_then(|v| v.checked_add(frame.payload.len()))
             .ok_or(FrameError::Length)?;
-        let total = len.checked_add(4).ok_or(FrameError::Length)?;
-        let charge = self.budget.reserve(total)?;
-        let mut record = Vec::with_capacity(total);
-        record.extend_from_slice(&(len as u32).to_be_bytes());
-        record.extend_from_slice(&(meta_len as u16).to_be_bytes());
-        record.extend_from_slice(&buf[..meta_len]);
-        record.extend_from_slice(&frame.format.tag());
-        record.extend_from_slice(&frame.payload);
-        Ok(EncodedFrame {
-            record,
-            _charge: charge,
-        })
+        let end = 4 + RECORD_OVERHEAD + meta_len;
+        buf[..4].copy_from_slice(&(len as u32).to_be_bytes());
+        buf[4..6].copy_from_slice(&(meta_len as u16).to_be_bytes());
+        buf[6 + meta_len..end].copy_from_slice(&frame.format.tag());
+        Ok(&buf[..end])
     }
 
     /// Decode directly into the mailbox. Validate and reserve before copying
@@ -501,6 +524,21 @@ pub struct EncodedFrame {
 impl AsRef<[u8]> for EncodedFrame {
     fn as_ref(&self) -> &[u8] {
         &self.record
+    }
+}
+
+/// The mailbox and writer share one payload reservation. Either may be
+/// retired first, including when revocation interrupts a blocked write.
+pub struct FrameSegments {
+    header: Box<[u8]>,
+    payload: Arc<[u8]>,
+    _header_charge: FrameReservation,
+    payload_charge: Arc<FrameReservation>,
+}
+
+impl FrameSegments {
+    pub fn segments(&self) -> [&[u8]; 2] {
+        [&self.header, &self.payload]
     }
 }
 

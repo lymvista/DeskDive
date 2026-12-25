@@ -18,10 +18,12 @@ pub mod models;
 pub mod overlay;
 mod private_fs;
 pub mod recording;
+pub mod runtime_scope;
 pub mod screenshots;
 #[cfg(target_os = "linux")]
 pub mod session;
 pub mod session_events;
+mod shell;
 pub mod subprocess;
 pub mod surface;
 pub mod telemetry;

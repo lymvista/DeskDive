@@ -27,11 +27,12 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub fn new(control: ControlHandle) -> Self {
+        let observations = Arc::new(Observations::new(None, control.native_ocr));
         Self {
             control,
             jpeg_encodes: Default::default(),
             monitor_id: None,
-            observations: Default::default(),
+            observations,
         }
     }
 
@@ -50,7 +51,7 @@ impl LocalHost {
         mut self,
         provider: Arc<dyn crate::desktop::semantic::SemanticProvider>,
     ) -> Self {
-        self.observations = Arc::new(Observations::with_provider(provider));
+        self.observations = Arc::new(Observations::new(Some(provider), self.control.native_ocr));
         self
     }
 
@@ -132,6 +133,12 @@ impl ExternalHost for LocalHost {
     fn request(&self, request: ExternalRequest) -> BoxFuture<'_, Result<ExternalReply, HostError>> {
         Box::pin(async move {
             request.validate_selectors()?;
+            let after_crop = || {
+                HostError::Invalid(
+                    "After a crop, omit return_observation and use desktop_observe with roi."
+                        .into(),
+                )
+            };
             match request {
                 ExternalRequest::Observe {
                     client,
@@ -168,7 +175,9 @@ impl ExternalHost for LocalHost {
                         .image(self, client, request, Some(roi), None, Some(source))
                         .await
                 }
-                ExternalRequest::RegisterClient => {
+                ExternalRequest::RegisterClient
+                | ExternalRequest::Capabilities { .. }
+                | ExternalRequest::BindShell { .. } => {
                     let ExternalReply::Registered(mut caps) = self.control.request(request).await?
                     else {
                         return Err(HostError::ProtocolMismatch("Expected registration".into()));
@@ -178,13 +187,18 @@ impl ExternalHost for LocalHost {
                 }
                 ExternalRequest::Act {
                     client, ref action, ..
-                } if action.options.return_observation
-                    && self.observations.cropped(client, action.observation) =>
+                } if (action.options.return_observation
+                    || matches!(action.action, super::ExternalAction::Workflow(_)))
+                    && self.observations.cropped_source(client) == Some(action.observation) =>
                 {
-                    Err(HostError::Invalid(
-                        "After a crop, omit return_observation and use desktop_observe with roi."
-                            .into(),
-                    ))
+                    Err(after_crop())
+                }
+                ExternalRequest::LegacySubmit {
+                    client, options, ..
+                } if options.return_observation
+                    && self.observations.cropped_source(client).is_some() =>
+                {
+                    Err(after_crop())
                 }
                 // Owner serializes reservations and settlement. Its control channel
                 // remains live during a Hold, including Release and GetResult.
@@ -284,7 +298,7 @@ impl Host for LocalHost {
                 ))),
                 Ok((msg, _)) => {
                     let (pending, state) = if matches!(msg, ResultMsg::Nack { .. }) {
-                        let (st, _) = self.control.client_status().await?;
+                        let (st, ..) = self.control.client_status().await?;
                         (st.review_id, st.state)
                     } else {
                         (None, SessionState::Ready)
@@ -294,7 +308,14 @@ impl Host for LocalHost {
             }?;
             // Bound optional feedback before encoding, without losing the applied outcome.
             let observation = if options.return_observation
-                && matches!(outcome, SubmissionOutcome::Applied { .. })
+                && matches!(
+                    outcome,
+                    SubmissionOutcome::Applied { .. }
+                        | SubmissionOutcome::Block(
+                            crate::control::BlockOutcome::Completed { .. }
+                                | crate::control::BlockOutcome::Aborted { .. }
+                        )
+                )
                 && let Some(frame) = frame
             {
                 inline_observation(frame, self.jpeg_encodes.clone()).await
@@ -302,6 +323,7 @@ impl Host for LocalHost {
                 None
             };
             Ok(super::SubmitReply {
+                review_progress: None,
                 outcome,
                 observation,
             })
@@ -330,6 +352,52 @@ impl Host for LocalHost {
     }
 }
 
+pub(crate) async fn workflow_observation(
+    frame: Observation,
+    deadline: tokio::time::Instant,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<HostObservation> {
+    use crate::control::block::{MAX_WORKFLOW_JPEG_BYTES, WORKFLOW_ENCODE_TIMEOUT};
+    use tokio::time::{Instant, timeout_at};
+    if frame.frame.len() > FRAME_HISTORY_BYTES || Instant::now() >= deadline {
+        return None;
+    }
+    let until = deadline.min(Instant::now() + WORKFLOW_ENCODE_TIMEOUT);
+    let stop = cancel.child_token();
+    let _stop_on_timeout = stop.clone().drop_guard();
+    let image = timeout_at(
+        until,
+        tokio::task::spawn_blocking(move || {
+            let mut data = Vec::new();
+            // Refuse oversized JPEGs at the writer, before retaining a large buffer.
+            struct Limited<'a>(&'a mut Vec<u8>, tokio_util::sync::CancellationToken);
+            impl std::io::Write for Limited<'_> {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    if self.1.is_cancelled() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    if self.0.len() + buf.len() > MAX_WORKFLOW_JPEG_BYTES {
+                        return Err(std::io::ErrorKind::FileTooLarge.into());
+                    }
+                    self.0.extend_from_slice(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            JpegEncoder::new(Limited(&mut data, stop))
+                .encode_image(frame.frame.as_ref())
+                .ok()?;
+            Some(host_observation(frame, data))
+        }),
+    )
+    .await
+    .ok()?
+    .ok()??;
+    (Instant::now() <= until).then_some(image)
+}
+
 pub(crate) async fn inline_observation(
     frame: Observation,
     encodes: Arc<AtomicU64>,
@@ -353,14 +421,20 @@ fn encode(
     JpegEncoder::new(&mut image)
         .encode_image(cropped.as_ref().unwrap_or(&obs.frame))
         .map_err(|e| HostError::Unavailable(e.to_string()))?;
-    Ok(HostObservation {
+    Ok(host_observation(obs, image))
+}
+
+fn host_observation(obs: Observation, image: Vec<u8>) -> HostObservation {
+    HostObservation {
         observation_id: obs.observation_id,
         bounds: obs.bounds,
         image,
+        #[cfg(any(all(test, unix), target_os = "macos"))]
+        ocr: None,
         monitors: obs.monitors,
         active_window: obs.active_window,
         pointer: obs.pointer,
-    })
+    }
 }
 
 #[cfg(test)]

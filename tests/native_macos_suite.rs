@@ -1,8 +1,14 @@
+use deskdive::control::RefusalCode;
 use deskdive::desktop::{DesktopError, InputSource, Rect, TextEntryEvidence};
+use deskdive::subprocess;
+#[path = "../src/desktop/macos/ax_worker.rs"]
+mod ax_worker;
 #[path = "control_support.rs"]
 pub mod support;
 #[path = "../src/overlay/macos/viewport.rs"]
 mod viewport;
+#[path = "../src/desktop/macos/voice.rs"]
+mod voice;
 use viewport::clamp_viewport;
 fn r(x: i32, y: i32, width: u32, height: u32) -> Rect {
     Rect {
@@ -174,6 +180,11 @@ fn protected_input_requires_positive_focus_evidence() {
         assert_eq!(check(missing, Ok(None)), Err(QueryFailed));
         assert_eq!(check(missing, Ok(Some("AXSearchField"))), Err(QueryFailed));
     }
+    assert_eq!(ax_attribute::<i32>(-25204, None), Err(CannotComplete));
+    assert_eq!(
+        protected::ax_focused_application::<i32>(-25204, None),
+        Err(CannotComplete)
+    );
     for invalid in [
         ax_attribute(-25204, None),
         ax_attribute(0, None),
@@ -184,6 +195,403 @@ fn protected_input_requires_positive_focus_evidence() {
 }
 #[path = "../src/desktop/macos/filter.rs"]
 mod filter;
+#[path = "../src/desktop/macos/review.rs"]
+mod review;
+
+#[test]
+fn resident_observation_requires_an_explicit_nonzero_timeout() {
+    use deskdive::config::AppConfig;
+    for (settings, expected) in [
+        ("", 0),
+        ("[screenshots]", 0),
+        ("[screenshots]\nmacos_stream_idle_secs = 0", 0),
+        ("[screenshots]\nmacos_stream_idle_secs = 4", 4),
+    ] {
+        let app = AppConfig::from_toml_str(&format!("version = 1\n[routing]\n{settings}")).unwrap();
+        assert_eq!(app.screenshots.macos_stream_idle_secs, expected);
+    }
+    let setup = function_body(MAC_SCREEN, "fn configure(");
+    assert!(
+        setup
+            .split_once("if seconds != 0")
+            .unwrap()
+            .1
+            .contains("dd_observation_create()")
+    );
+    assert!(
+        function_body(MAC_DRIVER, "fn set_stream_idle_timeout(")
+            .contains("self.stream.configure(idle)")
+    );
+    assert!(
+        function_body(DRIVER, "fn configure_macos_stream(")
+            .contains("self.set_stream_idle_timeout(")
+    );
+}
+
+#[test]
+fn resident_budget_counts_stride_and_the_overlapping_rgba_destination() {
+    use filter::stream_fits;
+    assert!(stream_fits(2048, 2048, 8192));
+    assert!(stream_fits(2047, 2048, 8196));
+    for (w, h, stride) in [
+        (2048, 2048, 8193),
+        (2047, 2048, 8197),
+        (2048, 2049, 8192),
+        (2048, 2048, 8191),
+        (3840, 2160, 15360),
+        (1, 1, usize::MAX),
+        (u32::MAX, u32::MAX, usize::MAX),
+        (0, 1, 4),
+        (1, 0, 4),
+    ] {
+        assert!(!stream_fits(w, h, stride), "{w}x{h} stride {stride}");
+    }
+    let bridge = include_str!("../src/desktop/macos/observation_stream.m");
+    let copy = function_body(bridge, "static int copy_frame(");
+    assert!(copy.contains("CVPixelBufferGetBytesPerRow(buffer)"));
+    assert!(copy.contains("dd_observation_fits(width, height, stride)"));
+    assert!(!bridge.contains("CVPixelBufferRetain"));
+}
+
+#[test]
+fn resident_read_fences_freshness_and_never_falls_through_on_error() {
+    let bridge = include_str!("../src/desktop/macos/observation_stream.m");
+    let fresh = function_body(bridge, "static bool fresh_frame(");
+    assert!(fresh.contains("SCStreamFrameInfoDisplayTime"));
+    assert!(fresh.contains("SCFrameStatusComplete"));
+    assert!(fresh.contains("displayed >= barrier && displayed <= now"));
+    let read = function_body(bridge, "int64_t dd_observation_read(");
+    assert!(read.contains("owner->barrier = mach_absolute_time()"));
+    assert!(
+        read.find("atomic_load(&owner->userStopped)").unwrap() < read.find("if (!rgba)").unwrap()
+    );
+    assert!(bridge.contains("SCStreamErrorUserStopped"));
+    assert!(!bridge.contains("SCScreenshotManager"));
+    let displays = function_body(MAC_SCREEN, "fn capture_displays(");
+    let (_, one_shot) = displays
+        .split_once("stream.read(single, excluded, generation)?")
+        .unwrap();
+    assert!(one_shot.contains("screenshots(&mut request, excluded, generation)?"));
+    assert!(
+        function_body(MAC_DRIVER, "fn retire_native_captures(").contains("self.stream.retire()")
+    );
+    assert!(
+        function_body(MAC_DRIVER, "fn native_captures_idle(")
+            .contains("self.stream.idle() && screen::captures_idle()")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn scripted_resident_stream_freshness_user_stop_and_callback_drain() {
+    #[link(name = "deskdive_capture_fixture", kind = "static")]
+    unsafe extern "C" {
+        fn dd_test_observation_stream() -> i32;
+    }
+    let line = unsafe { dd_test_observation_stream() };
+    assert_eq!(
+        line, 0,
+        "resident fixture failed at screencapturekit.m line {line}"
+    );
+}
+
+#[test]
+fn missing_canvas_distinguishes_unchanged_damage_from_clear_or_rebuild() {
+    assert!(!viewport::clear_canvas(false, Some(&[])));
+    assert!(viewport::clear_canvas(false, None));
+    assert!(viewport::clear_canvas(true, Some(&[])));
+    assert!(viewport::clear_canvas(false, Some(&[r(0, 0, 4, 4)])));
+    let appkit = include_str!("../src/overlay/macos/appkit.rs");
+    let canvas = function_body(appkit, "fn canvas(");
+    let (clear, _) = canvas.split_once("if f.patches.is_empty()").unwrap();
+    assert!(clear.contains("self.tiles.clear()") && clear.contains("null_mut()"));
+    assert!(!clear.contains("Bitmap::new"));
+}
+
+#[test]
+fn appkit_and_quartz_corroborate_one_physical_release_in_either_delivery_order() {
+    use review::{Edge, Evidence, Target};
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let presented_at = Instant::now();
+    let target = Target {
+        presentation_id: 42,
+        button: r(30, 20, 10, 8),
+        presented_at,
+        deadline: presented_at + Duration::from_secs(5),
+    };
+    let down = Edge {
+        number: 7,
+        source_id: 1,
+        timestamp_ns: 123_000_000_000,
+        pressed: true,
+    };
+    let up = Edge {
+        pressed: false,
+        timestamp_ns: down.timestamp_ns + 1,
+        ..down
+    };
+    assert!(up.physical(InputSource::Physical));
+    assert!(!up.physical(InputSource::ExternalInjected));
+    assert!(!up.physical(InputSource::Synthetic));
+    assert!(
+        !Edge {
+            timestamp_ns: 0,
+            ..up
+        }
+        .physical(InputSource::Physical)
+    );
+    assert!(down.matches_appkit(7, 123.));
+    assert!(!down.matches_appkit(8, 123.));
+    assert!(!down.matches_appkit(7, 123.001));
+    let eligible = presented_at + Duration::from_millis(250);
+    let local = (31, 27);
+    let mut evidence = Evidence::default();
+    evidence.present(Some(target));
+    evidence.appkit(down, local, eligible);
+    assert!(evidence.take().is_none());
+    assert!(evidence.tap(down, eligible));
+    let press = evidence.take().unwrap();
+    assert_eq!(
+        (press.presentation_id, press.edge, press.local),
+        (42, down, local)
+    );
+    evidence.present(Some(target));
+    let received = eligible + Duration::from_millis(50);
+    assert!(!evidence.tap(up, received));
+    assert!(evidence.take().is_none());
+    evidence.appkit(up, local, eligible + Duration::from_nanos(1));
+    let release = evidence.take().unwrap();
+    assert_eq!(release.edge, up);
+    assert_eq!(release.received_at, received);
+    assert!(evidence.take().is_none());
+    let appkit = include_str!("../src/overlay/macos/appkit.rs");
+    let emit = function_body(appkit, "fn collect_review_edges(");
+    assert!(emit.contains("UiInput::ReviewEdge") && emit.contains("NativeEventOrder::MacOs"));
+    assert!(emit.contains("received_at: hit.received_at"));
+    assert!(
+        function_body(
+            include_str!("../src/overlay/macos.rs"),
+            "fn confirms_on_release("
+        )
+        .contains("true")
+    );
+}
+
+#[test]
+fn stale_reordered_unmatched_or_replaced_review_edges_never_supply_a_release() {
+    use review::{Edge, Evidence, Target};
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let start = Instant::now();
+    let target = Target {
+        presentation_id: 9,
+        button: r(1, 2, 10, 10),
+        presented_at: start,
+        deadline: start + Duration::from_secs(1),
+    };
+    let at = start + Duration::from_millis(300);
+    let down = Edge {
+        number: 8,
+        source_id: 1,
+        timestamp_ns: 500,
+        pressed: true,
+    };
+    let up = Edge {
+        timestamp_ns: 501,
+        pressed: false,
+        ..down
+    };
+    let local = (2, 2);
+    let armed = || {
+        let mut evidence = Evidence::default();
+        evidence.present(Some(target));
+        evidence.tap(down, at);
+        evidence.appkit(down, local, at);
+        assert_eq!(evidence.take().unwrap().edge, down);
+        evidence
+    };
+    for edge in [
+        Edge {
+            timestamp_ns: 499,
+            ..up
+        },
+        Edge {
+            timestamp_ns: 500,
+            ..up
+        },
+        Edge { source_id: 2, ..up },
+        Edge { number: 9, ..up },
+    ] {
+        let mut evidence = armed();
+        evidence.appkit(edge, local, at);
+        evidence.tap(edge, at);
+        assert!(evidence.take().is_none());
+    }
+    for replaced in [
+        None,
+        Some(Target {
+            presentation_id: 10,
+            ..target
+        }),
+    ] {
+        let mut evidence = armed();
+        evidence.present(replaced);
+        evidence.tap(up, at);
+        evidence.appkit(up, local, at);
+        assert!(evidence.take().is_none());
+    }
+    let mut mismatch = armed();
+    mismatch.tap(up, at);
+    mismatch.appkit(
+        Edge {
+            timestamp_ns: 502,
+            ..up
+        },
+        local,
+        at,
+    );
+    assert!(mismatch.take().is_none());
+    let mut outside = armed();
+    outside.tap(up, at);
+    outside.appkit(up, (11, 2), at);
+    assert!(outside.take().is_none());
+    let mut stale = Evidence::default();
+    stale.present(Some(target));
+    stale.tap(down, at);
+    stale.appkit(down, local, start + Duration::from_millis(249));
+    assert!(stale.take().is_none());
+}
+
+#[test]
+fn unqualified_webview_preview_and_interactive_menu_or_dialog_block_the_anchor() {
+    let own = std::process::id() as i32;
+    for (owner, title, pid, id) in [
+        ("WKWebView", "Drag Preview", own + 1, 7),
+        ("WKWebView", "Menu", own + 1, 8),
+        ("WKWebView", "Dialog", own + 1, 9),
+        ("DeskDive", "Menu", own, 8),
+        ("DeskDive", "Dialog", own, 9),
+    ] {
+        assert!(!filter::is_cursor(25, 25, Some(owner), Some(title)));
+        assert!(!filter::is_canvas(id, pid, 7));
+    }
+    assert!(filter::is_canvas(7, own, 7));
+    let hit = function_body(MAC_SCREEN, "fn window_in_list(");
+    assert!(hit.contains("if !filter::is_canvas("));
+    assert!(!hit.contains("kCGWindowAlpha") && !hit.contains("WKWebView"));
+}
+
+#[test]
+fn only_the_exact_native_cursor_can_be_ignored_at_the_anchor() {
+    let level = 2_147_483_630; // The key (19) is not the level.
+    let cursor = |layer, owner, name| filter::is_cursor(layer, level, owner, name);
+    assert!(cursor(level, Some("Window Server"), Some("Cursor")));
+    for (layer, owner, name) in [
+        (19, Some("Window Server"), Some("Cursor")),
+        (level - 1, Some("Window Server"), Some("Cursor")),
+        (level, Some("Window server"), Some("Cursor")),
+        (level, Some("Window Server"), Some("Cursor ")),
+        (level, Some("Window Server"), Some("Cursor\0menu")),
+        (level, Some("Window Server"), Some("Menu")),
+        (level, Some("WKWebView"), Some("Cursor")),
+        (level, None, Some("Cursor")),
+        (level, Some("Window Server"), None),
+    ] {
+        assert!(!cursor(layer, owner, name));
+    }
+    let hit = function_body(MAC_SCREEN, "fn window_in_list(");
+    assert!(hit.contains("CGWindowLevelForKey(19)"));
+    assert!(hit.contains("filter::is_cursor("));
+    assert!(!hit.contains("kCGWindowAlpha"));
+}
+
+#[test]
+fn recording_waits_for_a_display_commit_and_suppresses_until_stop() {
+    use std::time::Duration;
+    let (send, mut display) = tokio::sync::mpsc::channel(1);
+    let request = std::thread::spawn(move || {
+        let request: voice::SuppressVoice = display.blocking_recv().unwrap();
+        assert!(!request.until_stop.is_cancelled());
+        request.displayed.send(()).unwrap();
+        request.until_stop
+    });
+    let latch = voice::suppress(&send, Duration::from_secs(1)).unwrap();
+    let hidden = request.join().unwrap();
+    assert!(!hidden.is_cancelled());
+    drop(latch);
+    assert!(hidden.is_cancelled());
+
+    let recorder = include_str!("../src/recording/macos_recorder.m");
+    let (_, filter) = recorder
+        .split_once("if (app.processID == getpid())")
+        .unwrap();
+    let (_, before_capture) = filter
+        .split_once("excludingApplications:@[app] exceptingWindows:@[]")
+        .unwrap();
+    let (before_capture, _) = before_capture
+        .split_once("[_stream startCaptureWithCompletionHandler:")
+        .unwrap();
+    assert!(before_capture.contains("if (!filter)"));
+    assert!(before_capture.contains("!suppress(context)) return DDVoiceUnconfirmed"));
+    let worker = include_str!("../src/recording/macos.rs");
+    let start = function_body(worker, "fn start(");
+    assert!(start.contains("if req.settings.include_hud"));
+    assert!(start.find("dd_recorder_stop(").unwrap() < start.find("drop(voice_latch)").unwrap());
+}
+
+#[test]
+fn missing_late_or_disconnected_display_ack_fails_recording_start() {
+    use std::time::Duration;
+    let (send, mut display) = tokio::sync::mpsc::channel(1);
+    assert!(voice::suppress(&send, Duration::ZERO).is_none());
+    let late = display.try_recv().unwrap();
+    assert!(late.until_stop.is_cancelled());
+    assert!(late.displayed.send(()).is_err());
+    drop(display);
+    assert!(voice::suppress(&send, Duration::from_secs(1)).is_none());
+}
+
+#[test]
+fn macos_alias_bundle_ids_are_exact_and_never_paths_or_patterns() {
+    let native = "com.example.code-editor";
+    assert!(filter::bundle_id_matches(native, native));
+    for id in [
+        "code-editor",
+        "com.example.Code-editor",
+        "com.example.*",
+        "com.example.code-editor ",
+    ] {
+        assert!(!filter::bundle_id_matches(id, native));
+    }
+    for invalid in [
+        "",
+        ".app",
+        "app..bundle",
+        "/Applications/Foo.app",
+        "*",
+        "foo bar",
+    ] {
+        assert!(!filter::bundle_id_matches(invalid, invalid));
+    }
+}
+
+#[test]
+fn one_quartz_list_supplies_unfiltered_coverage_then_independent_foreground_and_hit() {
+    let preflight = function_body(MAC_SCREEN, "fn preflight(");
+    assert_eq!(preflight.matches("window::copy_window_info(").count(), 1);
+    assert!(!preflight.contains("kCGWindowListExcludeDesktopElements"));
+    let (_, after_coverage) = preflight
+        .split_once("list_coverage(pin.bounds, apps, &displays, &list)")
+        .unwrap();
+    assert_eq!(after_coverage.matches("window_in_list(&list,").count(), 2);
+    assert!(after_coverage.contains("apps, None, false"));
+    assert!(after_coverage.contains("apps, Some(point), false"));
+    let windows = function_body(MAC_SCREEN, "fn window_in_list(");
+    assert!(!windows.contains("copy_window_info("));
+    assert!(windows.contains("frontmostApplication"));
+    assert!(windows.contains("anchor.is_none()"));
+}
 #[test]
 fn filters_survive_only_unchanged_or_shrinking_visibility() {
     use filter::FilterCacheState;
@@ -1181,6 +1589,10 @@ mod entry_policy {
                     "{result:?}"
                 );
                 assert_eq!(control.status().await.unwrap().review_id, None);
+                if reason == "protected_entry" {
+                    assert!(control.resume().await.is_err());
+                    control.resume_local().await.unwrap();
+                }
             }
             assert!(desktop.io.applied.lock().unwrap().is_empty());
             control.stop().await.unwrap();
@@ -1190,17 +1602,22 @@ mod entry_policy {
     #[tokio::test]
     async fn protected_finding_survives_a_timeout_for_the_same_quartz_target() {
         let (desktop, control) = start(TextEntryEvidence::Protected, support::config(), true).await;
+        // The simulated probe supplies no AX window identity. Establish it before entry.
+        control.observe(Default::default()).await.unwrap();
         assert!(matches!(
             submit(&control, chord(&["a"])).await,
             ResultMsg::Failed(ref reason) if reason == "protected_entry"
         ));
+        assert_eq!(desktop.io.captures.load(Ordering::Relaxed), 1);
         *desktop.entry.lock().unwrap() = TextEntryEvidence::Unavailable;
+        control.resume_local().await.unwrap();
         for update in text_actions() {
             let result = submit(&control, update).await;
             assert!(
                 matches!(result, ResultMsg::Failed(ref reason) if reason == "protected_entry"),
                 "{result:?}"
             );
+            control.resume_local().await.unwrap();
         }
         assert!(desktop.io.applied.lock().unwrap().is_empty());
         // A newer matching clear sample can actually admit input again.
@@ -1326,9 +1743,11 @@ fn quartz_native_paths_use_retained_strokes_and_the_repeat_aware_f8_latch() {
 fn capture_path_has_no_ax_focus_reads() {
     let (screen, _) = MAC_SCREEN.split_once("#[cfg(test)]").unwrap();
     for source in [
-        function_body(DRIVER, "fn observe_inner("),
+        function_body(DRIVER, "fn capture_frame("),
+        function_body(DRIVER, "fn publish("),
         function_body(MAC_DRIVER, "fn monitors(&self)"),
         function_body(MAC_DRIVER, "fn capture(&self,"),
+        function_body(MAC_DRIVER, "fn capture_scaled("),
         function_body(MAC_DRIVER, "fn active_window("),
         function_body(MAC_DRIVER, "fn probe_app_exclusion("),
         function_body(MAC_DRIVER, "fn pointer(&self)"),
@@ -1366,7 +1785,8 @@ fn ax_worker_retains_native_capacity_until_the_query_really_returns() {
     let ax = include_str!("../src/desktop/semantic/ax.rs");
     assert!(ax.contains("static SNAPSHOT: Mutex<()>"));
     assert!(ax.contains("static ENTRY: Mutex<()>"));
-    let native = function_body(ax, "async fn native<");
+    let worker = include_str!("../src/desktop/macos/ax_worker.rs");
+    let native = function_body(worker, "async fn native<");
     assert!(native.contains(".try_lock()"));
     assert!(native.contains("std::thread::Builder::new()"));
     assert!(!native.contains("spawn_blocking"));
@@ -1374,16 +1794,187 @@ fn ax_worker_retains_native_capacity_until_the_query_really_returns() {
     assert!(!query.contains("drop(guard)"));
     assert!(rest.find("drop(guard)").unwrap() < rest.find("reply.send(sample)").unwrap());
     assert!(function_body(ax, "fn snapshot<'a>(").contains("native(&SNAPSHOT,"));
+    assert!(function_body(ax, "fn snapshot<'a>(").contains("retry_snapshot("));
     assert!(function_body(ax, "fn focused_entry(").contains("native(&ENTRY,"));
+    assert!(!function_body(ax, "fn focused_entry(").contains("retry_snapshot("));
     let entry = function_body(ax, "async fn text_entry(");
+    assert!(!entry.contains("retry_snapshot("));
     assert!(entry.contains(".run(STATELESS_TIMEOUT,"));
     assert!(entry.contains("native(&ENTRY,"));
-    assert!(entry.contains("unwrap_or(TextEntryEvidence::Unavailable)"));
+    assert!(entry.contains("(TextEntryEvidence::Unavailable, None)"));
+    assert!(entry.contains("(reason.evidence(), None)"));
+}
+
+#[test]
+fn quartz_checks_the_ax_sample_on_the_posting_task_before_each_complete_unit() {
+    let ax = include_str!("../src/desktop/semantic/ax.rs");
+    let query = function_body(ax, "fn checked_entry(");
+    assert_eq!(query.matches("accessibility::entry(").count(), 1);
+    for stage in ["trust", "secure_input", "focus_consistency"] {
+        assert!(query.contains(stage));
+    }
+    let sample = function_body(ax, "async fn text_entry(");
+    assert_eq!(sample.matches("checked_entry(").count(), 1);
+    assert!(sample.contains("(evidence, Some(window))"));
+    assert!(
+        function_body(MAC_DRIVER, "async fn text_entry_evidence(").contains("sampled_in(window)")
+    );
+    let typing = function_body(MAC_DRIVER, "async fn type_text(");
+    assert_eq!(typing.matches("semantic::ax::text_entry(").count(), 1);
+    assert!(!typing.contains("active_window("));
+    assert!(!typing.contains("preflight_target("));
+    let mut remaining = typing;
+    for step in [
+        "protected::type_text(",
+        "edge.check()?",
+        "semantic::ax::text_entry(",
+        "window.as_ref() != Some(&expected)",
+        "RefusalCode::StaleTarget",
+        "edge.check()?",
+        "edge.dispatched()",
+        "post(&down)",
+        "post(&up)",
+    ] {
+        remaining = remaining.split_once(step).expect(step).1;
+    }
+    let posting = typing.split_once("edge.dispatched()").unwrap().1;
+    assert!(
+        !posting
+            .split_once("post(&up)")
+            .unwrap()
+            .0
+            .contains(".await")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ax_snapshot_retries_only_early_transient_root_failures_once() {
+    use protected::ProtectedEntryReason::*;
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep};
+    for (reason, delay, expected) in [
+        (CannotComplete, 0, 2),
+        (CannotComplete, 80, 2),
+        (CannotComplete, 81, 1),
+        (QueryFailed, 0, 1),
+        (SecureInput, 0, 1),
+        (SecureField, 0, 1),
+        (Unsupported, 0, 1),
+        (Untrusted, 0, 1),
+    ] {
+        let mut starts = Vec::new();
+        let start = Instant::now();
+        let result =
+            ax_worker::retry_snapshot::<(), _>(subprocess::STATELESS_TIMEOUT, |deadline| {
+                assert_eq!(deadline, start + Duration::from_millis(250));
+                starts.push(start.elapsed());
+                async move {
+                    if delay > 0 {
+                        sleep(Duration::from_millis(delay)).await;
+                    }
+                    Ok(Err(reason))
+                }
+            })
+            .await;
+        assert!(result.is_err());
+        assert_eq!(starts.len(), expected, "{reason:?} at {delay}");
+        if expected == 2 {
+            assert_eq!(starts[1], Duration::from_millis(delay + 20));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ax_retry_deadline_includes_both_attempts_and_cancellable_delay() {
+    use protected::ProtectedEntryReason::CannotComplete;
+    use std::time::Duration;
+    use tokio::time::{Instant, sleep};
+    for (budget, second, attempts, success) in [
+        (20, 0, 1, false),
+        (250, 229, 2, true),
+        (250, 230, 2, false),
+        (500, 600, 2, false),
+    ] {
+        let start = Instant::now();
+        let mut n = 0;
+        let result = ax_worker::retry_snapshot(Duration::from_millis(budget), |_| {
+            n += 1;
+            let first = n == 1;
+            async move {
+                if first {
+                    return Ok(Err(CannotComplete));
+                }
+                sleep(Duration::from_millis(second)).await;
+                Ok(Ok(()))
+            }
+        })
+        .await;
+        assert_eq!(n, attempts);
+        assert_eq!(result.is_ok(), success);
+        assert!(start.elapsed() <= Duration::from_millis(250));
+    }
+    let mut n = 0;
+    {
+        let mut pending = Box::pin(ax_worker::retry_snapshot::<(), _>(
+            subprocess::STATELESS_TIMEOUT,
+            |_| {
+                n += 1;
+                std::future::ready(Ok(Err(CannotComplete)))
+            },
+        ));
+        assert!(futures::poll!(&mut pending).is_pending());
+    }
+    tokio::time::advance(Duration::from_millis(30)).await;
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn cancelled_ax_snapshot_keeps_the_native_slot_and_entry_stays_single_shot() {
+    use ax_worker::native;
+    use subprocess::HelperKind::{SemanticEntry, SemanticSnapshot};
+    use tokio::sync::{Mutex, oneshot};
+    static SNAPSHOT: Mutex<()> = Mutex::const_new(());
+    static ENTRY: Mutex<()> = Mutex::const_new(());
+    let (ready, started) = oneshot::channel();
+    let (resume, blocked) = std::sync::mpsc::channel();
+    let mut stalled = Box::pin(native(&SNAPSHOT, SemanticSnapshot, move || {
+        ready.send(()).unwrap();
+        blocked.recv().unwrap();
+        Ok(())
+    }));
+    assert!(futures::poll!(&mut stalled).is_pending());
+    started.await.unwrap();
+    drop(stalled);
+    assert!(
+        native(&SNAPSHOT, SemanticSnapshot, || Ok(()))
+            .await
+            .is_err()
+    );
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = attempts.clone();
+    assert!(
+        native::<()>(&ENTRY, SemanticEntry, move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err(DesktopError::Unavailable("transient".into()))
+        })
+        .await
+        .is_err()
+    );
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    resume.send(()).unwrap();
+    drop(SNAPSHOT.lock().await);
+    native(&SNAPSHOT, SemanticSnapshot, || Ok(()))
+        .await
+        .unwrap();
 }
 
 #[test]
 fn exclusion_proof_uses_all_native_windows_and_full_source_before_publication() {
-    let probe = function_body(MAC_SCREEN, "fn app_coverage(");
+    let probe = [
+        function_body(MAC_SCREEN, "fn app_coverage("),
+        function_body(MAC_SCREEN, "fn list_coverage("),
+    ]
+    .concat();
     assert!(probe.contains("kCGWindowListOptionOnScreenOnly"));
     assert!(probe.contains("source.contains(s.pixels.x, s.pixels.y)"));
     assert!(probe.contains("s.points.is_intersects(&rect)"));
@@ -1394,6 +1985,8 @@ fn exclusion_proof_uses_all_native_windows_and_full_source_before_publication() 
         "kCGWindowOwnerName",
         "kCGWindowLayer",
         "kCGWindowListExcludeDesktopElements",
+        "is_cursor",
+        "kCGWindowAlpha",
     ] {
         assert!(
             !probe.contains(forbidden),
@@ -1404,18 +1997,24 @@ fn exclusion_proof_uses_all_native_windows_and_full_source_before_publication() 
     assert!(coverage.contains("intersects == Some(false)"));
     assert!(coverage.contains("intersects.is_none()"));
     assert!(coverage.contains("_ => AppCoverage::Uncertain"));
-    let observe = function_body(DRIVER, "fn observe_inner(");
+    let observe = function_body(DRIVER, "fn capture_frame(");
     let (first, second) = observe.split_once("coverage()?;").unwrap();
-    assert!(!first.contains("driver.capture(bounds)"));
-    let (capture, publish) = second.split_once("coverage()?;").unwrap();
-    assert!(capture.contains("driver.capture(bounds)"));
+    assert!(!first.contains("driver.capture(bounds)") && !first.contains("driver.capture_scaled("));
+    let (capture, _) = second.split_once("coverage()?;").unwrap();
+    assert!(capture.contains("driver.capture_scaled(bounds, output)"));
     assert!(
         capture.contains("driver.active_window(apps)") || capture.contains(".active_window(apps)")
     );
     assert!(capture.contains("semantic::app_excluded"));
-    assert!(!capture.contains("core.sequence.fetch_add"));
-    assert!(publish.contains("if !publish"));
-    assert!(publish.contains("core.sequence.fetch_add"));
+    // Workers cannot publish late after cancellation. Only foreground callers
+    // commit the result of a successful capture to the sequence and history.
+    assert!(!observe.contains("core.sequence.fetch_add"));
+    assert!(!observe.contains("publish("));
+    let foreground = function_body(DRIVER, "fn observe(&self,");
+    assert!(foreground.contains("capture(self, request).await?"));
+    assert!(foreground.contains("publish("));
+    assert!(!function_body(DRIVER, "fn observe_passive(").contains("publish("));
+    assert!(function_body(DRIVER, "fn publish(").contains("core.sequence.fetch_add"));
 }
 
 #[test]
@@ -1847,7 +2446,9 @@ int main(int argc, const char **argv) {
             .await
             .expect("independent AX entry worker");
         assert_eq!(entry.sample.state, EntryState::Clear, "{entry:?}");
-        assert_eq!(entry.window.unwrap().id, id);
+        let window = entry.window.unwrap();
+        assert_eq!(window.id, id);
+        assert_eq!(window.app.as_deref(), Some(BUNDLE_ID));
     }
 
     fn target(desktop: &MacDesktop, frame: &Observation) -> TargetBinding {
@@ -2342,8 +2943,12 @@ int main(int argc, const char **argv) {
             },
         ] {
             assert!(matches!(
-                desktop.apply(frame.observation_id, primitive, Default::default()).await,
-                Err(DesktopError::Unavailable(reason)) if reason.contains("Protected")
+                desktop
+                    .apply(frame.observation_id, primitive, Default::default())
+                    .await,
+                Err(DesktopError::Preflight(
+                    deskdive::control::RefusalCode::ProtectedEntry
+                ))
             ));
             assert!(desktop.held_inputs().unwrap().clear());
         }
@@ -2383,12 +2988,24 @@ int main(int argc, const char **argv) {
             let window = fixture.launch(&display.id, true, false);
             let native = desktop();
             let frame = focused_frame(&native, &window.id, &window.display).await;
+            let identity = native.window_identity(&frame).unwrap();
+            assert_eq!(identity.app.as_deref(), Some(BUNDLE_ID));
+            assert_eq!(frame.active_window.as_ref().unwrap().app, identity.app);
             let ax = coordinator();
             assert_clear_entry(&ax, &window.id).await;
             let binding = native.binding().reference;
             let sample = ax.snapshot(binding, 1, &[], LIMITS).await.unwrap();
             assert_eq!(sample.window.id, window.id);
+            assert_eq!(sample.window, identity);
             assert!(!sample.nodes.is_empty());
+            let unrelated = ["com.deskdive.w38.absent".into()];
+            assert_eq!(
+                ax.snapshot(binding, 1, &unrelated, LIMITS)
+                    .await
+                    .unwrap()
+                    .window,
+                identity
+            );
             let apps = [BUNDLE_ID.to_uppercase()];
             // Fresh driver policy, with the actual untitled fixture visible.
             let excluded = desktop();
@@ -2446,6 +3063,16 @@ int main(int argc, const char **argv) {
         let window = fixture.launch(&initial.monitors[0].id, false, false);
         let native = desktop();
         let frame = focused_frame(&native, &window.id, &window.display).await;
+        let identity = native.window_identity(&frame).unwrap();
+        assert_eq!(identity.app, None);
+        assert_eq!(
+            coordinator()
+                .snapshot(native.binding().reference, 1, &[], LIMITS)
+                .await
+                .unwrap()
+                .window,
+            identity
+        );
         let apps = ["com.deskdive.w38.absent".into()];
         assert_eq!(native.app_coverage(frame.bounds, &[]), AppCoverage::Covered);
         native.configure_exclusions(&apps).unwrap();

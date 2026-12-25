@@ -1,9 +1,12 @@
 //! Physical-pixel Win32 desktop. No window handles cross thread boundaries.
 
+mod capture;
 mod focus;
 pub(crate) mod gdi;
 mod input;
 mod launcher;
+pub(crate) mod pixels;
+pub(crate) mod wgc;
 
 use std::{
     io,
@@ -27,11 +30,21 @@ use windows_sys::{
     core::{PCWSTR, w},
 };
 
-use super::*;
+use super::{driver::Action, *};
+use crate::control::{RefusalCode, StepRef};
+use crate::overlay::{RECORDING_TILE_EDGE, RecordingTile};
+pub(crate) use focus::registered_window;
 pub(super) use focus::{excluded_class, foreground_identity};
 use gdi::{Dib, PhysicalPixels};
+pub(crate) use input::{
+    ConfirmationHit, OverlayRelease, set_confirmation_hit, take_overlay_release,
+};
 pub(crate) use input::{ReviewScrollHit, is_own_input, take_overlay_press, take_overlay_wheel};
+pub(crate) use launcher::{Launcher, ResolvedLaunch};
+use win32_plan::text::{self, Editor, TextTarget, TextUnit};
 
+pub(crate) const PIXEL_PROOF: PCWSTR = w!("DeskDive.PixelProof");
+pub(crate) const WGC_DISPLAYS: PCWSTR = w!("DeskDive.WgcDisplays");
 pub(crate) const PILL_PROPERTY: PCWSTR = w!("DeskDive.Pill");
 /// Published by the HUD only for a displayed scrollable trusted card.
 /// Clear on hide, replacement or withdrawal. Ordinary Pill and Panel hits never qualify.
@@ -43,11 +56,53 @@ pub(crate) static VISIBILITY_HOOK: Mutex<Option<HideHook>> = Mutex::new(None);
 // Back-to-back VK_PACKET bursts drop or repeat characters in Win11 Notepad; 5 ms still fails, 10 ms holds, 15 ms adds margin.
 const TEXT_CHAR_GAP: std::time::Duration = std::time::Duration::from_millis(15);
 
+tokio::task_local! {
+    // Action runs a full preflight before type_text. Keep its cancellation
+    // and elevation reporting for each subsequent foreground-only probe.
+    static TEXT_UNIT: ();
+    static ADMIT_EDITOR: AdmissionProbe;
+    pub(crate) static TEXT_STEP: StepRef;
+}
+
+struct AdmissionProbe {
+    step: StepRef,
+    multiline: bool,
+    result: std::cell::Cell<Option<Result<TextTarget, RefusalCode>>>,
+}
+
+/// Preserve the backend trait for wrappers and simulated desktops. Only a
+/// Win32 driver taking this probe binds an editor to the admitting step.
+pub(crate) async fn admit_text(
+    step: StepRef,
+    multiline: bool,
+    probe: impl Future<Output = Result<TextEntryEvidence, DesktopError>>,
+) -> Result<(TextEntryEvidence, Option<Result<TextTarget, RefusalCode>>), DesktopError> {
+    let admission = AdmissionProbe {
+        step,
+        multiline,
+        result: Default::default(),
+    };
+    ADMIT_EDITOR
+        .scope(admission, async {
+            let entry = probe.await?;
+            Ok((entry, ADMIT_EDITOR.with(|p| p.result.take())))
+        })
+        .await
+}
+
+// capture_frame brackets the pixel read with two active_window calls on
+// the same blocking thread. Only the post-capture WindowInfo is retained.
+thread_local! {
+    static AFTER_CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone)]
 pub struct Win32Desktop {
     core: Arc<DesktopCore>,
+    captures: Arc<capture::Captures>,
     capabilities: Capabilities,
     keys: Arc<Mutex<input::Keys>>,
+    editor: Arc<Mutex<Option<(StepRef, Editor)>>>,
     scroll_owners: Arc<Mutex<input::ScrollOwners>>,
     launcher: Arc<launcher::Launcher>,
     semantics: Option<Arc<semantic::SemanticCoordinator>>,
@@ -62,6 +117,7 @@ impl Win32Desktop {
         let monitoring = input::Hooks::install().is_ok();
         let desktop = Self {
             core: Arc::default(),
+            captures: Arc::default(),
             capabilities: Capabilities {
                 capture: true,
                 capture_exclusion: probe_exclusion(),
@@ -74,6 +130,7 @@ impl Win32Desktop {
                 }),
             },
             keys: Arc::default(),
+            editor: Arc::default(),
             scroll_owners: Arc::default(),
             launcher: Arc::new(launcher::Launcher::discover()),
             semantics: semantic::platform(Instant::now()).map(Arc::new),
@@ -101,11 +158,11 @@ impl Win32Desktop {
 
 static APP_LAUNCHER: OnceLock<launcher::Launcher> = OnceLock::new();
 
-/// Start one local application on Windows using cached discovery and `ShellExecuteExW`.
-pub async fn launch_app(target: &str) -> Result<(), DesktopError> {
+/// Perform discovery once. Dispatch uses only this resolved destination.
+pub(crate) async fn resolve_launch_target(target: &str) -> Result<ResolvedLaunch, DesktopError> {
     APP_LAUNCHER
         .get_or_init(launcher::Launcher::discover)
-        .launch(target)
+        .resolve(target)
         .await
 }
 
@@ -164,8 +221,8 @@ unsafe extern "system" {
 }
 
 /// Owned by the HUD thread while any unprotected window is visible, or by
-/// the capture thread through GdiFlush. A remap can wait out an in-flight
-/// blit even when its async caller has already cancelled.
+/// the reader through GdiFlush or closure of the one-shot WGC pool. A remap
+/// waits out the read even when its async caller has already cancelled.
 pub(crate) struct CaptureGuard(OwnedHandle);
 
 impl Drop for CaptureGuard {
@@ -231,7 +288,10 @@ fn window_class(hwnd: HWND) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&class[..len as usize]))
 }
 
-fn focused_editable(hwnd: HWND) -> Option<bool> {
+/// Return the actual child HWND when one exists. A root HWND on its own
+/// provides no editor identity. Never send a window message in a unit check.
+fn focused_editable(hwnd: HWND, probe_scintilla: bool) -> Option<(Option<usize>, TextTarget)> {
+    use TextTarget::*;
     let mut gui = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -241,14 +301,24 @@ fn focused_editable(hwnd: HWND) -> Option<bool> {
             return None;
         }
         let focus = gui.hwndFocus;
-        if gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
+        if GetAncestor(focus, GA_ROOT) != hwnd
+            || focus::process_id(focus)? != focus::process_id(hwnd)?
+        {
+            return None;
+        }
+        let child = (focus != hwnd).then_some(focus as usize);
+        let disabled = gui.flags
+            & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE)
             != 0
             || IsWindowEnabled(focus) == 0
-        {
-            return Some(false);
-        }
+            || IsWindowEnabled(hwnd) == 0;
         let class = window_class(focus)?.to_ascii_lowercase();
-        if class == "scintilla" {
+        let target = if class == "edit" || class.starts_with("richedit") {
+            SetLastError(0);
+            let style = GetWindowLongW(focus, GWL_STYLE);
+            win32_plan::edit_style_editable(style, GetLastError())?;
+            text::edit_target(style)
+        } else if class == "scintilla" && probe_scintilla && !disabled {
             const SCI_GETREADONLY: u32 = 2140;
             let mut readonly = 0;
             let ok = SendMessageTimeoutW(
@@ -260,14 +330,22 @@ fn focused_editable(hwnd: HWND) -> Option<bool> {
                 50,
                 &mut readonly,
             );
-            return (ok != 0).then_some(readonly == 0);
-        }
-        if class == "edit" || class.starts_with("richedit") {
-            SetLastError(0);
-            let style = GetWindowLongW(focus, GWL_STYLE);
-            return win32_plan::edit_style_editable(style, GetLastError());
-        }
-        Some(false)
+            if ok != 0 && readonly == 0 {
+                NativeMultiline
+            } else {
+                ReadOnly
+            }
+        } else {
+            Unknown
+        };
+        Some((
+            child,
+            if disabled && target != Protected {
+                ReadOnly
+            } else {
+                target
+            },
+        ))
     }
 }
 
@@ -275,7 +353,7 @@ pub(crate) fn enumerate_monitors() -> Result<Vec<MonitorInfo>, DesktopError> {
     enumerate_topology().map(|(monitors, _)| monitors)
 }
 
-pub(super) fn enumerate_topology() -> Result<(Vec<MonitorInfo>, u64), DesktopError> {
+pub(crate) fn enumerate_topology() -> Result<(Vec<MonitorInfo>, u64), DesktopError> {
     let _pixels = PhysicalPixels::enter().map_err(backend)?;
     let mut handles: Vec<HMONITOR> = Vec::new();
     let ok = unsafe {
@@ -300,6 +378,105 @@ pub(super) fn enumerate_topology() -> Result<(Vec<MonitorInfo>, u64), DesktopErr
     Ok((monitors, revision))
 }
 
+// This also covers a stand-alone observer that has no in-process HUD hook.
+// A window hidden and flushed by that hook contributes no pixels.
+struct Coverage {
+    bounds: Rect,
+    revision: u64,
+    wgc_display: usize,
+}
+
+impl Coverage {
+    fn check(&self) -> Result<(), DesktopError> {
+        unsafe extern "system" fn inspect(hwnd: HWND, data: LPARAM) -> i32 {
+            let source = unsafe { &*(data as *const Coverage) };
+            if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
+                return 1;
+            }
+            let mut affinity = WDA_NONE;
+            let known = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 };
+            if window_class(hwnd).as_deref() == Some("DeskDive.Layer") {
+                return i32::from(capture::proven(
+                    known && affinity == WDA_EXCLUDEFROMCAPTURE,
+                    source.revision,
+                    unsafe { GetPropW(hwnd, PIXEL_PROOF) } as usize,
+                    unsafe { GetPropW(hwnd, WGC_DISPLAYS) } as usize,
+                    source.wgc_display,
+                ));
+            }
+            if known && affinity != WDA_NONE {
+                // A protected window wholly outside the source is harmless.
+                let Some(r) = focus::outer_bounds(hwnd) else {
+                    return 0;
+                };
+                let b = source.bounds;
+                return i32::from(
+                    r.x.saturating_add_unsigned(r.width) <= b.x
+                        || r.y.saturating_add_unsigned(r.height) <= b.y
+                        || b.x.saturating_add_unsigned(b.width) <= r.x
+                        || b.y.saturating_add_unsigned(b.height) <= r.y,
+                );
+            }
+            1
+        }
+
+        let foreground = unsafe { GetForegroundWindow() };
+        if !foreground.is_null()
+            && matches!(
+                focused_editable(foreground, false),
+                Some((_, TextTarget::Protected))
+            )
+            || unsafe { EnumWindows(Some(inspect), std::ptr::from_ref(self) as LPARAM) } == 0
+        {
+            return Err(DesktopError::Unavailable(
+                "Protected content or unverified HUD exclusion".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn clean_frame(
+    bounds: Rect,
+    output: (u32, u32),
+    read: &capture::Read<'_>,
+) -> Result<RgbaImage, DesktopError> {
+    let _pixels = PhysicalPixels::enter().map_err(backend)?;
+    let guard = reserve_clean_capture().map_err(|e| DesktopError::Unavailable(e.to_string()))?;
+    if read.retired() {
+        return Err(DesktopError::Cancelled);
+    }
+    let (monitors, revision) = enumerate_topology()?;
+    let unavailable = |e: wgc::Error| match e {
+        wgc::Error::Retired => DesktopError::Cancelled,
+        _ => DesktopError::Unavailable(e.to_string()),
+    };
+    let source = wgc::prepare(bounds).map_err(unavailable)?;
+    let wgc_display = if source.is_some() {
+        monitors
+            .iter()
+            .position(|m| m.bounds == bounds)
+            .and_then(|index| 1usize.checked_shl(index as u32))
+            .ok_or_else(|| DesktopError::Unavailable("WGC display changed".into()))?
+    } else {
+        0
+    };
+    let coverage = Coverage {
+        bounds,
+        revision,
+        wgc_display,
+    };
+    coverage.check()?;
+    let frame = match source {
+        Some(capture) => capture
+            .observe(&guard, output, Some(read))
+            .map_err(unavailable)?,
+        None => Dib::capture(bounds).map_err(backend)?,
+    };
+    coverage.check()?;
+    Ok(frame)
+}
+
 impl Driver for Win32Desktop {
     fn core(&self) -> &DesktopCore {
         &self.core
@@ -315,25 +492,52 @@ impl Driver for Win32Desktop {
         enumerate_monitors()
     }
 
+    fn retire_native_captures(&self) {
+        self.captures.retire();
+    }
+
+    fn native_captures_idle(&self) -> bool {
+        self.captures.idle()
+    }
+
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+        self.capture_scaled(bounds, (bounds.width, bounds.height))
+    }
+
+    fn capture_scaled(&self, bounds: Rect, output: (u32, u32)) -> Result<RgbaImage, DesktopError> {
         // The blocking reader can outlive a cancelled observe() future. Nest
         // its own acknowledgement with Work/Watcher, also covering direct reads.
+        AFTER_CAPTURE.set(false);
+        let read = self.captures.begin();
         let hook = VISIBILITY_HOOK.lock().unwrap().clone();
-        let read = || {
-            Dib::capture(bounds).map_err(|e| {
-                if e.kind() == io::ErrorKind::WouldBlock {
-                    DesktopError::Unavailable(e.to_string())
-                } else {
-                    backend(e)
-                }
-            })
+        let result = if let Some(hook) = hook {
+            let result = hook(true)
+                .map_err(DesktopError::Unavailable)
+                .and_then(|()| clean_frame(bounds, output, &read));
+            // The interprocess guard must be released before the HUD remaps.
+            hook(false).map_err(DesktopError::Unavailable)?;
+            result
+        } else {
+            clean_frame(bounds, output, &read)
         };
-        let Some(hook) = hook else { return read() };
-        let result = hook(true)
-            .map_err(DesktopError::Unavailable)
-            .and_then(|()| read());
-        hook(false).map_err(DesktopError::Unavailable)?;
-        result
+        let frame = result?;
+        let frame = if frame.dimensions() == output {
+            frame
+        } else if frame.dimensions() == (bounds.width, bounds.height) {
+            image::imageops::resize(
+                &frame,
+                output.0,
+                output.1,
+                image::imageops::FilterType::Triangle,
+            )
+        } else {
+            return Err(DesktopError::Backend("capture geometry".into()));
+        };
+        if read.retired() {
+            return Err(DesktopError::Cancelled);
+        }
+        AFTER_CAPTURE.set(true);
+        Ok(frame)
     }
 
     fn probe_app_exclusion(&self, source: Rect, excluded_apps: &[String]) -> AppCoverage {
@@ -344,6 +548,7 @@ impl Driver for Win32Desktop {
         &self,
         apps: &[String],
     ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        let retained = AFTER_CAPTURE.replace(false);
         let _pixels = PhysicalPixels::enter().map_err(backend)?;
         Ok(foreground_identity()
             .filter(|(hwnd, identity)| {
@@ -353,7 +558,12 @@ impl Driver for Win32Desktop {
             .map(|(hwnd, identity)| {
                 (
                     WindowInfo {
-                        editable: focused_editable(hwnd),
+                        editable: retained
+                            .then(|| focused_editable(hwnd, true))
+                            .flatten()
+                            .map(|(_, kind)| {
+                                matches!(kind, TextTarget::NativeMultiline | TextTarget::SingleLine)
+                            }),
                         id: identity.id.clone(),
                         title: focus::window_title(hwnd),
                         app: identity.app.clone(),
@@ -378,14 +588,19 @@ impl Driver for Win32Desktop {
     }
 
     fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
-        Box::pin(async move {
+        if TEXT_UNIT.try_with(|_| ()).is_ok() {
+            return Box::pin(async move { focus::preflight_text_unit(target) });
+        }
+        let desktop = self.clone();
+        let target = target.clone();
+        driver::blocking_preflight(move || {
             let id = target.observation.observation_id.get();
-            if target.evidence.binding != self.binding().reference
-                || target.evidence.source_revision != self.source_revision(id)
+            if target.evidence.binding != desktop.binding().reference
+                || target.evidence.source_revision != desktop.source_revision(id)
             {
                 return CheckResult::Changed;
             }
-            let Some(frame) = self
+            let Some(frame) = desktop
                 .core
                 .metadata()
                 .into_iter()
@@ -393,13 +608,13 @@ impl Driver for Win32Desktop {
             else {
                 return CheckResult::Unavailable;
             };
-            let Ok(monitors) = self.monitors() else {
+            let Ok(monitors) = desktop.monitors() else {
                 return CheckResult::Unavailable;
             };
             if frame.monitors != monitors {
                 return CheckResult::Changed;
             }
-            focus::preflight(target)
+            focus::preflight(&target)
         })
     }
 
@@ -413,6 +628,26 @@ impl Driver for Win32Desktop {
 
     async fn text_entry_evidence(&self) -> Result<TextEntryEvidence, DesktopError> {
         use semantic::SemanticProvider;
+        if let Ok((step, multiline)) =
+            ADMIT_EDITOR.try_with(|probe| (probe.step.clone(), probe.multiline))
+        {
+            let (entry, editor) = focus::admit_editor(self.semantics.as_deref(), multiline).await;
+            ADMIT_EDITOR.with(|probe| {
+                probe
+                    .result
+                    .set(Some(editor.as_ref().map(|e| e.target).map_err(|e| *e)))
+            });
+            *self.editor.lock().unwrap() = editor.ok().map(|editor| (step, editor));
+            return Ok(entry);
+        }
+        if let Some((hwnd, window)) = foreground_identity()
+            && matches!(
+                focused_editable(hwnd, false),
+                Some((_, TextTarget::Protected))
+            )
+        {
+            return Ok(TextEntryEvidence::Protected.sampled_in(Some(window)));
+        }
         let Some(provider) = &self.semantics else {
             return Ok(TextEntryEvidence::Unavailable);
         };
@@ -474,12 +709,55 @@ impl Driver for Win32Desktop {
         self.keys.lock().unwrap().held(key)
     }
 
-    async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
-        for (index, ch) in text.chars().enumerate() {
+    async fn type_text(&self, text: &str, edge: &Action<'_, Self>) -> Result<(), DesktopError> {
+        let unavailable = || DesktopError::Preflight(RefusalCode::PreflightUnavailable);
+        let window = edge
+            .target()
+            .and_then(|pin| pin.evidence.foreground)
+            .ok_or_else(unavailable)?;
+        let editor = TEXT_STEP
+            .try_with(|step| {
+                let mut slot = self.editor.lock().unwrap();
+                slot.take_if(|(id, _)| id == step).map(|(_, editor)| editor)
+            })
+            .ok()
+            .flatten()
+            .ok_or_else(unavailable)?;
+        if editor.window != window {
+            return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+        }
+        for (index, unit) in text::units(text).enumerate() {
             if index > 0 {
                 tokio::time::sleep(TEXT_CHAR_GAP).await;
             }
-            input::type_char(ch)?;
+            edge.check()?;
+            let element = focus::live_element(self.semantics.as_deref(), &editor).await?;
+            let checked = Instant::now();
+            TEXT_UNIT.scope((), edge.preflight()).await?;
+            focus::check_editor(&editor, &window, element.as_ref())?;
+            edge.check()?;
+            let scalar = match (unit, editor.target) {
+                (TextUnit::Scalar(ch), _) => ch,
+                (TextUnit::LineBreak, TextTarget::NativeMultiline) => '\r',
+                (TextUnit::LineBreak, TextTarget::WebMultiline | TextTarget::Terminal) => {
+                    let result = if editor.target == TextTarget::WebMultiline {
+                        self.keys.lock().unwrap().text_soft_break(edge, checked)
+                    } else {
+                        self.keys.lock().unwrap().text_return(edge, checked)
+                    };
+                    if result.is_err() && self.key_needs_release(input::TEXT_BREAK_BATCH) {
+                        self.core.retain_key(input::TEXT_BREAK_BATCH);
+                    }
+                    result?;
+                    continue;
+                }
+                (TextUnit::LineBreak, _) => return Err(unavailable()),
+            };
+            if checked.elapsed() > std::time::Duration::from_millis(8) {
+                return Err(unavailable());
+            }
+            edge.dispatched();
+            input::type_char(scalar)?;
         }
         Ok(())
     }

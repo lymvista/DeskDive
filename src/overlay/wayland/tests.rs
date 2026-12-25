@@ -207,7 +207,7 @@ fn retained_canvas_survives_scale_only_redraw() -> ResultOf<()> {
     let displays = hud.displays()?;
     assert_eq!(hud.ui_scale(&displays[0])?, 1.);
     assert_eq!(hud.workspace()?, workspace);
-    hud.draw(None, &pill, workspace, bounds)?;
+    hud.draw_update(pill_only_update(&pill, workspace, bounds, &displays[0].id))?;
     hud.set_visible(true)?;
     let shot = std::process::Command::new("grim")
         .arg("-")
@@ -456,4 +456,98 @@ fn full_pill_mask_and_half_open_edges_survive_fractional_scaling() {
             height: 36
         }]
     );
+}
+
+fn pill_only_update<'a>(
+    pill: &'a Pixmap,
+    workspace: Rect,
+    bounds: Rect,
+    dock: &'a str,
+) -> DrawUpdate<'a> {
+    DrawUpdate {
+        canvas: None,
+        damage: Some(&[]),
+        pill,
+        pill_bounds: bounds,
+        workspace,
+        dock_id: dock,
+        face: FaceKind::Pill,
+        pill_dirty: true,
+        pill_damage: None,
+        panel: None,
+        panel_dirty: false,
+        pill_input: None,
+        panel_input: None,
+    }
+}
+
+#[test]
+fn absent_canvas_releases_planes_but_pill_only_damage_preserves_them() -> ResultOf<()> {
+    let (client, _server) = UnixStream::pair().unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let queue = conn.new_event_queue::<display::State>();
+    let registry = conn.display().get_registry(&queue.handle(), ());
+    let mut state = display::State::default();
+    for (name, interface, version) in [
+        (1, "wl_compositor", 4),
+        (2, "zwlr_layer_shell_v1", 3),
+        (3, "wl_shm", 1),
+    ] {
+        state.globals.push(display::Global {
+            name,
+            interface: interface.into(),
+            version,
+        });
+    }
+    let workspace = Rect {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 60,
+    };
+    let screen = Screen {
+        id: "left".into(),
+        output: registry.bind(4, 3, &queue.handle(), 4),
+        bounds: workspace,
+        size: (100, 60),
+        scale: 1.,
+    };
+    let display = Display {
+        conn,
+        queue,
+        registry,
+        state,
+    };
+    let mut hud = Windows {
+        canvases: vec![],
+        face: None,
+        panel: None,
+        visible: false,
+        canvas_reset: false,
+        shell: Shell::bind(&display)?,
+        display,
+        xdg: None,
+        screens: vec![screen],
+        usable: None,
+        relayout: false,
+        receiver: UnixStream::pair().unwrap().0,
+        wake: Arc::new(|| {}),
+    };
+    let bounds = Rect {
+        width: 40,
+        height: 20,
+        ..workspace
+    };
+    let pill = Pixmap::new(40, 20).unwrap();
+    hud.draw(None, &pill, workspace, bounds)?;
+    assert!(hud.canvases.is_empty());
+    let canvas = Pixmap::new(100, 60).unwrap();
+    hud.draw(Some(&canvas), &pill, workspace, bounds)?;
+    assert_eq!(hud.canvases.len(), 1);
+    hud.draw_update(pill_only_update(&pill, workspace, bounds, "left"))?;
+    assert_eq!(hud.canvases.len(), 1);
+    hud.draw(None, &pill, workspace, bounds)?;
+    assert!(hud.canvases.is_empty());
+    assert!(hud.face.is_some());
+    Ok(())
 }

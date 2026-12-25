@@ -1,12 +1,11 @@
-use std::{
-    fmt::Display,
-    io::{self, BufRead, IsTerminal, Write},
-};
+use std::io::{self, BufRead, IsTerminal, Write};
 
 use deskdive::{
     control::{
-        CommandOutcome, ControlError, ControlHandle, FailureDetail, SessionEvent, SessionState,
+        CommandOrigin, CommandOutcome, ControlError, ControlHandle, FailureDetail, SessionEvent,
+        SessionState,
     },
+    daemon::{IpcResponse, ShellRequest},
     host::{Host, IpcHost},
     i18n::{I18nCatalog, Locale, MsgKey::*},
     ui_copy::HINT_DOUBLE_ESC,
@@ -14,6 +13,144 @@ use deskdive::{
 use tokio::sync::mpsc;
 
 use super::Error;
+
+#[derive(Clone, Default)]
+pub struct Stderr {
+    pub transcript: Option<transcript::Sink>,
+}
+
+impl Stderr {
+    pub fn line(&self, message: impl std::fmt::Display) {
+        if let Some(sink) = &self.transcript {
+            sink.emit(transcript::Entry::Notice(&message.to_string()));
+        } else {
+            let _ = writeln!(io::stderr(), "{message}");
+        }
+    }
+}
+
+/// Standalone only. The caller opts in by creating a sink and forwarding
+/// speech directly to it, without publishing a session event.
+#[allow(
+    dead_code,
+    reason = "The standalone CLI binds this observer separately"
+)]
+pub mod transcript {
+    use super::{IsTerminal, Write, io, mpsc};
+    use std::{
+        sync::mpsc as sync,
+        thread::{self, JoinHandle},
+        time::Duration,
+    };
+
+    pub enum Entry<'a> {
+        Notice(&'a str),
+        Partial(&'a str),
+        Final(&'a str),
+        Ignored { reason: &'a str, text: &'a str },
+    }
+
+    enum Message {
+        Line(String),
+        Drain(sync::Sender<()>),
+    }
+
+    #[derive(Clone)]
+    pub struct Sink(mpsc::Sender<Message>);
+
+    impl Sink {
+        pub fn stderr() -> io::Result<Self> {
+            // A blocked pipe must not hold the process-wide stderr lock.
+            let stderr = io::stderr();
+            #[cfg(any(unix, windows))]
+            if !stderr.is_terminal() {
+                #[cfg(unix)]
+                let pipe = {
+                    use std::os::fd::AsFd;
+                    stderr.as_fd().try_clone_to_owned()
+                };
+                #[cfg(windows)]
+                let pipe = {
+                    use std::os::windows::io::AsHandle;
+                    stderr.as_handle().try_clone_to_owned()
+                };
+                if let Ok(pipe) = pipe {
+                    return Self::with_writer(std::fs::File::from(pipe)).map(|(sink, _)| sink);
+                }
+            }
+            Self::with_writer(stderr).map(|(sink, _)| sink)
+        }
+
+        pub(crate) fn with_writer(
+            mut writer: impl Write + Send + 'static,
+        ) -> io::Result<(Self, JoinHandle<()>)> {
+            let (tx, mut rx) = mpsc::channel(16);
+            // A full pipe must never block the runtime or its shutdown.
+            let worker = thread::Builder::new()
+                .name("deskdive-transcript".into())
+                .spawn(move || {
+                    while let Some(message) = rx.blocking_recv() {
+                        match message {
+                            Message::Line(line) => {
+                                if writer.write_all(line.as_bytes()).is_err() {
+                                    break;
+                                }
+                            }
+                            Message::Drain(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                })?;
+            Ok((Self(tx), worker))
+        }
+
+        pub fn emit(&self, entry: Entry<'_>) {
+            let Ok(slot) = self.0.try_reserve() else {
+                return;
+            };
+            let (mut line, text) = match entry {
+                Entry::Notice(text) => (String::new(), text),
+                Entry::Partial(text) => (String::from("Draft: "), text),
+                Entry::Final(text) => (String::from("Final: "), text),
+                Entry::Ignored { reason, text } => {
+                    let mut line = String::from("Ignored (");
+                    append(&mut line, reason, 64);
+                    line.push_str("): ");
+                    (line, text)
+                }
+            };
+            append(&mut line, text, 512);
+            line.push('\n');
+            slot.send(Message::Line(line));
+        }
+
+        // Only after runtime shutdown, give the last diagnostic a chance to
+        // reach a healthy reader. Never join a worker stuck in an OS write.
+        pub fn drain(&self) {
+            let (done, received) = sync::channel();
+            if self.0.try_send(Message::Drain(done)).is_ok() {
+                let _ = received.recv_timeout(Duration::from_millis(25));
+            }
+        }
+    }
+
+    fn append(line: &mut String, value: &str, limit: usize) {
+        for (i, c) in value.chars().enumerate() {
+            if i == limit {
+                line.push('…');
+                break;
+            }
+            if c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                line.extend(c.escape_default());
+            } else {
+                line.push(c);
+            }
+        }
+    }
+}
 
 // A pending Tokio stdin read can keep runtime shutdown waiting for Enter
 // after Stop or double-Escape. The console reader owns no session resources.
@@ -32,17 +169,12 @@ fn console() -> io::Result<mpsc::Receiver<io::Result<String>>> {
     Ok(rx)
 }
 
-/// Status lines are advisory. A closed stderr must not end the session, and
-/// `eprintln!` panics when the write fails.
-fn status_line(line: impl Display) {
-    let _ = writeln!(io::stderr(), "{line}");
-}
-
 fn show(
     state: SessionState,
     cause: Option<deskdive::control::PauseCause>,
     error_pause: bool,
     locale: Locale,
+    stderr: &Stderr,
 ) {
     let key = match state {
         SessionState::Ready => StatusReady,
@@ -60,13 +192,70 @@ fn show(
         SessionState::Reviewing => StatusReviewing,
         SessionState::Terminated => StatusStopped,
     };
-    status_line(I18nCatalog::new(locale).text(key));
+    stderr.line(I18nCatalog::new(locale).text(key));
+}
+
+async fn submit_line(
+    control: &ControlHandle,
+    text: String,
+) -> Result<Option<uuid::Uuid>, ControlError> {
+    if control.routes_to_shell(CommandOrigin::Cli, &text)
+        && control
+            .shell_status()
+            .await?
+            .is_some_and(|s| s.selected.is_some())
+    {
+        let request_id = uuid::Uuid::new_v4();
+        return match control
+            .shell(ShellRequest::Start {
+                request_id,
+                prompt: text,
+            })
+            .await?
+        {
+            IpcResponse::Accepted => Ok(Some(request_id)),
+            IpcResponse::Error { code, .. } => Err(ControlError::InvalidRequest(code)),
+            _ => Err(ControlError::Unavailable),
+        };
+    }
+    control.command(text).await?;
+    Ok(None)
+}
+
+fn show_reply(reply: IpcResponse) -> Result<bool, Error> {
+    match reply {
+        IpcResponse::Shell {
+            error: Some(code), ..
+        }
+        | IpcResponse::Error { code, .. } => Err(code.into()),
+        IpcResponse::Shell {
+            text,
+            outcome: Some(outcome),
+            ..
+        } => {
+            if let Some(text) = text {
+                writeln!(io::stdout(), "{}", text.trim_end_matches('\n'))?;
+            }
+            match outcome {
+                CommandOutcome::Completed => {}
+                CommandOutcome::Planned => Stderr::default().line("Planned"),
+                CommandOutcome::AppliedUnverified => {
+                    Stderr::default().line("Applied without verification")
+                }
+                _ => return Err("The command did not finish.".into()),
+            }
+            Ok(true)
+        }
+        IpcResponse::Shell { .. } => Ok(false),
+        _ => Err("Unexpected shell response".into()),
+    }
 }
 
 pub async fn run(
     control: &ControlHandle,
     prompt: Option<String>,
     locale: Locale,
+    stderr: &Stderr,
 ) -> Result<(), Error> {
     let mut events = control.events().await?;
     let interactive = io::stdin().is_terminal();
@@ -76,7 +265,8 @@ pub async fn run(
     let mut writing = false;
     let mut failed = false;
     let mut pending = false;
-    status_line(format_args!(
+    let mut request = None;
+    stderr.line(format_args!(
         "Type a command, /resume or quit. {HINT_DOUBLE_ESC}."
     ));
     show(
@@ -84,16 +274,18 @@ pub async fn run(
         initial.pause_cause,
         initial.error_pause,
         locale,
+        stderr,
     );
     if initial.state == SessionState::Terminated {
         return Ok(());
     }
     if let Some(text) = prompt {
-        control.command(text).await?;
-        pending = matches!(
-            control.status().await?.state,
-            SessionState::Running | SessionState::Reviewing
-        );
+        request = submit_line(control, text).await?;
+        pending = request.is_some()
+            || matches!(
+                control.status().await?.state,
+                SessionState::Running | SessionState::Reviewing
+            );
     }
     // Drain a command already accepted from stdin or --prompt. Continuous
     // voice input alone must never keep a closed terminal session running.
@@ -103,22 +295,40 @@ pub async fn run(
             event = events.recv() => match event? {
                 SessionEvent::State(state) => {
                     if writing {
-                        println!();
+                        writeln!(io::stdout())?;
                         writing = false;
                     }
                     if state == SessionState::Paused {
                         let status = control.status().await?;
                         if status.state == state {
-                            show(state, status.pause_cause, status.error_pause, locale);
+                            show(state, status.pause_cause, status.error_pause, locale, stderr);
+                            let review = status.supervision.and_then(|s| s.review);
+                            for key in deskdive::control::ReviewStatus::messages(review, control.handoff_stop_failed()) {
+                                stderr.line(I18nCatalog::new(locale).text(key));
+                            }
                         }
                     } else {
-                        show(state, None, false, locale);
+                        show(state, None, false, locale, stderr);
                     }
                     if state == SessionState::Terminated {
                         break;
                     }
                     if !matches!(state, SessionState::Running | SessionState::Reviewing) {
                         pending = false;
+                        if let Some(request_id) = request.take() {
+                            match show_reply(control.shell(ShellRequest::Read { request_id }).await?) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    request = Some(request_id);
+                                    pending = true;
+                                }
+                                Err(e) if interactive => {
+                                    stderr.line(e);
+                                    failed = true;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
                     }
                 }
                 SessionEvent::Text(delta) => {
@@ -130,12 +340,12 @@ pub async fn run(
                 SessionEvent::Error(reason) if !interactive => {
                     if let Ok(status) = control.status().await
                         && status.state == SessionState::Paused {
-                        show(status.state, status.pause_cause, status.error_pause, locale);
+                        show(status.state, status.pause_cause, status.error_pause, locale, stderr);
                     }
                     return Err(reason.into());
                 }
                 SessionEvent::Error(reason) => {
-                    status_line(reason);
+                    stderr.line(reason);
                     failed = true;
                 }
             },
@@ -160,33 +370,35 @@ pub async fn run(
                 let resume = text == "/resume";
                 let result = if reconnect {
                     control.reconnect_monitor().await
+                } else if resume && interactive {
+                    control.resume_local().await
                 } else if resume {
                     control.resume().await
                 } else {
-                    control.command(line).await
+                    submit_line(control, line).await.map(|id| request = id)
                 };
                 match result {
                     Ok(()) => {
                         if reconnect {
-                            status_line("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
+                            stderr.line("Physical input monitor reconnected. Press or move on desktop, then run /resume.");
                         } else {
                             if !resume {
-                                pending = matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
+                                pending = request.is_some() || matches!(control.status().await?.state, SessionState::Running | SessionState::Reviewing);
                             }
                             failed = false;
                         }
                     }
                     Err(ControlError::Blocked(_)) if interactive => {
                         failed = true;
-                        status_line("Use /reconnect if the monitor disconnected, /resume after a pause, or finish the current review.");
+                        stderr.line("Use /reconnect if the monitor disconnected, /resume after a pause, or finish the current review.");
                     }
                     Err(ControlError::Model(deskdive::models::ModelError::Unavailable(reason))) if interactive => {
                         failed = true;
-                        status_line(reason);
+                        stderr.line(reason);
                     }
                     Err(ControlError::Desktop(e)) if interactive => {
                         failed = true;
-                        status_line(format_args!("{e}. Use /reconnect after restoring physical input."));
+                        stderr.line(format_args!("{e}. Use /reconnect after restoring physical input."));
                     }
                     Err(error) => return Err(error.into()),
                 }
@@ -194,7 +406,7 @@ pub async fn run(
         }
     }
     if writing {
-        println!();
+        writeln!(io::stdout())?;
     }
     if failed {
         return Err("The command did not finish.".into());
@@ -202,15 +414,36 @@ pub async fn run(
     Ok(())
 }
 
-async fn show_attached(host: &IpcHost) -> Result<(), Error> {
+async fn show_attached(host: &IpcHost) -> Result<bool, Error> {
     let status = host.daemon_status().await?;
+    let review = status.session.supervision.as_ref().and_then(|s| s.review);
+    let stderr = Stderr::default();
+    let ui = I18nCatalog::new(status.settings.locale);
+    if let Some(name) = status.shell.and_then(|s| s.selected) {
+        stderr.line(format_args!(
+            "{name} · {}",
+            ui.text(deskdive::i18n::MsgKey::ShellScopeDisclosure)
+        ));
+    }
+    for key in
+        deskdive::control::ReviewStatus::notices(review, status.recording.error_code.is_some())
+    {
+        stderr.line(ui.text(key));
+    }
+    if let Some(review) = review {
+        let [policy, scope, entry, state] = review.posture_labels().map(|key| ui.text(key));
+        stderr.line(format_args!("{policy} · {scope}   {entry}  {state}"));
+    } else {
+        stderr.line(ui.text(ReviewStatusUnknown));
+    }
     show(
         status.session.state,
         status.session.pause_cause,
         status.session.error_pause,
         status.settings.locale,
+        &stderr,
     );
-    Ok(())
+    Ok(status.shell_v1)
 }
 
 fn failure_message(detail: FailureDetail) -> String {
@@ -232,7 +465,7 @@ fn failure_message(detail: FailureDetail) -> String {
 pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Error> {
     let mut lines = console()?;
     let mut first = prompt;
-    show_attached(host).await?;
+    let mut supports_shell = show_attached(host).await?;
     loop {
         let line = match first.take() {
             Some(prompt) => prompt,
@@ -247,9 +480,56 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
             text if text.eq_ignore_ascii_case("quit") => return Ok(()),
             "/stop" => return Ok(host.stop().await?),
             "/pause" => host.pause().await?,
-            "/resume" => host.resume().await?,
+            "/resume" => {
+                let status = host.daemon_status().await?;
+                if status
+                    .session
+                    .supervision
+                    .and_then(|s| s.review)
+                    .is_some_and(|r| r.local_resume_required)
+                {
+                    Stderr::default().line(
+                        I18nCatalog::new(status.settings.locale).text(ReviewLocalResumeRequired),
+                    );
+                    continue;
+                }
+                host.resume().await?;
+            }
             "/reconnect" => return Err("Reconnect the monitor at the resident desktop".into()),
             _ => {
+                if supports_shell
+                    && ControlHandle::shell_prompt(CommandOrigin::Cli, &line)
+                    && host
+                        .daemon_status()
+                        .await?
+                        .shell
+                        .is_some_and(|s| s.selected.is_some())
+                {
+                    let request_id = uuid::Uuid::new_v4();
+                    let ack = host
+                        .shell(ShellRequest::Start {
+                            request_id,
+                            prompt: line,
+                        })
+                        .await;
+                    // An uncertain acknowledgement permits only Read with the original ID.
+                    loop {
+                        let response = host.shell(ShellRequest::Read { request_id }).await;
+                        if let Err(error) = &response
+                            && ack.is_err()
+                        {
+                            return Err(format!(
+                                "Shell start unconfirmed. Read {request_id} failed ({error})"
+                            )
+                            .into());
+                        }
+                        if show_reply(response?)? {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    continue;
+                }
                 let (outcome, failure) = host.prompt(line).await?;
                 // A later status failure must never overwrite a confirmed outcome.
                 let status = show_attached(host).await;
@@ -263,7 +543,9 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                     Some(CommandOutcome::Cancelled | CommandOutcome::Stopped) => {
                         return Err("Command cancelled".into());
                     }
-                    Some(CommandOutcome::Planned) => status_line("Planned"),
+                    Some(CommandOutcome::Planned) => {
+                        let _ = writeln!(io::stderr(), "Planned");
+                    }
                     Some(CommandOutcome::AppliedUnverified) => {
                         if let Some(detail) = failure {
                             return Err(format!(
@@ -272,14 +554,14 @@ pub async fn attached(host: &IpcHost, prompt: Option<String>) -> Result<(), Erro
                             )
                             .into());
                         }
-                        status_line("Applied without verification")
+                        let _ = writeln!(io::stderr(), "Applied without verification");
                     }
                     Some(CommandOutcome::Completed) | None => {}
                 }
-                status?;
+                supports_shell = status?;
                 continue;
             }
         }
-        show_attached(host).await?;
+        supports_shell = show_attached(host).await?;
     }
 }

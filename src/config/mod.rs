@@ -4,15 +4,17 @@ use crate::{
     control::{ActionPacing, ControlConfig, ControlValidation, ExecutionMode, UnknownTextFocus},
     desktop::Rect,
     models::{ModelError, ProfileConfig, RoutingConfig},
+    private_fs,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
+    io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+pub mod aliases;
 pub mod credentials;
 mod extensions;
 pub mod legacy;
@@ -20,6 +22,8 @@ pub mod memory;
 pub mod migrate;
 pub mod persist;
 pub mod policy;
+pub mod shell;
+pub use shell::{PromptTarget, ShellProfile, ShellSettings};
 
 pub use credentials::{CredentialsStore, EnvFileStore, SecretSource, SecretValue};
 pub use extensions::*;
@@ -29,7 +33,52 @@ pub use memory::{
 pub use policy::{ExternalPolicy, PolicySettings};
 
 pub fn default_config_dir() -> Option<PathBuf> {
-    std::env::home_dir().map(|home| home.join(".config").join("deskdive"))
+    std::env::home_dir().as_deref().map(config_dir)
+}
+
+fn config_dir(home: &Path) -> PathBuf {
+    home.join(".config").join("deskdive")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigOriginTrust {
+    AccountDefault,
+    /// Settings from a redirected home require separate authorization to reduce review.
+    RedirectedDefault,
+    ExplicitPath,
+}
+
+/// Load the requested settings and report their origin separately from the requested review policy.
+pub fn load_with_trust(path: Option<&Path>) -> Result<(AppConfig, ConfigOriginTrust), ModelError> {
+    if let Some(path) = path {
+        return Ok((AppConfig::from_file(path)?, ConfigOriginTrust::ExplicitPath));
+    }
+    let account = private_fs::account_home()
+        .map_err(|_| invalid("Cannot resolve the account home directory"))?;
+    load_default(std::env::home_dir().as_deref(), &account)
+}
+
+fn load_default(
+    home: Option<&Path>,
+    account: &Path,
+) -> Result<(AppConfig, ConfigOriginTrust), ModelError> {
+    let (home, origin) = match home {
+        Some(home) if home != account => (home, ConfigOriginTrust::RedirectedDefault),
+        _ => (account, ConfigOriginTrust::AccountDefault),
+    };
+    let dir = config_dir(home);
+    private_fs::reject_link(&home.join(".config")).map_err(read_error)?;
+    private_fs::reject_link(&dir).map_err(read_error)?;
+    let path = dir.join("deskdive.toml");
+    let config = match private_fs::reject_link(&path).map_err(read_error)? {
+        Some(_) => AppConfig::from_file(path)?,
+        None => AppConfig::default(),
+    };
+    Ok((config, origin))
+}
+
+fn read_error(error: io::Error) -> ModelError {
+    invalid(&format!("Cannot read configuration ({})", error.kind()))
 }
 
 // These names are single directory entries on every supported platform.
@@ -89,6 +138,12 @@ pub struct AppConfig {
     #[serde(default)]
     pub routing: RoleRoutes,
     #[serde(default)]
+    pub shell: ShellSettings,
+    #[serde(default)]
+    pub shells: BTreeMap<String, ShellProfile>,
+    #[serde(default)]
+    pub aliases: aliases::Aliases,
+    #[serde(default)]
     pub control: ControlSettings,
     #[serde(default)]
     pub ui: UiSettings,
@@ -100,8 +155,6 @@ pub struct AppConfig {
     pub screenshots: ScreenshotSettings,
     #[serde(default)]
     pub watch: WatchConfig,
-    #[serde(default)]
-    pub uplinks: BTreeMap<String, UplinkConfig>,
     #[serde(default)]
     pub privacy: PrivacySettings,
     #[serde(default)]
@@ -125,7 +178,6 @@ impl std::fmt::Debug for AppConfig {
         f.debug_struct("AppConfig")
             .field("version", &self.version)
             .field("providers", &self.providers.len())
-            .field("uplinks", &self.uplinks.len())
             .finish_non_exhaustive()
     }
 }
@@ -136,13 +188,15 @@ impl Default for AppConfig {
             version: Some(1),
             providers: BTreeMap::new(),
             routing: RoleRoutes::default(),
+            shell: Default::default(),
+            shells: Default::default(),
+            aliases: Default::default(),
             control: ControlSettings::default(),
             ui: UiSettings::default(),
             memory: MemoryConfig::default(),
             recording: RecordingSettings::default(),
             screenshots: ScreenshotSettings::default(),
             watch: WatchConfig::default(),
-            uplinks: BTreeMap::new(),
             privacy: PrivacySettings::default(),
             policy: PolicySettings::default(),
             session_events: SessionEventSettings::default(),
@@ -158,6 +212,8 @@ impl Default for AppConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScreenshotSettings {
+    #[serde(default)]
+    pub macos_stream_idle_secs: u64,
     pub dir: Option<PathBuf>,
 }
 
@@ -365,6 +421,8 @@ impl From<&str> for RoleRoute {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoleRoutes {
+    #[serde(skip_serializing_if = "is_local_brain")]
+    pub prompt_target: PromptTarget,
     pub speech: RoleRoute,
     pub brain: RoleRoute,
     pub decide: RoleRoute,
@@ -372,9 +430,14 @@ pub struct RoleRoutes {
     pub verify: RoleRoute,
 }
 
+fn is_local_brain(target: &PromptTarget) -> bool {
+    *target == PromptTarget::LocalBrain
+}
+
 impl Default for RoleRoutes {
     fn default() -> Self {
         Self {
+            prompt_target: PromptTarget::LocalBrain,
             speech: "disabled".into(),
             brain: "disabled".into(),
             decide: "local".into(),
@@ -382,6 +445,14 @@ impl Default for RoleRoutes {
             verify: "os".into(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundingSpace {
+    Pixel,
+    Normalized,
+    Norm1000,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -396,6 +467,8 @@ pub struct ControlSettings {
     pub wayland_restore_token: bool,
     pub wayland_input: bool,
     pub execution_mode: ExecutionMode,
+    #[serde(default, skip_serializing_if = "is_standard_review_policy")]
+    pub review_policy: crate::control::ReviewPolicy,
     pub pacing: ActionPacing,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
@@ -410,6 +483,10 @@ pub struct ControlSettings {
     pub x11_repeat_key_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_eot: Option<SpeechEotConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_space: Option<GroundingSpace>,
 }
 
 pub const DEFAULT_MAX_HOLD_MS: u16 = 250;
@@ -417,6 +494,10 @@ pub const HARD_MAX_HOLD_MS: u16 = 1_000;
 
 fn default_hold_limit(limit: &u16) -> bool {
     *limit == DEFAULT_MAX_HOLD_MS
+}
+
+fn is_standard_review_policy(policy: &crate::control::ReviewPolicy) -> bool {
+    *policy == crate::control::ReviewPolicy::Standard
 }
 
 impl Default for ControlSettings {
@@ -430,6 +511,7 @@ impl Default for ControlSettings {
             wayland_restore_token: false,
             wayland_input: false,
             execution_mode: ExecutionMode::default(),
+            review_policy: crate::control::ReviewPolicy::Standard,
             pacing: ActionPacing::default(),
             wake_enabled: false,
             wake_words: Vec::new(),
@@ -443,6 +525,8 @@ impl Default for ControlSettings {
             action_block_enabled: false,
             x11_repeat_key_gap_ms: None,
             speech_eot: None,
+            microphone: None,
+            grounding_space: None,
         }
     }
 }
@@ -507,6 +591,8 @@ pub enum HudStyle {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiSettings {
+    pub voice_transcript: bool,
+    pub native_ocr: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hud_monitor: Option<String>,
     pub share_annotations: bool,
@@ -543,35 +629,6 @@ impl RecordingSettings {
             .as_deref()
             .map(PathBuf::from)
             .or_else(|| default_config_dir().map(|dir| dir.join("recordings")))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UplinkKind {
-    Acp,
-    LocalStream,
-    CodexAppServer,
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UplinkConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    pub kind: UplinkKind,
-    pub executable: String,
-    #[serde(default)]
-    pub argv: Vec<String>,
-}
-
-impl std::fmt::Debug for UplinkConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UplinkConfig")
-            .field("enabled", &self.enabled)
-            .field("kind", &self.kind)
-            .field("args", &self.argv.len())
-            .finish_non_exhaustive()
     }
 }
 
@@ -973,6 +1030,9 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             "screenshots",
             "watch",
             "uplinks",
+            "shell",
+            "shells",
+            "aliases",
             "privacy",
             "policy",
             "session_events",
@@ -987,21 +1047,35 @@ pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
             || doc
                 .get("routing")
                 .and_then(toml_edit::Item::as_table_like)
-                .is_some_and(|routing| routing.contains_key("decide")))
+                .is_some_and(|routing| {
+                    routing.contains_key("decide") || routing.contains_key("prompt_target")
+                }))
 }
 
 impl AppConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ModelError> {
-        let source = fs::read_to_string(path)
-            .map_err(|e| invalid(&format!("Cannot read configuration ({})", e.kind())))?;
+        let source = private_fs::open_owned(path.as_ref())
+            .and_then(io::read_to_string)
+            .map_err(read_error)?;
         Self::from_toml_str(&source)
     }
 
     pub fn from_toml_str(source: &str) -> Result<Self, ModelError> {
-        let doc = source
+        let mut doc = source
             .parse::<toml_edit::DocumentMut>()
             .map_err(|e| parse_error(source, "Invalid configuration TOML", e.span()))?;
-        if !is_v1(&doc) {
+        let v1 = is_v1(&doc);
+        let migrated;
+        let source = if migrate::remove_empty_uplinks(&mut doc)? {
+            tracing::warn!(
+                "Empty [uplinks] will be omitted on save. Use [shell] and [shells.<name>] for agent profiles."
+            );
+            migrated = doc.to_string();
+            &migrated
+        } else {
+            source
+        };
+        if !v1 {
             return legacy::normalize_v03(&RoutingConfig::from_toml_str(source)?);
         }
         let mut config: Self = toml::from_str(source)
@@ -1018,8 +1092,19 @@ impl AppConfig {
         if self.version.is_some_and(|v| v != 1) {
             return Err(invalid("Unsupported configuration version"));
         }
+        self.policy.validate()?;
+        shell::validate(&self.shell, &self.shells, self.routing.prompt_target)
+            .map_err(|e| invalid(&e))?;
         if !(1..=HARD_MAX_HOLD_MS).contains(&self.control.max_hold_ms) {
             return Err(invalid("control.max_hold_ms must be between 1 and 1000"));
+        }
+        if self
+            .control
+            .microphone
+            .as_deref()
+            .is_some_and(|id| id.is_empty() || id.trim() != id || id.contains(char::is_control))
+        {
+            return Err(invalid("Invalid control.microphone device ID"));
         }
         if !(1..=crate::surface::frame::MAX_FPS).contains(&self.frame_tap.max_fps) {
             return Err(invalid("frame_tap.max_fps must be between 1 and 30"));
@@ -1048,7 +1133,6 @@ impl AppConfig {
             .privacy
             .excluded_apps
             .iter()
-            .chain(&self.policy.allowed_apps)
             .chain(&self.policy.allowed_url_hosts)
             .chain(&self.ui.hud_monitor)
             .any(|s| s.trim().is_empty() || s.contains('\0') || looks_secret(s))
@@ -1093,6 +1177,7 @@ impl AppConfig {
             ));
         }
         if self.control.monitor_id.as_deref().is_some_and(looks_secret)
+            || self.control.microphone.as_deref().is_some_and(looks_secret)
             || self.ui.locale.as_deref().is_some_and(looks_secret)
             || self
                 .control
@@ -1154,17 +1239,6 @@ impl AppConfig {
         {
             return Err(invalid("Invalid watch settings"));
         }
-        for (name, uplink) in &self.uplinks {
-            if name.trim().is_empty()
-                || uplink.executable.trim().is_empty()
-                || [name, &uplink.executable]
-                    .into_iter()
-                    .chain(&uplink.argv)
-                    .any(|s| s.contains(['\0', '\r', '\n']) || looks_secret(s))
-            {
-                return Err(invalid("Invalid uplink name, executable or arguments"));
-            }
-        }
         for (name, provider) in &self.providers {
             if name.trim().is_empty() || looks_secret(name) {
                 return Err(invalid("Invalid provider name"));
@@ -1222,7 +1296,7 @@ impl AppConfig {
             .ok_or_else(|| invalid("Unknown role"))?;
         let resolved =
             crate::models::Catalog::builtin().resolve_provider(name, &provider, role_kind)?;
-        provider.endpoint = Some(resolved.endpoint.0);
+        resolved.project_provider(&mut provider);
         Ok(Some(provider))
     }
 
@@ -1275,8 +1349,8 @@ impl Serialize for AppConfig {
             }};
         }
         fields!(
-            version, providers, routing, control, ui, memory, recording, screenshots, watch, uplinks;
-            privacy, policy, session_events, logging, companion, surface, frame_tap, voice_output
+            version, providers, routing, control, ui, memory, recording, screenshots, watch;
+            shell, shells, aliases, privacy, policy, session_events, logging, companion, surface, frame_tap, voice_output
         )
     }
 }

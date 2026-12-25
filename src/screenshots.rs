@@ -274,13 +274,17 @@ mod tests {
     fn settings(dir: &Path) -> ScreenshotSettings {
         ScreenshotSettings {
             dir: Some(dir.canonicalize().unwrap()),
+            ..Default::default()
         }
     }
 
     #[test]
     fn no_provision_refuses_before_io() {
         for dir in [None, Some("".into()), Some("  ".into())] {
-            let settings = ScreenshotSettings { dir };
+            let settings = ScreenshotSettings {
+                dir,
+                ..Default::default()
+            };
             assert!(matches!(
                 stage_png(&settings, &png(), &CancellationToken::new()),
                 Err(SaveError::NotProvisioned)
@@ -293,6 +297,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let settings = ScreenshotSettings {
             dir: Some(root.path().canonicalize().unwrap().join("private-folder")),
+            ..Default::default()
         };
         let error = stage_png(&settings, &png(), &CancellationToken::new())
             .err()
@@ -470,7 +475,10 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let stage = |path| {
             stage_png(
-                &ScreenshotSettings { dir: Some(path) },
+                &ScreenshotSettings {
+                    dir: Some(path),
+                    ..Default::default()
+                },
                 &png(),
                 &CancellationToken::new(),
             )
@@ -494,7 +502,10 @@ mod tests {
         fs::create_dir_all(real.join("child")).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         for path in [link.clone(), link.join("child")] {
-            let settings = ScreenshotSettings { dir: Some(path) };
+            let settings = ScreenshotSettings {
+                dir: Some(path),
+                ..Default::default()
+            };
             assert!(matches!(
                 stage_png(&settings, &png(), &CancellationToken::new()),
                 Err(SaveError::UnsafePath)

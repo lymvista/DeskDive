@@ -2,6 +2,8 @@
 //! The parent never creates a COM object or waits for an apartment to exit.
 
 #[cfg(windows)]
+use crate::desktop::win32_plan::text::Element;
+#[cfg(windows)]
 use std::process::ExitCode;
 use std::{
     io::{self, BufRead, Write},
@@ -48,6 +50,10 @@ struct Limits {
 #[derive(Serialize, Deserialize)]
 enum Query {
     FocusedEntry,
+    #[cfg(windows)]
+    Editor {
+        classify: bool,
+    },
     Snapshot {
         binding: SurfaceBindingRef,
         topology_revision: u64,
@@ -62,6 +68,8 @@ enum Reply {
     Entry {
         window: WindowIdentity,
         protected: bool,
+        #[cfg(windows)]
+        element: Option<Element>,
     },
     Snapshot(SemanticSnapshot),
     Unavailable(EntryReason),
@@ -70,7 +78,9 @@ enum Reply {
 impl Reply {
     fn into_entry(self, sampled_mono_us: u64) -> Result<EntryEvidence, DesktopError> {
         let (window, state, reason) = match self {
-            Self::Entry { window, protected } => (
+            Self::Entry {
+                window, protected, ..
+            } => (
                 Some(window),
                 if protected {
                     EntryState::Protected
@@ -121,6 +131,8 @@ impl Client {
         let started = Instant::now();
         let (kind, timeout) = match &query {
             Query::FocusedEntry => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
+            #[cfg(windows)]
+            Query::Editor { .. } => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
             Query::Snapshot { limits, .. } => (HelperKind::SemanticSnapshot, limits.timeout),
         };
         let mut config = HelperConfig::new(kind, self.executable.clone(), MAX_REQUEST, MAX_REPLY);
@@ -145,6 +157,55 @@ impl Client {
             serde_json::from_slice(&bytes).map_err(|_| transport_error(HelperError::Io))?;
         Ok((base_us.saturating_add(offset_us), reply))
     }
+}
+
+#[cfg(windows)]
+impl super::SemanticCoordinator {
+    /// Reuse the supervised entry slot and timeout. The child never returns
+    /// Name, Value, TextPattern data or the raw ARIA property string.
+    pub(crate) async fn focused_editor(
+        &self,
+        classify: bool,
+    ) -> Result<(WindowIdentity, bool, Option<Element>), DesktopError> {
+        let unavailable = || DesktopError::Unavailable("UIA focus unavailable".into());
+        let client = Client {
+            executable: HELPER_EXE.get().ok_or_else(unavailable)?,
+            clock_origin: Instant::now(),
+        };
+        let (_, reply) = self
+            .entry
+            .run(STATELESS_TIMEOUT, || {
+                Box::pin(client.query(Query::Editor { classify }))
+            })
+            .await?;
+        match reply {
+            Reply::Entry {
+                window,
+                protected,
+                element,
+            } => Ok((window, protected, element)),
+            _ => Err(unavailable()),
+        }
+    }
+}
+
+// AriaProperties is a semicolon-separated key/value list. A partial,
+// escaped or contradictory property must never authorize a soft break.
+fn aria_bool(properties: &str, key: &str) -> Option<bool> {
+    if properties.len() > 4096 || properties.contains(['\\', '\0']) {
+        return None;
+    }
+    let mut result = None;
+    for pair in properties.split(';').filter(|p| !p.trim().is_empty()) {
+        let (name, value) = pair.split_once('=')?;
+        if name.trim().eq_ignore_ascii_case(key) {
+            if result.is_some() {
+                return None;
+            }
+            result = Some(value.trim().parse().ok()?);
+        }
+    }
+    result
 }
 
 impl SemanticProvider for Client {
@@ -296,7 +357,8 @@ mod native {
             };
         let sampled = started.elapsed().as_micros() as u64;
         let reply = match request {
-            Query::FocusedEntry => focused_entry(&uia),
+            Query::FocusedEntry => focused_entry(&uia, None),
+            Query::Editor { classify } => focused_entry(&uia, Some(classify)),
             Query::Snapshot {
                 binding,
                 topology_revision,
@@ -387,10 +449,87 @@ mod native {
         bool::try_from(value).map_err(reason)
     }
 
-    fn focused_entry(uia: &IUIAutomation) -> Result<Reply, EntryReason> {
+    fn runtime_id(focus: &IUIAutomationElement) -> Option<Vec<i32>> {
+        use windows::Win32::System::{Ole::*, Variant::VT_I4};
+        // GetRuntimeId transfers ownership of a one-dimensional integer array.
+        // Bound both iteration and the private reply, and free it on every exit.
+        unsafe {
+            let array = focus.GetRuntimeId().ok()?;
+            if array.is_null() {
+                return None;
+            }
+            let id = (|| {
+                if SafeArrayGetDim(array) != 1
+                    || SafeArrayGetVartype(array).ok()? != VT_I4
+                    || SafeArrayGetElemsize(array) != size_of::<i32>() as u32
+                {
+                    return None;
+                }
+                let first = SafeArrayGetLBound(array, 1).ok()?;
+                let last = SafeArrayGetUBound(array, 1).ok()?;
+                if !(0..64).contains(&last.checked_sub(first)?) {
+                    return None;
+                }
+                (first..=last)
+                    .map(|i| {
+                        let mut value = 0i32;
+                        SafeArrayGetElement(array, &i, (&raw mut value).cast()).ok()?;
+                        Some(value)
+                    })
+                    .collect()
+            })();
+            let _ = SafeArrayDestroy(array);
+            id
+        }
+    }
+
+    fn editor(uia: &IUIAutomation, focus: &IUIAutomationElement, classify: bool) -> Element {
+        use windows::Win32::UI::Accessibility::{
+            UIA_IsEnabledPropertyId, UIA_ValueIsReadOnlyPropertyId,
+        };
+        let enabled = boolean(uia, focus, UIA_IsEnabledPropertyId, || true);
+        let readonly = boolean(uia, focus, UIA_ValueIsReadOnlyPropertyId, || true);
+        let mut element = Element {
+            runtime_id: runtime_id(focus).unwrap_or_default(),
+            read_only: enabled == Ok(false) || readonly == Ok(true),
+            editable: false,
+            multiline: None,
+        };
+        if classify && !element.read_only {
+            let kind = unsafe { focus.CurrentControlType() }.ok();
+            let role = unsafe { focus.CurrentAriaRole() }
+                .ok()
+                .filter(|s| s.len() <= 64)
+                .and_then(|s| String::from_utf16(&s).ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let properties = unsafe { focus.CurrentAriaProperties() }
+                .ok()
+                .filter(|s| s.len() <= 4096)
+                .and_then(|s| String::from_utf16(&s).ok())
+                .unwrap_or_default();
+            element.read_only = aria_bool(&properties, "readonly") == Some(true)
+                || aria_bool(&properties, "disabled") == Some(true);
+            element.editable = enabled == Ok(true)
+                && (kind == Some(UIA_EditControlTypeId)
+                    || role == "textbox"
+                    || (kind == Some(UIA_DocumentControlTypeId) && readonly == Ok(false)));
+            element.multiline = if kind == Some(UIA_ComboBoxControlTypeId)
+                || matches!(role.as_str(), "searchbox" | "combobox" | "url")
+            {
+                Some(false)
+            } else {
+                aria_bool(&properties, "multiline")
+            };
+        }
+        element
+    }
+
+    fn focused_entry(uia: &IUIAutomation, classify: Option<bool>) -> Result<Reply, EntryReason> {
         let (_, window) = win32::foreground_identity().ok_or(EntryReason::NoValue)?;
         let focus = unsafe { uia.GetFocusedElement() }.map_err(reason)?;
         let protected = boolean(uia, &focus, UIA_IsPasswordPropertyId, || true)?;
+        let mut element = None;
         // Retain a positive finding even if subsequent focus checks would fail.
         if !protected {
             if !boolean(uia, &focus, UIA_HasKeyboardFocusPropertyId, || true)?
@@ -399,6 +538,7 @@ mod native {
             {
                 return Err(EntryReason::FocusChanged);
             }
+            element = classify.map(|classify| editor(uia, &focus, classify));
             let current = unsafe { uia.GetFocusedElement() }.map_err(reason)?;
             if !unsafe { uia.CompareElements(&focus, &current) }
                 .map_err(reason)?
@@ -408,7 +548,11 @@ mod native {
                 return Err(EntryReason::FocusChanged);
             }
         }
-        Ok(Reply::Entry { window, protected })
+        Ok(Reply::Entry {
+            window,
+            protected,
+            element,
+        })
     }
 
     fn describe(
@@ -532,6 +676,28 @@ mod native {
 mod tests {
     use super::*;
 
+    #[test]
+    fn aria_multiline_requires_one_complete_bounded_property() {
+        let parse = |s: &str| aria_bool(s, "multiline");
+        assert_eq!(parse("required=true;multiline=true;"), Some(true));
+        assert_eq!(parse("multiline=false"), Some(false));
+        for raw in [
+            "notmultiline=true",
+            "aria-multiline=true",
+            "x=multiline=true",
+            "multiline=trueish",
+            "multiline=true;multiline=false",
+            "x=a\\;multiline=true",
+            "multiline=1",
+        ] {
+            assert_eq!(parse(raw), None, "{raw}");
+        }
+        assert_eq!(
+            parse(&format!("multiline=true;x={}", "a".repeat(4096))),
+            None
+        );
+    }
+
     fn window() -> WindowIdentity {
         WindowIdentity {
             id: "0x42".into(),
@@ -559,6 +725,8 @@ mod tests {
             let reply = Reply::Entry {
                 window: window(),
                 protected,
+                #[cfg(windows)]
+                element: None,
             };
             let entry = reply.into_entry(27).unwrap();
             assert_eq!(entry.window, Some(window()));

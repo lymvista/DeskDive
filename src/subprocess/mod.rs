@@ -1,4 +1,4 @@
-//! Contained helpers and surface adapters. Long-lived ACP uplinks have a separate lifecycle.
+//! Contained helpers and surface adapters.
 use std::{
     ffi::OsString,
     io::{self, PipeReader, PipeWriter, Read, Write},
@@ -12,6 +12,9 @@ use std::{
 use futures::future::BoxFuture;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+
+mod shell;
+pub(crate) use shell::{ShellEvent, ShellLimits, ShellPipes, supervise_shell};
 
 #[cfg(unix)]
 mod unix;
@@ -33,6 +36,20 @@ pub enum HelperKind {
     SemanticSnapshot,
     PolicyEvaluator,
     ExternalSurface,
+    #[cfg(target_os = "linux")]
+    PipeWireCapture,
+    AgentShell,
+}
+
+impl HelperKind {
+    fn framed(self) -> bool {
+        match self {
+            Self::ExternalSurface => true,
+            #[cfg(target_os = "linux")]
+            Self::PipeWireCapture => true,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -108,7 +125,8 @@ impl HelperConfig {
             program,
             args: Vec::new(),
             timeout: match kind {
-                HelperKind::ExternalSurface => ADAPTER_STARTUP_TIMEOUT,
+                kind if kind.framed() => ADAPTER_STARTUP_TIMEOUT,
+                HelperKind::AgentShell => ShellLimits::SETUP,
                 _ => STATELESS_TIMEOUT,
             },
             max_input_bytes,
@@ -133,7 +151,9 @@ impl HelperConfig {
                 "WAYLAND_DISPLAY",
                 "XAUTHORITY",
             ],
-            HelperKind::PolicyEvaluator => &[],
+            HelperKind::PolicyEvaluator | HelperKind::AgentShell | HelperKind::PipeWireCapture => {
+                &[]
+            }
         };
         #[cfg(windows)]
         let names = ["SystemRoot"];
@@ -148,7 +168,7 @@ impl HelperConfig {
     }
 }
 
-/// Stateless helpers exchange a single LF-delimited record. Surface adapters
+/// Stateless helpers exchange a single LF-delimited record. Persistent helpers
 /// exchange successive u32be-length-prefixed records. Limits exclude framing.
 #[derive(Default)]
 pub struct OsSupervisor;
@@ -157,6 +177,20 @@ pub struct OsSupervisor;
 // input release and individual helper cancellation never join a thread.
 static SUPERVISORS: std::sync::Mutex<Vec<(CancellationToken, thread::JoinHandle<()>)>> =
     std::sync::Mutex::new(Vec::new());
+
+fn start_supervisor(
+    token: CancellationToken,
+    task: impl FnOnce() + Send + 'static,
+) -> Result<(), HelperError> {
+    let mut supervisors = SUPERVISORS.lock().unwrap();
+    supervisors.retain(|(_, thread)| !thread.is_finished());
+    let thread = thread::Builder::new()
+        .name("deskdive-helper".into())
+        .spawn(task)
+        .map_err(|_| HelperError::SpawnFailed)?;
+    supervisors.push((token, thread));
+    Ok(())
+}
 
 pub fn shutdown() {
     let deadline = Instant::now() + TEARDOWN_GRACE * 5;
@@ -214,6 +248,39 @@ impl Supervisor for OsSupervisor {
         config: HelperConfig,
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Box<dyn Helper>, HelperError>> {
+        #[cfg(target_os = "linux")]
+        if config.kind == HelperKind::PipeWireCapture {
+            return Box::pin(async { Err(HelperError::ContainmentUnavailable) });
+        }
+        Self::launch(config, cancel, platform::spawn)
+    }
+}
+
+impl OsSupervisor {
+    /// Transfer the authorized PipeWire remote only to the capture helper.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn spawn_with_fd3(
+        &self,
+        config: HelperConfig,
+        remote: std::os::fd::OwnedFd,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Box<dyn Helper>, HelperError>> {
+        if config.kind != HelperKind::PipeWireCapture {
+            return Box::pin(async { Err(HelperError::ContainmentUnavailable) });
+        }
+        Self::launch(config, cancel, move |command, stdin, stdout| {
+            unix::spawn_with_fd3(command, stdin, stdout, remote)
+        })
+    }
+
+    fn launch(
+        config: HelperConfig,
+        cancel: CancellationToken,
+        spawn: impl FnOnce(Command, PipeReader, PipeWriter) -> Result<platform::Process, HelperError>
+        + Send
+        + 'static,
+    ) -> BoxFuture<'static, Result<Box<dyn Helper>, HelperError>> {
         Box::pin(async move {
             let session = Arc::new(Session {
                 cancel: cancel.child_token(),
@@ -227,16 +294,9 @@ impl Supervisor for OsSupervisor {
                 return Err(HelperError::TimedOut);
             }
             let (ready, launched) = oneshot::channel();
-            {
-                let token = session.cancel.clone();
-                let mut supervisors = SUPERVISORS.lock().unwrap();
-                supervisors.retain(|(_, thread)| !thread.is_finished());
-                let thread = thread::Builder::new()
-                    .name("deskdive-helper".into())
-                    .spawn(move || supervise(&config, session, started, ready))
-                    .map_err(|_| HelperError::SpawnFailed)?;
-                supervisors.push((token, thread));
-            }
+            start_supervisor(session.cancel.clone(), move || {
+                supervise(&config, session, started, ready, spawn)
+            })?;
             let helper = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(HelperError::Cancelled),
@@ -257,13 +317,14 @@ fn supervise(
     session: Arc<Session>,
     started: Instant,
     ready: oneshot::Sender<Result<OsHelper, HelperError>>,
+    spawn: impl FnOnce(Command, PipeReader, PipeWriter) -> Result<platform::Process, HelperError>,
 ) {
     let launch = || {
         let (stdin, writer) = io::pipe().map_err(|_| HelperError::Io)?;
         let (reader, stdout) = io::pipe().map_err(|_| HelperError::Io)?;
         let command = config.command();
         session.check()?;
-        let process = platform::spawn(command, stdin, stdout)?;
+        let process = spawn(command, stdin, stdout)?;
         Ok((process, writer, reader))
     };
     let (process, writer, reader) = match launch() {
@@ -279,7 +340,7 @@ fn supervise(
         session: session.clone(),
         input: input.clone(),
         replies: Mutex::new(rx),
-        adapter: config.kind == HelperKind::ExternalSurface,
+        adapter: config.kind.framed(),
         max_input: config.max_input_bytes,
         timeout: config.timeout,
     };
@@ -302,7 +363,7 @@ fn pump(
     mut stdout: PipeReader,
     replies: &mpsc::Sender<Vec<u8>>,
 ) -> Result<(), HelperError> {
-    let adapter = config.kind == HelperKind::ExternalSurface;
+    let adapter = config.kind.framed();
     let mut startup = true;
     let mut complete = false;
     let mut record = Vec::new();

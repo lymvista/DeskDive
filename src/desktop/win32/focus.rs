@@ -1,6 +1,8 @@
 //! Win32 visible-window enumeration and exact-HWND activation.
 
 use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    ptr::null_mut,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -9,24 +11,36 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
-    Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Foundation::{FILETIME, HANDLE, HWND, LPARAM, POINT, RECT},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow},
+    },
+    Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+        SECURITY_MAX_SID_SIZE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    },
     System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
         EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW, GetWindowRect,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
     },
 };
 
 use super::{DesktopError, PILL_PROPERTY, PhysicalPixels, rect, win32_plan, window_class};
+use crate::control::RefusalCode;
 use crate::desktop::{
     AppCoverage, CheckResult, Rect, SurfaceEvidence, TargetBinding, WindowGeometry, WindowIdentity,
     focus::{FocusCandidate, executable_basename},
+    preflight::check_integrity,
     viewport::ResolvedPoint,
 };
+use crate::desktop::{TextEntryEvidence, semantic::SemanticCoordinator};
+use win32_plan::text::{Editor, Element, Host, TextTarget};
 
 const FOREGROUND_SETTLE_TIMEOUT: Duration = Duration::from_millis(150);
 const FOREGROUND_SETTLE_POLL: Duration = Duration::from_millis(10);
@@ -52,23 +66,23 @@ fn is_window_cloaked(hwnd: HWND) -> bool {
     hr == 0 && cloaked != 0
 }
 
-fn process_id(hwnd: HWND) -> Option<u32> {
+pub(super) fn process_id(hwnd: HWND) -> Option<u32> {
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     (thread != 0 && pid != 0).then_some(pid)
 }
 
-fn process_name(pid: u32) -> Option<String> {
+fn open_process(pid: u32) -> Option<OwnedHandle> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if handle.is_null() {
-        return None;
-    }
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn process_name(process: &OwnedHandle) -> Option<String> {
     let mut buffer = vec![0u16; 1024];
     let mut len = buffer.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut len) };
-    unsafe {
-        CloseHandle(handle);
-    }
+    let ok = unsafe {
+        QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut len)
+    };
     if ok == 0 || len == 0 {
         return None;
     }
@@ -76,30 +90,104 @@ fn process_name(pid: u32) -> Option<String> {
     executable_basename(&full_path)
 }
 
-fn process_start(pid: u32) -> Option<String> {
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if process.is_null() {
-            return None;
-        }
-        let mut start = FILETIME::default();
-        let ok = GetProcessTimes(
-            process,
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetApplicationUserModelId(process: HANDLE, length: *mut u32, id: *mut u16) -> i32;
+}
+
+/// Query the process that owns this HWND. An unpackaged process or a
+/// shared host may have no usable AUMID, even with a matching title.
+fn registered_app_id(id: &str) -> Option<String> {
+    let hwnd = parse_hwnd_id(id)? as HWND;
+    let pid = process_id(hwnd)?;
+    let process = open_process(pid)?;
+    const APPLICATION_USER_MODEL_ID_MAX_LENGTH: usize = 130;
+    let mut buffer = [0u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH + 1];
+    let mut len = buffer.len() as u32;
+    let status = unsafe {
+        GetApplicationUserModelId(process.as_raw_handle(), &mut len, buffer.as_mut_ptr())
+    };
+    if status != 0 || process_id(hwnd) != Some(pid) {
+        return None;
+    }
+    let value = buffer.get(..len as usize)?.strip_suffix(&[0])?;
+    String::from_utf16(value).ok().filter(|id| !id.is_empty())
+}
+
+pub(crate) async fn registered_window(
+    windows: Vec<FocusCandidate>,
+    app_id: &str,
+) -> Result<Option<String>, DesktopError> {
+    let app_id = app_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        win32_plan::registered_launch_window(&windows, &app_id, registered_app_id)
+    })
+    .await
+    .map_err(|error| DesktopError::Backend(error.to_string()))?
+}
+
+fn process_start(process: &OwnedHandle) -> Option<u64> {
+    let mut start = FILETIME::default();
+    let ok = unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
             &mut start,
             &mut FILETIME::default(),
             &mut FILETIME::default(),
             &mut FILETIME::default(),
-        );
-        CloseHandle(process);
-        (ok != 0).then(|| {
-            ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime)).to_string()
-        })
+        )
+    };
+    (ok != 0).then_some((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime))
+}
+
+fn integrity_level(process: HANDLE) -> Option<u32> {
+    // The variable-length SID follows the aligned TOKEN_MANDATORY_LABEL.
+    #[repr(C)]
+    struct Label {
+        header: TOKEN_MANDATORY_LABEL,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    let mut label = Label {
+        header: TOKEN_MANDATORY_LABEL::default(),
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    let mut token = null_mut();
+    unsafe {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        if GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            (&raw mut label).cast(),
+            size_of::<Label>() as u32,
+            &mut 0,
+        ) == 0
+        {
+            return None;
+        }
+        let sid = label.header.Label.Sid;
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return None;
+        }
+        let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, u32::from(last)))
     }
 }
 
-pub(super) fn hit((x, y): (i32, i32)) -> Option<WindowIdentity> {
+fn current_integrity() -> Option<u32> {
+    integrity_level(unsafe { GetCurrentProcess() })
+}
+
+fn hit_windows((x, y): (i32, i32)) -> Option<(HWND, HWND, u32)> {
     let child = unsafe { WindowFromPoint(POINT { x, y }) };
-    identity(unsafe { GetAncestor(child, GA_ROOT) })
+    let root = unsafe { GetAncestor(child, GA_ROOT) };
+    (!root.is_null()).then_some((child, root, process_id(child)?))
+}
+
+pub(super) fn hit(point: (i32, i32)) -> Option<WindowIdentity> {
+    Some(WindowProcess::query(hit_windows(point)?.1)?.identity())
 }
 
 pub(crate) fn excluded_class(hwnd: HWND, apps: &[String]) -> bool {
@@ -108,19 +196,53 @@ pub(crate) fn excluded_class(hwnd: HWND, apps: &[String]) -> bool {
             .is_some_and(|class| crate::desktop::semantic::app_excluded(apps, || Some(class)))
 }
 
-fn identity(hwnd: HWND) -> Option<WindowIdentity> {
-    let pid = process_id(hwnd)?;
-    Some(WindowIdentity {
-        id: format!("{hwnd:p}"),
-        app: process_name(pid),
-        process_id: Some(pid),
-        lifetime: process_start(pid),
-    })
+// Retain one process handle for the creation time, image name and token.
+// Observation may report incomplete metadata. Input requires all identity fields.
+struct WindowProcess {
+    hwnd: HWND,
+    pid: u32,
+    handle: Option<OwnedHandle>,
+    start: Option<u64>,
+}
+
+impl WindowProcess {
+    fn query(hwnd: HWND) -> Option<Self> {
+        let pid = process_id(hwnd)?;
+        let handle = open_process(pid);
+        let start = handle.as_ref().and_then(process_start);
+        Some(Self {
+            hwnd,
+            pid,
+            handle,
+            start,
+        })
+    }
+
+    fn identity(&self) -> WindowIdentity {
+        WindowIdentity {
+            id: format!("{:p}", self.hwnd),
+            app: self.handle.as_ref().and_then(process_name),
+            process_id: Some(self.pid),
+            lifetime: self.start.map(|start| start.to_string()),
+        }
+    }
+
+    fn integrity(&self, current: Option<u32>) -> CheckResult {
+        let (Some(process), Some(_)) = (&self.handle, self.start) else {
+            return CheckResult::Unavailable;
+        };
+        let level = integrity_level(process.as_raw_handle());
+        match process_id(self.hwnd) {
+            None => CheckResult::Unavailable,
+            Some(pid) if pid != self.pid => CheckResult::Changed,
+            Some(_) => check_integrity(current, level),
+        }
+    }
 }
 
 pub(crate) fn foreground_identity() -> Option<(HWND, WindowIdentity)> {
     let hwnd = unsafe { GetForegroundWindow() };
-    Some((hwnd, identity(hwnd)?))
+    Some((hwnd, WindowProcess::query(hwnd)?.identity()))
 }
 
 pub(super) fn window_title(hwnd: HWND) -> String {
@@ -155,6 +277,44 @@ pub(super) fn visible_frame_bounds(id: &str) -> Option<Rect> {
     visible_frame(parse_hwnd_id(id)? as HWND)
 }
 
+fn window_coverage(hwnd: HWND, source: Rect, apps: &[String]) -> AppCoverage {
+    let Some(outer) = outer_bounds(hwnd) else {
+        return AppCoverage::Uncertain;
+    };
+    // A disjoint outer rectangle needs neither a process handle nor a DWM probe.
+    if win32_plan::window_coverage(source, Some(outer), apps, || None) == AppCoverage::Covered {
+        return AppCoverage::Covered;
+    }
+    let Some(window) = WindowProcess::query(hwnd) else {
+        return AppCoverage::Uncertain;
+    };
+    let geometry = WindowGeometry {
+        outer_bounds: outer,
+        visible_frame_bounds: visible_frame(hwnd),
+    };
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let display = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) };
+    let bounds = (!display.is_null() && unsafe { GetMonitorInfoW(display, &mut monitor) } != 0)
+        .then(|| rect(monitor.rcMonitor));
+    let Some(live_outer) = outer_bounds(hwnd) else {
+        return AppCoverage::Uncertain;
+    };
+    let same_window = window.start.is_some() && process_id(hwnd) == Some(window.pid);
+    let area = geometry.coverage_bounds(source, bounds, same_window, live_outer);
+    win32_plan::window_coverage(source, area, apps, || {
+        if excluded_class(hwnd, apps) {
+            return window_class(hwnd);
+        }
+        if process_id(hwnd) != Some(window.pid) {
+            return None;
+        }
+        process_name(window.handle.as_ref()?)
+    })
+}
+
 pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
     if apps.is_empty() {
         return AppCoverage::Covered;
@@ -175,13 +335,7 @@ pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
         if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } || is_window_cloaked(hwnd) {
             return 1;
         }
-        let coverage =
-            win32_plan::window_coverage(probe.source, outer_bounds(hwnd), probe.apps, || {
-                if excluded_class(hwnd, probe.apps) {
-                    return window_class(hwnd);
-                }
-                process_id(hwnd).and_then(process_name)
-            });
+        let coverage = window_coverage(hwnd, probe.source, probe.apps);
         if coverage != AppCoverage::Covered {
             probe.result = coverage;
         }
@@ -200,26 +354,149 @@ pub(super) fn app_coverage(source: Rect, apps: &[String]) -> AppCoverage {
     probe.result
 }
 
+// Text and activation need only HWND, PID, creation time and integrity.
+fn check_window(hwnd: HWND, pin: &WindowIdentity) -> CheckResult {
+    use CheckResult::{Changed, Unavailable};
+    if hwnd.is_null() {
+        return Unavailable;
+    }
+    let Some(expected) = parse_hwnd_id(&pin.id) else {
+        return Unavailable;
+    };
+    if expected != hwnd as usize {
+        return Changed;
+    }
+    let (Some(window), Some(pid), Some(start)) = (
+        WindowProcess::query(hwnd),
+        pin.process_id,
+        pin.lifetime.as_deref().and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return Unavailable;
+    };
+    if window.pid != pid || window.start.is_some_and(|t| t != start) {
+        return Changed;
+    }
+    window.integrity(current_integrity())
+}
+
+pub(super) async fn admit_editor(
+    semantics: Option<&SemanticCoordinator>,
+    multiline: bool,
+) -> (TextEntryEvidence, Result<Editor, RefusalCode>) {
+    use RefusalCode::{PreflightUnavailable, ProtectedEntry, StaleTarget};
+    use TextEntryEvidence::{Clear, Protected, Unavailable};
+    let sample = tokio::task::spawn_blocking(|| {
+        let (hwnd, window) = foreground_identity()?;
+        let host = Host::identify(&window_class(hwnd)?, window.app.as_deref());
+        let (child, native) = super::focused_editable(hwnd, true)?;
+        Some((window, child, native, host))
+    })
+    .await;
+    let Ok(Some((window, child, native, host))) = sample else {
+        return (Unavailable, Err(PreflightUnavailable));
+    };
+    if native == TextTarget::Protected {
+        return (Protected.sampled_in(Some(window)), Err(ProtectedEntry));
+    }
+    let uia = match semantics {
+        Some(provider) => provider.focused_editor(true).await.ok(),
+        None => None,
+    };
+    let (entry, element) = match uia {
+        Some((sampled, true, _)) => {
+            return (Protected.sampled_in(Some(sampled)), Err(ProtectedEntry));
+        }
+        Some((sampled, false, element)) if sampled == window => {
+            (Clear.sampled_in(Some(sampled)), element)
+        }
+        Some(_) => return (Unavailable, Err(StaleTarget)),
+        None => (Unavailable, None),
+    };
+    let editor = Editor::admit(window, child, native, host, element, multiline);
+    (entry, editor)
+}
+
+/// UIA is only sampled for pins without an exclusive native editor HWND.
+/// This finishes before the short synchronous input preflight starts.
+pub(super) async fn live_element(
+    semantics: Option<&SemanticCoordinator>,
+    editor: &Editor,
+) -> Result<Option<Element>, DesktopError> {
+    if editor.runtime_id.is_none() {
+        return Ok(None);
+    }
+    let unavailable = || DesktopError::Preflight(RefusalCode::PreflightUnavailable);
+    let (window, protected, element) = semantics
+        .ok_or_else(unavailable)?
+        .focused_editor(false)
+        .await
+        .map_err(|_| unavailable())?;
+    if protected {
+        TextEntryEvidence::Protected.sampled_in(Some(window));
+        return Err(DesktopError::Preflight(RefusalCode::ProtectedEntry));
+    }
+    if window != editor.window {
+        return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+    }
+    Ok(element)
+}
+
+pub(super) fn check_editor(
+    editor: &Editor,
+    window: &WindowIdentity,
+    element: Option<&Element>,
+) -> Result<(), DesktopError> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    let Some((child, native)) = super::focused_editable(hwnd, false) else {
+        return Err(DesktopError::Preflight(RefusalCode::PreflightUnavailable));
+    };
+    if native == TextTarget::Protected {
+        return Err(DesktopError::Preflight(RefusalCode::ProtectedEntry));
+    }
+    if native == TextTarget::ReadOnly {
+        return Err(DesktopError::Preflight(RefusalCode::InputUnavailable));
+    }
+    if parse_hwnd_id(&window.id) != Some(hwnd as usize)
+        || (native != TextTarget::Unknown && native != editor.target)
+    {
+        return Err(DesktopError::Preflight(RefusalCode::StaleTarget));
+    }
+    editor
+        .check(window, child, element)
+        .map_err(DesktopError::Preflight)
+}
+
+pub(super) fn preflight_text_unit(target: &TargetBinding) -> CheckResult {
+    let Some(pin) = &target.evidence.foreground else {
+        return CheckResult::Unavailable;
+    };
+    let hwnd = unsafe { GetForegroundWindow() };
+    let result = check_window(hwnd, pin);
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return CheckResult::Changed;
+    }
+    result
+}
+
 /// Only sample the pinned foreground, its geometry and the intended hit.
 /// No title, editable-control, UIA or current-cursor queries at the edge.
 pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
+    use CheckResult::{Changed, Matched, Unavailable};
+    if target
+        .evidence
+        .foreground
+        .iter()
+        .chain(&target.evidence.hit)
+        .any(|pin| pin.process_id.is_none() || pin.lifetime.is_none())
+    {
+        return Unavailable;
+    }
     let Ok(_pixels) = PhysicalPixels::enter() else {
-        return CheckResult::Unavailable;
+        return Unavailable;
     };
-    let Some((hwnd, foreground)) = foreground_identity() else {
-        return CheckResult::Unavailable;
-    };
-    let original = &target.evidence;
-    // WindowInfo supplies an HWND and app. Compare a PID only if the
-    // observation actually pinned one, as a semantic sample can.
-    let scoped = |mut live: WindowIdentity, pin: &Option<WindowIdentity>| {
-        if pin.as_ref().is_none_or(|w| w.process_id.is_none()) {
-            live.process_id = None;
-        }
-        if pin.as_ref().is_none_or(|w| w.lifetime.is_none()) {
-            live.lifetime = None;
-        }
-        live
+    let hwnd = unsafe { GetForegroundWindow() };
+    let Some(foreground) = WindowProcess::query(hwnd) else {
+        return Unavailable;
     };
     let geometry = outer_bounds(hwnd).map(|outer_bounds| WindowGeometry {
         outer_bounds,
@@ -229,31 +506,59 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         anchor,
         region: None,
     });
-    let hit = target.anchor.and_then(|(x, y)| {
-        let child = unsafe { WindowFromPoint(POINT { x, y }) };
-        let root = unsafe { GetAncestor(child, GA_ROOT) };
-        let live = if root == hwnd {
-            foreground.clone()
+    let windows = target.anchor.and_then(hit_windows);
+    let other_root = windows
+        .filter(|&(_, root, _)| root != hwnd)
+        .and_then(|(_, root, _)| WindowProcess::query(root));
+    let identity = foreground.identity();
+    let hit = windows.and_then(|(_, root, _)| {
+        if root == hwnd {
+            Some(identity.clone())
         } else {
-            identity(root)?
-        };
-        Some(scoped(live, &original.hit))
+            other_root.as_ref().map(WindowProcess::identity)
+        }
     });
-    if unsafe { GetForegroundWindow() } != hwnd {
-        return CheckResult::Changed;
-    }
     let live = SurfaceEvidence {
-        foreground: Some(scoped(foreground, &original.foreground)),
+        foreground: Some(identity),
         geometry,
         hit,
-        ..*original
+        ..target.evidence
     };
-    target.check(
+    let result = target.check(
         crate::surface::SurfaceKind::Native,
         None,
         &live,
         sampled.as_ref(),
-    )
+    );
+    if result != Matched {
+        return result;
+    }
+    // Embedded content can have a different token from the pinned root.
+    let child = if let Some((child, root, pid)) = windows
+        && child != root
+        && pid != other_root.as_ref().unwrap_or(&foreground).pid
+    {
+        let Some(owner) = WindowProcess::query(child) else {
+            return Unavailable;
+        };
+        Some(owner)
+    } else {
+        None
+    };
+    let current = current_integrity();
+    for window in std::iter::once(&foreground)
+        .chain(&other_root)
+        .chain(&child)
+    {
+        let result = window.integrity(current);
+        if result != Matched {
+            return result;
+        }
+    }
+    if target.anchor.and_then(hit_windows) != windows || unsafe { GetForegroundWindow() } != hwnd {
+        return Changed;
+    }
+    Matched
 }
 
 fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
@@ -269,7 +574,10 @@ fn enumerate_visible_windows() -> Result<Vec<FocusCandidate>, DesktopError> {
             if title.is_empty() {
                 return 1;
             }
-            let app = process_id(hwnd).and_then(process_name);
+            let app = process_id(hwnd)
+                .and_then(open_process)
+                .as_ref()
+                .and_then(process_name);
             let class = window_class(hwnd);
             let out = &mut *(data as *mut Vec<FocusCandidate>);
             out.push(FocusCandidate {
@@ -300,26 +608,35 @@ fn parse_hwnd_id(id: &str) -> Option<usize> {
     (value != 0).then_some(value)
 }
 
-fn activate_hwnd(raw: usize, id: &str, cancelled: &AtomicBool) -> Result<bool, DesktopError> {
+fn activate_hwnd(
+    raw: usize,
+    pin: &WindowIdentity,
+    cancelled: &AtomicBool,
+) -> Result<bool, DesktopError> {
+    use crate::control::RefusalCode::{InputUnavailable, PreflightUnavailable, StaleTarget};
+    let id = &pin.id;
     let hwnd = raw as HWND;
-    if cancelled.load(Ordering::Acquire) {
-        return Err(DesktopError::Cancelled);
-    }
-    unsafe {
-        if IsWindow(hwnd) == 0 {
-            return Err(DesktopError::Backend(format!(
-                "focus_window failed: window {id} is no longer open"
-            )));
+    let check = || {
+        let result = check_window(hwnd, pin);
+        if cancelled.load(Ordering::Acquire) {
+            return Err(DesktopError::Cancelled);
         }
-        if IsIconic(hwnd) != 0 && ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
+        match result {
+            CheckResult::Matched => Ok(()),
+            CheckResult::Changed => Err(DesktopError::Preflight(StaleTarget)),
+            CheckResult::Elevated => Err(DesktopError::Preflight(InputUnavailable)),
+            CheckResult::Unavailable => Err(DesktopError::Preflight(PreflightUnavailable)),
+        }
+    };
+    if unsafe { IsIconic(hwnd) } != 0 {
+        check()?;
+        if unsafe { ShowWindowAsync(hwnd, SW_RESTORE) } == 0 {
             return Err(DesktopError::Backend(format!(
                 "ShowWindowAsync failed to restore window {id}"
             )));
         }
     }
-    if cancelled.load(Ordering::Acquire) {
-        return Err(DesktopError::Cancelled);
-    }
+    check()?;
     // The shell or the restore may have activated the target in the meantime.
     if unsafe { GetForegroundWindow() } == hwnd {
         return Ok(true);
@@ -360,13 +677,17 @@ pub(super) async fn list_windows() -> Result<Option<Vec<FocusCandidate>>, Deskto
 pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
     let raw = parse_hwnd_id(id)
         .ok_or_else(|| DesktopError::InvalidInput(format!("Invalid Windows window ID: {id}")))?;
-    let id_owned = id.to_owned();
+    let pin = WindowProcess::query(raw as HWND)
+        .ok_or(DesktopError::Preflight(
+            crate::control::RefusalCode::PreflightUnavailable,
+        ))?
+        .identity();
     let cancelled = Arc::new(AtomicBool::new(false));
     let _guard = CancelOnDrop(cancelled.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
         if !tx.is_closed() && !cancelled.load(Ordering::Acquire) {
-            let _ = tx.send(activate_hwnd(raw, &id_owned, &cancelled));
+            let _ = tx.send(activate_hwnd(raw, &pin, &cancelled));
         }
     });
     rx.await
@@ -455,6 +776,18 @@ mod tests {
         let own_id = format!("{:p}", own.0);
         let second_id = format!("{:p}", second.0);
         assert_ne!(own_id, second_id);
+        let owner = WindowProcess::query(own.0).unwrap();
+        let mut pin = owner.identity();
+        assert_eq!(check_window(own.0, &pin), CheckResult::Matched);
+        assert_eq!(check_window(second.0, &pin), CheckResult::Changed);
+        assert_eq!(owner.integrity(None), CheckResult::Unavailable);
+        pin.process_id = Some(pid.wrapping_add(1));
+        assert_eq!(check_window(own.0, &pin), CheckResult::Changed);
+        pin.process_id = Some(pid);
+        pin.lifetime = Some("0".into());
+        assert_eq!(check_window(own.0, &pin), CheckResult::Changed);
+        pin.lifetime = None;
+        assert_eq!(check_window(own.0, &pin), CheckResult::Unavailable);
         assert!(
             candidates
                 .iter()

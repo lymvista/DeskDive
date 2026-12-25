@@ -15,13 +15,18 @@ pub(in crate::models) enum Block {
     ToolUse,
 }
 
-/// Map `thinking = true` and `reasoning_effort` onto Anthropic's manual
-/// extended-thinking budget. `None` keeps the request unchanged.
-pub(in crate::models) fn thinking_budget(
-    profile: &ProfileConfig,
-) -> Result<Option<u32>, ModelError> {
-    if profile.thinking != Some(true) {
-        return Ok(None);
+#[derive(Clone, Copy)]
+pub(in crate::models) enum Thinking {
+    Default,
+    Disabled,
+    Enabled(u32),
+}
+
+pub(in crate::models) fn thinking(profile: &ProfileConfig) -> Result<Thinking, ModelError> {
+    match profile.thinking {
+        None => return Ok(Thinking::Default),
+        Some(false) => return Ok(Thinking::Disabled),
+        Some(true) => {}
     }
     let effort = profile
         .reasoning_effort
@@ -41,19 +46,24 @@ pub(in crate::models) fn thinking_budget(
             ));
         }
     };
-    Ok(Some(budget))
+    Ok(Thinking::Enabled(budget))
 }
 
 pub(super) fn request(
     transport: &Transport,
     mut body: Value,
     declarations: Vec<Value>,
-    thinking_budget: Option<u32>,
+    thinking: Thinking,
     breakpoint: bool,
 ) -> RequestBuilder {
-    body["max_tokens"] = json!(thinking_budget.map_or(4096, |budget| budget + 4096));
-    if let Some(budget) = thinking_budget {
-        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+    body["max_tokens"] = json!(4096);
+    match thinking {
+        Thinking::Default => {}
+        Thinking::Disabled => body["thinking"] = json!({"type": "disabled"}),
+        Thinking::Enabled(budget) => {
+            body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+            body["max_tokens"] = json!(budget + 4096);
+        }
     }
     body["tools"] = Value::Array(declarations.into_iter().map(|tool| json!({
         "name":tool["name"], "description":tool["description"], "input_schema":tool["parameters"],
@@ -64,7 +74,7 @@ pub(super) fn request(
     let request = transport
         .post("/messages")
         .header("anthropic-version", "2023-06-01");
-    let request = if thinking_budget.is_some() {
+    let request = if matches!(thinking, Thinking::Enabled(_)) {
         request.header("anthropic-beta", "interleaved-thinking-2025-05-14")
     } else {
         request

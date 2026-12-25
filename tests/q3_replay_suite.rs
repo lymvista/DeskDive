@@ -13,13 +13,12 @@ use std::{
 
 use deskdive::{
     audio::{AudioBackend, MockAudio, PlaybackPosition},
-    config::{MemoryProfileId, MemoryStore, UplinkKind},
+    config::{MemoryProfileId, MemoryStore},
     control::{
         Action, ActionBlock, ActionBlockStep, ActionPacing, BlockOutcome, ControlConfig,
         ControlError, ControlHandle, ExecutionMode, ResultMsg, SessionResetOutcome,
         SessionResetReason, SessionState, Update, start_control,
     },
-    daemon::{AgentPermissionDecision, AgentPermissionRequest, JobRef, acp::AcpPreset},
     desktop::{FakeDesktop, InputKind, MouseButton, NormPoint, Observation, Rect, WindowInfo},
     frame::{FrameGate, RoiComparison},
     models::{
@@ -30,10 +29,6 @@ use deskdive::{
         brain::history::{AnchorKind, PinnedAnchors, SessionMemory},
         decider::Decider,
         motor::grounding::cache::{CachedGrounding, GroundingCache, GroundingCacheKey},
-    },
-    overlay::{
-        FakeOverlay, HudContext, HudPresentation, Overlay, OverlayEvent, PillState, ReviewDetails,
-        ReviewPrompt, Scene, TrustedPresentation,
     },
     telemetry::quote_micro_usd,
 };
@@ -945,176 +940,6 @@ async fn q3_tier1_200_event_3tier_memory_reset_editor_and_3h_budget() {
             "measured_deepseek_replay_turn_micro_usd": per_turn_micro,
             "projected_3h_360turns_micro_usd": projected_3h_micro,
             "projected_3h_360turns_usd": format!("${:.4}", projected_3h_micro as f64 / 1_000_000.0),
-        }),
-    );
-}
-
-#[tokio::test]
-async fn q3_tier1_acp_5agent_presets_and_permission_isolation() {
-    // 1. All 5 ACP presets remain strictly opt-in (enabled == false) and zero auto-download.
-    let expected = [
-        ("codex", "codex-acp", Vec::<String>::new(), AcpPreset::Codex),
-        (
-            "claude",
-            "claude-agent-acp",
-            Vec::<String>::new(),
-            AcpPreset::ClaudeCode,
-        ),
-        ("qwen", "qwen", vec!["--acp".into()], AcpPreset::QwenCode),
-        (
-            "gemini",
-            "gemini",
-            vec!["--acp".into()],
-            AcpPreset::GeminiCli,
-        ),
-        (
-            "qodercli",
-            "qodercli",
-            vec!["--acp".into()],
-            AcpPreset::QoderCli,
-        ),
-    ];
-    for (bin, exe, argv, preset) in &expected {
-        assert!(AcpPreset::from_binary_name(bin).is_some());
-        let cfg = preset.config();
-        assert!(!cfg.enabled);
-        assert_eq!(cfg.kind, UplinkKind::Acp);
-        assert_eq!(cfg.executable, *exe);
-        assert_eq!(cfg.argv, *argv);
-        assert_eq!(AcpPreset::argv_for_binary(bin), *argv);
-    }
-
-    // 2. TrustedPresentation::{DesktopReview, AgentPermission} mutual exclusion on Overlay.
-    let overlay = FakeOverlay::new();
-    let scene = Scene {
-        revision: 1,
-        bounds: Rect {
-            x: 0,
-            y: 0,
-            width: 1280,
-            height: 720,
-        },
-        shapes: vec![],
-        pill: PillState::Ready,
-    };
-    let review = TrustedPresentation::DesktopReview {
-        prompt: ReviewPrompt {
-            review_id: 1,
-            presentation_id: 101,
-            details: ReviewDetails::from_summary("Click Delete"),
-            deadline: Instant::now() + Duration::from_secs(5),
-        },
-        preview: None,
-    };
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), review)
-        .await
-        .unwrap();
-    let agent_card = TrustedPresentation::AgentPermission {
-        presentation_id: 102,
-        uplink_name: "codex".into(),
-        request: AgentPermissionRequest {
-            job_ref: JobRef(uuid::Uuid::new_v4()),
-            request_id: "acp-req-1".into(),
-            title: "Run cargo check".into(),
-            allow_once: Some("allow-1".into()),
-            reject_once: Some("deny-1".into()),
-        },
-    };
-    assert!(
-        overlay
-            .present_trusted(scene.clone(), HudContext::default(), agent_card.clone())
-            .await
-            .is_err()
-    );
-    overlay.present(scene.clone()).await.unwrap();
-    overlay
-        .present_trusted(scene.clone(), HudContext::default(), agent_card.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        overlay.presentation(),
-        HudPresentation::Trusted(agent_card.clone())
-    );
-    let mut events = overlay.events();
-    let allow = AgentPermissionDecision::AllowOnce {
-        option_id: "allow-1".into(),
-    };
-    overlay.emit(OverlayEvent::AgentPermissionDecided {
-        presentation_id: 102,
-        decision: allow.clone(),
-    });
-    let ev = events.next().await.unwrap().unwrap();
-    assert_eq!(agent_card.agent_decision(&ev), Some(&allow));
-
-    // 3. Stdio JSON-RPC ACP handshake + prompt serialization check (Unix fixture).
-    #[cfg(unix)]
-    let acp_stdio_ok = {
-        use deskdive::{
-            config::UplinkConfig,
-            daemon::uplink::{UplinkEvent, from_config},
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("acp_fixture.py");
-        fs::write(
-            &script,
-            r#"import json
-def rd(): return json.loads(input())
-def send(**f): print(json.dumps(f), flush=True)
-init = rd()
-assert init["method"] == "initialize"
-send(jsonrpc="2.0", id=init["id"], result={"protocolVersion": 1})
-sess = rd()
-assert sess["method"] == "session/new"
-send(jsonrpc="2.0", id=sess["id"], result={"sessionId": "acp-s1"})
-p1 = rd()
-assert p1["method"] == "session/prompt"
-send(jsonrpc="2.0", id=77, method="session/request_permission", params={
-    "sessionId": "acp-s1",
-    "toolCall": {"title": "Run test"},
-    "options": [{"optionId": "once", "kind": "allow_once"}, {"optionId": "deny", "kind": "reject_once"}]
-})
-ans = rd()
-assert ans["id"] == 77 and ans["result"]["outcome"]["optionId"] == "once"
-send(jsonrpc="2.0", id=p1["id"], result={"stopReason": "end_turn"})
-"#,
-        )
-        .unwrap();
-        let adaptor = from_config(&UplinkConfig {
-            enabled: true,
-            kind: UplinkKind::Acp,
-            executable: "python3".into(),
-            argv: vec![script.to_str().unwrap().into()],
-        })
-        .unwrap();
-        let receipt = adaptor.prompt("run check".into()).await.unwrap();
-        let UplinkEvent::Permission(req) = adaptor.next_event().await.unwrap().unwrap() else {
-            panic!("expected permission event");
-        };
-        adaptor
-            .decide_permission(
-                receipt.job_ref,
-                req.request_id,
-                AgentPermissionDecision::AllowOnce {
-                    option_id: req.allow_once.unwrap(),
-                },
-            )
-            .await
-            .unwrap();
-        let finished = adaptor.next_event().await.unwrap().unwrap();
-        assert!(matches!(finished, UplinkEvent::Finished { .. }));
-        true
-    };
-    #[cfg(not(unix))]
-    let acp_stdio_ok = false;
-
-    record_q3_section(
-        "acp_5agent_presets",
-        json!({
-            "presets_verified": 5,
-            "opt_in_only": true,
-            "trusted_slot_mutually_exclusive": true,
-            "acp_stdio_handshake_ok": acp_stdio_ok,
         }),
     );
 }

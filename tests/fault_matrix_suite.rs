@@ -23,11 +23,11 @@ async fn f01_f07_http_status_is_visible_and_redacted() {
     }
 }
 
-// C2-X intentionally permits provider labels like "invalid_request". A
+// Standalone error handling intentionally permits provider labels like "invalid_request". A
 // private value can have the same shape. Keep the stricter release check
 // reproducible with --ignored, separate from the body/header canaries.
 #[tokio::test]
-#[ignore = "GATED F01-F07: C2-X prints label-shaped error.code values on standalone stderr"]
+#[ignore = "provider error.code labels are intentionally printed on standalone stderr"]
 async fn gated_provider_labels_never_echo_body_canaries() {
     let mut leaked = vec![];
     for code in http::STATUSES {
@@ -116,7 +116,7 @@ async fn attached_failures_preserve_resident_and_report_exactly_once() {
     let mut daemon = Resident::start(&home, &display).await;
     let mut expected = Vec::new();
     for fault in http::matrix() {
-        let client = process::run(home.command(process::RUN));
+        let client = process::run(daemon.command(process::RUN));
         // Attached clients receive typed failures, including when a provider
         // chooses an otherwise printable error label.
         let response = async {
@@ -161,48 +161,6 @@ async fn attached_failures_preserve_resident_and_report_exactly_once() {
         expected
     );
     home.assert_rotation();
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn f20_acp_spawn_warning_once_for_a_missing_executable_with_spaces() {
-    let display = Display::start().await;
-    let home = Home::new();
-    home.configure(
-        r#"version=1
-[routing]
-brain="disabled"
-speech="disabled"
-[uplinks.missing]
-kind="acp"
-enabled=true
-executable="./C3_PRIVATE_missing agent/launcher"
-argv=["C3_PRIVATE_arg"]
-"#,
-    );
-    let mut daemon = Resident::start(&home, &display).await;
-    let out =
-        process::run(home.command(&["uplink", "prompt", "missing", "C3_PRIVATE_job", "--json"]))
-            .await;
-    out.exit(1);
-    assert!(out.stderr.contains("error:"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap()["ok"],
-        false
-    );
-    daemon.check(false).await;
-    daemon.stop().await;
-    let records = home.logs();
-    let warnings: Vec<_> = records
-        .iter()
-        .filter(|r| r["fields"]["message"] == "acp_launch_failed")
-        .collect();
-    assert_eq!(warnings.len(), 1);
-    assert_eq!(warnings[0]["level"], "WARN");
-    let fields = &warnings[0]["fields"];
-    assert_eq!(fields["stage"], "spawn");
-    assert_eq!(fields["kind"], "NotFound");
-    assert_eq!(fields["os_error"], libc::ENOENT);
 }
 
 #[cfg(target_os = "linux")]
@@ -263,6 +221,10 @@ async fn f13_f17_invalid_config_fails_before_startup() {
     for (config, reason) in [
         (missing.as_str(), "missing a required 'model'"),
         ("[bad C3_PRIVATE_toml", "Invalid configuration TOML"),
+        (
+            "[uplinks.old]\nexecutable='C3_PRIVATE_missing agent'",
+            "[shells.<name>]",
+        ),
     ] {
         let home = Home::new();
         home.configure(config);
@@ -308,7 +270,7 @@ async fn f14_zero_session_budget_blocks_before_upload() {
     {
         let display = Display::start().await;
         let mut daemon = Resident::start(&home, &display).await;
-        let out = process::run(home.command(process::RUN)).await;
+        let out = process::run(daemon.command(process::RUN)).await;
         daemon.failure(&out, "Unavailable").await;
         daemon.stop().await;
         home.failure_records(2, "Brain", "Unavailable", None);
@@ -333,7 +295,7 @@ async fn f15_missing_monitor_prevents_dispatch() {
     assert!(out.stderr.contains("Invalid input: monitor missing"));
     assert!(out.stdout.is_empty());
     let mut daemon = Resident::start(&home, &display).await;
-    let attached = process::run(home.command(process::RUN)).await;
+    let attached = process::run(daemon.command(process::RUN)).await;
     attached.failure("Command failed (Desktop, Failed)");
     daemon.check(true).await;
     daemon.resume().await;
@@ -407,11 +369,13 @@ async fn f18_refuse_symlink_log_dir_and_preserve_read_only_host_config() {
     let dir = home.config.join("C3_PRIVATE_target");
     fs::create_dir(&dir).unwrap();
     symlink(&dir, home.config.join("run")).unwrap();
+    home.configure("[logging]\nfile = 'run/daemon.log'\n");
     assert_eq!(
         home.bootstrap_error(1).await,
         json!({"stage":"logging","code":"failed"})
     );
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    home.configure("version = 1\n");
 
     let file = dir.join("host.json");
     let original = r#"{"label":"C3_PRIVATE_host"}"#;
@@ -459,51 +423,6 @@ async fn f19_connect_preserves_bom_and_unmanaged_host_entries() {
         }
         assert_eq!(actual, original);
     }
-}
-
-#[test]
-fn f20_launcher_validation_with_spaces_cmd_and_node_exe() {
-    use deskdive::{
-        config::{UplinkConfig, UplinkKind},
-        daemon::uplink::from_config,
-    };
-    let config = |exe: &str, arg: &str| UplinkConfig {
-        enabled: true,
-        kind: UplinkKind::LocalStream,
-        executable: exe.into(),
-        argv: vec![arg.into()],
-    };
-    let token_arg = ["--tok", "en=", "C3_PRIVATE_arg"].concat();
-    for (exe, arg) in [
-        ("", "agent"),
-        ("Agent Folder/agent.Cmd", "agent"),
-        ("Agent Folder/node.exe", token_arg.as_str()),
-    ] {
-        assert_eq!(
-            from_config(&config(exe, arg)).err().unwrap().kind(),
-            std::io::ErrorKind::InvalidInput
-        );
-    }
-    assert!(from_config(&config("Agent Folder/agent", "single argument")).is_ok());
-}
-
-#[test]
-#[ignore = "GATED F20: C2-X accepts a direct node.exe command with ordinary arguments"]
-fn gated_node_exe_is_refused_independently_of_its_arguments() {
-    use deskdive::{
-        config::{UplinkConfig, UplinkKind},
-        daemon::uplink::from_config,
-    };
-    let command = UplinkConfig {
-        enabled: true,
-        kind: UplinkKind::LocalStream,
-        executable: "node.exe".into(),
-        argv: vec!["agent.js".into()],
-    };
-    assert!(
-        matches!(from_config(&command),Err(e) if e.kind()==std::io::ErrorKind::InvalidInput),
-        "launcher validation admitted node.exe"
-    );
 }
 
 #[cfg(target_os = "linux")]
@@ -578,7 +497,7 @@ async fn f12_realtime_timeout_and_midstream_drop() {
             home.failure_records(2, "Brain", kind, None);
             let display = Display::start().await;
             let mut daemon = Resident::start(&home, &display).await;
-            let client = process::run(home.command(process::RUN));
+            let client = process::run(daemon.command(process::RUN));
             let peer = fault::realtime::failure(&listener, drop_stream);
             let (out, ()) = fault::bounded(async { tokio::join!(client, peer) }).await;
             daemon.failure(&out, kind).await;

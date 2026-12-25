@@ -1,15 +1,62 @@
 use super::*;
-use crate::config::{UplinkConfig, UplinkKind};
 use models::{FormEvent, ProviderForm, credential};
 use std::{fs, io::Write};
 
 pub fn detect_config(path: &Path) -> io::Result<Option<AppConfig>> {
-    match fs::read_to_string(path) {
-        Ok(raw) => AppConfig::from_toml_str(&raw)
+    detect_settings(path, true)
+}
+
+pub(super) fn detect_settings(path: &Path, explicit: bool) -> io::Result<Option<AppConfig>> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => crate::cli::owner_settings(explicit.then_some(path))
             .map(Some)
             .map_err(|_| io::ErrorKind::InvalidData.into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+pub(super) fn posture(body: &mut Rows, ui: Ui, review: Option<crate::control::ReviewStatus>) {
+    let Some(review) = review else {
+        body.push(ui.text(K::ReviewStatusUnknown));
+        return;
+    };
+    let [policy, scope, entry, state] = review.posture_labels().map(|key| ui.text(key));
+    body.push(format!("{policy}    {scope}"));
+    body.push(format!("{entry}    {state}"));
+}
+
+pub(super) fn confirm_unattended(frame: &mut Frame<'_>, ui: Ui, cfg: &AppConfig) {
+    let mut page = Page::new(ui, frame.area().width);
+    let review = configured_review(cfg);
+    page.body.heading(ui.text(
+        if review.app_scope == crate::control::AppScope::Unrestricted {
+            K::ReviewBadgeUnattendedUnrestricted
+        } else {
+            K::ReviewBadgeUnattendedScoped
+        },
+    ));
+    page.body.push(ui.text(K::ReviewUnattendedStartupNotice));
+    page.body.blank();
+    posture(&mut page.body, ui, Some(review));
+    page.hints.extend([("U", K::LiveStart), BACK]);
+    page.draw(
+        frame,
+        Line::from(ui.text(K::ReviewPolicyUnattended)),
+        &Scroll::default(),
+    );
+}
+
+pub(super) fn configured_review(cfg: &AppConfig) -> crate::control::ReviewStatus {
+    crate::control::ReviewStatus {
+        review_policy: cfg.control.review_policy,
+        app_scope: crate::control::AppScope::from_lists(
+            &cfg.policy.allowed_apps,
+            &cfg.policy.denied_apps,
+        ),
+        require_verified_non_protected_entry: cfg.policy.require_verified_non_protected_entry,
+        local_resume_required: false,
+        handoff_ready: None,
     }
 }
 
@@ -23,13 +70,12 @@ pub enum Preset {
     Gemini,
     GeminiHttp,
     DashScope(QwenRegion),
-    Acp(PathBuf),
     Custom,
     Skip,
 }
 impl Preset {
     pub fn choices() -> Vec<Self> {
-        let mut list = vec![
+        vec![
             Self::SglangOmni,
             Self::Ollama,
             Self::OpenAI,
@@ -38,25 +84,9 @@ impl Preset {
             Self::Gemini,
             Self::GeminiHttp,
             Self::DashScope(QwenRegion::Beijing),
-        ];
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        for name in [
-            "codex-acp",
-            "claude-agent-acp",
-            "qwen",
-            "gemini",
-            "qodercli",
-        ] {
-            let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-            if let Some(file) = std::env::split_paths(&path)
-                .map(|dir| dir.join(&bin))
-                .find(|p| p.is_file())
-            {
-                list.push(Self::Acp(file));
-            }
-        }
-        list.extend([Self::Custom, Self::Skip]);
-        list
+            Self::Custom,
+            Self::Skip,
+        ]
     }
     fn kind(&self) -> &'static str {
         match self {
@@ -73,10 +103,6 @@ impl Preset {
     }
     fn label(&self, ui: Ui) -> String {
         match self {
-            Self::Acp(bin) => ui.text(K::SetupDetectedAcp).replace(
-                "{name}",
-                &ui.safe(&bin.file_name().unwrap_or_default().to_string_lossy()),
-            ),
             Self::Custom => ui.text(K::SetupCustom).into(),
             Self::Skip => ui.text(K::SetupStep2Skip).into(),
             _ => models::protocol(self.kind(), ui),
@@ -143,7 +169,13 @@ impl Wizard {
         form.refresh_source(&self.store, &AppConfig::default());
         self.form = Some(form)
     }
-    pub(super) fn paste(&mut self, text: &str) {
+    pub(super) fn accepts_paste(&self) -> bool {
+        self.step == Step::Model && self.form.as_ref().is_some_and(ProviderForm::accepts_paste)
+    }
+    pub(super) fn writing(&self) -> bool {
+        self.form.as_ref().is_some_and(ProviderForm::writing)
+    }
+    pub fn paste(&mut self, text: &str) {
         if self.step == Step::Model
             && let Some(form) = &mut self.form
         {
@@ -154,10 +186,7 @@ impl Wizard {
         use WizardAction::*;
         self.notice = None;
         let page = self.scroll.page.get().max(1);
-        if key == Char('h')
-            && !self.form.as_ref().is_some_and(ProviderForm::writing)
-            && !self.checks.running
-        {
+        if key == Char('h') && !self.writing() && !self.checks.running {
             self.checks = Checks {
                 running: true,
                 ..Default::default()
@@ -204,7 +233,7 @@ impl Wizard {
                 } else if key == Enter {
                     match &self.presets[self.selected] {
                         Preset::Custom => self.custom = Some(0),
-                        Preset::Skip | Preset::Acp(_) => self.step = Step::Mode,
+                        Preset::Skip => self.step = Step::Mode,
                         p => self.begin_form(p.kind()),
                     }
                 } else {
@@ -259,20 +288,6 @@ impl Wizard {
                 store.resolve(&p)?;
             }
             cfg.providers.insert(form.name.clone(), p);
-        } else if let Preset::Acp(bin) = &self.presets[self.selected] {
-            let name = bin
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-            cfg.uplinks.insert(
-                name.into(),
-                UplinkConfig {
-                    enabled: true,
-                    kind: UplinkKind::Acp,
-                    executable: bin.to_string_lossy().into_owned(),
-                    argv: crate::daemon::acp::AcpPreset::argv_for_binary(name),
-                },
-            );
         } else if self.presets[self.selected] != Preset::Skip {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }

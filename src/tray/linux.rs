@@ -32,8 +32,7 @@ struct Snapshot {
 
 impl From<&QuickPanel> for Snapshot {
     fn from(panel: &QuickPanel) -> Self {
-        let pending = panel.permission_pending
-            || panel.session_state == Some(crate::control::SessionState::Reviewing);
+        let pending = panel.session_state == Some(crate::control::SessionState::Reviewing);
         let catalog = I18nCatalog::new(panel.settings.locale);
         let mut menu = vec![(
             1,
@@ -664,8 +663,7 @@ mod tests {
         .await
         .unwrap();
         let mut panel = QuickPanel {
-            permission_pending: true,
-            active_jobs: 2,
+            session_state: Some(crate::control::SessionState::Reviewing),
             active_route: Some("llama / local".into()),
             last_trace: Some((uuid::Uuid::new_v4(), 88)),
             ..QuickPanel::default()
@@ -723,8 +721,16 @@ mod tests {
                 Some(PanelAction::TogglePanel)
             );
         }
-        panel.permission_pending = false;
+        panel.session_state = Some(crate::control::SessionState::Ready);
         tray.update(panel.clone()).unwrap();
+        for member in ["NewTitle", "NewToolTip"] {
+            let message = timeout(LIMIT, signals.try_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.header().member().unwrap().as_str(), member);
+        }
         let message = timeout(LIMIT, signals.try_next())
             .await
             .unwrap()

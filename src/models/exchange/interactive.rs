@@ -12,15 +12,17 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{CapturePriority, ExchangeContext, ExchangeSnapshot, FramePacer, usage::Billing};
+use super::{
+    CapturePriority, CleanSource, ExchangeContext, ExchangeSnapshot, FramePacer, ToolBatches,
+    usage::Billing,
+};
 use crate::{
     config::EpochSnapshot,
     control::{BlockOutcome, ExecutionMode, RefusalCode, ResultMsg, StepRef},
-    desktop::{MonitorInfo, NormPoint, Observation, ObservationRef, Rect},
-    frame::{FrameGate, FrameReason},
+    desktop::{NormPoint, Observation, ObservationRef},
     models::{
-        Brain, BrainEvent, BrainInput, ContinuationTrigger, Ctx, ExchangeRef, FrameDelivery,
-        FrameRecipient, FrameView, Input, InteractiveCapabilities, ModelError, NegotiatedSession,
+        Brain, BrainEvent, BrainInput, BrainVisual, ContinuationTrigger, Ctx, ExchangeRef,
+        FrameDelivery, FrameView, Input, InteractiveCapabilities, ModelError, NegotiatedSession,
         Output, Pcm, PendingVisualContinuation, PlaybackKey, ResponseBinding, Speech, SpeechEvent,
         TurnAuthority, UsageScope,
         brain::{
@@ -35,7 +37,10 @@ use crate::{
         },
         wire::PlaybackReport,
     },
-    surface::frame::{FrameAck, FrameSequence},
+    surface::{
+        SurfaceBindingRef,
+        frame::{FrameAck, FrameSequence},
+    },
 };
 
 pub(in crate::models) struct ToolCall {
@@ -54,7 +59,7 @@ pub(in crate::models) struct Answer<'a> {
 pub(in crate::models) enum Outbound<'a> {
     Text(&'a str),
     Audio(Pcm),
-    Image(String),
+    Image(&'a str),
     Answers {
         items: Vec<Answer<'a>>,
         complete: bool,
@@ -154,7 +159,7 @@ pub(in crate::models) fn negotiate(
         let (width, height): (u32, u32) =
             serde_json::from_value(size.clone()).map_err(|_| invalid_response())?;
         if width == 0 || height == 0 {
-            return Err(invalid_response());
+            return Err(ModelError::Config("Image limits must be positive".into()));
         }
         caps.max_image_size = Some((width, height));
     }
@@ -237,7 +242,7 @@ struct Connection {
     billing: Billing,
     capabilities: InteractiveCapabilities,
     after_screen: Option<Value>,
-    vision_max_edge: u32,
+    image_limit: Option<(u32, u32)>,
 }
 
 impl Connection {
@@ -254,7 +259,7 @@ impl Connection {
 
     // feed() accepts the image into the WS sink. Only flush() completing can
     // acknowledge it. No other writer is outstanding at image admission.
-    async fn enqueue_image(&mut self, ctx: &Ctx, data: String) -> Result<(), ModelError> {
+    async fn enqueue_image(&mut self, ctx: &Ctx, data: &str) -> Result<(), ModelError> {
         ctx.check_budget()?;
         self.billing.reserve()?;
         let frames = self.wire.encode(Outbound::Image(data));
@@ -299,28 +304,75 @@ async fn socket_progress(socket: &mut Socket) -> Result<Progress, ModelError> {
 
 const MAX_COALESCED_OBSERVATIONS: usize = 64;
 
-struct CleanSource {
-    id: u64,
-    revision: u64,
-    bounds: Rect,
-    monitors: Vec<MonitorInfo>,
-    pixels: std::sync::Weak<image::RgbaImage>,
+// A digest describes the native RGBA bytes only. The same bytes may describe
+// a different raster, desktop, window, or negotiated output.
+struct Screen {
+    source: CleanSource,
+    digest: u128,
+    surface: Option<SurfaceBindingRef>,
+    limit: Option<(u32, u32)>,
 }
 
-impl CleanSource {
-    fn matches(&self, observation: &Observation, revision: u64) -> bool {
-        self.id == observation.observation_id
-            && self.revision == revision
-            && self.bounds == observation.bounds
-            && self.monitors == observation.monitors
-            && self.pixels.ptr_eq(&Arc::downgrade(&observation.frame))
+impl Screen {
+    fn new(
+        visual: &BrainVisual<'_>,
+        surface: Option<SurfaceBindingRef>,
+        limit: Option<(u32, u32)>,
+    ) -> Self {
+        Self {
+            source: CleanSource::capture(visual.source, visual.scene_revision),
+            digest: xxhash_rust::xxh3::xxh3_128(visual.source.frame.as_raw()),
+            surface,
+            limit,
+        }
     }
 }
 
+struct Baseline {
+    screen: Screen,
+    delivery: FrameDelivery,
+    jpeg: Arc<String>,
+    pointable: bool,
+}
+
+impl Baseline {
+    fn cache_jpeg(data: String) -> Result<Arc<String>, ModelError> {
+        if data.len() > media::REALTIME_BASE64_LIMIT {
+            return Err(invalid_response());
+        }
+        Ok(Arc::new(data))
+    }
+
+    fn matches(&self, screen: &Screen, exchange: ExchangeRef, offered: FrameSequence) -> bool {
+        self.screen.digest == screen.digest
+            && self.screen.limit == screen.limit
+            && self.screen.surface == screen.surface
+            && self.screen.source.same_scene(&screen.source)
+            && self.delivery.is_baseline_for(
+                exchange,
+                offered,
+                screen.surface.map_or(0, |s| s.surface_id),
+            )
+    }
+}
+
+// A mark borrows the one acknowledged clean JPEG through retirement. It
+// never needs to pin the full-resolution raster or rerun a blocked encoder.
+struct Replacement {
+    id: u64,
+    revision: u64,
+    exchange: ExchangeRef,
+    jpeg: Arc<String>,
+}
+
 enum View {
-    Screen { digest: u128, source: CleanSource },
-    Mark { clean: Arc<image::RgbaImage> },
-    Clear,
+    Screen {
+        screen: Box<Screen>,
+        jpeg: Arc<String>,
+        unchanged: Option<FrameSequence>,
+    },
+    Mark(String),
+    Clear(Arc<String>),
 }
 
 struct EncodedFrame {
@@ -328,8 +380,7 @@ struct EncodedFrame {
     offered: FrameSequence,
     id: u64,
     revision: u64,
-    view: View,
-    data: Result<Option<String>, ModelError>,
+    view: Result<View, ModelError>,
 }
 
 // Verified results name the post-action source. An execution receipt instead
@@ -657,21 +708,16 @@ impl Live {
         )?;
         let mut capabilities = negotiated.capabilities;
         capabilities.tools &= self.tools != Some(false);
+        let edge = route
+            .and_then(|r| r.vision_max_edge)
+            .or(self.vision_max_edge);
         Ok(Connection {
             capabilities,
             socket,
             wire,
             billing: self.billing.clone(),
             after_screen: None,
-            vision_max_edge: route
-                .and_then(|r| r.vision_max_edge)
-                .or(self.vision_max_edge)
-                .unwrap_or(1024)
-                .min(
-                    capabilities
-                        .max_image_size
-                        .map_or(u32::MAX, |(w, h)| w.min(h)),
-                ),
+            image_limit: capabilities.image_limit(edge).or(Some((1024, 1024))),
         })
     }
 
@@ -944,7 +990,7 @@ impl Live {
             }
             if !session.pointing.is_empty() && session.encoding.is_empty() && ready_frame.is_none()
             {
-                session.admit_pointing(connection.vision_max_edge);
+                session.admit_pointing(connection.image_limit);
             }
             if open
                 && session.encoding.is_empty()
@@ -960,7 +1006,7 @@ impl Live {
                         &mut connection,
                         &mut open,
                         next_frame,
-                        session.gate.last_sent_observation_id().is_none(),
+                        session.baseline.is_none(),
                     )
                     .await?;
             }
@@ -1057,36 +1103,6 @@ impl Live {
     }
 }
 
-fn pointing_view(
-    pixels: &image::RgbaImage,
-    point: NormPoint,
-) -> Result<Arc<image::RgbaImage>, ModelError> {
-    let (width, height) = pixels.dimensions();
-    let (cx, cy) = point
-        .to_pixel(crate::desktop::Rect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        })
-        .map_err(|_| invalid_response())?;
-    let mut view = pixels.clone();
-    for dy in -12..=12 {
-        for dx in -12..=12 {
-            let radius = dx * dx + dy * dy;
-            let color = match radius {
-                0..=4 | 81..=121 => [255, 57, 56, 255],
-                64..=80 | 122..=144 => [255; 4],
-                _ => continue,
-            };
-            if let Some(pixel) = view.get_pixel_mut_checked((cx + dx) as u32, (cy + dy) as u32) {
-                *pixel = image::Rgba(color);
-            }
-        }
-    }
-    Ok(Arc::new(view))
-}
-
 fn next_connection() -> crate::models::ConnectionId {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -1157,8 +1173,7 @@ struct Session {
     playback: Playback,
     pacer: FramePacer,
     sequence: u64,
-    baseline: Option<FrameDelivery>,
-    digest: Option<u128>,
+    baseline: Option<Baseline>,
     blocks: bool,
     still: bool,
     epoch: Option<PromptEpoch>,
@@ -1167,10 +1182,7 @@ struct Session {
     flush_watermark: Option<usize>,
     offer: Option<Instant>,
     granted: bool,
-    gate: FrameGate,
-    clean_source: Option<CleanSource>,
-    // Retain only the clean pixels behind a currently visible mark.
-    marked_source: Option<(u64, u64, Arc<image::RgbaImage>)>,
+    marked_source: Option<Replacement>,
     images: u64,
     usage: UsageMeter,
     audio: bool,
@@ -1186,6 +1198,7 @@ struct Session {
     scene: tools::Scene,
     seq: u64,
     pending: HashMap<String, (String, TurnAuthority)>,
+    batches: ToolBatches,
     seen_calls: VecDeque<String>,
     motor: MotorMode,
     turns_ended: u64,

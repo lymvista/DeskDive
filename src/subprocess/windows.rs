@@ -11,6 +11,7 @@ use std::{
     path::Path,
     process::{Command, ExitStatus},
     ptr::{null, null_mut},
+    time::Instant,
 };
 
 use windows_sys::Win32::{
@@ -38,6 +39,7 @@ const GRACE_MS: u32 = TEARDOWN_GRACE.as_millis() as u32;
 pub(super) struct Process {
     child: OwnedHandle,
     job: OwnedHandle,
+    pub(super) eof_deadline: Option<Instant>,
 }
 
 // CreateProcessW takes a mutable UTF-16 command line. Quote the program
@@ -143,13 +145,32 @@ pub(super) fn spawn(
     stdin: PipeReader,
     stdout: PipeWriter,
 ) -> Result<Process, HelperError> {
+    spawn_with_stderr(command, stdin, stdout, None)
+}
+
+pub(super) fn spawn_with_stderr(
+    command: Command,
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    stderr: Option<PipeWriter>,
+) -> Result<Process, HelperError> {
     let mut line = command_line(&command)?;
     let env = environment(&command);
+    let cwd = command
+        .get_current_dir()
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(|_| HelperError::SpawnFailed)?;
+    let cwd: Vec<_> = cwd.as_os_str().encode_wide().chain([0]).collect();
     let job = job()?;
-    let stderr = File::options()
-        .write(true)
-        .open("NUL")
-        .map_err(|_| HelperError::Io)?;
+    let stderr: OwnedHandle = match stderr {
+        Some(pipe) => pipe.into(),
+        None => File::options()
+            .write(true)
+            .open("NUL")
+            .map_err(|_| HelperError::Io)?
+            .into(),
+    };
     let handles = [
         stdin.as_raw_handle(),
         stdout.as_raw_handle(),
@@ -199,7 +220,7 @@ pub(super) fn spawn(
                     | CREATE_UNICODE_ENVIRONMENT
                     | EXTENDED_STARTUPINFO_PRESENT,
                 env.as_ptr().cast(),
-                null(),
+                cwd.as_ptr(),
                 &startup.StartupInfo,
                 &mut info,
             ) != 0;
@@ -219,7 +240,11 @@ pub(super) fn spawn(
             WaitForSingleObject(child.as_raw_handle(), GRACE_MS);
             return Err(HelperError::ContainmentUnavailable);
         }
-        Ok(Process { child, job })
+        Ok(Process {
+            child,
+            job,
+            eof_deadline: None,
+        })
     }
 }
 
@@ -271,6 +296,15 @@ impl Process {
 }
 
 #[test]
+fn batch_files_are_never_passed_to_create_process() {
+    for name in ["agent.cmd", "agent.CmD", "agent.bat", "agent.BAT"] {
+        let mut command = Command::new(name);
+        command.arg("literal & echo");
+        assert_eq!(command_line(&command), Err(HelperError::SpawnFailed));
+    }
+}
+
+#[test]
 fn command_line_quotes_program_and_only_needed_arguments() {
     let mut command = Command::new(r"C:\Windows\System32\cmd.exe");
     command.args(["/D", "/C", "", "set A=1&&echo ok", r#"a"b\"#, r"plain\path"]);
@@ -288,10 +322,13 @@ fn empty_pipe_requires_writer_closure_after_exit() {
     use std::io::{Read, Write};
 
     const EXIT_CHILD: &str = "DESKDIVE_SUBPROCESS_EXIT7";
-    if std::env::var_os(EXIT_CHILD).is_some() {
-        std::process::exit(7);
+    if let Some(expected) = std::env::var_os(EXIT_CHILD) {
+        let actual = std::env::current_dir().unwrap().canonicalize().unwrap();
+        std::process::exit(if actual == Path::new(&expected) { 7 } else { 8 });
     }
 
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
     let (stdin, _input) = io::pipe().unwrap();
     let (mut reader, mut writer) = io::pipe().unwrap();
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -301,7 +338,8 @@ fn empty_pipe_requires_writer_closure_after_exit() {
             "empty_pipe_requires_writer_closure_after_exit",
         ])
         .env_clear()
-        .env(EXIT_CHILD, "1");
+        .current_dir(&cwd)
+        .env(EXIT_CHILD, cwd);
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
     }
@@ -330,8 +368,13 @@ impl Drop for Process {
     fn drop(&mut self) {
         // Closing stdin requests graceful shutdown. Kill the entire job even
         // after a clean leader exit, then wait on the retained process handle.
+        let remaining = self.eof_deadline.map_or(GRACE_MS, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32
+        });
         unsafe {
-            WaitForSingleObject(self.child.as_raw_handle(), GRACE_MS);
+            WaitForSingleObject(self.child.as_raw_handle(), remaining);
             TerminateJobObject(self.job.as_raw_handle(), 1);
             WaitForSingleObject(self.child.as_raw_handle(), GRACE_MS);
         }

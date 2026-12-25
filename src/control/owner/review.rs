@@ -46,7 +46,8 @@ pub(super) struct Pending {
     pub update: Update,
     pub(super) pin: Option<ResolvedAction>,
     entry: Option<TextEntryEvidence>,
-    pub(super) entry_watch: Option<BoxFuture<'static, ReviewRejection>>,
+    pub(super) entry_due: Option<Instant>,
+    pub(super) entry_watch: Option<BoxFuture<'static, Result<(), ReviewRejection>>>,
     origin: ProposalOrigin,
     tool: Option<String>,
     external: bool,
@@ -59,6 +60,14 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn schedule_entry(&mut self) {
+        self.entry_watch = None;
+        self.entry_due = self
+            .entry
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_millis(250));
+    }
+
     pub(super) fn rechecking(&self) -> bool {
         self.rechecking
     }
@@ -92,12 +101,44 @@ async fn check_entry(
             .text_entry_evidence()
             .await
             .map_err(|_| ReviewRejection::EntryBlocked)?;
-        policy.check_entry(attempt, &live, original)
+        // A matching raw sample cannot override a newly protected target.
+        match policy.check_entry(attempt, &live) {
+            Err(code @ (RefusalCode::ProtectedEntry | RefusalCode::EntryEvidenceRequired)) => {
+                attempt.refuse(code);
+                Err(ReviewRejection::EntryBlocked)
+            }
+            _ if &live != original => Err(ReviewRejection::FocusChanged),
+            Ok(PolicyDecision::Pass | PolicyDecision::RequireReview { .. }) => Ok(()),
+            _ => Err(ReviewRejection::EntryBlocked),
+        }
     })
     .await
 }
 
 impl Work {
+    async fn refresh_review(
+        &mut self,
+        before: &Observation,
+        pin: &ResolvedAction,
+        nodes: Option<&Update>,
+    ) -> Result<Observation, ControlError> {
+        let frame = self.capture(self.capture_request.clone()).await?;
+        gate::recheck(self.desktop.as_ref(), before, &frame, pin)
+            .map_err(ControlError::ReviewRejected)?;
+        if let Some(update) = nodes {
+            self.check_nodes(update, &frame).await.map_err(|code| {
+                self.attempt.as_ref().unwrap().refuse(code);
+                ControlError::ReviewRejected(if code == RefusalCode::ProtectedEntry {
+                    ReviewRejection::EntryBlocked
+                } else {
+                    ReviewRejection::TargetChanged
+                })
+            })?;
+        }
+        self.recheck_policy_target(&frame).await?;
+        Ok(frame)
+    }
+
     async fn recheck_entry(
         &self,
         original: Option<&TextEntryEvidence>,
@@ -120,6 +161,20 @@ impl Work {
 }
 
 impl Owner {
+    // The timer owns no semantic capacity. Only an actually started query
+    // moves to the approval job, which drains it before both fresh rechecks.
+    pub(super) fn probe_idle_entry(&mut self) {
+        let pending = self.pending.as_mut().unwrap();
+        pending.entry_due = None;
+        let original = pending.entry.clone().unwrap();
+        let desktop = self.desktop.clone();
+        let policy = self.policy.clone();
+        let attempt = self.attempt.clone().unwrap();
+        pending.entry_watch = Some(Box::pin(async move {
+            check_entry(desktop.as_ref(), &original, &policy, &attempt).await
+        }));
+    }
+
     pub(super) fn propose(
         &mut self,
         update: Update,
@@ -158,6 +213,12 @@ impl Owner {
                     _ => None,
                 })
         };
+        if let Some(run) = &mut self.block {
+            run.discard_tail();
+        }
+        if let Some(m) = &mut self.remote.inflight {
+            m.checkpoints.clear();
+        }
         self.review_ctrl = false;
         self.revoke_connections(true);
         self.motion.clear();
@@ -175,6 +236,7 @@ impl Owner {
             NEXT_PRESENTATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut work = self.work();
         work.capture_request = self.target_capture(&reply);
+        let scope = self.workflow();
         let timeout = self.config.review_timeout;
         let prompt = ReviewPrompt {
             presentation_id,
@@ -184,34 +246,19 @@ impl Owner {
             deadline: work.ctx.deadline,
             details: gate::details(&update, application),
         };
-        // Poll only while the card is idle. The owner still services takeover,
-        // cancellation and the original deadline while AX is in flight.
-        let entry_watch = entry.clone().map(|original| {
-            let desktop = self.desktop.clone();
-            let policy = self.policy.clone();
-            let attempt = self.attempt.clone().unwrap();
-            Box::pin(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    if let Err(reason) =
-                        check_entry(desktop.as_ref(), &original, &policy, &attempt).await
-                    {
-                        return reason;
-                    }
-                }
-            }) as BoxFuture<'static, _>
-        });
         self.pending = Some(Pending {
             prompt: prompt.clone(),
             update: update.clone(),
             pin: None,
             entry: entry.clone(),
-            entry_watch,
+            entry_due: None,
+            entry_watch: None,
             origin: reply.origin.clone(),
             tool: reply.tool.take(),
             external: reply.external,
             exchange: reply.exchange,
             grant: reply.grant.take(),
+            // Approval keeps the verification policy. execute() suppresses review images.
             options: reply.options,
             withdrawn: false,
             rechecking: false,
@@ -255,8 +302,18 @@ impl Owner {
                         Some(work.target(&frame, None).await?.observation);
                 }
                 work.recheck_entry(entry.as_ref()).await?;
-                work.present_review(scene, context, prompt, pin.preview(), timeout)
-                    .await?;
+                if let Some(scope) = &scope {
+                    scope.check(&work, false).await?;
+                }
+                work.present_review(
+                    scene,
+                    context,
+                    prompt,
+                    pin.preview(),
+                    timeout,
+                    scope.map(|s| s.deadline),
+                )
+                .await?;
                 Ok(pin)
             }
             .await;
@@ -313,7 +370,12 @@ impl Owner {
         self.finish_review(approval, None, Ok(failure));
     }
 
-    pub(super) async fn activate_review(&mut self, id: u64, origin: ReviewOrigin) {
+    pub(super) async fn activate_review(
+        &mut self,
+        id: u64,
+        origin: ReviewOrigin,
+        released_at: Instant,
+    ) {
         if origin == ReviewOrigin::PhysicalShortcut
             && !self.desktop.capabilities().keyboard_confirmation
         {
@@ -360,14 +422,34 @@ impl Owner {
         let entry = pending.entry.clone();
         let baseline = (pin.observation_id, pin.bounds);
         let mut work = self.work();
-        let nodes = work.semantic.as_ref().map(|_| pending.update.clone());
+        let nodes = pending
+            .update
+            .node_ids()
+            .next()
+            .map(|_| pending.update.clone());
         let mut scene = self.scene();
         scene.pill = PillState::Running;
         let context = self.hud_context();
-        self.motion.clear();
-        self.pending.as_mut().unwrap().rechecking = true;
+        if let Some(source) = self.motion.activate(released_at, self.config.deadband_px) {
+            self.begin_takeover(source, "motion", true);
+            let cause = if source == InputSource::Physical {
+                PauseCause::PhysicalTakeover
+            } else {
+                PauseCause::ExternalInput
+            };
+            let _ = self.pause_for(cause).await;
+            return;
+        }
+        let pending = self.pending.as_mut().unwrap();
+        pending.rechecking = true;
+        pending.entry_due = None;
+        let probe = pending.entry_watch.take();
         self.job = Some(Box::pin(async move {
             let result = async {
+                if let Some(query) = probe {
+                    work.wait(async { query.await.map_err(ControlError::ReviewRejected) })
+                        .await?;
+                }
                 let Some(before) = work
                     .last
                     .clone()
@@ -377,24 +459,12 @@ impl Owner {
                         ReviewRejection::EvidenceUnavailable,
                     ));
                 };
-                let after = work.refresh_review(&before, &pin).await?;
-                if let Some(update) = nodes {
-                    work.check_nodes(&update, &after).await.map_err(|code| {
-                        work.attempt.as_ref().unwrap().refuse(code);
-                        ControlError::ReviewRejected(if code == RefusalCode::ProtectedEntry {
-                            ReviewRejection::EntryBlocked
-                        } else {
-                            ReviewRejection::TargetChanged
-                        })
-                    })?;
-                }
-                work.recheck_policy_target(&after).await?;
+                work.refresh_review(&before, &pin, nodes.as_ref()).await?;
                 work.recheck_entry(entry.as_ref()).await?;
                 work.wait(work.overlay.present_hud(scene, context)).await?;
                 // Keep the original evidence, withdrawal and deadline live
                 // through the last capture, before handing off to execution.
-                let fresh = work.refresh_review(&before, &pin).await?;
-                work.recheck_policy_target(&fresh).await?;
+                let fresh = work.refresh_review(&before, &pin, nodes.as_ref()).await?;
                 if let Some(a) = &work.attempt {
                     a.progress.lock().unwrap().evidence.rechecked =
                         Some(work.target(&fresh, None).await?.observation);

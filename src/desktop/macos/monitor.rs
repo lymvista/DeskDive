@@ -1,5 +1,6 @@
 use super::*;
 use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
+use foreign_types::ForeignType;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -45,6 +46,7 @@ fn classify(
     f8: &mut PhysicalF8,
 ) -> Option<InputEvent> {
     use Event::*;
+    let at = Instant::now();
     let source = filter::event_source(
         event.get_integer_value_field(Field::EVENT_SOURCE_UNIX_PROCESS_ID),
         event.get_integer_value_field(Field::EVENT_SOURCE_USER_DATA),
@@ -80,16 +82,21 @@ fn classify(
                 Field::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER_THAT_CAN_HANDLE_THIS_EVENT,
             );
             let recipient = event.get_integer_value_field(Field::EVENT_TARGET_UNIX_PROCESS_ID);
-            let on_overlay = button_on_overlay(
-                &HUD.lock().unwrap(),
-                source,
-                target,
-                recipient,
-                event.location(),
-            );
+            let mut hud = HUD.lock().unwrap();
+            let on_overlay = button_on_overlay(&hud, source, target, recipient, event.location());
+            let pressed = matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown);
+            let wake = on_overlay
+                && matches!(button, MouseButton::Left)
+                && hud.visible.is_some_and(|h| h.trusted_pill)
+                && unsafe { review_edge(event.as_ptr(), pressed, source) }
+                    .is_some_and(|edge| hud.review.tap(edge, at));
+            drop(hud);
+            if wake {
+                crate::overlay::NativeOverlay::wake_hover();
+            }
             InputKind::Button {
                 button,
-                pressed: matches!(kind, LeftMouseDown | RightMouseDown | OtherMouseDown),
+                pressed,
                 on_overlay,
             }
         }
@@ -122,7 +129,7 @@ fn classify(
     };
     Some(InputEvent {
         server_time_ms: None,
-        at: Instant::now(),
+        at,
         kind,
         source,
     })

@@ -176,33 +176,47 @@ pub enum PostAction {
 }
 
 impl SubmitOptions {
+    fn point_action(update: &Update) -> bool {
+        use crate::{control::Action, models::Target};
+        matches!(update, Update::Ready(
+            Action::Move { target }
+            | Action::Click { target, .. }
+            | Action::Scroll { target, .. }
+        ) if matches!(target, Target::Point(_)))
+    }
+
+    /// Only automatic images beyond the existing point contract need
+    /// desktop_post_v1 negotiation. Workflows negotiate separately.
+    pub(crate) fn extended_post(self, update: &Update) -> bool {
+        use crate::control::{Action, ActionBlockStep};
+        self.return_observation
+            && self.post_action == PostAction::Automatic
+            && match update {
+                Update::Ready(
+                    Action::Move { .. } | Action::Click { .. } | Action::Scroll { .. },
+                ) => !Self::point_action(update),
+                Update::Ready(Action::Drag { .. } | Action::Text(_) | Action::Key { .. }) => true,
+                Update::Block(block) => block
+                    .steps()
+                    .iter()
+                    .any(|step| !matches!(step, ActionBlockStep::Wait { .. })),
+                _ => false,
+            }
+    }
+
     pub(crate) fn validate(
         self,
         owner: Option<GrantOwner>,
         update: &Update,
     ) -> Result<(), HostError> {
-        use crate::{control::Action, models::Target};
         if self == Self::default()
             || owner == Some(GrantOwner::Mcp)
-                && matches!(
-                    update,
-                    Update::Ready(
-                        Action::Move {
-                            target: Target::Point(_)
-                        } | Action::Click {
-                            target: Target::Point(_),
-                            ..
-                        } | Action::Scroll {
-                            target: Target::Point(_),
-                            ..
-                        }
-                    )
-                )
+                && (Self::point_action(update) || self.extended_post(update))
         {
             return Ok(());
         }
         Err(HostError::Invalid(
-            "Submission options require an MCP point move, click or scroll".into(),
+            "Invalid MCP post-action options for this update".into(),
         ))
     }
 }
@@ -227,13 +241,26 @@ pub struct SubmitOptions {
 pub struct SubmitReply {
     pub outcome: SubmissionOutcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_progress: Option<ReviewProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<HostObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewProgress {
+    pub completed_steps: usize,
+    pub planned_steps: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HostObservation {
     pub observation_id: u64,
+    #[cfg(any(all(test, unix), target_os = "macos"))]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr: Option<crate::desktop::semantic::ocr::Ocr>,
     pub bounds: Rect,
+    #[serde(with = "crate::daemon::ipc::image")]
     pub image: Vec<u8>,
     #[serde(default)]
     pub monitors: Vec<MonitorInfo>,
@@ -335,6 +362,7 @@ pub trait Host: Send + Sync {
                 ));
             }
             Ok(SubmitReply {
+                review_progress: None,
                 outcome: self.submit(owner, envelope, update).await?,
                 observation: None,
             })

@@ -1,12 +1,12 @@
 use super::{watch::Watcher, *};
 use crate::{
     config::{
-        AppConfig, MemoryProfileId, MemoryStore, UplinkKind, default_config_dir,
+        AppConfig, MemoryProfileId, MemoryStore, default_config_dir,
         persist::save_runtime_settings_patch,
     },
     control::{
         CommandOrigin, ControlError, ControlHandle, DesktopClaim, ExecutionMode,
-        SessionResetOutcome, SessionResetReason, SessionState,
+        SessionResetReason, SessionState,
     },
     desktop::DesktopBackend,
     host::{ExternalHost, Host, HostError, HostObservation, LocalHost, ObserveResult},
@@ -16,23 +16,16 @@ use crate::{
         companion::SkinCatalog,
         panel::{PanelAction, QuickPanel},
     },
-    recording::{RecordingController, RecordingError, RecordingErrorCode},
+    recording::{RecordingController, RecordingError, RecordingErrorCode, RecordingState},
     telemetry::JsonlLedger,
 };
 use futures::StreamExt;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    io,
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{io, path::PathBuf, sync::Arc};
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-mod jobs;
 mod persistent;
-use jobs::Job;
 
 #[derive(Clone)]
 pub struct DaemonServer(Arc<Resident>);
@@ -44,23 +37,28 @@ struct Resident {
     overlay: Arc<dyn Overlay>,
     ledger: Arc<JsonlLedger>,
     config: PathBuf,
+    config_explicit: bool,
     profile: MemoryProfileId,
     settings: watch::Sender<RuntimeSettings>,
     updates: Mutex<Option<DesktopClaim>>,
     cancel: CancellationToken,
     instance: InstanceMetadata,
-    routes: BTreeMap<String, (UplinkKind, Arc<dyn UplinkAdaptor>)>,
-    job: Mutex<Option<Job>>,
-    progress: std::sync::Mutex<VecDeque<jobs::JobProgress>>,
     desktop: Option<Arc<dyn DesktopBackend>>,
     frame_tap: crate::config::FrameTapSettings,
     privacy: crate::config::PrivacySettings,
     capture: crate::desktop::CaptureRequest,
     tray: Arc<dyn crate::tray::TrayHost>,
     recording: Option<RecordingController>,
+    recording_actions: Mutex<RecordingActions>,
     watcher: Option<Arc<Watcher>>,
     voice_device: Option<Arc<dyn crate::audio::AudioBackend>>,
     panel: std::sync::Mutex<QuickPanel>,
+}
+
+#[derive(Default)]
+struct RecordingActions {
+    // An operator may already hold the stop lock when isolation begins.
+    failed_during_handoff: bool,
 }
 
 struct GrantGuard {
@@ -211,12 +209,6 @@ impl DaemonServer {
                 None => route.provider_name,
             }),
         };
-        let mut routes = BTreeMap::new();
-        for (name, cfg) in &app.uplinks {
-            if cfg.enabled {
-                routes.insert(name.clone(), (cfg.kind, uplink::from_config(cfg)?));
-            }
-        }
         let default_locale = app
             .ui
             .locale
@@ -224,7 +216,7 @@ impl DaemonServer {
             .and_then(crate::i18n::Locale::from_tag)
             .unwrap_or_else(crate::i18n::Locale::detect_system);
         let initial = RuntimeSettings {
-            mode: app.control.execution_mode,
+            mode: app.control.execution_mode.max(control.min_execution_mode),
             pacing: app.control.pacing,
             motion_trail: app.ui.motion_trail,
             skin: hud_override.map_or_else(|| app.ui.skin.clone(), |h| h.skin.clone()),
@@ -242,6 +234,7 @@ impl DaemonServer {
             active_route,
             overlay,
             config,
+            config_explicit: false,
             ledger,
             profile: app.memory.profile.clone(),
             settings: watch::channel(initial).0,
@@ -252,16 +245,22 @@ impl DaemonServer {
                 nonce: Uuid::new_v4(),
                 protocol_version: crate::host::IPC_PROTOCOL_VERSION,
             },
-            routes,
-            job: Mutex::new(None),
-            progress: Default::default(),
             desktop,
             tray: tray.unwrap_or_else(|| Arc::new(crate::tray::NoopTrayHost)),
             recording: None,
+            recording_actions: Mutex::default(),
             watcher: None,
             voice_device: None,
             panel: Default::default(),
         })))
+    }
+
+    /// Preserve whether the operator supplied --config when launching another UI.
+    pub fn with_config_explicit(mut self, explicit: bool) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("set config source before sharing the server")
+            .config_explicit = explicit;
+        self
     }
 
     /// Install the native provider on the host shared by local and IPC clients.
@@ -284,6 +283,7 @@ impl DaemonServer {
     }
 
     pub fn with_watcher(mut self, watcher: Watcher) -> Self {
+        let watcher = watcher.with_handoff(self.control().handoff_isolation());
         Arc::get_mut(&mut self.0)
             .expect("attach watcher before sharing the server")
             .watcher = Some(Arc::new(watcher));
@@ -330,13 +330,44 @@ impl DaemonServer {
         }
     }
 
+    async fn stop_for_handoff(&self) {
+        let watch = async {
+            if let Some(watcher) = &self.0.watcher {
+                return watcher.wait_for_handoff().await;
+            }
+            true
+        };
+        let recording = async {
+            let actions = self.0.recording_actions.lock().await;
+            if actions.failed_during_handoff {
+                return false;
+            }
+            if let Some(controller) = &self.0.recording
+                && controller.status().is_active()
+            {
+                return controller
+                    .stop()
+                    .await
+                    .is_ok_and(|status| status.state == RecordingState::Idle);
+            }
+            true
+        };
+        let (watch, recording, tap) = tokio::join!(watch, recording, self.wait_for_tap_handoff());
+        let _ = self
+            .control()
+            .set_handoff_ready(watch && recording && tap)
+            .await;
+    }
+
     pub fn run_background(&self) -> tokio::task::JoinHandle<()> {
         let server = self.clone();
+        let mut handoff_rx = server.control().handoff_isolation();
+        // Even a daemon without passive channels can have an IPC frame in flight.
+        server.control().manage_handoff();
         let mut actions =
             futures::stream::select(self.0.overlay.panel_actions(), self.0.tray.actions());
         let mut tray_avail = self.0.tray.availability();
         let mut watch_tray = true;
-        let mut events = self.0.overlay.events();
         let mut recording = self
             .0
             .recording
@@ -362,6 +393,12 @@ impl DaemonServer {
                 tokio::select! {
                     biased;
                     _ = server.0.cancel.cancelled() => break,
+                    Ok(()) = handoff_rx.changed() => {
+                        if *handoff_rx.borrow_and_update() {
+                            let target = server.clone();
+                            tokio::spawn(async move { target.stop_for_handoff().await });
+                        }
+                    }
                     Some(action) = actions.next() => {
                         let urgent = matches!(action, PanelAction::Stop | PanelAction::Pause | PanelAction::Quit | PanelAction::TogglePanel);
                         let target = server.clone();
@@ -385,7 +422,6 @@ impl DaemonServer {
                         }
                         Err(_) => watch_tray = false,
                     },
-                    Some(Ok(event)) = events.next() => server.permission_event(event).await,
                     Ok(()) = async { recording.as_mut().unwrap().changed().await }, if recording.is_some() => {
                         // Elapsed time changes every second. Reuse the trace and skin list.
                         server.publish_panel(None);
@@ -394,11 +430,7 @@ impl DaemonServer {
                         server.publish_panel(None);
                     }
                     change = changes.recv() => match change {
-                        Ok(crate::control::SessionEvent::State(state)) => {
-                            if matches!(state, SessionState::Paused | SessionState::Terminated)
-                                && server.cancel_active(None).await.is_err() {
-                                tracing::error!("uplink_cancel_failed");
-                            }
+                        Ok(crate::control::SessionEvent::State(_)) => {
                             server.refresh_panel().await;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => server.0.cancel.cancel(),
@@ -435,21 +467,35 @@ impl DaemonServer {
         }
     }
 
+    pub(super) fn project_current(&self, status: DaemonStatus) -> CurrentStatus {
+        CurrentStatus {
+            status,
+            handoff_stop_failed: Some(self.control().handoff_stop_failed()),
+            capabilities: self
+                .0
+                .desktop
+                .as_ref()
+                .map(|desktop| desktop.capabilities()),
+        }
+    }
+
     async fn status(&self) -> Result<DaemonStatus, Failure> {
         self.sync_recording_settings().await;
-        // A job releases its grant before unlocking the job slot.
-        let job = self.0.job.lock().await;
-        let (session, still_export) = self.control().client_status().await?;
+        let (session, still_export, shell) = self.control().client_status().await?;
         let grant_owner = session.grant_owner;
         Ok(DaemonStatus {
+            jpeg_bin_v1: true,
             prompt_report: true,
+            controller_v1: true,
+            shell_v1: shell.is_some(),
+            shell,
             session,
             still_export,
             grant_owner,
             settings: self.0.settings.borrow().clone(),
             active_route: self.0.active_route.clone(),
-            active_jobs: usize::from(job.is_some()),
-            permission_pending: job.as_ref().is_some_and(|j| j.pending.is_some()),
+            active_jobs: 0,
+            permission_pending: false,
             instance: Some(self.instance().clone()),
             recording: self
                 .0
@@ -488,15 +534,14 @@ impl DaemonServer {
             });
             self.publish_panel(Some(QuickPanel {
                 active_route: s.active_route,
-                active_jobs: s.active_jobs,
-                permission_pending: s.permission_pending,
                 session_state: Some(s.session.state),
+                review: s.session.supervision.as_ref().and_then(|s| s.review),
+                handoff_stop_failed: false,
                 available_skins,
                 last_trace,
                 settings: s.settings,
                 recording: s.recording,
                 watch: s.watch,
-                uplink_progress: None,
             }));
         }
     }
@@ -507,7 +552,9 @@ impl DaemonServer {
             *panel = refreshed;
         }
         // A full refresh may have waited for disk I/O while live data changed.
-        panel.uplink_progress = self.latest_progress();
+        let (review, stop_failed) = *self.control().review_updates.borrow();
+        panel.review = Some(review);
+        panel.handoff_stop_failed = stop_failed;
         panel.watch = self.watch_status();
         if let Some(recording) = &self.0.recording {
             panel.recording = recording.status();
@@ -520,7 +567,6 @@ impl DaemonServer {
 
     async fn stop(&self) -> Result<(), Failure> {
         let stopped = self.control().stop().await;
-        self.cancel_active(None).await?;
         self.0.overlay.cancel_visual_replay();
         stopped.map_err(Into::into)
     }
@@ -545,10 +591,18 @@ impl DaemonServer {
             return Err(Failure::Invalid("empty_prompt"));
         }
         let control = self.control().clone();
-        if !control.can_route_prompt(origin, &text) {
-            return Err(Failure::Invalid("brain_disabled"));
-        }
-        let grant = self.acquire_grant(owner).await?;
+        let shell = control
+            .shell_status()
+            .await?
+            .is_some_and(|s| s.selected.is_some());
+        let grant = if shell && control.routes_to_shell(origin, &text) {
+            None
+        } else {
+            if !control.can_route_prompt(origin, &text) {
+                return Err(Failure::Invalid("brain_disabled"));
+            }
+            Some(self.acquire_grant(owner).await?)
+        };
         match control.status().await?.state {
             SessionState::Paused | SessionState::Terminated => {
                 return Err(Failure::Invalid("blocked"));
@@ -592,7 +646,24 @@ impl DaemonServer {
                     .map_err(|_| Failure::Invalid("unavailable"))?;
                 return Ok(IpcResponse::SessionEvents(events));
             }
-            Status | StatusCurrent => return Ok(IpcResponse::Status(self.status().await?)),
+            Status | StatusCurrent => {
+                let mut status = self.status().await?;
+                if matches!(request, Status) {
+                    status.jpeg_bin_v1 = false;
+                    status.shell_v1 = false;
+                    status.controller_v1 = false;
+                    status.shell = None;
+                }
+                return Ok(IpcResponse::Status(status));
+            }
+            Shell(request) => return Ok(control.shell(request).await?),
+            StopBound { nonce, client } => {
+                if nonce != self.instance().nonce {
+                    return Err(Failure::Invalid("protocol_mismatch"));
+                }
+                control.stop_bound(client).await?;
+                return Ok(IpcResponse::Accepted);
+            }
             External(wire) => {
                 wire.validate(self.instance())?;
                 let mut reply = self.0.host.request(wire.request).await?;
@@ -645,7 +716,12 @@ impl DaemonServer {
                     },
                 );
             }
-            SubmitCapabilities => return Ok(IpcResponse::SubmitCapabilities { options: true }),
+            SubmitCapabilities => {
+                return Ok(IpcResponse::SubmitCapabilities {
+                    options: true,
+                    desktop_post_v1: true,
+                });
+            }
             SubmitWithOptions {
                 envelope,
                 update,
@@ -672,28 +748,14 @@ impl DaemonServer {
             }
             Pause => {
                 control.pause().await?;
-                self.cancel_active(None).await?;
             }
             Resume => control.resume().await?,
             Stop => self.stop().await?,
             Shutdown => return Ok(IpcResponse::Accepted),
             ResetSession => {
-                let job = self.0.job.lock().await;
-                if job.as_ref().is_some_and(|j| j.pending.is_some()) {
-                    return Ok(IpcResponse::Reset(
-                        SessionResetOutcome::AgentPermissionActive,
-                    ));
-                }
                 let outcome = control
                     .reset_session(SessionResetReason::UserRequested)
                     .await?;
-                let active = job.as_ref().map(|j| j.id);
-                drop(job);
-                if matches!(outcome, SessionResetOutcome::Reset { .. })
-                    && let Some(id) = active
-                {
-                    self.cancel_active(Some(id)).await?;
-                }
                 self.refresh_panel().await;
                 return Ok(IpcResponse::Reset(outcome));
             }
@@ -724,16 +786,11 @@ impl DaemonServer {
             MemoryRead { .. } | MemoryAppend { .. } | MemoryForget { .. } | MemoryReload => {
                 return self.memory(request).await;
             }
-            UplinkList => return Ok(IpcResponse::Uplinks(self.uplink_list().await)),
-            UplinkPrompt { name, text } => return self.start_job(name, text).await,
-            UplinkSteer { job_ref, text } => return self.steer(job_ref, text).await,
-            UplinkProgress {
-                job_ref,
-                after_seq,
-                limit,
-            } => return self.progress(job_ref, after_seq, limit),
-            UplinkCancel { job_ref } => self.cancel_active(Some(job_ref)).await?,
             RecordStart | RecordStop | RecordStatus => {
+                let mut isolation = control.handoff_isolation();
+                if matches!(request, RecordStart) && *isolation.borrow_and_update() {
+                    return Err(Failure::Invalid("blocked"));
+                }
                 if matches!(request, RecordStart | RecordStatus) {
                     self.sync_recording_settings().await;
                 }
@@ -743,8 +800,25 @@ impl DaemonServer {
                     .as_ref()
                     .ok_or(Failure::Invalid("unavailable"))?;
                 let status = match request {
-                    RecordStart => recording.start().await,
-                    RecordStop => recording.stop().await,
+                    RecordStart | RecordStop => {
+                        let mut actions = self.0.recording_actions.lock().await;
+                        if matches!(request, RecordStart) {
+                            if isolation.has_changed().unwrap_or(true) {
+                                return Err(Failure::Invalid("blocked"));
+                            }
+                            recording.start().await
+                        } else {
+                            let active = recording.status().is_active();
+                            let result = recording.stop().await;
+                            if active
+                                && *isolation.borrow()
+                                && !matches!(&result, Ok(status) if status.state == RecordingState::Idle)
+                            {
+                                actions.failed_during_handoff = true;
+                            }
+                            result
+                        }
+                    }
                     _ => Ok(recording.status()),
                 };
                 return Ok(status
@@ -820,15 +894,13 @@ impl DaemonServer {
                     })
                     .await;
             }
-            ShowAgentPermission => return self.show_permission().await.unwrap_or_else(Into::into),
             Quit => {
                 self.0.cancel.cancel();
                 return IpcResponse::Accepted;
             }
             OpenConsole => {
-                let exe = std::env::current_exe().ok();
-                let config_path = self.0.config.clone();
-                let spawned = exe.is_some_and(|exe| spawn_console(&exe, &config_path));
+                let spawned = std::env::current_exe()
+                    .is_ok_and(|exe| spawn_console(&exe, &self.0.config, self.0.config_explicit));
                 return if spawned {
                     IpcResponse::Accepted
                 } else {
@@ -874,6 +946,9 @@ impl DaemonServer {
             hud_style: p.hud_style.unwrap_or(old.hud_style),
             muted: old.muted,
         };
+        if s.mode < self.control().min_execution_mode {
+            return Err(Failure::Invalid("blocked"));
+        }
         if !local && s.mode < old.mode {
             return Err(Failure::Invalid("local_mode_change_required"));
         }
@@ -881,10 +956,11 @@ impl DaemonServer {
         // failed settings write drops this provisional claim.
         let entering = if old.mode >= ExecutionMode::DryRun && s.mode < ExecutionMode::DryRun {
             Some(
-                DesktopClaim::try_acquire(&self.0.root.join("run")).map_err(|e| match e {
-                    crate::control::ClaimError::Busy(_) => Failure::Invalid("busy"),
-                    crate::control::ClaimError::Io { source, .. } => source.into(),
-                })?,
+                DesktopClaim::try_acquire_paths(crate::runtime_scope::RuntimePaths::resolve()?)
+                    .map_err(|e| match e {
+                        crate::control::ClaimError::Busy(_) => Failure::Invalid("busy"),
+                        crate::control::ClaimError::Io { source, .. } => source.into(),
+                    })?,
             )
         } else {
             None
@@ -892,16 +968,13 @@ impl DaemonServer {
         let control = self.control();
         // A config writer may hold the file lock. Suspend incompatible work
         // before waiting on it, even if persistence ultimately fails.
-        if s.mode.is_stricter_than(old.mode) {
-            if matches!(
+        if s.mode.is_stricter_than(old.mode)
+            && matches!(
                 control.status().await?.state,
                 SessionState::Running | SessionState::Reviewing
-            ) {
-                control.pause().await?;
-            }
-            if matches!(s.mode, ExecutionMode::Guide | ExecutionMode::DryRun) {
-                self.cancel_active(None).await?;
-            }
+            )
+        {
+            control.pause().await?;
         }
         s.muted = if toggle {
             !old.muted
@@ -974,14 +1047,23 @@ const LINUX_TERMINAL_LAUNCHERS: &[(&str, &[&str])] = &[
     ("xterm", &["-e"]),
 ];
 
-fn spawn_console(exe: &std::path::Path, config_path: &std::path::Path) -> bool {
-    use std::process::{Command, Stdio};
+fn console_args(config_path: &std::path::Path, config_explicit: bool) -> Vec<std::ffi::OsString> {
     let mut ui_args: Vec<std::ffi::OsString> = Vec::new();
-    if config_path.exists() {
+    if config_explicit {
         ui_args.push("--config".into());
         ui_args.push(config_path.as_os_str().to_os_string());
     }
     ui_args.push("ui".into());
+    ui_args
+}
+
+fn spawn_console(
+    exe: &std::path::Path,
+    config_path: &std::path::Path,
+    config_explicit: bool,
+) -> bool {
+    use std::process::{Command, Stdio};
+    let ui_args = console_args(config_path, config_explicit);
     #[cfg(target_os = "windows")]
     {
         Command::new("cmd")
@@ -1035,6 +1117,24 @@ mod tests {
         local::test_host,
     };
 
+    #[test]
+    fn open_console_forwards_only_an_explicit_config() {
+        use std::ffi::OsString;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deskdive.toml");
+        std::fs::write(&path, "version=1\n").unwrap();
+        assert_eq!(console_args(&path, false), ["ui"]);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            console_args(&path, true),
+            [
+                OsString::from("--config"),
+                path.into_os_string(),
+                "ui".into()
+            ]
+        );
+    }
+
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     #[test]
     fn open_console_supports_ghostty() {
@@ -1048,6 +1148,39 @@ mod tests {
                 .any(|entry| entry.0 == "ghostty" && entry.1 == expected),
             "Open console must try ghostty on Linux"
         );
+    }
+
+    #[tokio::test]
+    async fn jpeg_bin_v1_is_only_advertised_in_current_status() {
+        let (local, _) = test_host().await;
+        let dir = tempfile::tempdir().unwrap();
+        let server = DaemonServer::new(
+            local.control().clone(),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            dir.path().join("app.toml"),
+            &AppConfig::default(),
+            JsonlLedger::new(dir.path().join("logs")).unwrap(),
+        )
+        .unwrap();
+        for (request, advertised) in [
+            (IpcRequest::Status, false),
+            (IpcRequest::StatusCurrent, true),
+        ] {
+            let IpcResponse::Status(status) = server.request(request).await else {
+                panic!("missing status");
+            };
+            let wire = serde_json::to_value(&status).unwrap();
+            assert_eq!(
+                wire.get("jpeg_bin_v1").and_then(|v| v.as_bool()),
+                advertised.then_some(true)
+            );
+            assert_eq!(
+                serde_json::from_value::<DaemonStatus>(wire)
+                    .unwrap()
+                    .jpeg_bin_v1,
+                advertised
+            );
+        }
     }
 
     #[tokio::test]

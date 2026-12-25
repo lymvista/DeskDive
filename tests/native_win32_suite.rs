@@ -20,6 +20,246 @@ use focus::{FocusCandidate, FocusMatch};
 #[path = "../src/desktop/win32/plan.rs"]
 pub mod plan_contract;
 
+// Run the actual pitch, tile and observation policy code on all builders.
+#[path = "../src/desktop/win32"]
+mod observation {
+    use super::{Rect, rect};
+    use deskdive::overlay::hud_snapshot::{self, Exclusion};
+    use std::sync::Arc;
+    use tiny_skia::Pixmap;
+
+    const RECORDING_TILE_EDGE: usize = 128;
+    type RecordingTile = Arc<[u8; 65536]>;
+    mod capture;
+    mod pixels;
+
+    #[test]
+    fn odd_observation_includes_last_column_and_row_without_pitch_padding() {
+        let mut mapped = [0xee; 3 * 32];
+        for (index, row) in mapped.chunks_exact_mut(32).enumerate() {
+            for (x, pixel) in row.as_chunks_mut::<4>().0[..5].iter_mut().enumerate() {
+                *pixel = [x as u8, index as u8, 3, 255];
+            }
+        }
+        let mut frame = [0; 5 * 3 * 4];
+        assert!(pixels::copy_rows(&mut frame, 32, (5, 3), |r| mapped.get(r)));
+        assert_eq!(&frame[56..], &[4, 2, 3, 255]);
+        assert!(!frame.contains(&0xee));
+        let mut h264 = [0; 4 * 2 * 4];
+        assert!(pixels::copy_rows(&mut h264, 32, (4, 2), |r| mapped.get(r)));
+        assert_eq!(&h264[28..], &[3, 1, 3, 255]);
+        assert!(!pixels::copy_rows(&mut frame, 16, (5, 3), |r| mapped.get(r)));
+        assert!(!pixels::copy_rows(&mut frame, 32, (5, 3), |r| mapped[..64].get(r)));
+        assert!(!pixels::copy_rows(&mut h264, 32, (5, 3), |r| mapped.get(r)));
+    }
+
+    #[test]
+    fn system_relative_time_uses_a_rounded_up_qpc_barrier() {
+        use capture::qpc_barrier;
+        assert_eq!(qpc_barrier(0, 10_000_000), Some(0));
+        assert_eq!(qpc_barrier(10_000_001, 10_000_000), Some(10_000_001));
+        assert_eq!(qpc_barrier(24_000_001, 24_000_000), Some(10_000_001));
+        assert_eq!(qpc_barrier(3_579_545, 3_579_545), Some(10_000_000));
+        assert_eq!(qpc_barrier(i64::MAX, 10_000_000), Some(i64::MAX));
+        assert_eq!(qpc_barrier(i64::MAX, 1), None);
+        assert_eq!(qpc_barrier(42, 0), None);
+        assert_eq!(qpc_barrier(-1, 10_000_000), None);
+    }
+
+    #[test]
+    fn basic_virtual_and_unsupported_devices_can_use_gdi() {
+        for (name, id) in [
+            ("Microsoft Basic Display Adapter", ""),
+            ("Red Hat QXL controller", ""),
+            ("VirtIO GPU DOD controller", ""),
+            ("QEMU Standard VGA", ""),
+            ("KVM VGA", ""),
+            ("", r"PCI\VEN_1AF4&DEV_1050"),
+            ("", r"PCI\VEN_1234&DEV_1111"),
+        ] {
+            assert!(capture::virtual_adapter(name, id), "{name} {id}");
+        }
+        assert!(!capture::virtual_adapter(
+            "Intel(R) UHD Graphics",
+            r"PCI\VEN_8086"
+        ));
+        for status in [0x8000_4002u32, 0x8004_0154, 0x887a_0004, 0x8007_0032] {
+            assert!(capture::unsupported(status as i32));
+        }
+    }
+
+    #[test]
+    fn denial_protection_and_missing_pixel_proofs_never_allow_fallback() {
+        for status in [
+            0x8007_0005u32,
+            0x887a_0026,
+            0x887a_0028,
+            0x887a_002b,
+            0x8000_4005,
+        ] {
+            assert!(!capture::unsupported(status as i32));
+        }
+        assert!(capture::protected_texture(0x1000));
+        assert!(capture::protected_texture(0x80002));
+        assert!(!capture::protected_texture(0x800));
+        assert!(capture::proven(true, 7, 7, 0b110, 0b010));
+        assert!(capture::proven(true, 7, 7, 0, 0)); // GDI only
+        assert!(!capture::proven(false, 7, 7, 0b110, 0b010));
+        assert!(!capture::proven(true, 7, 0, 0b110, 0));
+        assert!(!capture::proven(true, 7, 7, 0b110, 0b001));
+        assert!(!capture::proven(true, 6, 7, 0b110, 0b010));
+    }
+
+    #[test]
+    fn retirement_drains_old_readers_without_poisoning_new_sessions() {
+        let captures = capture::Captures::default();
+        let first = captures.begin();
+        let second = captures.begin();
+        assert!(!captures.idle());
+        captures.retire();
+        let current = captures.begin();
+        assert!(first.retired() && second.retired() && !current.retired());
+        drop((first, current));
+        assert!(!captures.idle());
+        drop(second);
+        assert!(captures.idle());
+    }
+
+    #[test]
+    fn absent_canvas_distinguishes_idle_and_chrome_only_from_withdrawal() {
+        let workspace = rect(-3840, 0, 3840, 2160);
+        assert!(!pixels::clear_canvas(None, None, workspace));
+        assert!(!pixels::clear_canvas(Some(&[]), Some(workspace), workspace));
+        assert!(pixels::clear_canvas(None, Some(workspace), workspace));
+        assert!(pixels::clear_canvas(
+            Some(&[rect(0, 0, 2, 2)]),
+            Some(workspace),
+            workspace
+        ));
+        assert!(pixels::clear_canvas(
+            Some(&[]),
+            Some(workspace),
+            rect(0, 0, 640, 480)
+        ));
+    }
+
+    #[test]
+    fn tiles_match_full_canvas_across_odd_edges_moves_and_removal() {
+        let workspace = rect(-202, -129, 259, 131);
+        let _recording = hud_snapshot::begin_recording(true);
+        let mut grid: [Option<RecordingTile>; 6] = Default::default();
+        let mut canvas = Pixmap::new(workspace.width, workspace.height).unwrap();
+        for damage in [Some(0), Some(1), Some(5), None] {
+            // Replace the complete generation. The retained clean source is
+            // the same for every packet, including after the final cue.
+            grid.fill(None);
+            canvas.data_mut().fill(0);
+            if let Some(index) = damage {
+                let mut tile = [0; 65536];
+                for (i, px) in tile.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let x = index % 3 * 128 + i % 128;
+                    let y = index / 3 * 128 + i / 128;
+                    *px = [(x % 80) as u8, (y % 100) as u8, 113, 128];
+                    if x < 259 && y < 131 {
+                        canvas.data_mut().as_chunks_mut::<4>().0[y * 259 + x] = *px;
+                    }
+                }
+                grid[index] = Some(Arc::new(tile));
+            }
+            hud_snapshot::update(
+                workspace,
+                Exclusion::All,
+                None,
+                None,
+                true,
+                Some((workspace, &canvas)),
+            );
+            let full = hud_snapshot::for_recording(true).unwrap().unwrap();
+            for area in [
+                workspace,
+                rect(-121, -104, 187, 111),
+                rect(-255, -130, 317, 133),
+            ] {
+                let clean = [46, 76, 196, 255].repeat((area.width * area.height) as usize);
+                let mut expected = clean.clone();
+                hud_snapshot::composite(&mut expected, area, &full);
+                let mut actual = clean.clone();
+                pixels::composite_tiles(&mut actual, area, workspace, &grid);
+                assert_eq!(actual, expected);
+                if damage.is_none() {
+                    assert_eq!(actual, clean);
+                }
+            }
+        }
+        hud_snapshot::clear();
+    }
+}
+
+#[cfg(windows)]
+#[path = "../src/desktop/win32"]
+mod apps_folder {
+    use super::{DesktopError, plan_contract as win32_plan};
+    use windows::{
+        Win32::{
+            Foundation::{
+                E_ACCESSDENIED, E_FAIL, ERROR_NO_UNICODE_TRANSLATION, ERROR_NOT_FOUND,
+                ERROR_NOT_SUPPORTED,
+            },
+            UI::Shell::SHStrDupW,
+        },
+        core::{PCWSTR, PWSTR, w},
+    };
+
+    #[allow(dead_code)] // The launcher also contains the URL and executable dispatch paths.
+    mod launcher;
+
+    #[test]
+    fn only_confirmed_missing_ids_skip_the_display_name() {
+        unsafe {
+            for value in [
+                Err(ERROR_NOT_FOUND.into()),
+                Err(ERROR_NOT_SUPPORTED.into()),
+                Ok(PWSTR::null()),
+                SHStrDupW(w!("")),
+            ] {
+                assert!(
+                    launcher::app_entry(value, || panic!("missing ID"))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            let app = launcher::app_entry(SHStrDupW(w!("Editor!App")), || SHStrDupW(w!("Editor")))
+                .unwrap()
+                .unwrap();
+            assert_eq!(app.id, "Editor!App");
+            assert_eq!(app.name, "Editor");
+        }
+    }
+
+    #[test]
+    fn property_failures_and_invalid_utf16_abort_discovery() {
+        unsafe {
+            for status in [E_FAIL, E_ACCESSDENIED] {
+                let error =
+                    launcher::app_entry(Err(status.into()), || panic!("failed ID")).unwrap_err();
+                assert_eq!(error.code(), status);
+            }
+            let error =
+                launcher::app_entry(SHStrDupW(w!("Editor!App")), || Err(ERROR_NOT_FOUND.into()))
+                    .unwrap_err();
+            assert_eq!(error.code(), ERROR_NOT_FOUND.to_hresult());
+            let invalid = [0xd800, 0];
+            let malformed = || SHStrDupW(PCWSTR(invalid.as_ptr()));
+            for error in [
+                launcher::app_entry(malformed(), || panic!("invalid ID")).unwrap_err(),
+                launcher::app_entry(SHStrDupW(w!("Editor!App")), malformed).unwrap_err(),
+            ] {
+                assert_eq!(error.code(), ERROR_NO_UNICODE_TRANSLATION.to_hresult());
+            }
+        }
+    }
+}
+
 // Keep job membership and a potentially blocking accessibility provider out
 // of the test runner. A filter typo must not turn zero executed probes green.
 #[cfg(windows)]
@@ -104,7 +344,6 @@ mod input {
             hit: ReviewScrollHit {
                 window: 5,
                 presentation_id,
-                desktop_review: true,
                 viewport: Rect {
                     x: 10,
                     y: 20,
@@ -472,7 +711,7 @@ fn explorer_restart_republishes_registration_and_menu_uses_latest_locale() {
     let id = uuid::Uuid::new_v4();
     panel.last_trace = Some((id, 42));
     assert_eq!(win32::replay_label(&panel), Some(("回放上次轨迹", id, 42)));
-    panel.permission_pending = true;
+    panel.session_state = Some(deskdive::control::SessionState::Reviewing);
     assert!(win32::replay_label(&panel).is_none());
 }
 
@@ -575,6 +814,61 @@ fn known_folder_start_id_only_matches_the_registered_id() {
 }
 
 #[test]
+fn apps_folder_prefers_registered_ids_and_rejects_ambiguous_copilot_names() {
+    use win32_plan::{StartApp, resolve_start_app};
+    let app = |name: &str, id: &str| StartApp {
+        name: name.into(),
+        id: id.into(),
+    };
+    let apps = [
+        app("Copilot", "Microsoft.Copilot!App"),
+        app("Copilot in Edge", "Edge.Copilot"),
+        app("Edge.Copilot", "Other!App"),
+        app("Microsoft Edge", "MSEdge"),
+        app("Copilot", ""),
+    ];
+    assert!(matches!(
+        resolve_start_app("copilot", &apps),
+        Err(DesktopError::InvalidInput(_))
+    ));
+    for (request, expected) in [
+        ("edge.copilot", "Edge.Copilot"),
+        ("MICROSOFT.COPILOT!APP", "Microsoft.Copilot!App"),
+        ("Copilot in Edge", "Edge.Copilot"),
+        ("Edge", "MSEdge"),
+    ] {
+        assert_eq!(resolve_start_app(request, &apps).unwrap(), Some(expected));
+    }
+    assert_eq!(resolve_start_app("edge", &apps[..2]).unwrap(), None);
+    assert_eq!(resolve_start_app("copilot", &apps[4..]).unwrap(), None);
+}
+
+#[tokio::test]
+async fn dropping_an_app_launch_cancels_the_prepared_shell_call() {
+    use std::{sync::mpsc, time::Duration};
+    use tokio::sync::oneshot;
+    use tokio_util::sync::CancellationToken;
+
+    let (prepared, id) = oneshot::channel();
+    let (resume, wait) = mpsc::channel();
+    let (dispatch, called) = oneshot::channel();
+    let launch = tokio::spawn(plan_contract::shell_worker(
+        CancellationToken::new(),
+        move |ready| {
+            prepared.send(win32_plan::start_path("Editor!App")).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            dispatch.send(ready()).unwrap();
+            Ok(())
+        },
+    ));
+    assert_eq!(id.await.unwrap(), r"shell:AppsFolder\Editor!App");
+    launch.abort();
+    assert!(launch.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    assert!(!called.await.unwrap());
+}
+
+#[test]
 fn layered_window_swaps_red_blue_once_and_preserves_coverage() {
     let mut dst = [0xff; 8];
     win32_plan::copy_bgra(&mut dst, &[128, 0, 0, 128, 0, 0, 0, 0], 2, rect(0, 0, 2, 1));
@@ -659,8 +953,11 @@ fn url_route_uses_the_sta_shell_call_after_the_final_cancellation_check() {
     assert!(dispatch.contains("let url = web_url(url)?"));
     assert!(dispatch.contains("shell_execute(Destination::Url(url), ready)"));
     assert!(!dispatch.contains("Command::"));
+    assert!(!launcher.to_lowercase().contains("powershell"));
+    assert!(!launcher.contains("Get-StartApps"));
+    assert!(launcher.contains("CoInitializeEx(None, COINIT_APARTMENTTHREADED)"));
     let shell = launcher.split_once("fn shell_execute(").unwrap().1;
-    assert!(shell.contains("CoInitializeEx(null(), COINIT_APARTMENTTHREADED)"));
+    assert!(shell.contains("Apartment::enter()"));
     assert!(shell.contains("Destination::Url(url) => wide(url)"));
     assert!(shell.find("if !ready()").unwrap() < shell.find("ShellExecuteExW(&mut info)").unwrap());
 }
@@ -817,7 +1114,7 @@ fn visible_frame_border_changes_preflight_without_rebasing_capture_pixels() {
 fn official_windows_release_budget_from_unpacked_artifacts() {
     use std::io::Read;
 
-    // OpenSpec design.md records v0.4.2 Release 50836569114 (d05fa9a9) at
+    // Release baseline records v0.4.2 (d05fa9a9) at
     // 14.87 MiB for official Windows x64. The GNU-aligned baseline is a
     // separate 12,515,328 B measurement; never compare a debug test binary.
     let size = |variable: &str| {
@@ -2320,6 +2617,41 @@ mod native_contract {
         CaptureRequest {
             monitor_id: Some(monitor.id.clone()),
             max_size: Some((160, 120)),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated interactive Windows desktop with DWM"]
+    async fn bounded_monitor_capture_preserves_odd_edges_and_physical_origins() {
+        let desktop = Win32Desktop::new().unwrap();
+        let (before, _) = primary(&desktop).await;
+        for monitor in before.monitors {
+            let bounds = monitor.bounds;
+            let bounded = desktop
+                .observe_passive(CaptureRequest {
+                    monitor_id: Some(monitor.id.clone()),
+                    max_size: Some((257, bounds.height)),
+                })
+                .await
+                .unwrap();
+            let width = bounds.width.min(257);
+            let height = (f64::from(bounds.height) * (f64::from(width) / f64::from(bounds.width)))
+                .round()
+                .max(1.0) as u32;
+            assert_eq!(bounded.bounds, bounds);
+            assert_eq!(bounded.frame.dimensions(), (width, height));
+            assert!(bounded.frame.pixels().all(|pixel| pixel[3] == 255));
+            desktop.wait_passive_captures_idle().await;
+            let full = desktop
+                .observe(CaptureRequest {
+                    monitor_id: Some(monitor.id),
+                    max_size: None,
+                })
+                .await
+                .unwrap();
+            assert_eq!(full.bounds, bounds);
+            assert_eq!(full.frame.dimensions(), (bounds.width, bounds.height));
+            assert!(full.captured_at >= bounded.captured_at);
         }
     }
 

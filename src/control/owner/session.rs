@@ -85,20 +85,39 @@ impl Owner {
 
     pub(super) fn target_capture(&self, reply: &Destination) -> CaptureRequest {
         let mut request = self.config.capture.clone();
+        // Retain the selected source, even if it is no longer present.
+        // Client-side resizing does not change the review resolution.
         if reply.local()
-            && let Some(frame) = &self.client_observation
-            && !frame.monitors.is_empty()
+            && self.client_observation.is_some()
+            && let Some(id) = &self.client_monitor_id
         {
-            request.monitor_id = frame
-                .monitors
-                .iter()
-                .find(|m| m.bounds == frame.bounds)
-                .map(|m| m.id.clone());
+            request.monitor_id = Some(id.clone());
         }
         request
     }
 
-    pub(super) async fn settle_turn(&mut self) {
+    /// The only automatic close transition. Called by the Owner loop after
+    /// processing a driver event, callback, or ordinary desktop completion.
+    /// Returns true only when audio drain needs a timed wakeup.
+    pub(super) async fn settle_turn(&mut self) -> bool {
+        // A callback Finish ends coordination only. An idle tick or a capture
+        // completing cannot close a live foreground process or execution step.
+        if self.shell.awaiting_result()
+            || (!self.shell.running() && self.remote.active())
+            || !self.dialogue_ready().await
+            || self.turn.is_none()
+            || self.remote.inflight.is_some()
+            || self.pending.is_some()
+            || self.job.is_some()
+            || self.attempt.is_some()
+            || self.playback.is_some()
+        {
+            return false;
+        }
+        if self.draining_audio() {
+            return true;
+        }
+        self.retire_dialogue();
         let was_running = self.status.state == Running;
         if was_running {
             if self.speech.is_some() {
@@ -117,20 +136,15 @@ impl Owner {
         {
             self.report_error(error);
         }
+        false
     }
 
     pub(super) async fn reset_session(
         &mut self,
         reason: SessionResetReason,
     ) -> Result<SessionResetOutcome, ControlError> {
-        if self.pending.is_some() {
+        if self.pending.is_some() && !self.shell.running() {
             return Ok(SessionResetOutcome::ReviewActive);
-        }
-        if matches!(
-            self.overlay.active_trusted(),
-            Some(crate::overlay::TrustedPresentation::AgentPermission { .. })
-        ) {
-            return Ok(SessionResetOutcome::AgentPermissionActive);
         }
         let caps = self.desktop.capabilities();
         let next_state = match self.status.state {
@@ -155,9 +169,13 @@ impl Owner {
             .retire_session(&self.status.session_id)
             .await;
         self.revoke_connections(false);
+        self.shell.reset();
         self.status.session_id = Uuid::new_v4().to_string();
         self.session_tag = crate::logging::session_tag();
-        self.protected_input = false;
+        self.protected_input = matches!(
+            self.resume_gate,
+            ResumeGate::HandoffReady | ResumeGate::HandoffPending
+        );
         self.context.reset();
         self.replacement_summary = None;
         self.remote = external::Remote::new(
@@ -177,6 +195,11 @@ impl Owner {
             self.index.instance_id,
             self.status.session_id.clone(),
         );
+        if self.protected_input {
+            self.stream.set_protected_input(true);
+            self.remote.policy_reason = Some(PolicyRestriction::Deny(PolicyReason::ProtectedEntry));
+        }
+        self.refresh_capabilities();
         self.status.pause_cause = None;
         self.status.error_pause = false;
         self.client_observation = None;
@@ -195,26 +218,103 @@ impl Owner {
         if matches!(self.status.state, Terminated | Paused) {
             return Err(ControlError::Blocked(self.status.state));
         }
+        // A shell's MCP registration is a callback, never the recipient of HUD text.
         // Editing revokes authority and cancels the turn. Only its recipient survives.
         if self.status.state != Editing {
             self.remote.edit_destination = self
                 .remote
                 .registry
                 .turn()
-                .filter(|turn| turn.active())
-                .map_or(crate::host::CommandDestination::LocalBrain, |turn| {
+                .filter(|turn| turn.active() && !self.shell.owns(turn.client))
+                .map_or(self.destination(), |turn| {
                     crate::host::CommandDestination::External(turn.client)
                 });
         }
         self.interrupt(Editing).await
     }
 
-    pub(super) async fn resume(&mut self) -> Result<(), ControlError> {
+    fn disarm_unattended(&mut self) {
+        if self.config.review_policy == ReviewPolicy::Unattended {
+            self.config.review_policy = ReviewPolicy::Standard;
+            if self.resume_gate == ResumeGate::Ordinary {
+                self.resume_gate = ResumeGate::LocalOnly;
+            }
+        }
+    }
+
+    // Poll separately from interruption. Cancelled browser and foreground reads
+    // can leave a native worker running even without a Watch or Frame Tap.
+    pub(super) fn wait_for_capture_idle(&mut self) {
+        let desktop = self.desktop.clone();
+        let responses = self.image_responses.clone();
+        self.handoff_idle = Some(Box::pin(async move {
+            desktop.wait_passive_captures_idle().await;
+            drop(responses.write().await);
+        }));
+    }
+
+    pub(super) fn begin_handoff(&mut self) {
+        if let Some(m) = &mut self.remote.inflight {
+            m.checkpoints.clear();
+            self.remote.registry.forget_protected(m.client, m.id);
+        }
+        self.isolate_handoff();
+    }
+
+    pub(super) fn schedule_handoff(&mut self) {
+        if self.resume_gate == ResumeGate::HandoffPending {
+            self.block = None;
+            if !self.handoff_managed.load(Ordering::Acquire) {
+                self.wait_for_capture_idle();
+            }
+        }
+    }
+
+    pub(super) fn isolate_handoff(&mut self) {
+        self.clear_voice();
+        self.protected_input = true;
+        self.stream.set_protected_input(true);
+        self.remote.policy_reason = Some(PolicyRestriction::Deny(PolicyReason::ProtectedEntry));
+        if matches!(
+            self.resume_gate,
+            ResumeGate::HandoffPending | ResumeGate::HandoffReady
+        ) {
+            return;
+        }
+        self.resume_gate = ResumeGate::HandoffPending;
+        self.handoff_stop_failed = false;
+        self.disarm_unattended();
+        self.handoff_isolation.send_replace(true);
+        self.remote.repeats.clear();
+        self.repeats.reset();
+        self.last = None;
+        self.client_observation = None;
+        self.remote.view = None;
+        self.remote.semantic = None;
+        self.status.observation_id = None;
+        self.review_observation = None;
+        self.hud_command = None;
+        self.release_hold();
+    }
+
+    pub(super) async fn resume(&mut self, origin: ResumeOrigin) -> Result<(), ControlError> {
+        if self.resume_gate == ResumeGate::HandoffPending
+            || (self.resume_gate != ResumeGate::Ordinary && origin == ResumeOrigin::Ipc)
+        {
+            return Err(ControlError::Blocked(self.status.state));
+        }
         self.require_monitor()?;
         if self.status.state == Reviewing {
             return Err(ControlError::Blocked(Reviewing));
         }
         if matches!(self.status.state, Terminated | Paused | Editing) {
+            if self.resume_gate != ResumeGate::Ordinary {
+                if self.resume_gate == ResumeGate::HandoffReady {
+                    self.handoff_isolation.send_replace(false);
+                }
+                self.resume_gate = ResumeGate::Ordinary;
+                self.handoff_stop_failed = false;
+            }
             self.motion.clear();
             self.authority.reactivate();
             if let Some(pause_id) = self.pause.take() {
@@ -237,23 +337,32 @@ impl Owner {
         &mut self,
         mode: ExecutionMode,
     ) -> Result<(), ControlError> {
+        if mode < self.config.min_execution_mode {
+            return Err(ControlError::Blocked(self.status.state));
+        }
         let stricter = mode.is_stricter_than(self.config.execution_mode);
         self.config.execution_mode = mode;
-        self.refresh_capabilities();
-        if stricter && matches!(self.status.state, Running | Reviewing) {
-            self.interrupt(Paused).await
-        } else {
-            if self.dialogue.as_ref().is_some_and(|brain| brain.dormant) {
-                self.dialogue = None;
-            }
-            Ok(())
+        if stricter && (matches!(self.status.state, Running | Reviewing) || self.attempt.is_some())
+        {
+            let result = self.interrupt(Paused).await;
+            self.refresh_capabilities();
+            return result;
         }
+        if stricter && self.config.review_policy == ReviewPolicy::Unattended {
+            self.config.review_policy = ReviewPolicy::Standard;
+            self.present().await?;
+        }
+        self.refresh_capabilities();
+        if self.dialogue.as_ref().is_some_and(|brain| brain.dormant) {
+            self.dialogue = None;
+        }
+        Ok(())
     }
 
     pub(super) async fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if muted {
-            self.partial(String::new());
+            self.clear_voice();
             self.speech = None;
             if self.status.state == Listening {
                 self.status.state = Ready;
@@ -293,7 +402,7 @@ impl Owner {
     }
 
     pub(super) fn clear_turn(&mut self) {
-        self.partial(String::new());
+        self.clear_voice();
         self.repeats.reset();
         self.progress = gate::ProgressGuard::default();
         self.cancel_work();
@@ -404,6 +513,21 @@ impl Owner {
         state: SessionState,
         cause: ControlError,
     ) -> Result<(), ControlError> {
+        self.shell.revoke();
+        // Entry can change while a review is being watched, without a new job.
+        if self.attempt.as_ref().is_some_and(|a| {
+            a.progress.lock().unwrap().refusal == Some(RefusalCode::ProtectedEntry)
+        }) {
+            self.begin_handoff();
+        }
+        let state = if self.resume_gate == ResumeGate::HandoffPending && state != Terminated {
+            Paused
+        } else {
+            state
+        };
+        if matches!(state, Paused | Terminated) {
+            self.disarm_unattended();
+        }
         let redirect = state == Running && self.turn.is_some();
         let progress = redirect.then(|| std::mem::take(&mut self.progress));
         self.redirect_deadline = self.turn.as_ref().filter(|_| redirect).map(|t| t.deadline);
@@ -414,6 +538,7 @@ impl Owner {
             };
             self.revoke_except(false, keep);
             self.close_voice_gate();
+            self.remote.repeats.clear();
             let epoch = self.authority.revoke();
             if state == Paused {
                 self.next_pause += 1;
@@ -458,13 +583,10 @@ impl Owner {
         }
         self.status.review_id = None;
         self.still_notice = None;
-        if let Some(pending) = &self.pending {
-            if let Some(lease) = pending.grant {
-                self.authority.release(lease.id);
-            }
-            if pending.pin.is_some() {
-                self.block = None;
-            }
+        if let Some(pending) = &self.pending
+            && let Some(lease) = pending.grant
+        {
+            self.authority.release(lease.id);
         }
         if let Some(review) = &self.pending {
             let reason = match self.status.pause_cause {
@@ -473,6 +595,13 @@ impl Owner {
             };
             self.review_fact(review.prompt.review_id, ReviewDisposition::Rejected(reason));
         }
+        // Rechecking may drain without a destination. Preserve the counts
+        // until the correlated request settles, even on cancellation.
+        let reviewed = if self.pending.as_ref().is_some_and(|p| p.pin.is_some()) {
+            self.block.take()
+        } else {
+            None
+        };
         self.pending = None;
         self.status.observation_id = None;
         self.last = None;
@@ -490,20 +619,31 @@ impl Owner {
         self.settle_attempt(&Err(ControlError::Blocked(state)));
         self.takeover_settled();
         if self.remote.inflight.is_some() {
-            self.external_result(Err(ControlError::Blocked(state)), None);
+            let result = match reviewed.or_else(|| self.block.take()) {
+                Some(run) => Ok(run.abort(state, "Review cancelled".into())),
+                None => Err(ControlError::Blocked(state)),
+            };
+            self.external_result(result, None);
         }
         self.record_outcome(if state == Terminated {
             CommandOutcome::Stopped
         } else {
             CommandOutcome::Cancelled
         });
-        if drained.is_err() && state != Terminated {
+        if (drained.is_err() || self.resume_gate == ResumeGate::HandoffPending)
+            && state != Terminated
+        {
+            self.disarm_unattended();
             if self.authority.is_active() {
+                self.remote.repeats.clear();
                 self.authority.revoke();
             }
             self.status.state = Paused;
-            self.status.error_pause = self.status.pause_cause.is_none();
+            if drained.is_err() {
+                self.status.error_pause = self.status.pause_cause.is_none();
+            }
         }
+        self.schedule_handoff();
         self.finish_command();
         // A replacement command draws Running in its cancellable capture job.
         if self.status.state != Running {
@@ -655,6 +795,19 @@ impl Owner {
 
     pub(super) fn begin_turn(&mut self) {
         if self.turn.is_none() {
+            if self.redirect_deadline.is_none() {
+                self.verify_budget = work::VerifyBudget::default();
+            }
+            let deadline = self
+                .redirect_deadline
+                .take()
+                .unwrap_or_else(|| Instant::now() + self.brain_timeout);
+            self.begin_turn_until(deadline);
+        }
+    }
+
+    pub(super) fn begin_turn_until(&mut self, deadline: Instant) {
+        if self.turn.is_none() {
             self.motion.clear();
             self.still_notice = None;
             self.turn_id += 1;
@@ -667,14 +820,8 @@ impl Owner {
                 origin: origin.clone(),
                 binding: self.binding.reference,
             });
-            if self.redirect_deadline.is_none() {
-                self.verify_budget = work::VerifyBudget::default();
-            }
             self.turn = Some(Turn {
-                deadline: self
-                    .redirect_deadline
-                    .take()
-                    .unwrap_or_else(|| Instant::now() + self.brain_timeout),
+                deadline,
                 origin,
                 answer: String::new(),
                 still_requested: false,
@@ -755,6 +902,7 @@ impl Owner {
 
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
+        let shell = self.finish_shell();
         let turn = self.turn.take();
         self.motion.clear();
         self.authority.retire();
@@ -773,10 +921,13 @@ impl Owner {
             self.report.failure = None;
         }
         if let Some(t) = &turn {
-            if !matches!(
-                self.report.outcome,
-                CommandOutcome::Cancelled | CommandOutcome::Stopped
-            ) {
+            if !shell
+                && !self.protected_input
+                && !matches!(
+                    self.report.outcome,
+                    CommandOutcome::Cancelled | CommandOutcome::Stopped
+                )
+            {
                 let user = self
                     .context
                     .objective
@@ -802,7 +953,8 @@ impl Owner {
         let has_usage = delta != crate::models::brain::Usage::default()
             || bytes_avoided != 0
             || decider_calls_saved != 0;
-        if (turn.is_some() || has_usage)
+        if !self.protected_input
+            && (turn.is_some() || has_usage)
             && let Some((sink, provider, model)) = self.runtime.telemetry.clone()
         {
             let timestamp_ms = std::time::SystemTime::now()
@@ -861,8 +1013,10 @@ impl Owner {
     pub(super) fn record_work(&mut self, work: &Work) {
         self.record_policy();
         if matches!(work.entry, Some(TextEntryEvidence::Protected)) {
-            self.protected_input = true;
-            self.stream.set_protected_input(true);
+            self.begin_handoff();
+        }
+        if self.resume_gate == ResumeGate::HandoffPending {
+            return;
         }
         if let Some(frame) = &work.last {
             self.publish_observation(frame);

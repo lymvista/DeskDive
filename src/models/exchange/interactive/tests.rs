@@ -4,10 +4,11 @@ use crate::{
     config::{MemoryProfileId, MemoryRevision, MemorySnapshot},
     context::SessionContext,
     control::{Evidence, ExecutionEpoch, PointingCue, ProposalOrigin},
+    desktop::Rect,
     host::ClientId,
     models::{
-        CapabilityRole, ConnectionId, OutputId, PlaybackPrecision, ProfileConfig, Verdict,
-        brain::qwen_omni_realtime::DashScopeRealtime, wire::realtime::OpenAiRealtime,
+        CapabilityRole, ConnectionId, FrameRecipient, OutputId, PlaybackPrecision, ProfileConfig,
+        Verdict, brain::qwen_omni_realtime::DashScopeRealtime, wire::realtime::OpenAiRealtime,
     },
     surface::SurfaceBindingRef,
 };
@@ -116,6 +117,204 @@ fn observation(observation_id: u64, shade: u8) -> Observation {
         monitors: Vec::new(),
         active_window: None,
         pointer: None,
+    }
+}
+
+#[test]
+fn digest_reuse_needs_exact_scene_encoding_surface_recipient_and_upload() {
+    use crate::desktop::{MonitorInfo, WindowInfo};
+    let state = snapshot();
+    let exchange = state.response.exchange;
+    let sent = FrameSequence {
+        stream_generation: 1,
+        sequence: 1,
+    };
+    let next = FrameSequence {
+        sequence: 2,
+        ..sent
+    };
+    let mut source = observation(1, 0);
+    source.active_window = Some(WindowInfo {
+        id: "w".into(),
+        title: "Draft".into(),
+        app: None,
+        editable: None,
+        bounds: Some(source.bounds),
+    });
+    let screen = |source: &Observation| {
+        Screen::new(
+            &BrainVisual {
+                source,
+                scene_revision: 7,
+            },
+            Some(state.surface),
+            Some((32, 16)),
+        )
+    };
+    let delivery = FrameDelivery::inference(
+        exchange,
+        sent,
+        state.surface.surface_id,
+        1,
+        FrameView::Clean,
+    )
+    .unwrap();
+    let mut base = Baseline {
+        screen: screen(&source),
+        delivery,
+        jpeg: Baseline::cache_jpeg("AQID".into()).unwrap(),
+        pointable: true,
+    };
+    let mut fresh = observation(2, 0);
+    fresh.active_window = source.active_window.clone();
+    assert!(base.matches(&screen(&fresh), exchange, next));
+    for change in 0..5 {
+        let mut other = fresh.clone();
+        match change {
+            0 => other.bounds.x -= 1,
+            1 => {
+                other.frame = Arc::new(
+                    image::RgbaImage::from_raw(16, 64, fresh.frame.as_raw().clone()).unwrap(),
+                )
+            }
+            2 => other.monitors.push(MonitorInfo {
+                id: "left".into(),
+                bounds: other.bounds,
+                primary: true,
+                scale_factor: 1.25,
+                work_area: None,
+            }),
+            3 => other.active_window.as_mut().unwrap().editable = Some(true),
+            _ => other.active_window.as_mut().unwrap().title.push('*'),
+        }
+        let candidate = screen(&other);
+        assert_eq!(candidate.digest, base.screen.digest);
+        assert!(!base.matches(&candidate, exchange, next));
+    }
+    let mut changed = fresh.clone();
+    Arc::make_mut(&mut changed.frame).get_pixel_mut(0, 0)[3] = 0;
+    assert!(!base.matches(&screen(&changed), exchange, next));
+    let mut candidate = screen(&fresh);
+    candidate.source.revision += 1;
+    assert!(!base.matches(&candidate, exchange, next));
+    let mut candidate = screen(&fresh);
+    candidate.surface.as_mut().unwrap().binding_generation += 1;
+    assert!(!base.matches(&candidate, exchange, next));
+    let mut candidate = screen(&fresh);
+    candidate.limit = Some((16, 32));
+    assert!(!base.matches(&candidate, exchange, next));
+    let candidate = screen(&fresh);
+    assert!(!base.matches(
+        &candidate,
+        ExchangeRef {
+            stream_turn: 2,
+            ..exchange
+        },
+        next
+    ));
+    assert!(!base.matches(&candidate, exchange, sent));
+    base.delivery.view = FrameView::Decorated;
+    assert!(!base.matches(&candidate, exchange, next));
+    base.delivery = FrameDelivery {
+        acknowledged_baseline: Some(sent),
+        ..delivery
+    };
+    assert!(!base.matches(&candidate, exchange, next));
+}
+
+#[test]
+fn clean_cache_caps_the_base64_payload() {
+    for n in [262_143, 262_144, 262_145] {
+        assert_eq!(Baseline::cache_jpeg("A".repeat(n)).is_ok(), n <= 262_144);
+    }
+}
+
+#[tokio::test]
+async fn clean_cache_promotes_only_after_flush_and_delivery_ack() {
+    for (expire, lose_ack) in [(true, false), (false, true), (false, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = client(&listener, "openai-realtime");
+        let prefix = snapshot().handover;
+        let (connected, mut peer) =
+            tokio::join!(live.connect(true, &prefix.snapshot, false), async {
+                let mut ws = accept_async(listener.accept().await.unwrap().0)
+                    .await
+                    .unwrap();
+                write(&mut ws, json!({"type":"session.created"})).await;
+                let setup = read(&mut ws).await;
+                write(
+                    &mut ws,
+                    json!({"type":"session.updated","session":setup["session"]}),
+                )
+                .await;
+                ws
+            });
+        let mut connection = connected.unwrap();
+        let mut session = live.session(&connection, SessionMemory::default());
+        session.epoch = Some(PromptEpoch {
+            connection_id: ConnectionId(1),
+            prompt_epoch: EpochId(1),
+        });
+        let mut destination = None;
+        let mut events = Some(output(ctx(), |sink| {
+            destination = Some(Destination::Brain(sink));
+            async { Ok(()) }
+        }));
+        if lose_ack {
+            drop(events.take());
+        }
+        let mut input = futures::stream::pending().boxed().peekable();
+        let mut open = true;
+        let mut context = ctx();
+        session
+            .handle_input(
+                &context,
+                &mut input,
+                &mut connection,
+                &mut open,
+                Some(Instant::now()),
+                Some(BrainInput::Observation {
+                    observation: observation(1, 0),
+                    scene_revision: 7,
+                }),
+            )
+            .await
+            .unwrap();
+        let encoded = session.encoding.next().await.unwrap();
+        assert!(session.baseline.is_none());
+        if expire {
+            context.deadline = Instant::now() - Duration::from_secs(1);
+        }
+        let result = session
+            .publish(
+                &context,
+                &destination.unwrap(),
+                &mut connection,
+                &mut input,
+                encoded,
+            )
+            .await;
+        assert_eq!(session.images, u64::from(!expire));
+        if expire || lose_ack {
+            assert!(result.is_err());
+            assert!(session.baseline.is_none());
+            assert_eq!(session.scene.observation_id, None);
+        } else {
+            result.unwrap();
+            assert!(matches!(
+                events.unwrap().next().await.unwrap().unwrap(),
+                BrainEvent::FrameDelivery {
+                    delivery: crate::frame::FrameDelivery::Sent(1),
+                    ..
+                }
+            ));
+            let base = session.baseline.unwrap();
+            assert_eq!(base.delivery.source.observation_id.get(), 1);
+            assert_eq!(
+                read(&mut peer).await["item"]["content"][0]["image_url"],
+                format!("data:image/jpeg;base64,{}", base.jpeg)
+            );
+        }
     }
 }
 

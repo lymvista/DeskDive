@@ -33,6 +33,12 @@ pub(super) fn parse_class(reply: &xproto::GetPropertyReply) -> (Option<String>, 
 }
 
 impl WindowQuery<'_> {
+    // _NET_ACTIVE_WINDOW can still name a client after it lost keyboard focus.
+    pub(super) fn raw_focus_id(&self) -> XResult<Option<Window>> {
+        let id = self.conn.get_input_focus()?.reply()?.focus;
+        Ok((id > 1 && id != self.root).then_some(id))
+    }
+
     pub(super) fn focus_id(&self) -> XResult<Option<Window>> {
         let c = self.conn;
         let mut id = c.get_input_focus()?.reply()?.focus;
@@ -154,24 +160,64 @@ impl WindowQuery<'_> {
 }
 
 impl X11Desktop {
-    // Translate the intended root pixel through the topmost child at each
-    // level. A reparenting frame can sit between the root and the client.
-    pub(super) fn hits(&self, expected: Window, (x, y): (i32, i32)) -> XResult<bool> {
+    // Translate the intended root pixel through the topmost input child at
+    // each level. A WM frame and child widgets can surround the actual client.
+    pub(super) fn window_at(
+        &self,
+        (x, y): (i32, i32),
+        foreground: &WindowIdentity,
+    ) -> XResult<Option<WindowIdentity>> {
         let (x, y) = (x.try_into()?, y.try_into()?);
+        let focused: Window = foreground.id.parse()?;
         let mut current = self.root;
+        let mut path = Vec::new();
         loop {
             let pos = self
                 .conn
                 .translate_coordinates(self.root, current, x, y)?
                 .reply()?;
-            if !pos.same_screen || pos.child == x11rb::NONE {
-                return Ok(false);
+            if !pos.same_screen {
+                return Ok(None);
             }
-            if pos.child == expected {
-                return Ok(true);
+            if pos.child == x11rb::NONE {
+                break;
+            }
+            if pos.child == focused {
+                return Ok(Some(foreground.clone()));
             }
             current = pos.child;
+            path.push(current);
         }
+        if path.is_empty()
+            || ScreenKey::new(self.screen, self.root)
+                .huds()
+                .owner(path[0])
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let windows = self.windows();
+        let clients = windows.client_list()?.unwrap_or_default();
+        let managed = path.iter().copied().find(|id| clients.contains(id));
+        let excluded = self.core.excluded_apps();
+        for id in path {
+            if managed.is_some_and(|client| client != id) {
+                continue;
+            }
+            let (instance, class) = windows.wm_class(id)?;
+            if managed.is_none() && class.is_none() {
+                continue;
+            }
+            if semantic::app_excluded(excluded, || class.as_deref())
+                || instance
+                    .as_ref()
+                    .is_some_and(|name| semantic::app_excluded(excluded, || Some(name)))
+            {
+                return Ok(None);
+            }
+            return Ok(Some(windows.client_identity(id, class.or(instance))));
+        }
+        Ok(None)
     }
 
     pub(super) fn check_target(&self, target: &TargetBinding) -> XResult<CheckResult> {
@@ -229,22 +275,18 @@ impl X11Desktop {
             region: None,
         });
         if let Some(point) = &sample {
-            let Some(original) = &pin.hit else {
+            if pin.hit.is_none() {
                 return Ok(Unavailable);
-            };
+            }
             let (x, y) = point.anchor;
-            let client = original.id.parse()?;
-            if !meta.bounds.contains(x, y)
-                || !meta.monitors.iter().any(|m| m.bounds.contains(x, y))
-                || !self.hits(client, point.anchor)?
+            if !meta.bounds.contains(x, y) || !meta.monitors.iter().any(|m| m.bounds.contains(x, y))
             {
                 return Ok(Changed);
             }
-            hit = Some(if client == focus {
-                foreground.clone()
-            } else {
-                windows.identity(client)?
-            });
+            hit = self.window_at(point.anchor, &foreground)?;
+            if hit.is_none() {
+                return Ok(Changed);
+            }
         }
         let binding = self.binding();
         let live = SurfaceEvidence {

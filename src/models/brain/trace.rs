@@ -19,14 +19,25 @@ use crate::control::Update;
 
 /// Opt in only after the CLI has selected a local, human-facing `run --dev`.
 pub fn with_standalone_trace(brain: Arc<dyn Brain>) -> Arc<dyn Brain> {
+    with_standalone_trace_sink(brain, |line| {
+        let _ = writeln!(io::stderr(), "{line}");
+    })
+}
+
+/// Share the standalone CLI's output queue when speech transcription is active.
+pub fn with_standalone_trace_sink(
+    brain: Arc<dyn Brain>,
+    emit: impl Fn(fmt::Arguments<'_>) + Send + Sync + 'static,
+) -> Arc<dyn Brain> {
     // Admission recognizes the disabled adapter by identity.
     if super::is_disabled(&brain) {
         return brain;
     }
-    Arc::new(TracedBrain(brain))
+    Arc::new(TracedBrain(brain, Arc::new(emit)))
 }
 
-struct TracedBrain(Arc<dyn Brain>);
+type Sink = Arc<dyn Fn(fmt::Arguments<'_>) + Send + Sync>;
+struct TracedBrain(Arc<dyn Brain>, Sink);
 
 impl Brain for TracedBrain {
     fn check_memory_reload(&self) -> Result<(), crate::models::ModelError> {
@@ -53,29 +64,34 @@ impl Brain for TracedBrain {
         let trace = Trace {
             stream: NEXT_STREAM.fetch_add(1, Ordering::Relaxed),
             generation: ctx.generation_id,
+            emit: self.1.clone(),
         };
+        let input_trace = trace.clone();
         let input = input.inspect(move |item| {
             if let BrainInput::ToolResult { command_id: id, .. } = item {
-                trace.write(format_args!(
+                input_trace.write(format_args!(
                     "event=tool_result command_id={}",
                     command_id(id)
                 ));
             }
         });
+        let event_trace = trace.clone();
         let mut events = self
             .0
             .open(ctx, input.boxed())
-            .inspect_ok(move |event| trace.event(event));
+            .inspect_ok(move |event| event_trace.event(event));
         // The stream drives its own producer. Scope each poll so an unrelated
         // stream on the same executor cannot inherit the opt-in.
-        stream::poll_fn(move |cx| ACTIVE.sync_scope(trace, || events.poll_next_unpin(cx))).boxed()
+        stream::poll_fn(move |cx| ACTIVE.sync_scope(trace.clone(), || events.poll_next_unpin(cx)))
+            .boxed()
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Trace {
     stream: u64,
     generation: u64,
+    emit: Sink,
 }
 
 tokio::task_local! {
@@ -118,12 +134,10 @@ impl Trace {
     }
 
     fn write(&self, fields: fmt::Arguments<'_>) {
-        let _ = writeln!(
-            io::stderr().lock(),
+        (self.emit)(format_args!(
             "[dev] stream={} generation={} {fields}",
-            self.stream,
-            self.generation
-        );
+            self.stream, self.generation
+        ));
     }
 }
 
@@ -177,7 +191,7 @@ pub(super) fn json(
     bytes: usize,
     parse: impl FnOnce() -> serde_json::Result<Value>,
 ) -> serde_json::Result<Value> {
-    let Ok(trace) = ACTIVE.try_with(|trace| *trace) else {
+    let Ok(trace) = ACTIVE.try_with(Clone::clone) else {
         return parse();
     };
     let context = call

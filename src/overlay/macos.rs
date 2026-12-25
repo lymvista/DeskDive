@@ -7,7 +7,7 @@ use {
     super::{native::Surfaces, *},
     crate::desktop::{
         CoordinateMapper,
-        macos::{Screen, objc::Pool, screens},
+        macos::{HUD, Screen, objc::Pool, review, screens},
     },
     appkit::{Application, Windows},
     std::{
@@ -123,6 +123,7 @@ struct Frame {
     face: FaceKind,
     workspace: Rect,
     rebuild: bool,
+    clear_canvas: bool,
     patches: Vec<(Rect, Pixmap)>,
     pill: Pixmap,
     pill_bounds: Rect,
@@ -229,6 +230,20 @@ impl Surfaces for Panels {
     fn supports_partial_canvas_updates(&self) -> bool {
         true
     }
+    fn confirms_on_release(&self) -> bool {
+        true
+    }
+    fn confirmation_hit(&mut self, hit: Option<(&ReviewPrompt, Rect, Instant)>) {
+        HUD.lock()
+            .unwrap()
+            .review
+            .present(hit.map(|(prompt, button, presented_at)| review::Target {
+                presentation_id: prompt.presentation_id,
+                button,
+                presented_at,
+                deadline: prompt.deadline,
+            }));
+    }
     fn displays(&self) -> ResultOf<Vec<crate::desktop::MonitorInfo>> {
         if self.displays.borrow().is_empty() {
             self.workspace()?;
@@ -259,9 +274,7 @@ impl Surfaces for Panels {
         let screens: Vec<_> = displays.iter().map(|d| d.screen).collect();
         let layout = (u.workspace, screens.iter().map(Screen::info).collect());
         let rebuild = self.layout.as_ref() != Some(&layout);
-        if rebuild && u.canvas.is_none() {
-            self.canvas_reset = true;
-        }
+        let clear_canvas = u.canvas.is_none() && viewport::clear_canvas(rebuild, u.damage);
         let mut patches = Vec::new();
         if let Some(canvas) = u.canvas {
             let full = Rect {
@@ -294,6 +307,7 @@ impl Surfaces for Panels {
             face: u.face,
             workspace: u.workspace,
             rebuild,
+            clear_canvas,
             patches,
             pill: u.pill.clone(),
             pill_bounds: u.pill_bounds,
@@ -306,6 +320,8 @@ impl Surfaces for Panels {
         if uploaded {
             self.layout = Some(layout);
             self.canvas_reset = false;
+        } else if clear_canvas {
+            self.canvas_reset = self.layout.take().is_some() && rebuild;
         }
         Ok(())
     }

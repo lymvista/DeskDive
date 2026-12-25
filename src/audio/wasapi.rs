@@ -9,27 +9,21 @@ use cpal::{Error, ErrorKind, SupportedStreamConfig, SupportedStreamConfigRange};
 use tokio::sync::mpsc;
 
 use super::{
-    AudioError, AudioTap, CaptureEvent, Pcm, TAP_MIC_RATE_HZ, VoiceDeviceState, microphone,
+    AudioError, AudioTap, CaptureEvent, PACKET_TIMEOUT, Pcm, TAP_MIC_RATE_HZ, VoiceDeviceState,
+    microphone, monitor,
 };
 
 type Frames = mpsc::Sender<Result<Pcm, AudioError>>;
 
-pub(super) async fn capture(
+pub(in crate::audio) async fn capture(
     tx: Frames,
+    device: Option<String>,
     tap: Option<Arc<AudioTap>>,
     state: Arc<Mutex<VoiceDeviceState>>,
 ) {
     supervise(
         &tx,
-        |events, stalled| {
-            let tx = tx.clone();
-            let tap = tap.clone();
-            async move {
-                tokio::task::spawn_blocking(move || microphone(tx, events, tap, stalled))
-                    .await
-                    .map_err(|e| Error::with_message(ErrorKind::Other, e.to_string()))?
-            }
-        },
+        |events, stalled| microphone(tx.clone(), device.clone(), events, tap.clone(), stalled),
         move |next| {
             *state.lock().unwrap_or_else(|e| e.into_inner()) = next.clone();
             let (state, attempt) = match next {
@@ -54,7 +48,8 @@ async fn supervise<S, F: Future<Output = Result<S, Error>>>(
     let mut stalled = false;
     loop {
         // Separate channels keep a stale stream's errors out of its replacement.
-        let (notify, mut events) = mpsc::channel(2);
+        let (notify, events) = mpsc::channel(2);
+        let deadline = tokio::time::Instant::now() + PACKET_TIMEOUT;
         let result = tokio::select! {
             biased;
             _ = tx.closed() => return,
@@ -64,32 +59,16 @@ async fn supervise<S, F: Future<Output = Result<S, Error>>>(
             Err(error) => error,
             Ok(_stream) => {
                 started = true;
-                let mut awaiting_packet = true;
-                loop {
-                    let event = tokio::select! {
-                        biased;
-                        _ = tx.closed() => return,
-                        event = events.recv() => event,
-                        // #110: play() may succeed but never call the data
-                        // callback. Even a packet of zeros proves it is running.
-                        _ = tokio::time::sleep(Duration::from_secs(2)), if awaiting_packet => {
-                            stalled = true;
-                            break Error::with_message(ErrorKind::StreamInvalidated,
-                                "WASAPI microphone started but delivered no PCM");
-                        }
-                    };
-                    match event {
-                        Some(Err(error)) => break error,
-                        None => break ErrorKind::StreamInvalidated.into(),
-                        Some(Ok(())) if awaiting_packet => {
-                            awaiting_packet = false;
-                            stalled = false;
-                            attempt = 0;
-                            changed(VoiceDeviceState::Healthy);
-                        }
-                        Some(Ok(())) => {}
-                    }
-                }
+                let Some((error, timed_out)) = monitor(tx, events, deadline, || {
+                    attempt = 0;
+                    changed(VoiceDeviceState::Healthy);
+                })
+                .await
+                else {
+                    return;
+                };
+                stalled = timed_out;
+                error
             }
         };
         // CPAL maps AUDCLNT_E_DEVICE_INVALIDATED to DeviceNotAvailable and
@@ -217,11 +196,47 @@ mod tests {
         );
         let user = async {
             assert_eq!(rx.recv().await.unwrap().unwrap(), [0; 320]);
-            tokio::time::sleep(Duration::from_secs(5)).await;
             drop(rx);
         };
         tokio::join!(task, user);
         assert_eq!(formats, [SampleFormat::F32, SampleFormat::I16]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silence_resets_the_stall_deadline_after_the_first_packet() {
+        let (tx, rx) = mpsc::channel(1);
+        let (notify, mut events) = mpsc::channel(1);
+        let mut states = Vec::new();
+        let task = supervise(
+            &tx,
+            |sender, stalled| {
+                notify.try_send((sender.clone(), stalled)).unwrap();
+                ready(Ok(sender))
+            },
+            |state| states.push(state),
+        );
+        let user = async {
+            let (stream, stalled) = events.recv().await.unwrap();
+            assert!(!stalled);
+            for _ in 0..4 {
+                stream.try_send(Ok(())).unwrap();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(events.is_empty());
+            }
+            tokio::time::sleep(Duration::from_millis(1099)).await;
+            assert!(events.is_empty());
+            let retry = tokio::time::timeout(Duration::from_millis(10), events.recv()).await;
+            assert!(retry.unwrap().unwrap().1);
+            drop(rx);
+        };
+        tokio::join!(task, user);
+        assert_eq!(
+            states,
+            [
+                VoiceDeviceState::Healthy,
+                VoiceDeviceState::Recovering { attempt: 1 }
+            ]
+        );
     }
 
     #[tokio::test(start_paused = true)]

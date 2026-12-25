@@ -82,83 +82,76 @@ pub(crate) fn parse_desktop_entry_section(content: &str) -> Option<BTreeMap<Stri
     saw_desktop.then_some(values)
 }
 
-pub(crate) async fn resolve_launch_target(target: String) -> Result<String, DesktopError> {
+pub(crate) async fn resolve_launch_target(target: String) -> Result<Option<String>, DesktopError> {
     tokio::task::spawn_blocking(move || {
         let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
         let dirs = application_dirs();
         resolve_app_id(&target, &dirs, &desktops)
     })
     .await
-    .map_err(|err| DesktopError::Unavailable(err.to_string()))
+    .map_err(|err| DesktopError::Unavailable(err.to_string()))?
 }
 
-/// The desktop entry id for an app named as users see it ("Brave" ->
-/// "brave-browser"), since gtk-launch only accepts ids. An exact id is kept;
-/// otherwise the application entry shown on `desktops` (`XDG_CURRENT_DESKTOP`)
-/// whose `Name` in any locale matches best wins: exact, then prefix, then
-/// substring, shortest name first. As in XDG lookup, the first directory that
-/// defines an id owns it, so a user entry with `Hidden=true` removes the system
-/// one. Without a match the target is returned unchanged.
-pub(crate) fn resolve_app_id(target: &str, dirs: &[PathBuf], desktops: &str) -> String {
+/// An explicit .desktop identity must exist. For ordinary launch requests
+/// accept an exact ID or an unambiguous full display name. Never promote
+/// an unresolved bare name into a verified policy identity.
+pub(crate) fn resolve_app_id(
+    target: &str,
+    dirs: &[PathBuf],
+    desktops: &str,
+) -> Result<Option<String>, DesktopError> {
     let target = target.trim();
     let exact = target.strip_suffix(".desktop").unwrap_or(target);
-    if !exact.is_empty()
-        && !exact.contains('/')
-        && dirs
-            .iter()
-            .any(|dir| dir.join(format!("{exact}.desktop")).is_file())
-    {
-        return exact.to_owned();
+    let invalid = || DesktopError::InvalidInput("Invalid desktop entry ID".into());
+    if exact.is_empty() || exact.contains(['/', '\\']) || exact.starts_with('-') {
+        return Err(invalid());
+    }
+    let names = |path: &Path| {
+        if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return None;
+        }
+        let values = parse_desktop_entry_section(&std::fs::read_to_string(path).ok()?)?;
+        visible_app_names(&values, desktops)
+    };
+    // XDG lookup stops at the first definition, including Hidden tombstones.
+    for dir in dirs {
+        let path = dir.join(format!("{exact}.desktop"));
+        if path.exists() {
+            return names(&path)
+                .map(|_| Some(exact.to_owned()))
+                .ok_or_else(invalid);
+        }
+    }
+    if exact != target {
+        return Err(invalid());
     }
     let wanted = target.to_lowercase();
     let mut seen = BTreeSet::new();
-    let mut best: Option<(u8, usize, String)> = None;
+    let mut matched = None;
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
-        paths.sort();
-        for path in paths {
-            let (Some(id), Some("desktop")) = (
-                path.file_stem().and_then(|s| s.to_str()),
-                path.extension().and_then(|s| s.to_str()),
-            ) else {
-                continue;
-            };
-            if !seen.insert(id.to_owned()) {
-                continue;
-            }
-            if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-                continue;
-            }
-            let Some(names) = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| parse_desktop_entry_section(&text))
-                .and_then(|values| visible_app_names(&values, desktops))
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(id) = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .and_then(|s| s.strip_suffix(".desktop"))
             else {
                 continue;
             };
-            for name in names {
-                let rank = if name == wanted {
-                    0
-                } else if name.starts_with(&wanted) {
-                    1
-                } else if name.contains(&wanted) {
-                    2
-                } else {
-                    continue;
-                };
-                if best
-                    .as_ref()
-                    .is_none_or(|(r, len, _)| (rank, name.len()) < (*r, *len))
-                {
-                    best = Some((rank, name.len(), id.to_owned()));
-                }
+            if !seen.insert(id.to_owned())
+                || !names(&path).is_some_and(|names| names.contains(&wanted))
+            {
+                continue;
+            }
+            if matched.replace(id.to_owned()).is_some() {
+                return Err(DesktopError::InvalidInput("Ambiguous desktop entry".into()));
             }
         }
     }
-    best.map_or_else(|| target.to_owned(), |(_, _, id)| id)
+    Ok(matched)
 }
 
 /// Lowercased `Name` values (any locale) of an application entry shown on
@@ -236,10 +229,12 @@ mod tests {
         let (root, dirs) = entries(&[], &[("org.gnome.Calculator", "Name=Calculator")]);
         std::fs::write(root.path().join("x.desktop"), "").unwrap();
         assert_eq!(
-            resolve_app_id("org.gnome.Calculator.desktop", &dirs, ""),
+            resolve_app_id("org.gnome.Calculator.desktop", &dirs, "")
+                .unwrap()
+                .unwrap(),
             "org.gnome.Calculator"
         );
-        assert_eq!(resolve_app_id("../x.desktop", &dirs, ""), "../x.desktop");
+        assert!(resolve_app_id("../x.desktop", &dirs, "").is_err());
     }
 
     #[test]
@@ -254,13 +249,41 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(resolve_app_id("Calculator", &dirs, "")).unwrap());
         assert_eq!(
-            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(),
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .unwrap()
+                .unwrap(),
             "org.gnome.Calculator"
         );
     }
 
     #[test]
-    fn visible_names_resolve_to_ids_by_match_quality() {
+    fn exact_ids_take_precedence_and_ambiguous_names_never_launch() {
+        let (_root, dirs) = entries(
+            &[("editor", "Name=Editor")],
+            &[
+                ("editor", "Name=Overridden"),
+                ("other", "Name=Editor\nName[fr]=Bloc"),
+                ("another", "Name=Bloc"),
+            ],
+        );
+        assert_eq!(
+            resolve_app_id("editor.desktop", &dirs, "")
+                .unwrap()
+                .unwrap(),
+            "editor"
+        );
+        assert_eq!(
+            resolve_app_id("editor", &dirs, "").unwrap().unwrap(),
+            "editor"
+        );
+        assert!(resolve_app_id("EDITOR", &dirs, "").is_err());
+        assert!(resolve_app_id("Bloc", &dirs, "").is_err());
+        assert!(resolve_app_id("missing.desktop", &dirs, "").is_err());
+    }
+
+    #[test]
+    fn visible_names_resolve_only_on_a_complete_match() {
         let (_root, dirs) = entries(
             &[("foo", "Name=Something Else")],
             &[
@@ -274,18 +297,16 @@ mod tests {
                 ),
             ],
         );
-        let resolve = |name| resolve_app_id(name, &dirs, "GNOME");
-        assert_eq!(resolve("Brave"), "brave-browser");
-        // Exact name beats a prefix; a prefix beats a shorter substring; the
-        // shorter of two prefixes wins.
-        assert_eq!(resolve("calculator"), "org.gnome.Calculator");
-        assert_eq!(resolve("calc"), "org.gnome.Calculator");
-        assert_eq!(resolve("calculator p"), "calc-pro");
+        let resolve = |name| resolve_app_id(name, &dirs, "GNOME").unwrap();
+        assert_eq!(resolve("Brave"), None);
+        assert_eq!(resolve("calculator").unwrap(), "org.gnome.Calculator");
+        assert_eq!(resolve("calc"), None);
+        assert_eq!(resolve("calculator p"), None);
         // An existing id is kept even when another entry is named like it.
-        assert_eq!(resolve("foo"), "foo");
-        // Action names and unknown names are passed through unchanged.
-        assert_eq!(resolve("New Window"), "New Window");
-        assert_eq!(resolve(" Unknown App "), "Unknown App");
+        assert_eq!(resolve("foo").unwrap(), "foo");
+        // Action names and unknown names cannot establish an identity.
+        assert_eq!(resolve("New Window"), None);
+        assert_eq!(resolve(" Unknown App "), None);
     }
 
     #[test]
@@ -314,14 +335,15 @@ mod tests {
             "[Desktop Entry]\nType=Link\nName=Brave\n",
         )
         .unwrap();
-        let gnome = |name| resolve_app_id(name, &dirs, "ubuntu:GNOME");
-        let xfce = |name| resolve_app_id(name, &dirs, "XFCE");
-        assert_eq!(gnome("Brave"), "brave-browser");
-        assert_eq!(gnome("terminal"), "org.gnome.Terminal");
-        assert_eq!(xfce("terminal"), "xfce4-terminal-emulator");
-        assert_eq!(gnome("notes"), "notes-app");
-        assert_eq!(xfce("notes"), "notes-kde");
+        let gnome = |name| resolve_app_id(name, &dirs, "ubuntu:GNOME").unwrap();
+        let xfce = |name| resolve_app_id(name, &dirs, "XFCE").unwrap();
+        assert_eq!(gnome("Brave"), None);
+        assert_eq!(gnome("terminal").unwrap(), "org.gnome.Terminal");
+        assert_eq!(xfce("terminal").unwrap(), "xfce4-terminal-emulator");
+        assert_eq!(gnome("notes"), None);
+        assert_eq!(xfce("notes").unwrap(), "notes-kde");
         // The user's Hidden entry removes the system entry with the same id.
-        assert_eq!(gnome("Masked App"), "Masked App");
+        assert_eq!(gnome("Masked App"), None);
+        assert!(resolve_app_id("masked.desktop", &dirs, "XFCE").is_err());
     }
 }

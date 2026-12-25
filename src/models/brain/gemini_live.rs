@@ -50,16 +50,19 @@ pub(in crate::models) fn route(profile: &ProfileConfig) -> Result<(Url, &str), M
 struct GeminiLive {
     model: String,
     stable_prefix: bool,
-    media_resolution: Option<&'static str>,
+    generation_config: Value,
 }
 
-/// Map the provider's `vision_detail` onto Gemini's `mediaResolution`; other values keep the API default.
-fn media_resolution(detail: &str) -> Option<&'static str> {
-    match detail {
-        "low" => Some("MEDIA_RESOLUTION_LOW"),
-        "high" => Some("MEDIA_RESOLUTION_HIGH"),
-        _ => None,
+/// Only `original` leaves the resolution up to Gemini Live.
+pub(in crate::models) fn generation_config(vision: media::Vision) -> Result<Value, ModelError> {
+    let mut config = json!({"responseModalities":["AUDIO"]});
+    match vision.validate()?.image_detail.as_str() {
+        "low" => config["mediaResolution"] = json!("MEDIA_RESOLUTION_LOW"),
+        "original" => {}
+        "auto" | "high" => config["mediaResolution"] = json!("MEDIA_RESOLUTION_HIGH"),
+        _ => unreachable!("validated vision detail"),
     }
+    Ok(config)
 }
 
 impl GeminiLive {
@@ -70,7 +73,7 @@ impl GeminiLive {
         base: Option<&str>,
     ) -> Value {
         let mut setup = json!({
-            "model":self.model, "generationConfig":self.generation_config(),
+            "model":self.model, "generationConfig":self.generation_config,
             "inputAudioTranscription":{}, "outputAudioTranscription":{}
         });
         let parts: Vec<_> = instruction_parts(prefix, self.stable_prefix, base)
@@ -84,14 +87,6 @@ impl GeminiLive {
             setup["tools"] = json!([{"functionDeclarations":gemini_declarations(tools)}]);
         }
         setup
-    }
-
-    fn generation_config(&self) -> Value {
-        let mut config = json!({"responseModalities":["AUDIO"]});
-        if let Some(resolution) = self.media_resolution {
-            config["mediaResolution"] = json!(resolution);
-        }
-        config
     }
 }
 
@@ -122,7 +117,7 @@ impl Live {
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
-            media_resolution: media_resolution(&vision.image_detail),
+            generation_config: generation_config(vision)?,
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -332,7 +327,7 @@ mod tests {
         let wire = GeminiLive {
             model: "models/live".into(),
             stable_prefix: false,
-            media_resolution: None,
+            generation_config: generation_config(media::Vision::default()).unwrap(),
         };
         let prefix = EpochSnapshot {
             execution_mode: ExecutionMode::Guide,
@@ -457,7 +452,7 @@ mod tests {
         let mut wire = GeminiLive {
             model: "models/gemini-4-live".into(),
             stable_prefix: false,
-            media_resolution: None,
+            generation_config: generation_config(media::Vision::default()).unwrap(),
         };
         let events = wire
             .decode(
@@ -488,7 +483,7 @@ mod tests {
         let wire = GeminiLive {
             model: "models/gemini-4-live".into(),
             stable_prefix: true,
-            media_resolution: None,
+            generation_config: generation_config(media::Vision::default()).unwrap(),
         };
         let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();
         let instructions = |setup: &Value| {
@@ -524,26 +519,27 @@ mod tests {
     }
 
     #[test]
-    fn vision_detail_sets_media_resolution_only_when_low_or_high() {
-        let wire = |detail: &str| GeminiLive {
-            model: "models/gemini-4-live".into(),
-            stable_prefix: false,
-            media_resolution: media_resolution(detail),
+    fn vision_detail_defaults_to_high_and_omits_original() {
+        let config = |detail: &str| {
+            generation_config(media::Vision {
+                image_detail: detail.into(),
+                ..Default::default()
+            })
         };
-        assert_eq!(
-            wire("high").generation_config(),
-            json!({"responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH"})
-        );
-        assert_eq!(
-            wire("low").generation_config()["mediaResolution"],
-            "MEDIA_RESOLUTION_LOW"
-        );
-        for detail in ["auto", "original"] {
+        for detail in ["auto", "high"] {
             assert_eq!(
-                wire(detail).generation_config(),
-                json!({"responseModalities":["AUDIO"]}),
-                "{detail}"
+                config(detail).unwrap(),
+                json!({"responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH"})
             );
         }
+        assert_eq!(
+            config("low").unwrap()["mediaResolution"],
+            "MEDIA_RESOLUTION_LOW"
+        );
+        assert_eq!(
+            config("original").unwrap(),
+            json!({"responseModalities":["AUDIO"]})
+        );
+        assert!(matches!(config("invalid"), Err(ModelError::Config(_))));
     }
 }

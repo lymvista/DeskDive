@@ -13,6 +13,7 @@ struct Display {
     poll: Option<Duration>,
     frames: Vec<Instant>,
     canvases: usize,
+    last_canvas: (bool, Option<usize>),
     region: Option<Rect>,
     inputs: Vec<UiInput>,
     scroll_hit: Option<(u64, Rect)>,
@@ -40,6 +41,7 @@ impl Surfaces for Display {
         }])
     }
     fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
+        self.last_canvas = (u.canvas.is_some(), u.damage.map(<[Rect]>::len));
         self.region = u.pill_input.map(|shape| shape.rect);
         self.panel = u.panel.is_some();
         self.panel_dirty.push(u.panel_dirty);
@@ -60,6 +62,25 @@ impl Surfaces for Display {
     fn poll(&mut self) -> ResultOf<Vec<UiInput>> {
         Ok(std::mem::take(&mut self.inputs))
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_canvas_withdraws_but_a_face_refresh_keeps_the_current_ink() {
+    let mut h = hud(PillState::Running);
+    assert_eq!(h.windows.last_canvas, (false, None));
+    let scene = h.scene.clone().unwrap();
+    let context = HudContext {
+        pointing_cue: Some(NormPoint { x: 0.4, y: 0.5 }),
+        ..Default::default()
+    };
+    h.present_context(scene.clone(), Some(context)).unwrap();
+    assert!(h.windows.last_canvas.0);
+    h.redraw_chrome().unwrap();
+    assert_eq!(h.windows.last_canvas, (false, Some(0)));
+    h.present_context(scene, Some(HudContext::default()))
+        .unwrap();
+    assert_eq!(h.windows.last_canvas, (false, None));
+    assert!(h.canvas.as_ref().unwrap().pixels.is_none());
 }
 
 fn hud(pill: PillState) -> Hud<Display> {
@@ -109,7 +130,7 @@ async fn settled_minute_has_no_deadline_or_upload_even_with_backend_polls() {
         h.poll().unwrap();
     }
     assert_eq!(h.windows.frames.len(), count);
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
     h.windows.inputs.push(UiInput::Motion(-5, 48));
     h.poll().unwrap();
     let start = Instant::now();
@@ -119,7 +140,7 @@ async fn settled_minute_has_no_deadline_or_upload_even_with_backend_polls() {
     }
     assert!((200..=320).contains(&start.elapsed().as_millis()));
     assert_eq!(h.windows.region.unwrap().width, 56);
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -145,13 +166,13 @@ async fn active_helmet_frames_never_upload_canvas_or_exceed_24_fps() {
         h.poll().unwrap();
     }
     assert_eq!(h.windows.frames.len(), settled_frames);
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
 
     h.shared.feedback.lock().unwrap().push(HudCue {
         generation_id: 0,
         seq: 1,
         at: Instant::now(),
-        kind: HudCueKind::Partial("hello".into()),
+        kind: HudCueKind::Voice(Some(VoiceLine::draft(0, 1, None))),
     });
     h.poll().unwrap();
     let start = h.windows.frames.len();
@@ -161,13 +182,13 @@ async fn active_helmet_frames_never_upload_canvas_or_exceed_24_fps() {
     }
     assert_eq!(h.chrome.motion.state, CompanionState::Listening);
     assert!((20..=24).contains(&(h.windows.frames.len() - start)));
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
 
     h.shared.feedback.lock().unwrap().push(HudCue {
         generation_id: 0,
         seq: 2,
         at: Instant::now(),
-        kind: HudCueKind::Partial(String::new()),
+        kind: HudCueKind::Voice(None),
     });
     advance(companion::CADENCE).await;
     h.poll().unwrap();
@@ -182,7 +203,7 @@ async fn active_helmet_frames_never_upload_canvas_or_exceed_24_fps() {
     for times in h.windows.frames.windows(2) {
         assert!(times[1] - times[0] >= Duration::from_secs_f64(1. / 24.));
     }
-    assert_eq!(h.windows.canvases, 1);
+    assert_eq!(h.windows.canvases, 0);
     assert_eq!(h.pill.unwrap().width(), 96);
 }
 
@@ -209,7 +230,7 @@ async fn paused_helmet_is_static_and_distinct_from_ready() {
         paused.poll().unwrap();
     }
     assert_eq!(paused.windows.frames.len(), count);
-    assert_eq!(paused.windows.canvases, 1);
+    assert_eq!(paused.windows.canvases, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -285,7 +306,7 @@ async fn acting_tracks_the_target_and_retires_without_showing_done() {
         let p = h.pill.as_ref().unwrap();
         let eye = if x < -48 { 37 } else { 45 };
         assert_eq!(p.pixel(eye, 50).unwrap().red(), 244);
-        assert_eq!(h.windows.canvases, 1);
+        assert_eq!(h.windows.canvases, 0);
     }
     advance(Duration::from_secs(2)).await;
     h.poll().unwrap();
@@ -453,6 +474,7 @@ fn waker_and_wait_wake_immediately_and_drop_exits_cleanly() {
     let overlay = NativeOverlay::start(
         move || Ok(WakeSurfaces { state: clone }),
         HudOptions::default(),
+        false,
     )
     .unwrap();
     assert!(!overlay.supports_confirmation());
@@ -630,7 +652,9 @@ async fn clearing_speech_after_a_drag_keeps_the_docked_stop_in_place() {
             generation_id: 0,
             seq,
             at: Instant::now(),
-            kind: HudCueKind::Partial(text.into()),
+            kind: HudCueKind::Voice(
+                (!text.is_empty()).then(|| VoiceLine::draft(0, seq, Some(text))),
+            ),
         });
         h.poll().unwrap();
     };

@@ -78,6 +78,10 @@ async fn live_setup(listener: &TcpListener) -> (Socket, Value) {
         .unwrap();
     let mut socket = accept_async(stream).await.unwrap();
     let setup = receive(&mut socket).await["setup"].take();
+    assert_eq!(
+        setup["generationConfig"]["mediaResolution"],
+        "MEDIA_RESOLUTION_HIGH"
+    );
     send(&mut socket, json!({"setupComplete":{}})).await;
 
     (socket, setup)
@@ -265,17 +269,21 @@ impl Live {
         };
         assert_eq!(envelope.command_id, "retry");
         assert_eq!(envelope.seq, seq);
+        // These fixtures validate arguments without dispatching any input.
         self.input
             .unbounded_send(BrainInput::ToolResult {
                 command_id: envelope.command_id,
-                result: ResultMsg::Failed("fixture".into()),
+                result: ResultMsg::Planned {
+                    observation_id: seq,
+                    preview: None,
+                },
             })
             .unwrap();
         let reply = receive(&mut self.socket).await;
         let response = &reply["toolResponse"]["functionResponses"][0];
         assert_eq!(response["id"], "retry");
         assert_eq!(response["name"], name);
-        assert_eq!(response["response"]["result"]["status"], "failed");
+        assert_eq!(response["response"]["result"]["status"], "planned");
         update
     }
 }
@@ -1488,7 +1496,7 @@ async fn live_scroll_requires_whole_nonzero_wheel_ticks_in_range() {
         json!({"type":"integer","minimum":-20,"maximum":20})
     );
     let args = |delta: Value| json!({"target":"Page","delta":delta});
-    // Successful calls reset the consecutive malformed-call limit.
+    // A well-formed call resets the consecutive malformed-call limit.
     for (seq, bad, good, expected) in [
         (1, vec![json!(0), json!(-21)], json!(-20), -20),
         (2, vec![json!(21), json!(2147483648_i64)], json!(20), 20),
@@ -1501,6 +1509,36 @@ async fn live_scroll_requires_whole_nonzero_wheel_ticks_in_range() {
             matches!(live.accepted("scroll",args(good),seq).await,Update::Ready(Action::Scroll{delta,..}) if delta==expected)
         );
     }
+}
+
+#[tokio::test]
+async fn live_scroll_stops_on_the_third_refusal_despite_argument_corrections() {
+    let mut live = Live::open().await;
+    for seq in 1..=3 {
+        live.rejected("scroll", json!({"target":"Page","delta":0}), "delta")
+            .await;
+        live.call("retry", "scroll", json!({"target":"Page","delta":1}))
+            .await;
+        let Some(Ok(BrainEvent::Update { envelope, .. })) = live.events.next().await else {
+            panic!("expected corrected scroll");
+        };
+        assert_eq!(envelope.seq, seq);
+        live.input
+            .unbounded_send(BrainInput::ToolResult {
+                command_id: envelope.command_id,
+                result: ResultMsg::Failed("fixture".into()),
+            })
+            .unwrap();
+        if seq < 3 {
+            let reply = receive(&mut live.socket).await;
+            let response = &reply["toolResponse"]["functionResponses"][0];
+            assert_eq!(response["response"]["result"]["status"], "failed");
+        }
+    }
+    assert!(matches!(
+        timeout(Duration::from_secs(2), live.events.next()).await,
+        Ok(Some(Err(ModelError::NoProgress(_))))
+    ));
 }
 
 async fn click_confirm(
@@ -1926,7 +1964,12 @@ async fn live_commits_frame_then_drains_before_replacing_the_prefix() {
     let mut new = accept_async(listener.accept().await.unwrap().0)
         .await
         .unwrap();
-    let setup = receive(&mut new).await.to_string();
+    let setup = receive(&mut new).await;
+    assert_eq!(
+        setup["setup"]["generationConfig"]["mediaResolution"],
+        "MEDIA_RESOLUTION_HIGH"
+    );
+    let setup = setup.to_string();
     for text in ["keep this objective", "folded history", "click"] {
         assert!(setup.contains(text));
     }

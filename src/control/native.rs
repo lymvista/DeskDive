@@ -7,6 +7,68 @@ use url::Url;
 
 use super::*;
 
+#[cfg(target_os = "macos")]
+use crate::desktop::macos as platform;
+#[cfg(windows)]
+use crate::desktop::win32 as platform;
+#[cfg(any(windows, target_os = "macos"))]
+pub(super) use platform::ResolvedLaunch;
+
+/// Keep the private OS destination on the attempt. Only the resolved identity
+/// enters the policy request, risk checks and confirmation card.
+pub(super) async fn resolve_launch(
+    work: &work::Work,
+    target: &str,
+) -> Result<String, ControlError> {
+    validate_target("launch_app", target)?;
+    #[cfg(target_os = "linux")]
+    {
+        let resolved = work
+            .wait(crate::desktop::xdg::resolve_launch_target(
+                target.to_owned(),
+            ))
+            .await?;
+        if let Some(id) = resolved {
+            return Ok(id);
+        }
+        // A literal launcher argument is not proof of an installed app.
+        // Never let a missing entry authorize itself via an allowlist.
+        let policy = &work.policy.gate.settings;
+        if (!policy.allowed_apps.is_empty()
+            || !policy.denied_apps.is_empty()
+            || policy.external.is_some())
+            && let Some(attempt) = &work.attempt
+        {
+            return Err(attempt.refuse(RefusalCode::PolicyDenied));
+        }
+        // Keep bare IDs for launchers without identity rules. Explicit
+        // .desktop aliases and ambiguous names already failed in XDG lookup.
+        Ok(target.trim().to_owned())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        #[cfg(any(windows, target_os = "macos"))]
+        if !work
+            .desktop
+            .capabilities()
+            .intervention
+            .is_some_and(|i| i.source == crate::desktop::InterventionSource::Fake)
+        {
+            let resolved = work.wait(platform::resolve_launch_target(target)).await?;
+            let identity = resolved.identity.clone();
+            if let Some(attempt) = &work.attempt {
+                attempt
+                    .launch
+                    .set(resolved)
+                    .map_err(|_| attempt.refuse(RefusalCode::StaleTarget))?;
+            }
+            return Ok(identity);
+        }
+        // A simulated plan has no destination on the host operating system.
+        Ok(target.to_owned())
+    }
+}
+
 pub(super) fn focused(observation: &Observation, target: &str) -> bool {
     let target = target.trim();
     if target.is_empty() {
@@ -56,7 +118,7 @@ pub(super) fn verify_focused_window_id(observation: &Observation, expected_id: &
 }
 
 /// ShellExecute can start a process or hand off to an existing one. Pin the
-/// first unique process match and never switch windows or repeat the launch.
+/// first unique identity match and never switch windows or repeat the launch.
 pub(super) async fn reconcile_foreground(
     work: &mut work::Work,
     target: &str,
@@ -78,6 +140,24 @@ pub(super) async fn reconcile_foreground(
             .wait(work.desktop.list_windows())
             .await?
             .ok_or_else(|| DesktopError::Unavailable("Window enumeration unavailable".into()))?;
+        #[cfg(windows)]
+        if let Some(app_id) = work
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.launch.get())
+            .and_then(ResolvedLaunch::registered_id)
+        {
+            // The pinned Start ID is opaque. Never wait for a fabricated
+            // executable or activate another app that shares its host.
+            if let Some(id) = work
+                .wait(platform::registered_window(windows, app_id))
+                .await?
+            {
+                break id;
+            }
+            work.wait(poll()).await?;
+            continue;
+        }
         match win32_plan::pick_launch_window(&windows, target)? {
             FocusMatch::Unique(window) => break window.id.clone(),
             FocusMatch::Ambiguous(_) => {
@@ -134,21 +214,38 @@ pub(super) async fn dispatch(
             )
             .await;
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    if intent == "launch_app" {
+        let attempt = work.attempt.as_ref().expect("admitted step");
+        let resolved = attempt
+            .launch
+            .get()
+            .filter(|launch| launch.identity == target)
+            .ok_or_else(|| attempt.refuse(RefusalCode::StaleTarget))?;
+        #[cfg(windows)]
+        return work
+            .wait(platform::Launcher::dispatch(
+                resolved,
+                work.ctx.cancellation_token.clone(),
+            ))
+            .await;
+        #[cfg(target_os = "macos")]
+        {
+            let mut command = Command::new("/usr/bin/open");
+            command.arg(&resolved.path);
+            work.wait(run_command(intent, command)).await?;
+            return Ok(DispatchDisposition::Dispatched);
+        }
+    }
     work.wait(launch(intent, target)).await?;
     Ok(DispatchDisposition::Dispatched)
 }
 
 pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlError> {
-    #[cfg(target_os = "windows")]
-    if intent == "launch_app" {
-        return crate::desktop::win32::launch_app(target)
-            .await
-            .map_err(|err| match err {
-                DesktopError::InvalidInput(msg) => ControlError::InvalidRequest(msg),
-                other => ControlError::from(other),
-            });
-    }
-    let mut command = launcher(intent, target)?;
+    run_command(intent, launcher(intent, target)?).await
+}
+
+async fn run_command(intent: &str, mut command: Command) -> Result<(), ControlError> {
     let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -163,6 +260,14 @@ pub(super) async fn launch(intent: &str, target: &str) -> Result<(), ControlErro
     Ok(())
 }
 
+pub(super) fn http_url(target: &str) -> Option<Url> {
+    if target.contains(char::is_control) {
+        return None;
+    }
+    let url = Url::parse(target).ok()?;
+    (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(url)
+}
+
 pub(super) fn validate_target(intent: &str, target: &str) -> Result<(), ControlError> {
     if target.trim().is_empty()
         || target.trim().starts_with('-')
@@ -170,13 +275,15 @@ pub(super) fn validate_target(intent: &str, target: &str) -> Result<(), ControlE
     {
         return Err(ControlError::InvalidRequest("Invalid native target".into()));
     }
-    if intent == "open_url"
-        && !Url::parse(target)
-            .is_ok_and(|url| matches!(url.scheme(), "https" | "http") && url.has_host())
-    {
+    if intent == "open_url" && http_url(target).is_none() {
         return Err(ControlError::InvalidRequest(
             "Expected an HTTP or HTTPS URL".into(),
         ));
+    }
+    #[cfg(windows)]
+    if intent == "launch_app" {
+        crate::desktop::win32_plan::app_target(target)
+            .map_err(|e| ControlError::InvalidRequest(e.to_string()))?;
     }
     #[cfg(not(target_os = "windows"))]
     if intent == "launch_app" && target.contains(['/', '\\']) {
@@ -189,12 +296,10 @@ pub(super) fn validate_target(intent: &str, target: &str) -> Result<(), ControlE
 
 fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     validate_target(intent, target)?;
-    #[cfg(target_os = "windows")]
+    #[cfg(any(windows, target_os = "macos"))]
     if intent == "launch_app" {
-        crate::desktop::win32_plan::app_target(target)
-            .map_err(|e| ControlError::InvalidRequest(e.to_string()))?;
         return Err(ControlError::InvalidRequest(
-            "Windows launch_app routes directly through desktop::win32::launch_app".into(),
+            "Expected a resolved application destination".into(),
         ));
     }
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -216,7 +321,7 @@ fn launcher(intent: &str, target: &str) -> Result<Command, ControlError> {
     #[cfg(target_os = "macos")]
     {
         command = Command::new("open");
-        if intent != "open_url" {
+        if intent == "focus_window" {
             command.arg("-a");
         }
         command.arg(target);
@@ -303,6 +408,16 @@ mod tests {
         let focus = launcher("focus_window", "Notepad").unwrap();
         assert_eq!(focus.as_std().get_program(), "powershell.exe");
         assert!(launcher("open_url", "https://example.org/?a=b&c=d").is_err());
+        assert!(validate_target("launch_app", r"C:\Tools\Editor.exe").is_ok());
+        assert!(validate_target("launch_app", r"..\Editor.exe").is_err());
+        assert!(validate_target("launch_app", r"C:\Tools\Editor.exe --args").is_err());
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_display_name_cannot_be_dispatched_without_its_resolved_destination() {
+        assert!(validate_target("launch_app", "never-launch").is_ok());
+        assert!(launcher("launch_app", "never-launch").is_err());
     }
 
     #[test]

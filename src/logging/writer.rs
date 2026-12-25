@@ -372,10 +372,25 @@ pub fn tail(path: &Path, limit: usize) -> io::Result<Vec<String>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    tail_from(path, open_existing(path)?, limit)
+    tail_from(path, limit, open_existing)
 }
 
-fn tail_from(path: &Path, mut active: Option<File>, limit: usize) -> io::Result<Vec<String>> {
+fn tail_from(
+    path: &Path,
+    limit: usize,
+    mut open: impl FnMut(&Path) -> io::Result<Option<File>>,
+) -> io::Result<Vec<String>> {
+    // A rotation can unlink the handle between open and the single-link
+    // check. Retry by name once, repeating every check on the new handle.
+    let mut retried = false;
+    let mut open = |name: &Path| match open(name) {
+        Err(e) if !retried && e.kind() == io::ErrorKind::PermissionDenied => {
+            retried = true;
+            open(name)
+        }
+        result => result,
+    };
+    let mut active = open(path)?;
     let mut lines = Vec::new();
     for attempt in 0..2 {
         lines.clear();
@@ -386,11 +401,11 @@ fn tail_from(path: &Path, mut active: Option<File>, limit: usize) -> io::Result<
         // Pin the previous generation before rechecking the active name. If two
         // rotations race the read, keep only the second active snapshot to avoid duplicates.
         let previous = if lines.len() < limit {
-            open_existing(&sibling(path, ".1"))
+            open(&sibling(path, ".1"))
         } else {
             Ok(None)
         };
-        let current = open_existing(path)?;
+        let current = open(path)?;
         let after = current.as_ref().map(file_identity).transpose()?;
         if initial == after {
             if let Some(file) = previous? {
@@ -549,10 +564,55 @@ mod tests {
         let path = dir.path().join("daemon.log");
         let mut writer = RotatingFile::open(&path, 4096)?;
         writer.write_all(b"first\n")?;
-        let before = open_existing(&path)?;
-        writer.rotate()?;
-        writer.write_all(b"second\n")?;
-        assert_eq!(tail_from(&path, before, 200)?, ["first", "second"]);
+        let mut rotate = true;
+        let lines = tail_from(&path, 200, |name| {
+            let file = open_existing(name)?;
+            if std::mem::take(&mut rotate) {
+                writer.rotate()?;
+                writer.write_all(b"second\n")?;
+            }
+            Ok(file)
+        })?;
+        assert_eq!(lines, ["first", "second"]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tail_reopens_a_generation_unlinked_between_open_and_verification() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("active");
+        let previous = sibling(&path, ".1");
+        let mut writer = RotatingFile::open(&path, 4096)?;
+        for name in [&path, &previous] {
+            writer.write_all(b"obsolete\n")?;
+            if name == &previous {
+                writer.rotate()?;
+            }
+            let mut rotated = false;
+            let lines = tail_from(&path, 10, |candidate| {
+                if candidate != name || rotated {
+                    return open_existing(candidate);
+                }
+                let file = File::open(candidate)?;
+                if candidate == path {
+                    writer.rotate()?;
+                }
+                writer.write_all(b"second\n")?;
+                writer.rotate()?;
+                writer.write_all(b"third\n")?;
+                rotated = true;
+                private_fs::verify_private(&file, true)?;
+                Ok(Some(file))
+            })?;
+            assert!(rotated);
+            assert_eq!(lines, ["second", "third"]);
+        }
+        fs::hard_link(&path, dir.path().join("extra"))?;
+        assert_eq!(
+            tail(&path, 10).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         Ok(())
     }
 

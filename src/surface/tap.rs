@@ -1,6 +1,6 @@
 //! One local clean-only subscriber per Session.
 use super::{
-    frame::{EncodedFrame, FrameAck, FrameBudget, FrameChannel, FrameError, LocalFrame},
+    frame::{FrameAck, FrameBudget, FrameChannel, FrameError, FrameSegments, LocalFrame},
     local::{ConnectionBinding, ConnectionScope},
 };
 use crate::{
@@ -121,7 +121,10 @@ impl FrameTap {
         evidence: TapEvidence,
     ) -> Result<Option<FrameAck>, TapError> {
         let peer = self.subscriber.as_ref().ok_or(TapError::Unavailable)?;
-        if peer.surface != frame.metadata.binding || view != FrameView::Clean {
+        if peer.surface != frame.metadata.binding
+            || peer.connection_id != frame.metadata.frame.stream_generation
+            || view != FrameView::Clean
+        {
             self.revoke();
             return Err(TapError::Unavailable);
         }
@@ -135,7 +138,7 @@ impl FrameTap {
         &mut self,
         peer: &ConnectionBinding,
         evidence: TapEvidence,
-    ) -> Result<Option<EncodedFrame>, TapError> {
+    ) -> Result<Option<FrameSegments>, TapError> {
         if self.subscriber.as_ref() != Some(peer) {
             return Err(TapError::Unavailable);
         }
@@ -147,6 +150,10 @@ impl FrameTap {
             .map(|f| f.metadata.bounds);
         self.check(evidence, source)?;
         Ok(self.frames.encode_next()?)
+    }
+
+    pub(super) fn permits_write(&self, peer: &ConnectionBinding, record: &FrameSegments) -> bool {
+        self.subscriber.as_ref() == Some(peer) && self.frames.is_in_flight(record)
     }
 
     /// Tap-local only. No FrameDelivery or inference barrier is produced.
@@ -277,6 +284,38 @@ mod tests {
     }
 
     #[test]
+    fn stale_session_or_stream_cannot_deliver_or_acknowledge_pixels() {
+        let budget = FrameBudget::default();
+        let mut tap = sharing(budget.clone());
+        let mut stale = peer();
+        stale.session_id = "old-session".into();
+        tap.enqueue(frame(1, false), FrameView::Clean, clear())
+            .unwrap();
+        assert!(tap.next_record(&stale, clear()).is_err());
+        drop(tap.next_record(&peer(), clear()).unwrap().unwrap());
+        assert!(tap.acknowledge(&stale, FrameAck::Delivered(id(1))).is_err());
+        tap.acknowledge(&peer(), FrameAck::Delivered(id(1)))
+            .unwrap();
+        tap.enqueue(frame(2, true), FrameView::Clean, clear())
+            .unwrap();
+        let mut foreign = frame(3, false);
+        foreign.metadata.frame.stream_generation += 1;
+        assert_eq!(
+            tap.enqueue(foreign, FrameView::Clean, clear()),
+            Err(TapError::Unavailable)
+        );
+        assert_eq!(tap.state(), FrameTapState::Revoked);
+        assert!(tap.next_record(&peer(), clear()).is_err());
+        assert_eq!(budget.used(), 0);
+        tap.enable();
+        tap.subscribe(peer(), clear()).unwrap();
+        assert_eq!(
+            tap.enqueue(frame(4, true), FrameView::Clean, clear()),
+            Err(TapError::Frame(FrameError::FullFrameRequired))
+        );
+    }
+
+    #[test]
     fn only_one_authorized_local_recipient_while_visibly_enabled() {
         let mut tap = FrameTap::new(FrameBudget::default());
         assert_eq!(tap.state(), FrameTapState::Disabled);
@@ -300,7 +339,7 @@ mod tests {
             .unwrap();
         // The tap receipt creates no base on an inference recipient's channel.
         let mut independent = FrameChannel::new(FrameBudget::default());
-        independent.decode(record.as_ref()).unwrap();
+        independent.decode(&record.segments().concat()).unwrap();
         assert_eq!(independent.acknowledged_base(), None);
         tap.disconnect(&other);
         assert_eq!(tap.state(), FrameTapState::Sharing);

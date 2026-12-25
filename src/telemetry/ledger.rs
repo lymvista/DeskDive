@@ -2,7 +2,7 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -72,9 +72,16 @@ fn valid_usage(r: &UsageRecord) -> bool {
         && identifier(&r.model)
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct HistoryStamp {
+    today: u64,
+    files: Vec<(String, u64, SystemTime)>,
+}
+
+#[derive(Clone)]
 pub struct JsonlLedger {
     base_dir: PathBuf,
-    access: Mutex<()>,
+    access: Arc<Mutex<()>>,
 }
 
 impl JsonlLedger {
@@ -88,7 +95,7 @@ impl JsonlLedger {
         private_fs::create_private_dir(&base_dir)?;
         Ok(Self {
             base_dir,
-            access: Mutex::new(()),
+            access: Arc::default(),
         })
     }
 
@@ -193,6 +200,29 @@ impl JsonlLedger {
 
     pub fn usage_summary(&self, days: usize) -> io::Result<UsageSummary> {
         self.usage_records(days).map(UsageSummary::aggregate)
+    }
+
+    /// Include the UTC window even if no files were written at midnight.
+    pub(crate) fn history_stamp(&self, days: usize, now: SystemTime) -> io::Result<HistoryStamp> {
+        let today = now
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs()
+            / 86400;
+        let mut files = Vec::new();
+        for offset in 0..days {
+            let name = format!(
+                "history-{}.jsonl",
+                date(today.saturating_sub(offset as u64))
+            );
+            match fs::symlink_metadata(self.base_dir.join(&name)) {
+                Ok(meta) if meta.is_file() => files.push((name, meta.len(), meta.modified()?)),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(HistoryStamp { today, files })
     }
 
     pub fn history_records(&self, days: usize) -> io::Result<Vec<HistoryRecord>> {

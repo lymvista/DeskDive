@@ -61,6 +61,20 @@ fn unified_diff(before: &str, after: &str) -> String {
     diff
 }
 
+/// Strip only an empty retired table. A populated table needs an operator edit.
+pub(super) fn remove_empty_uplinks(doc: &mut DocumentMut) -> Result<bool, ModelError> {
+    let Some(old) = doc.get("uplinks") else {
+        return Ok(false);
+    };
+    if !old.as_table_like().is_some_and(|table| table.is_empty()) {
+        return Err(invalid(
+            "Migrate [uplinks] to [shell] and [shells.<name>] before loading this file",
+        ));
+    }
+    doc.remove("uplinks");
+    Ok(true)
+}
+
 pub(super) fn migrate_document(
     source: &str,
     mut doc: DocumentMut,
@@ -70,6 +84,7 @@ pub(super) fn migrate_document(
     }
     // AppConfig normalizes v0.3 and retains v1 role-specific overrides.
     let expected = AppConfig::from_toml_str(source)?;
+    remove_empty_uplinks(&mut doc)?;
     rename(doc.as_table_mut(), "profiles", "providers");
     if let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) {
         for (_, provider) in providers.iter_mut() {

@@ -47,7 +47,6 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
         CommandOrigin::ProvisionalSpeech,
         CommandOrigin::Model,
         CommandOrigin::Mcp,
-        CommandOrigin::Acp,
     ] {
         assert!(
             control
@@ -128,6 +127,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     control.stop().await.unwrap();
 
     use deskdive::models::{ModelBundle, NoopDecider, SpeechEvent};
+    cfg.voice_transcript = true;
     let recorder = support::Recorder::listening(false);
     let io = &recorder.io;
     let control = deskdive::control::start_control(
@@ -163,11 +163,7 @@ async fn only_committed_local_memory_rotates_an_existing_epoch() {
     // Wait for the final transcript to clear the partial, then synchronize
     // with the Owner after the durable write. Disk sync has no ASR deadline.
     tokio::time::timeout(Duration::from_secs(2), async {
-        while recorder
-            .partials()
-            .last()
-            .is_none_or(|text| !text.is_empty())
-        {
+        while recorder.partials().len() < 2 {
             tokio::task::yield_now().await;
         }
     })

@@ -803,5 +803,5 @@ pub async fn matrix(level: &str) {
         "control_kib":controls, "rss_min_kib":rss.iter().min(), "rss_max_kib":rss.iter().max(),
         "block_means_kib":means
     });
-    println!("C3 {report}");
+    println!("stress {report}");
 }

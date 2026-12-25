@@ -7,16 +7,22 @@ use super::{
     ConnectionId, ModelError,
     brain::{PromptEpoch, history::EpochId},
 };
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub use crate::context::{ContextHandover, HttpProjection, LiveContext};
 pub use crate::surface::pacing::{CapturePriority, FramePacer};
 use crate::{
-    control::{ProposalOrigin, RefusalCode, StepRef},
+    control::{ProposalOrigin, RefusalCode, ResultMsg, StepRef, Update},
     decimal,
-    desktop::ObservationRef,
+    desktop::{
+        MonitorInfo, NormPoint, Observation, ObservationRef, PointerState, Rect, WindowInfo,
+    },
+    models::brain::transport::invalid_response,
     surface::frame::FrameSequence,
 };
 use serde::{Deserialize, Serialize};
@@ -155,7 +161,172 @@ impl ResponseBinding {
     }
 }
 
+#[derive(Default)]
+struct ToolBatch {
+    pending: HashMap<String, Update>,
+    results: Vec<(Update, ResultMsg)>,
+}
+
+/// Sibling results may arrive out of order, even across overlapping batches.
+/// Only settled batches advance the refusal streak, in proposal order.
+#[derive(Default)]
+pub(super) struct ToolBatches {
+    queue: VecDeque<ToolBatch>,
+    refused: u8,
+}
+
+impl ToolBatches {
+    pub(super) fn admit(&mut self, pending: HashMap<String, Update>) {
+        if !pending.is_empty() {
+            self.queue.push_back(ToolBatch {
+                pending,
+                results: Vec::new(),
+            });
+        }
+    }
+
+    /// A withdrawal removes the call without counting it as a refusal.
+    pub(super) fn settle(
+        &mut self,
+        id: &str,
+        result: Option<&ResultMsg>,
+    ) -> Result<bool, ModelError> {
+        let Some((batch, update)) = self
+            .queue
+            .iter_mut()
+            .find_map(|batch| batch.pending.remove(id).map(|update| (batch, update)))
+        else {
+            return Ok(false);
+        };
+        if let Some(result) = result {
+            batch.results.push((update, result.clone()));
+        }
+        while self.queue.front().is_some_and(|b| b.pending.is_empty()) {
+            let batch = self.queue.pop_front().unwrap();
+            ResultMsg::check_refused_batch(
+                &mut self.refused,
+                batch
+                    .results
+                    .iter()
+                    .map(|(update, result)| (update, result)),
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+pub(super) struct CleanSource {
+    pub(super) id: u64,
+    pub(super) revision: u64,
+    bounds: Rect,
+    raster: (u32, u32),
+    monitors: Vec<MonitorInfo>,
+    window: Option<WindowInfo>,
+    pointer: Option<PointerState>,
+    pixels: std::sync::Weak<image::RgbaImage>,
+}
+
+impl CleanSource {
+    pub(super) fn capture(observation: &Observation, revision: u64) -> Self {
+        Self {
+            id: observation.observation_id,
+            revision,
+            bounds: observation.bounds,
+            raster: observation.frame.dimensions(),
+            monitors: observation.monitors.clone(),
+            window: observation.active_window.clone(),
+            pointer: observation.pointer,
+            pixels: Arc::downgrade(&observation.frame),
+        }
+    }
+
+    fn same_scene(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.bounds == other.bounds
+            && self.raster == other.raster
+            && self.monitors == other.monitors
+            && self.window == other.window
+            && self.pointer == other.pointer
+    }
+
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.id == other.id && self.same_scene(other) && self.pixels.ptr_eq(&other.pixels)
+    }
+
+    fn matches(&self, observation: &Observation, revision: u64) -> bool {
+        self.id == observation.observation_id
+            && self.revision == revision
+            && self.bounds == observation.bounds
+            && self.monitors == observation.monitors
+            && self.window == observation.active_window
+            && self.pointer == observation.pointer
+            && self.pixels.ptr_eq(&Arc::downgrade(&observation.frame))
+    }
+}
+
+pub(super) fn draw_pointing(
+    view: &mut image::RgbaImage,
+    point: NormPoint,
+) -> Result<(), ModelError> {
+    let (width, height) = view.dimensions();
+    let (cx, cy) = point
+        .to_pixel(crate::desktop::Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })
+        .map_err(|_| invalid_response())?;
+    for dy in -12..=12 {
+        for dx in -12..=12 {
+            let radius = dx * dx + dy * dy;
+            let color = match radius {
+                0..=4 | 81..=121 => [255, 57, 56, 255],
+                64..=80 | 122..=144 => [255; 4],
+                _ => continue,
+            };
+            if let Some(pixel) = view.get_pixel_mut_checked((cx + dx) as u32, (cy + dy) as u32) {
+                *pixel = image::Rgba(color);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl FrameDelivery {
+    pub(super) fn inference(
+        exchange: ExchangeRef,
+        frame: FrameSequence,
+        surface_id: u64,
+        observation_id: u64,
+        view: FrameView,
+    ) -> Result<Self, ModelError> {
+        Ok(Self {
+            recipient: FrameRecipient::Inference(exchange),
+            frame,
+            source: ObservationRef {
+                surface_id,
+                observation_id: observation_id.try_into().map_err(|_| invalid_response())?,
+            },
+            view,
+            acknowledged_baseline: None,
+        })
+    }
+
+    fn is_baseline_for(
+        self,
+        exchange: ExchangeRef,
+        offered: FrameSequence,
+        surface_id: u64,
+    ) -> bool {
+        self.view != FrameView::Decorated
+            && self.recipient == FrameRecipient::Inference(exchange)
+            && self.source.surface_id == surface_id
+            && self.acknowledged_baseline.is_none()
+            && self.frame.stream_generation == offered.stream_generation
+            && self.frame.sequence < offered.sequence
+    }
+
     /// Convert a successful recipient ACK into the legacy clean FrameGate
     /// receipt. Supply the last clean upload only after checking unchanged
     /// pixels, mapping and scene. A cue clear always requires an actual upload.
@@ -178,17 +349,12 @@ impl FrameDelivery {
             Some(sequence) => {
                 let base = unchanged_base?;
                 (self.view == FrameView::Clean
-                    && base.view != FrameView::Decorated
-                    && base.recipient == self.recipient
-                    && base.source.surface_id == self.source.surface_id
-                    && base.acknowledged_baseline.is_none()
                     && base.frame == sequence
-                    && sequence.stream_generation == offered.stream_generation
-                    && sequence.sequence < offered.sequence)
-                    .then_some(Ack::Unchanged {
-                        observation_id,
-                        last_sent_observation_id: base.source.observation_id.get(),
-                    })
+                    && base.is_baseline_for(exchange, offered, self.source.surface_id))
+                .then_some(Ack::Unchanged {
+                    observation_id,
+                    last_sent_observation_id: base.source.observation_id.get(),
+                })
             }
         }
     }

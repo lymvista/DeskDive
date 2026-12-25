@@ -13,15 +13,15 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Instant, timeout_at};
 
 use super::{
-    ExchangeContext, ExchangeSnapshot, LiveContext, ResponseBinding,
+    ExchangeContext, ExchangeSnapshot, FrameDelivery, FrameView, LiveContext, ResponseBinding,
     usage::{Billing, gemini_usage},
 };
 use crate::{
     config::{EpochSnapshot, ProviderCacheConfig},
     context::BudgetAction,
-    control::{Evidence, ResultMsg},
+    control::{Evidence, ResultMsg, Update},
     models::{
-        Brain, BrainEvent, BrainInput, CapabilityRole, Ctx, Input, ModelError, Output,
+        Brain, BrainEvent, BrainInput, BrainVisual, CapabilityRole, Ctx, Input, ModelError, Output,
         ProfileConfig, Verdict,
         brain::{
             MotorMode, Usage, UsageMeter, Vision, anthropic,
@@ -29,7 +29,7 @@ use crate::{
             history::{
                 EpochRotationReason, HttpEpoch, SessionMemory, declarations_for_mode, load_memory,
             },
-            media, ollama,
+            ollama,
             tools::{self, FinishOnSuccess, Scene},
             trace,
             transport::{
@@ -223,9 +223,11 @@ struct Transcript {
     still: bool,
     response: Option<ResponseBinding>,
     messages: Vec<Value>,
-    pending: Vec<Call>,
+    pending: Vec<(Call, Update)>,
     finish_rule: FinishOnSuccess,
-    results: Vec<Value>,
+    results: Vec<ResultMsg>,
+    refused_batches: u8,
+    frame_sequence: u64,
     scene: Scene,
     seq: u64,
     generation: Option<u64>,
@@ -238,7 +240,8 @@ struct Turn<'a> {
     image: Option<String>,
     scene: Scene,
     live: Option<String>,
-    owner: Option<(&'a ExchangeContext, &'a ResponseBinding)>,
+    owner: Option<(&'a ExchangeContext, &'a ExchangeSnapshot)>,
+    offered: Option<FrameDelivery>,
 }
 
 // Owner learns the installed HTTP epoch through EpochStarted. This can update
@@ -254,9 +257,10 @@ fn same_response(expected: &ResponseBinding, current: &ResponseBinding, epoch: &
 impl Turn<'_> {
     fn check_response(&self, epoch: &HttpEpoch) -> Result<(), ModelError> {
         if let Some((owner, expected)) = self.owner
-            && !owner
-                .latest()
-                .is_some_and(|current| same_response(expected, &current.response, epoch))
+            && !owner.latest().is_some_and(|current| {
+                current.surface == expected.surface
+                    && same_response(&expected.response, &current.response, epoch)
+            })
         {
             return Err(ModelError::Cancelled);
         }
@@ -288,7 +292,7 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
 
 enum AfterTools {
     Pending,
-    Respond(Vec<Value>),
+    Respond(Vec<Value>, u8),
     Finished,
 }
 
@@ -320,6 +324,7 @@ impl Transcript {
             self.pending.clear();
             self.finish_rule = FinishOnSuccess::Never;
             self.results.clear();
+            self.refused_batches = 0;
             self.generation = Some(generation);
             self.scene = Scene::default();
         }
@@ -443,11 +448,21 @@ impl Transcript {
         id: &str,
         result: &ResultMsg,
     ) -> Result<AfterTools, ModelError> {
-        let next = self
-            .pending
+        self.pending
             .get(self.results.len())
-            .filter(|call| call.id == id)
+            .filter(|(call, _)| call.id == id)
             .ok_or_else(|| ModelError::Protocol("Unexpected tool result".into()))?;
+        if self.results.len() + 1 < self.pending.len() {
+            self.results.push(result.clone());
+            return Ok(AfterTools::Pending);
+        }
+        // Stage the final output and streak together until the server accepts them.
+        let batch = self.pending.iter().zip(self.results.iter().chain([result]));
+        let mut refused_batches = self.refused_batches;
+        ResultMsg::check_refused_batch(
+            &mut refused_batches,
+            batch.clone().map(|((_, update), result)| (update, result)),
+        )?;
         let finish = self.pending.len() == 1
             && matches!(
                 (self.finish_rule, result),
@@ -460,23 +475,20 @@ impl Transcript {
                         })
                     )
             );
-        let answer = codec.answer(next, &result.wire_payload());
-        if self.results.len() + 1 < self.pending.len() {
-            self.results.push(answer);
-            return Ok(AfterTools::Pending);
-        }
-        // Keep the final output staged until the server accepts it.
-        let mut answers = self.results.clone();
-        answers.push(answer);
-        let answers = codec.answers(answers);
+        let answers = codec.answers(
+            batch
+                .map(|((call, _), result)| codec.answer(call, &result.wire_payload()))
+                .collect(),
+        );
         if finish {
+            self.refused_batches = refused_batches;
             self.messages.extend(answers);
             self.pending.clear();
             self.results.clear();
             self.finish_rule = FinishOnSuccess::Never;
             return Ok(AfterTools::Finished);
         }
-        Ok(AfterTools::Respond(answers))
+        Ok(AfterTools::Respond(answers, refused_batches))
     }
 }
 
@@ -570,7 +582,11 @@ impl<C: Codec> Client<C> {
                 if retry {
                     cfg.usage.record_retry();
                 }
-                history.epoch.count_upload(&cfg.usage);
+                if turn.offered.is_some() {
+                    cfg.usage.record_image();
+                } else {
+                    history.epoch.count_upload(&cfg.usage);
+                }
                 Ok(request)
             },
         )
@@ -669,25 +685,40 @@ impl<C: Codec> Client<C> {
                 }
             }
         };
-        history.epoch.accepted(events).await?;
+        if let Some(delivery) = turn.offered {
+            // A successful response acknowledges the one clean upload, even
+            // if recovery issued multiple attempts with those same pixels.
+            history.epoch.announce(events).await?;
+            turn.check_response(&history.epoch)?;
+            events
+                .emit(BrainEvent::FrameReceipt {
+                    epoch: history.epoch.id(),
+                    delivery,
+                })
+                .await?;
+        } else {
+            history.epoch.accepted(events).await?;
+        }
         turn.check_response(&history.epoch)?;
         history.stage(item, &text);
         history.scene = turn.scene;
-        history.messages.extend(turn.items);
-        history.pending = calls;
+        history.messages.append(&mut turn.items);
+        history.pending = calls.into_iter().zip(updates).collect();
         history.finish_rule = finish_rule;
         history.results.clear();
         if history.pending.is_empty() {
             history.commit();
             history.epoch.finished(events).await?;
         } else {
-            for (call, update) in history.pending.iter().zip(updates) {
+            for (call, update) in &history.pending {
+                turn.check_response(&history.epoch)?;
                 events
-                    .emit(
-                        history
-                            .scene
-                            .event(ctx, &mut history.seq, call.id.clone(), update),
-                    )
+                    .emit(history.scene.event(
+                        ctx,
+                        &mut history.seq,
+                        call.id.clone(),
+                        update.clone(),
+                    ))
                     .await?;
             }
         }
@@ -755,7 +786,7 @@ impl<C: Codec> Brain for Client<C> {
                     screen = None;
                 }
                 ctx.memory.snapshot = None;
-                let items = match item {
+                let (items, refused_batches) = match item {
                     BrainInput::FlushEpoch { .. }
                     | BrainInput::RotateEpoch(_)
                     | BrainInput::Pointing { .. } => continue,
@@ -763,14 +794,14 @@ impl<C: Codec> Brain for Client<C> {
                         observation,
                         scene_revision,
                     } => {
-                        screen = Some((observation, scene_revision));
+                        screen = Some((observation, scene_revision, snapshot));
                         continue;
                     }
                     BrainInput::Text(ref text) => {
                         if !idle {
                             return Err(ModelError::Protocol("Missing tool results".into()));
                         }
-                        vec![client.codec.user(text)]
+                        (vec![client.codec.user(text)], 0)
                     }
                     BrainInput::ToolResult {
                         ref command_id,
@@ -780,7 +811,7 @@ impl<C: Codec> Brain for Client<C> {
                             history.stage(&item, "");
                             continue;
                         }
-                        AfterTools::Respond(answers) => answers,
+                        AfterTools::Respond(answers, streak) => (answers, streak),
                         AfterTools::Finished => {
                             screen = None;
                             after_finish = true;
@@ -810,7 +841,7 @@ impl<C: Codec> Brain for Client<C> {
                             scene_revision,
                         }) = input.next().await
                         {
-                            screen = Some((observation, scene_revision));
+                            screen = Some((observation, scene_revision, snapshot.clone()));
                         }
                     }
                 }
@@ -821,18 +852,51 @@ impl<C: Codec> Brain for Client<C> {
                     live: snapshot
                         .as_ref()
                         .and_then(|s| live_context(&s.handover.live, &item)),
-                    owner: exchange
-                        .as_ref()
-                        .zip(snapshot.as_ref().map(|s| &s.response)),
+                    owner: exchange.as_ref().zip(snapshot.as_ref()),
+                    offered: None,
                 };
-                if let Some((o, revision)) = screen.take() {
-                    history.epoch.offer(&o, revision, &mut turn.scene);
-                    turn.image =
-                        Some(media::jpeg(o.frame, client.config.vision.vision_max_edge).await?);
+                if let Some((o, revision, captured)) = screen.take() {
+                    if let Some(captured) = captured {
+                        if snapshot.as_ref().is_none_or(|s| {
+                            s.surface != captured.surface
+                                || !same_response(&captured.response, &s.response, &history.epoch)
+                        }) {
+                            return Err(ModelError::Cancelled);
+                        }
+                        let epoch = history.epoch.id();
+                        let mut recipient = captured.response.exchange;
+                        recipient.connection_id = epoch.connection_id;
+                        recipient.prompt_epoch = epoch.prompt_epoch;
+                        history.frame_sequence += 1;
+                        turn.offered = Some(FrameDelivery::inference(
+                            recipient,
+                            super::FrameSequence {
+                                stream_generation: ctx.generation_id,
+                                sequence: history.frame_sequence,
+                            },
+                            captured.surface.surface_id,
+                            o.observation_id,
+                            FrameView::Clean,
+                        )?);
+                        turn.scene.observation_id = Some(o.observation_id);
+                        turn.scene.revision = revision;
+                    } else {
+                        history.epoch.offer(&o, revision, &mut turn.scene);
+                    }
+                    let visual = BrainVisual {
+                        source: &o,
+                        scene_revision: revision,
+                    };
+                    turn.image = Some(
+                        visual
+                            .http_jpeg(client.config.vision.vision_max_edge, None)
+                            .await?,
+                    );
                 }
                 client
                     .respond(&ctx, &mut history, turn, &item, &events)
                     .await?;
+                history.refused_batches = refused_batches;
             }
             Ok(())
         })
@@ -1189,6 +1253,70 @@ pub(in crate::models) mod tests {
     }
 
     #[tokio::test]
+    async fn owner_frame_receipt_requires_the_accepted_offer_and_current_surface() {
+        use crate::desktop::{Observation, Rect};
+
+        for retire in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let model = brain::build(&profile("openai-compat", &listener), None).unwrap();
+            let initial = snapshot(&SessionContext::default(), 1);
+            let mut expected = initial.response.exchange;
+            expected.prompt_epoch = EpochId(1);
+            let frame = BrainInput::Observation {
+                observation: Observation {
+                    observation_id: 19,
+                    captured_at: Instant::now(),
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: 2,
+                        height: 2,
+                    },
+                    frame: Arc::new(image::RgbaImage::new(2, 2)),
+                    monitors: vec![],
+                    active_window: None,
+                    pointer: None,
+                },
+                scene_revision: 7,
+            };
+            let input = stream::iter([frame, BrainInput::Text("inspect".into())]).boxed();
+            let (owner, events) =
+                ExchangeContext::open(initial, || None, || model.open(context(), input));
+            let server = async {
+                let records =
+                    [json!({"choices":[{"finish_reason":"stop","delta":{"content":"ok"}}]})];
+                let body = reply(&listener, &records).await;
+                assert!(body.to_string().contains("/9j/"));
+                if retire {
+                    owner.send_modify(|s| s.surface.binding_generation += 1);
+                }
+            };
+            let (events, ()) = tokio::join!(events.collect::<Vec<_>>(), server);
+            let receipts = events
+                .iter()
+                .filter_map(|event| match event {
+                    Ok(BrainEvent::FrameReceipt { delivery, .. }) => Some(delivery),
+                    Ok(BrainEvent::FrameDelivery { .. }) => panic!("unexpected unbound receipt"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if retire {
+                assert!(receipts.is_empty());
+                assert!(matches!(events.last(), Some(Err(ModelError::Cancelled))));
+            } else {
+                assert_eq!(receipts.len(), 1, "{events:?}");
+                let receipt = receipts[0];
+                assert_eq!(receipt.source.surface_id, 12345);
+                assert_eq!(receipt.view, FrameView::Clean);
+                assert_eq!(
+                    receipt.inference_ack(expected, receipt.frame, None),
+                    Some(crate::frame::FrameDelivery::Sent(19))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn open_captures_owner_synchronously_and_uses_latest_projection_and_origin() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model = brain::build(&profile("openai-compat", &listener), None).unwrap();
@@ -1299,6 +1427,7 @@ pub(in crate::models) mod tests {
             scene: Scene::default(),
             live: None,
             owner: None,
+            offered: None,
         };
         let body = |history: &Transcript, turn: &Turn| {
             let request = client.request(history, turn).unwrap().build().unwrap();

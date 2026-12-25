@@ -22,17 +22,21 @@ use crate::recording::audio::timestamp_ns;
 #[cfg(target_os = "windows")]
 #[path = "wasapi.rs"]
 mod wasapi;
+#[cfg(target_os = "windows")]
+pub(super) use wasapi::capture;
 
 #[derive(Default)]
 pub(super) struct CpalAudio {
+    microphone: Option<String>,
     output: Mutex<Output>,
     tap: Option<Arc<AudioTap>>,
     voice_state: Arc<Mutex<VoiceDeviceState>>,
 }
 
 impl CpalAudio {
-    pub(super) fn with_tap(tap: Option<Arc<AudioTap>>) -> Self {
+    pub(super) fn new(microphone: Option<String>, tap: Option<Arc<AudioTap>>) -> Self {
         Self {
+            microphone,
             output: Mutex::default(),
             tap,
             voice_state: Arc::default(),
@@ -80,6 +84,64 @@ fn unavailable(error: impl ToString) -> AudioError {
     AudioError::Unavailable(error.to_string())
 }
 
+fn describe(device: Device) -> Result<Microphone, cpal::Error> {
+    Ok(Microphone {
+        id: device.id()?.to_string(),
+        name: device.description()?.name().into(),
+    })
+}
+
+pub(super) async fn list_microphones() -> Result<Vec<Microphone>, AudioError> {
+    tokio::task::spawn_blocking(|| {
+        cpal::default_host()
+            .input_devices()?
+            .map(describe)
+            .collect::<Result<_, _>>()
+    })
+    .await
+    .map_err(unavailable)?
+    .map_err(unavailable)
+}
+
+pub(super) async fn default_microphone() -> Result<Microphone, AudioError> {
+    timeout(
+        PACKET_TIMEOUT,
+        tokio::task::spawn_blocking(|| describe(input_device(None)?)),
+    )
+    .await
+    .map_err(unavailable)?
+    .map_err(unavailable)?
+    .map_err(unavailable)
+}
+
+fn input_device(id: Option<&str>) -> Result<Device, cpal::Error> {
+    let host = cpal::default_host();
+    let Some(id) = id else {
+        return host
+            .default_input_device()
+            .ok_or(cpal::ErrorKind::DeviceNotAvailable.into());
+    };
+    // Re-resolve the same input ID on every reopen, including WASAPI recovery.
+    let mut matches = host.input_devices()?.filter(|device| {
+        device
+            .id()
+            .is_ok_and(|candidate| candidate.to_string() == id)
+    });
+    let device = matches.next().ok_or_else(|| {
+        cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "Microphone ID not found",
+        )
+    })?;
+    if matches.next().is_some() {
+        return Err(cpal::Error::with_message(
+            cpal::ErrorKind::InvalidInput,
+            "Microphone ID is ambiguous",
+        ));
+    }
+    Ok(device)
+}
+
 // Both directions use the device's advertised sample format and layout.
 macro_rules! build_stream {
     ($build:ident, $device:expr, $supported:expr, $($arg:expr),+) => {{
@@ -100,21 +162,12 @@ macro_rules! build_stream {
 impl AudioBackend for CpalAudio {
     fn capture_16k(&self) -> BoxStream<'static, Result<Pcm, AudioError>> {
         let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
-        let tap = self.tap.clone();
-        #[cfg(target_os = "windows")]
-        tokio::spawn(wasapi::capture(tx, tap, self.voice_state.clone()));
-        #[cfg(target_os = "macos")]
-        tokio::spawn(async move {
-            let (events, mut errors) = mpsc::channel(1);
-            let error = match microphone(tx.clone(), events, tap) {
-                Err(error) => unavailable(error),
-                Ok(_stream) => tokio::select! {
-                    _ = tx.closed() => return,
-                    Some(Err(error)) = errors.recv() => AudioError::Capture(error.to_string()),
-                },
-            };
-            let _ = tx.send(Err(error)).await;
-        });
+        tokio::spawn(capture(
+            tx,
+            self.microphone.clone(),
+            self.tap.clone(),
+            self.voice_state.clone(),
+        ));
         capture_stream(rx)
     }
 
@@ -233,42 +286,107 @@ impl CpalAudio {
     }
 }
 
-// A single readiness notification for WASAPI, followed by any terminal error.
+// One pending packet notification and one slot reserved for a terminal error.
 type CaptureEvent = Result<(), cpal::Error>;
 
-fn microphone(
+#[cfg(target_os = "macos")]
+pub(super) async fn capture(
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
+    device: Option<String>,
+    tap: Option<Arc<AudioTap>>,
+    state: Arc<Mutex<VoiceDeviceState>>,
+) {
+    let (notify, events) = mpsc::channel(2);
+    let deadline = Instant::now() + PACKET_TIMEOUT;
+    let stream = tokio::select! {
+        _ = tx.closed() => return,
+        result = microphone(tx.clone(), device, notify, tap) => result,
+    };
+    let error = match stream {
+        Err(error) => unavailable(error),
+        Ok(_stream) => {
+            let healthy = || *state.lock().unwrap() = VoiceDeviceState::Healthy;
+            let Some((error, _)) = monitor(&tx, events, deadline, healthy).await else {
+                return;
+            };
+            AudioError::Capture(error.to_string())
+        }
+    };
+    *state.lock().unwrap() = VoiceDeviceState::Degraded {
+        reason: error.to_string(),
+    };
+    let _ = tx.send(Err(error)).await;
+}
+
+async fn monitor(
+    tx: &mpsc::Sender<Result<Pcm, AudioError>>,
+    mut events: mpsc::Receiver<CaptureEvent>,
+    mut deadline: Instant,
+    on_first: impl FnOnce(),
+) -> Option<(cpal::Error, bool)> {
+    let mut first = Some(on_first);
+    loop {
+        tokio::select! {
+            biased;
+            _ = tx.closed() => return None,
+            event = events.recv() => match event {
+                Some(Ok(())) => {
+                    deadline = Instant::now() + PACKET_TIMEOUT;
+                    if let Some(ready) = first.take() {
+                        ready();
+                    }
+                }
+                Some(Err(error)) => return Some((error, false)),
+                None => return Some((cpal::ErrorKind::StreamInvalidated.into(), false)),
+            },
+            _ = sleep_until(deadline) => {
+                let error = cpal::Error::with_message(
+                    cpal::ErrorKind::StreamInvalidated, packet_timeout(first.is_some())
+                );
+                return Some((error, true));
+            }
+        }
+    }
+}
+
+async fn microphone(
+    tx: mpsc::Sender<Result<Pcm, AudioError>>,
+    id: Option<String>,
     events: mpsc::Sender<CaptureEvent>,
     tap: Option<Arc<AudioTap>>,
     #[cfg(target_os = "windows")] stalled: bool,
 ) -> Result<Stream, cpal::Error> {
-    let device = cpal::default_host()
-        .default_input_device()
-        .ok_or(cpal::ErrorKind::DeviceNotAvailable)?;
-    let open = |supported| {
-        let stream = build_stream!(
-            input,
-            &device,
-            supported,
-            tx.clone(),
-            events.clone(),
-            tap.clone()
-        )?;
-        if tx.is_closed() {
-            return Err(cpal::ErrorKind::DeviceNotAvailable.into());
-        }
-        stream.play()?;
-        Ok(stream)
-    };
-    #[cfg(target_os = "windows")]
-    return wasapi::negotiate(
-        device.default_input_config(),
-        || device.supported_input_configs(),
-        stalled,
-        open,
-    );
-    #[cfg(target_os = "macos")]
-    open(device.default_input_config()?)
+    let task = tokio::task::spawn_blocking(move || {
+        let device = input_device(id.as_deref())?;
+        let open = |supported| {
+            let stream = build_stream!(
+                input,
+                &device,
+                supported,
+                tx.clone(),
+                events.clone(),
+                tap.clone()
+            )?;
+            if tx.is_closed() || events.is_closed() {
+                return Err(cpal::ErrorKind::DeviceNotAvailable.into());
+            }
+            stream.play()?;
+            Ok(stream)
+        };
+        #[cfg(target_os = "windows")]
+        return wasapi::negotiate(
+            device.default_input_config(),
+            || device.supported_input_configs(),
+            stalled,
+            open,
+        );
+        #[cfg(target_os = "macos")]
+        open(device.default_input_config()?)
+    });
+    timeout(PACKET_TIMEOUT, task)
+        .await
+        .map_err(|_| cpal::Error::with_message(cpal::ErrorKind::Other, packet_timeout(true)))?
+        .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::Other, e.to_string()))?
 }
 
 fn input<T: SizedSample>(
@@ -281,10 +399,9 @@ fn input<T: SizedSample>(
 where
     f32: FromSample<T>,
 {
-    let ready = cfg!(target_os = "windows").then(|| events.clone());
     device.build_input_stream(
         config,
-        capture_callback::<T>(config, tx, ready, tap),
+        capture_callback::<T>(config, tx, events.clone(), tap),
         move |error| report_capture_error(error, &events),
         None,
     )
@@ -293,7 +410,7 @@ where
 fn capture_callback<T: SizedSample>(
     config: StreamConfig,
     tx: mpsc::Sender<Result<Pcm, AudioError>>,
-    mut ready: Option<mpsc::Sender<CaptureEvent>>,
+    events: mpsc::Sender<CaptureEvent>,
     tap: Option<Arc<AudioTap>>,
 ) -> impl FnMut(&[T], &cpal::InputCallbackInfo) + Send + 'static
 where
@@ -322,8 +439,8 @@ where
                         start_ns += 20_000_000;
                     }
                     let _ = tx.try_send(Ok(complete));
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.try_send(Ok(()));
+                    if events.capacity() > 1 {
+                        let _ = events.try_send(Ok(()));
                     }
                 }
             });
@@ -471,7 +588,7 @@ mod tests {
         let (tx, mut packets) = mpsc::channel(1);
         let tap = AudioTap::new();
         let frames = tap.subscribe(1);
-        let (notify, mut events) = mpsc::channel(1);
+        let (notify, mut events) = mpsc::channel(2);
         let config = StreamConfig {
             channels: 4,
             sample_rate: 48_000,
@@ -481,7 +598,7 @@ mod tests {
             capture: cpal::StreamInstant::ZERO,
             callback: cpal::StreamInstant::ZERO,
         });
-        let mut input = capture_callback(config, tx, Some(notify), Some(tap));
+        let mut input = capture_callback(config, tx, notify.clone(), Some(tap));
         let samples = [1_000i16, 2_000, 3_000, 4_000].repeat(960);
         let (first, last) = samples.split_at(191 * usize::from(config.channels));
         input(first, &info);
@@ -491,6 +608,12 @@ mod tests {
         let packet = packets.try_recv().unwrap().unwrap();
         assert_eq!(packet, [2_500; 320]);
         assert_eq!(frames.try_recv().unwrap().samples, packet);
+        input(&[0; 4 * 960], &info);
+        input(&[0; 4 * 960], &info);
+        report_capture_error(cpal::ErrorKind::DeviceNotAvailable.into(), &notify);
+        assert_eq!(packets.try_recv().unwrap().unwrap(), [0; 320]);
+        assert_eq!(events.try_recv(), Ok(Ok(())));
+        assert!(events.try_recv().unwrap().is_err());
     }
 
     #[test]
@@ -499,7 +622,7 @@ mod tests {
 
         let tap = AudioTap::new();
         let frames = tap.subscribe(4);
-        let audio = CpalAudio::with_tap(Some(tap.clone()));
+        let audio = CpalAudio::new(None, Some(tap.clone()));
         assert_eq!(audio.playback_precision(), PlaybackPrecision::Confirmed);
         assert!(audio.playback_position().is_none());
         let key = PlaybackKey {

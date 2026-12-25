@@ -23,13 +23,23 @@ fn main() {
         let recorder = "src/recording/macos_recorder.m";
         println!("cargo:rerun-if-changed={recorder}");
         build.clone().file(recorder).compile("deskdive_recorder");
+        let stream = "src/desktop/macos/observation_stream.m";
+        println!("cargo:rerun-if-changed={stream}");
+        build
+            .clone()
+            .file(stream)
+            .compile("deskdive_observation_stream");
         let input = "src/overlay/macos/input.m";
         println!("cargo:rerun-if-changed={input}");
         build.clone().file(input).compile("deskdive_input");
+        let ocr = "src/desktop/semantic/ocr_macos.m";
+        println!("cargo:rerun-if-changed={ocr}");
+        build.clone().file(ocr).compile("deskdive_ocr");
         build.file(file).compile("deskdive_capture");
         for framework in [
             "AVFoundation",
             "VideoToolbox",
+            "Vision",
             "CoreMedia",
             "CoreVideo",
             "AudioToolbox",

@@ -58,7 +58,7 @@ pub async fn child(test: &str, role: &str, deadline: Duration) -> Output {
         String::from_utf8_lossy(&out.stderr)
     );
     for line in stdout.lines() {
-        if let Some((_, report)) = line.split_once("C3 ") {
+        if let Some((_, report)) = line.split_once("stress ") {
             println!("{report}");
         }
     }
@@ -105,7 +105,7 @@ pub fn finish_storage(guard: Guard, path: &Path) -> u128 {
     let lock = fs::File::open(path.with_extension("lock")).unwrap();
     lock.lock().unwrap();
     println!(
-        "C3 storage_after_shutdown_us={}",
+        "stress storage_after_shutdown_us={}",
         start.elapsed().as_micros()
     );
     drain_us
@@ -287,14 +287,14 @@ pub fn logging_case(role: &str) {
                 thread::sleep(Duration::from_secs(2));
             }
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-            println!("C3 stalled publish_us={publish_us} drain_us={drain_us} files=0");
+            println!("stress stalled publish_us={publish_us} drain_us={drain_us} files=0");
         }
         "exit" => {
             let stall = io::stderr().lock();
             emit(0);
             let drain_us = drain(guard);
             drop(stall);
-            println!("C3 blocked_shutdown_us={drain_us} exit=37");
+            println!("stress blocked_shutdown_us={drain_us} exit=37");
             std::process::exit(37);
         }
         "rotate" => {
@@ -334,7 +334,7 @@ pub fn logging_case(role: &str) {
                 let publish_us = before.elapsed().as_micros();
                 let drain_us = finish_storage(guard, &path);
                 done.store(true, Ordering::Release);
-                println!("C3 rotating publish_us={publish_us} drain_us={drain_us}");
+                println!("stress rotating publish_us={publish_us} drain_us={drain_us}");
                 reader.join().unwrap()
             });
             let final_bytes = sizes(&path);
@@ -357,7 +357,7 @@ pub fn logging_case(role: &str) {
                 }
             }
             println!(
-                "C3 rotation reads={reads} peak_bytes={peak:?} final_bytes={final_bytes:?} limit={LIMIT} reported_drops={dropped}"
+                "stress rotation reads={reads} peak_bytes={peak:?} final_bytes={final_bytes:?} limit={LIMIT} reported_drops={dropped}"
             );
         }
         "rename" => {
@@ -397,13 +397,13 @@ pub fn logging_case(role: &str) {
             } else {
                 previous.is_dir()
             });
-            println!("C3 rename_failure denied={denied} bytes={bytes} drain_us={drain_us}");
+            println!("stress rename_failure denied={denied} bytes={bytes} drain_us={drain_us}");
         }
         _ => unreachable!(),
     }
     #[cfg(target_os = "linux")]
     println!(
-        "C3 {role} baseline_kib={baseline} peak_rss_kib={}",
+        "stress {role} baseline_kib={baseline} peak_rss_kib={}",
         proc_kib(std::process::id(), "VmHWM:")
     );
 }

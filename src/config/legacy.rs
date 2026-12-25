@@ -85,11 +85,15 @@ pub fn to_routing_config(
         let Some(provider) = app.active_provider(role, route)? else {
             return Ok(name.into());
         };
+        let provider = provider.resolved_access()?;
         let mut profile = provider.profile();
-        // v0.3 retains implicit defaults. Qwen's regional origin cannot be
-        // reconstructed from ProfileConfig after workspace and region are gone.
-        if profile.adapter != "qwen-omni-realtime" {
-            profile.endpoint.clone_from(&app.providers[name].endpoint);
+        // Keep a v0.3 implicit endpoint only when the wire adapter can
+        // reconstruct it without the original engine or region.
+        if app.providers[name].endpoint.is_none() && profile.adapter != "qwen-omni-realtime" {
+            let resolved = profile.endpoint.take();
+            if profile.endpoint_url().ok() != resolved.as_deref() {
+                profile.endpoint = resolved;
+            }
         }
         if let Some(store) = store {
             let (_, source) = store.resolve(&provider)?;
@@ -99,7 +103,7 @@ pub fn to_routing_config(
                 reference(key, true)?;
                 profile.api_key_env = Some(key.clone());
             }
-        } else if profile.api_key_env.is_none()
+        } else if app.providers[name].api_key_env.is_none()
             && let Some(key) = &provider.credential_name
         {
             reference(key, true)?;

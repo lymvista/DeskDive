@@ -52,6 +52,7 @@ pub(super) struct ActionFeedback {
     desktop: Arc<dyn DesktopBackend>,
     motor: Arc<dyn Motor>,
     cues: Feedback,
+    workflow: Option<Arc<block::WorkflowScope>>,
     state: Arc<Mutex<ActionState>>,
 }
 
@@ -122,7 +123,11 @@ fn grounded(event: &MotorEvent, source: (u64, Rect)) -> Option<HudTarget> {
 }
 
 impl ActionFeedback {
-    pub(super) fn attach(work: &mut Work, cues: Feedback) {
+    pub(super) fn attach(
+        work: &mut Work,
+        cues: Feedback,
+        workflow: Option<Arc<block::WorkflowScope>>,
+    ) {
         let mut state = ActionState::default();
         if let Some(last) = &work.last {
             state.remember(last);
@@ -131,6 +136,7 @@ impl ActionFeedback {
             desktop: work.desktop.clone(),
             motor: work.motor.clone(),
             cues,
+            workflow,
             state: Arc::new(Mutex::new(state)),
         });
         work.desktop = observer.clone();
@@ -259,6 +265,12 @@ impl DesktopBackend for ActionFeedback {
         &'a self,
         t: &'a crate::desktop::TargetBinding,
     ) -> BoxFuture<'a, crate::desktop::CheckResult> {
+        if let Some(scope) = &self.workflow {
+            let check = scope.check_target(t);
+            if check != crate::desktop::CheckResult::Matched {
+                return Box::pin(std::future::ready(check));
+            }
+        }
         self.desktop.preflight(t)
     }
 
@@ -298,6 +310,10 @@ impl DesktopBackend for ActionFeedback {
         self.desktop.open_url(url, cancel)
     }
 
+    fn layout_revision(&self, id: u64) -> Option<u64> {
+        self.desktop.layout_revision(id)
+    }
+
     fn source_revision(&self, id: u64) -> u64 {
         self.desktop.source_revision(id)
     }
@@ -311,6 +327,9 @@ impl DesktopBackend for ActionFeedback {
                 }
             }
             let observation = self.desktop.observe(request).await?;
+            if let Some(scope) = &self.workflow {
+                scope.check_frame(self.desktop.as_ref(), &observation)?;
+            }
             self.state.lock().unwrap().remember(&observation);
             Ok(observation)
         })

@@ -7,18 +7,76 @@ use std::{
     },
     process::{Child, Command, ExitStatus, Stdio},
     thread,
+    time::{Duration, Instant},
 };
 
 use super::{HelperError, TEARDOWN_GRACE};
 
-pub(super) struct Process(Child);
+pub(super) struct Process {
+    child: Child,
+    pub(super) eof_deadline: Option<Instant>,
+}
 
 pub(super) fn spawn(
-    mut command: Command,
+    command: Command,
     stdin: PipeReader,
     stdout: PipeWriter,
 ) -> Result<Process, HelperError> {
-    command.stdin(stdin).stdout(stdout).stderr(Stdio::null());
+    spawn_with_stderr(command, stdin, stdout, None)
+}
+
+pub(super) fn spawn_with_stderr(
+    command: Command,
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    stderr: Option<PipeWriter>,
+) -> Result<Process, HelperError> {
+    spawn_contained(command, stdin, stdout, stderr, 3)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_with_fd3(
+    mut command: Command,
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    remote: std::os::fd::OwnedFd,
+) -> Result<Process, HelperError> {
+    // Command installs stdio before pre_exec. Keep the source out of its way.
+    let remote = if remote.as_raw_fd() < 3 {
+        remote.try_clone().map_err(|_| HelperError::Io)?
+    } else {
+        remote
+    };
+    // SAFETY: only async-signal-safe operations on the child's descriptor table.
+    unsafe {
+        command.pre_exec(move || {
+            let fd = remote.as_raw_fd();
+            // dup2 clears CLOEXEC except when both descriptors are identical.
+            let result = if fd == 3 {
+                libc::fcntl(3, libc::F_SETFD, 0)
+            } else {
+                libc::dup2(fd, 3)
+            };
+            if result == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    spawn_contained(command, stdin, stdout, None, 4)
+}
+
+fn spawn_contained(
+    mut command: Command,
+    stdin: PipeReader,
+    stdout: PipeWriter,
+    stderr: Option<PipeWriter>,
+    first: u32,
+) -> Result<Process, HelperError> {
+    command
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr.map_or_else(Stdio::null, Stdio::from));
     // Do not close Command's private exec-error pipe before exec. CLOEXEC also
     // handles descriptors opened by other threads between setup and fork.
     let limit = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
@@ -31,7 +89,7 @@ pub(super) fn spawn(
             #[cfg(target_os = "linux")]
             if libc::syscall(
                 libc::SYS_close_range,
-                3u32,
+                first,
                 u32::MAX,
                 libc::CLOSE_RANGE_CLOEXEC,
             ) == 0
@@ -41,7 +99,7 @@ pub(super) fn spawn(
             if limit < 0 {
                 return Err(io::Error::from_raw_os_error(libc::EINVAL));
             }
-            for fd in 3..limit {
+            for fd in first as libc::c_long..limit {
                 if libc::fcntl(fd as i32, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
                     let err = io::Error::last_os_error();
                     if err.raw_os_error() != Some(libc::EBADF) {
@@ -54,7 +112,10 @@ pub(super) fn spawn(
     }
     command
         .spawn()
-        .map(Process)
+        .map(|child| Process {
+            child,
+            eof_deadline: None,
+        })
         .map_err(|_| HelperError::SpawnFailed)
 }
 
@@ -90,7 +151,7 @@ impl Process {
             let mut info = std::mem::zeroed();
             if libc::waitid(
                 libc::P_PID,
-                self.0.id(),
+                self.child.id(),
                 &mut info,
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
             ) != 0
@@ -116,11 +177,18 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let group = self.0.id() as libc::pid_t;
+        let group = self.child.id() as libc::pid_t;
         // This runs on the supervisor thread, including after leader exit.
-        unsafe { libc::killpg(group, libc::SIGTERM) };
-        thread::sleep(TEARDOWN_GRACE);
+        if let Some(deadline) = self.eof_deadline {
+            // Let the agent consume its final protocol reply and stdin EOF.
+            while Instant::now() < deadline && matches!(self.exit_status(), Ok(None)) {
+                thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            unsafe { libc::killpg(group, libc::SIGTERM) };
+            thread::sleep(TEARDOWN_GRACE);
+        }
         unsafe { libc::killpg(group, libc::SIGKILL) };
-        let _ = self.0.wait();
+        let _ = self.child.wait();
     }
 }

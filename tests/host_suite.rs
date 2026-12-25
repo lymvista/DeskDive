@@ -440,7 +440,8 @@ async fn applied_receipts_distinguish_verification_and_lost_post_capture() {
     for remote in [false, true] {
         let f = Fixture::start(remote, ExecutionMode::Standard).await;
         assert!(matches!(f.submit(type_once()).await,
-            SubmissionOutcome::Applied { receipt, verification: Assessment::NotRequested } if receipt.observation_id > 0));
+            SubmissionOutcome::Applied { receipt, verification: Assessment::Unavailable(reason) }
+                if receipt.observation_id > 0 && reason == "No confirmed target change"));
         assert!(matches!(f.submit(support::query_click("Next")).await,
             SubmissionOutcome::Applied { receipt, verification: Assessment::Evidence(Verdict::Confirmed {..}) } if receipt.observation_id > 0));
         let before = f.host.observe(Default::default(), None).await.unwrap();
@@ -698,6 +699,7 @@ async fn version_one_cannot_mutate_a_live_v2_session() {
     let f = Fixture::start(true, ExecutionMode::Standard).await;
     let before = f.host.status().await.unwrap();
     let frame = rmp_serde::to_vec_named(&IpcWireRequest {
+        jpeg_bin_v1: None,
         protocol_version: 1,
         request: IpcRequest::Submit {
             owner: None,
@@ -1097,7 +1099,10 @@ async fn release_all_needs_no_client_registration_and_settles_an_active_hold_ear
 #[test]
 fn acting_launch_modes_cannot_bypass_a_live_claim() {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = dir.path().join(".config/deskdive/run");
+    let runtime = deskdive::runtime_scope::RuntimePaths::resolve()
+        .unwrap()
+        .root
+        .clone();
     let claim = DesktopClaim::try_acquire(&runtime).unwrap();
     assert!(matches!(
         DesktopClaim::try_acquire(&runtime),
@@ -1194,7 +1199,14 @@ async fn attached_clients_share_the_resident_session_even_headless() {
         JsonlLedger::new(root.join("ledger")).unwrap(),
     )
     .unwrap();
-    let task = spawn_ipc_server(root.join("run/deskdive.sock"), server.clone()).unwrap();
+    let task = spawn_ipc_server(
+        deskdive::runtime_scope::RuntimePaths::resolve()
+            .unwrap()
+            .root
+            .join("deskdive.sock"),
+        server.clone(),
+    )
+    .unwrap();
     let client = |args: &[&str]| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_deskdive"));
         cmd.args(args)
@@ -1703,15 +1715,26 @@ async fn derived_view_preserves_prescaled_geometry_and_rejects_foreign_or_stale_
                 ExternalReply::Result(RequestState::Refused(RefusalCode::StaleContext))
             );
         }
-        let rejected = external
-            .request(move_to_corner(client, 2, derived.view_id, true))
-            .await;
         // IPC v2 forwards the invalid_request class rather than the local
         // diagnostic text. MCP exposes the precise crop diagnostic itself.
-        assert!(
-            matches!(&rejected, Err(HostError::Invalid(reason)) if remote || reason.contains("After a crop")),
-            "{rejected:?}"
-        );
+        for request in [
+            move_to_corner(client, 2, derived.view_id, true),
+            ExternalRequest::LegacySubmit {
+                client,
+                envelope: envelope(&f.host.status().await.unwrap()),
+                update: point_scroll(),
+                options: SubmitOptions {
+                    return_observation: true,
+                    ..Default::default()
+                },
+            },
+        ] {
+            let rejected = external.request(request).await;
+            assert!(
+                matches!(&rejected, Err(HostError::Invalid(reason)) if remote || reason.contains("After a crop")),
+                "{rejected:?}"
+            );
+        }
         assert!(f.io.applied.lock().unwrap().is_empty());
         assert_eq!(f.io.captures.load(Ordering::Relaxed), 1);
         let reply = external
@@ -1731,6 +1754,79 @@ async fn derived_view_preserves_prescaled_geometry_and_rejects_foreign_or_stale_
             assert_eq!(*id, full.source.observation_id.get());
             assert_eq!(point.to_pixel(bounds).unwrap(), (183, 112));
         }
+        // An intervening automatic action without feedback advances the active
+        // observation_id while the client's last delivered view stays cropped.
+        f.io.window.store(1, Ordering::Relaxed);
+        let before_refresh = f.host.status().await.unwrap();
+        let refreshed_action = external
+            .request(ExternalRequest::LegacySubmit {
+                client,
+                envelope: envelope(&before_refresh),
+                update: point_scroll(),
+                options: SubmitOptions::default(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            refreshed_action,
+            ExternalReply::Result(RequestState::Submitted(reply))
+                if matches!(reply.outcome, SubmissionOutcome::Applied { .. })
+        ));
+        let after_refresh = f.host.status().await.unwrap();
+        assert_ne!(
+            after_refresh.observation_id,
+            Some(derived.source.observation_id.get())
+        );
+        let applied_before_reject = f.io.applied.lock().unwrap().len();
+        let rejected_refreshed = external
+            .request(ExternalRequest::LegacySubmit {
+                client,
+                envelope: envelope(&after_refresh),
+                update: point_scroll(),
+                options: SubmitOptions {
+                    return_observation: true,
+                    ..Default::default()
+                },
+            })
+            .await;
+        assert!(
+            matches!(&rejected_refreshed, Err(HostError::Invalid(reason)) if remote || reason.contains("After a crop")),
+            "{rejected_refreshed:?}"
+        );
+        assert_eq!(f.io.applied.lock().unwrap().len(), applied_before_reject);
+        // Delivering a full uncropped observation clears the crop guard.
+        let _full_again = external
+            .request(ExternalRequest::Observe {
+                client,
+                include_image: true,
+                monitor_id: None,
+                roi: None,
+                max_size: None,
+                since_observation_id: None,
+            })
+            .await
+            .unwrap();
+        let after_full = external
+            .request(ExternalRequest::LegacySubmit {
+                client,
+                envelope: envelope(&f.host.status().await.unwrap()),
+                update: point_scroll(),
+                options: SubmitOptions {
+                    return_observation: true,
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &after_full,
+                ExternalReply::Result(RequestState::Submitted(reply))
+                    if matches!(reply.outcome, SubmissionOutcome::Applied { .. })
+                        && reply.observation.is_some()
+            ),
+            "{after_full:?}"
+        );
         f.close().await;
     }
 }
@@ -1860,7 +1956,14 @@ async fn check_deferred_scrolls(observe_between: bool) {
     f.io.observations.lock().unwrap().push_back(before);
     f.io.window.store(1, Ordering::Relaxed);
     assert!(matches!(
-        f.submit(point_scroll()).await,
+        f.submit(Update::Ready(Action::Scroll {
+            target: deskdive::models::Target::Point(deskdive::desktop::NormPoint {
+                x: 0.25,
+                y: 0.5
+            }),
+            delta: -1,
+        }))
+        .await,
         SubmissionOutcome::Applied { .. }
     ));
 
@@ -2019,6 +2122,7 @@ async fn submit_requires_positive_negotiation_and_never_replays_timeout() {
                 match request {
                     IpcRequest::SubmitCapabilities => Ok(IpcResponse::SubmitCapabilities {
                         options: self.supported,
+                        desktop_post_v1: false,
                     }),
                     IpcRequest::SubmitWithOptions { .. } => Err(self.lost_reply.into()),
                     _ => panic!("unexpected fallback"),
@@ -2065,6 +2169,77 @@ async fn submit_requires_positive_negotiation_and_never_replays_timeout() {
 }
 
 #[tokio::test]
+async fn expanded_post_images_require_positive_negotiation_even_after_point_options() {
+    use std::sync::atomic::AtomicUsize;
+    struct Peer {
+        server: DaemonServer,
+        expanded: bool,
+        probes: AtomicUsize,
+        sent: AtomicUsize,
+    }
+    impl DaemonIpc for Peer {
+        fn request(
+            &self,
+            request: IpcRequest,
+        ) -> futures::future::BoxFuture<'_, std::io::Result<IpcResponse>> {
+            Box::pin(async move {
+                match request {
+                    IpcRequest::SubmitCapabilities => {
+                        self.probes.fetch_add(1, Ordering::Relaxed);
+                        if !self.expanded {
+                            let old = serde_json::json!({"submit_capabilities": {"options": true}});
+                            let wire = rmp_serde::to_vec_named(&old).unwrap();
+                            return Ok(rmp_serde::from_slice(&wire).unwrap());
+                        }
+                    }
+                    IpcRequest::SubmitWithOptions { .. } => {
+                        self.sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => panic!("unexpected fallback"),
+                }
+                Ok(self.server.request(request).await)
+            })
+        }
+    }
+    for expanded in [false, true] {
+        let f = Fixture::start(false, ExecutionMode::Standard).await;
+        let peer = Arc::new(Peer {
+            server: f.server.clone(),
+            expanded,
+            probes: 0.into(),
+            sent: 0.into(),
+        });
+        let host = IpcHost::new(peer.clone());
+        let submit = async |update| {
+            host.submit_with_options(
+                Some(GrantOwner::Mcp),
+                envelope(&f.host.status().await.unwrap()),
+                update,
+                SubmitOptions {
+                    return_observation: true,
+                    ..Default::default()
+                },
+            )
+            .await
+        };
+        assert!(submit(point_scroll()).await.unwrap().observation.is_some());
+        let key = submit(Update::Ready(Action::Key {
+            chord: vec!["x".into()],
+        }))
+        .await;
+        if expanded {
+            assert!(key.unwrap().observation.is_some());
+        } else {
+            assert!(matches!(key, Err(HostError::Unavailable(reason))
+                if reason == "Expanded post-action options unsupported by daemon. No action sent."));
+        }
+        assert_eq!(peer.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(peer.sent.load(Ordering::Relaxed), 1 + usize::from(expanded));
+        f.close().await;
+    }
+}
+
+#[tokio::test]
 async fn options_are_negotiated_once_per_daemon_even_when_an_endpoint_is_reused() {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     struct Endpoint {
@@ -2082,7 +2257,10 @@ async fn options_are_negotiated_once_per_daemon_even_when_an_endpoint_is_reused(
                 match request {
                     IpcRequest::SubmitCapabilities => {
                         self.probes.fetch_add(1, Ordering::Relaxed);
-                        return Ok(IpcResponse::SubmitCapabilities { options: !legacy });
+                        return Ok(IpcResponse::SubmitCapabilities {
+                            options: !legacy,
+                            desktop_post_v1: false,
+                        });
                     }
                     IpcRequest::SubmitWithOptions { .. } if legacy => {
                         panic!("mutation sent to old peer")
@@ -2230,5 +2408,385 @@ async fn missing_requested_image_preserves_the_applied_receipt_without_replay() 
         );
         assert_eq!(f.io.applied.lock().unwrap().len(), 1);
         f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn correlated_block_keeps_review_progress_until_confirmation_or_pause() {
+    for remote in [false, true] {
+        for approve in [false, true] {
+            let f = Fixture::start(remote, ExecutionMode::Standard).await;
+            let external = f.host.external().unwrap();
+            let client = register(external).await.client_scope;
+            let ExternalReply::Result(RequestState::Begun(origin)) = external
+                .request(ExternalRequest::BeginTurn {
+                    client,
+                    request_id: RequestId(1),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("turn not started")
+            };
+            let (_, viewport) = observe_view(external, client).await;
+            let request_id = RequestId(2);
+            let request = ExternalRequest::Act {
+                client,
+                request_id,
+                action: ActRequest {
+                    observation: viewport.source,
+                    coordinates: CoordinateSpace::SourceNormalized,
+                    action: ExternalAction::Update(Update::Block(
+                        ActionBlock::new(vec![
+                            ActionBlockStep::Wait { ms: 1 },
+                            ActionBlockStep::PressKey {
+                                chord: vec!["Enter".into()],
+                            },
+                            ActionBlockStep::TypeText {
+                                text: "tail".into(),
+                            },
+                        ])
+                        .unwrap(),
+                    )),
+                    options: SubmitOptions::default(),
+                },
+            };
+            let lookup = ExternalRequest::GetResult { client, request_id };
+            let reviewing = external.request(request.clone()).await.unwrap();
+            let ExternalReply::Result(RequestState::Submitted(reply)) = &reviewing else {
+                panic!("{reviewing:?}")
+            };
+            let SubmissionOutcome::Reviewing(id) = reply.outcome else {
+                panic!("{reply:?}")
+            };
+            assert_eq!(
+                reply.review_progress,
+                Some(deskdive::host::ReviewProgress {
+                    completed_steps: 1,
+                    planned_steps: 2
+                })
+            );
+            assert!(reply.observation.is_none());
+            assert_eq!(external.request(request).await.unwrap(), reviewing);
+            assert_eq!(external.request(lookup.clone()).await.unwrap(), reviewing);
+            assert_eq!(
+                external
+                    .request(ExternalRequest::Finish {
+                        client,
+                        turn_id: origin.turn_id,
+                        request_id: RequestId(3)
+                    })
+                    .await
+                    .unwrap(),
+                ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
+            );
+            if approve {
+                f.confirm(id.0).await;
+            } else {
+                f.host.pause().await.unwrap();
+            }
+            let settled = external.request(lookup.clone()).await.unwrap();
+            let ExternalReply::Result(RequestState::Submitted(reply)) = &settled else {
+                panic!("{settled:?}")
+            };
+            assert!(reply.review_progress.is_none());
+            let count = 1 + usize::from(approve);
+            assert!(
+                matches!(reply.outcome, SubmissionOutcome::Block(BlockOutcome::Aborted {
+                completed_steps, planned_steps, ..
+            }) if completed_steps == count && planned_steps == 3 - count),
+                "{reply:?}"
+            );
+            assert_eq!(external.request(lookup).await.unwrap(), settled);
+            assert_eq!(f.io.applied.lock().unwrap().len(), usize::from(approve));
+            assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+            f.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn dry_run_finish_waits_for_grant_free_preview() {
+    let f = Fixture::start(false, ExecutionMode::DryRun).await;
+    let external = f.host.external().unwrap();
+    let client = register(external).await.client_scope;
+    let ExternalReply::Result(RequestState::Begun(origin)) = external
+        .request(ExternalRequest::BeginTurn {
+            client,
+            request_id: RequestId(1),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("turn not started")
+    };
+    let (_, viewport) = observe_view(external, client).await;
+    let gate = f.io.preview_gate.lock().await;
+    let finish = |id| ExternalRequest::Finish {
+        client,
+        turn_id: origin.turn_id,
+        request_id: RequestId(id),
+    };
+    let act = external.request(ExternalRequest::Act {
+        client,
+        request_id: RequestId(2),
+        action: ActRequest {
+            observation: viewport.source,
+            coordinates: CoordinateSpace::SourceNormalized,
+            action: ExternalAction::Update(type_once()),
+            options: SubmitOptions::default(),
+        },
+    });
+    let check = async {
+        while !f.io.trace.lock().unwrap().contains(&"preview queued") {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.host.status().await.unwrap().grant_owner, None);
+        assert_eq!(
+            external.request(finish(3)).await.unwrap(),
+            ExternalReply::Result(RequestState::Refused(RefusalCode::InputUnavailable))
+        );
+        drop(gate);
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(act, check) })
+            .await
+            .unwrap();
+    assert!(
+        matches!(result.unwrap(), ExternalReply::Result(RequestState::Submitted(reply))
+        if matches!(reply.outcome, SubmissionOutcome::Planned(_)))
+    );
+    assert_eq!(
+        external.request(finish(4)).await.unwrap(),
+        ExternalReply::Result(RequestState::Completed)
+    );
+    assert!(f.io.applied.lock().unwrap().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn paused_workflow_retains_the_aborted_receipt_unless_protected() {
+    for protected in [false, true] {
+        let io = Arc::new(Harness {
+            entry: protected.then_some(deskdive::desktop::TextEntryEvidence::Protected),
+            ..Default::default()
+        });
+        let host = LocalHost::new(io.start().await);
+        let client = register(&host).await.client_scope;
+        let (_, view) = observe_view(&host, client).await;
+        let request_id = RequestId(1);
+        let request = ExternalRequest::Act {
+            client,
+            request_id,
+            action: ActRequest {
+                observation: view.source,
+                coordinates: Default::default(),
+                action: ExternalAction::Workflow(Box::new(deskdive::control::Workflow {
+                    steps: vec![
+                        ActionBlockStep::PressKey {
+                            chord: vec!["Down".into()],
+                        },
+                        ActionBlockStep::TypeText {
+                            text: "slow".into(),
+                        },
+                    ],
+                    checkpoints: vec![1],
+                })),
+                options: SubmitOptions {
+                    return_observation: true,
+                    ..Default::default()
+                },
+            },
+        };
+        let pause = async {
+            if protected {
+                return;
+            }
+            while !io.trace.lock().unwrap().contains(&"holding") {
+                tokio::task::yield_now().await;
+            }
+            host.pause().await.unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(host.request(request.clone()), pause)
+        })
+        .await
+        .unwrap();
+        let receipt = result.unwrap();
+        let ExternalReply::Result(RequestState::Submitted(reply)) = &receipt else {
+            panic!("{receipt:?}")
+        };
+        assert!(reply.observation.is_none());
+        assert_eq!(
+            reply.outcome,
+            SubmissionOutcome::Block(BlockOutcome::Aborted {
+                completed_steps: 1,
+                planned_steps: 1,
+                state: SessionState::Paused,
+                reason: if protected {
+                    "protected_entry"
+                } else {
+                    "surface_revoked"
+                }
+                .into(),
+            })
+        );
+        let expected = if protected {
+            ExternalReply::Result(RequestState::Refused(RefusalCode::ResultUnavailable))
+        } else {
+            receipt
+        };
+        let captures = io.captures.load(Ordering::Relaxed);
+        for retry in [ExternalRequest::GetResult { client, request_id }, request] {
+            assert_eq!(host.request(retry).await.unwrap(), expected);
+        }
+        assert_eq!(io.captures.load(Ordering::Relaxed), captures);
+        assert_eq!(io.applied.lock().unwrap().len(), 1);
+        host.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn default_workflow_on_both_hosts_obeys_modes_and_does_not_enable_legacy_blocks() {
+    use deskdive::control::{ReviewPolicy, Workflow};
+    for remote in [false, true] {
+        for (mode, policy) in [
+            (ExecutionMode::Guide, ReviewPolicy::Standard),
+            (ExecutionMode::DryRun, ReviewPolicy::Standard),
+            (ExecutionMode::Standard, ReviewPolicy::Standard),
+            (ExecutionMode::Standard, ReviewPolicy::Reduced),
+            (ExecutionMode::Standard, ReviewPolicy::Unattended),
+        ] {
+            let mut app = AppConfig::default();
+            app.control.execution_mode = mode;
+            let io = Arc::new(Harness::default());
+            let mut cfg: deskdive::control::ControlConfig = (&app).into();
+            assert!(!cfg.action_block_enabled);
+            cfg.review_policy = policy;
+            let control = io.start_with_config(cfg).await;
+            let f = Fixture::with_control(remote, tempfile::tempdir().unwrap(), &app, io, control)
+                .await;
+            let external = f.host.external().unwrap();
+            let caps = register(external).await;
+            assert_eq!(caps.operations.workflow_v1, mode != ExecutionMode::Guide);
+            let client = caps.client_scope;
+            let (_, view) = observe_view(external, client).await;
+            let steps = vec![
+                ActionBlockStep::Wait { ms: 0 },
+                ActionBlockStep::PressKey {
+                    chord: vec!["a".into()],
+                },
+            ];
+            let act = |id, action| ExternalRequest::Act {
+                client,
+                request_id: RequestId(id),
+                action: ActRequest {
+                    observation: view.source,
+                    coordinates: Default::default(),
+                    action,
+                    options: SubmitOptions {
+                        return_observation: true,
+                        ..Default::default()
+                    },
+                },
+            };
+            let legacy = external
+                .request(act(
+                    1,
+                    ExternalAction::Update(Update::Block(ActionBlock::new(steps.clone()).unwrap())),
+                ))
+                .await
+                .unwrap();
+            assert!(
+                matches!(legacy,ExternalReply::Result(RequestState::Submitted(ref reply)) if matches!(reply.outcome,SubmissionOutcome::Rejected(_))),
+                "{legacy:?}"
+            );
+            let request = act(
+                2,
+                ExternalAction::Workflow(Box::new(Workflow {
+                    steps,
+                    checkpoints: vec![1],
+                })),
+            );
+            let result = external.request(request.clone()).await;
+            if mode == ExecutionMode::Guide {
+                assert!(matches!(result, Err(HostError::Unavailable(_))));
+            } else {
+                let ExternalReply::Workflow {
+                    mut reply,
+                    checkpoints,
+                } = result.unwrap()
+                else {
+                    panic!("Expected workflow receipt")
+                };
+                let plan = mode == ExecutionMode::DryRun;
+                if plan {
+                    assert_eq!(
+                        reply.outcome,
+                        SubmissionOutcome::Block(BlockOutcome::Planned { planned_steps: 2 })
+                    );
+                } else {
+                    assert_eq!(
+                        reply.outcome,
+                        SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps: 2 })
+                    );
+                }
+                assert_eq!(checkpoints.len(), usize::from(!plan));
+                assert_eq!(reply.observation.is_some(), !plan);
+                reply.observation = None;
+                let captures = f.io.captures.load(Ordering::Relaxed);
+                let replay = external.request(request).await.unwrap();
+                assert_eq!(
+                    replay,
+                    ExternalReply::Result(RequestState::Submitted(reply))
+                );
+                assert_eq!(
+                    external
+                        .request(ExternalRequest::GetResult {
+                            client,
+                            request_id: RequestId(2)
+                        })
+                        .await
+                        .unwrap(),
+                    replay
+                );
+                assert_eq!(captures, f.io.captures.load(Ordering::Relaxed));
+            }
+            assert_eq!(
+                f.io.applied.lock().unwrap().len(),
+                usize::from(mode == ExecutionMode::Standard)
+            );
+            f.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn automatic_post_images_cover_keyboard_and_actuating_blocks_on_both_hosts() {
+    for remote in [false, true] {
+        for update in [
+            type_once(),
+            Update::Ready(Action::Key {
+                chord: vec!["x".into()],
+            }),
+            block(),
+        ] {
+            let f = Fixture::start(remote, ExecutionMode::Standard).await;
+            let reply = f
+                .host
+                .submit_with_options(
+                    Some(GrantOwner::Mcp),
+                    envelope(&f.host.status().await.unwrap()),
+                    update,
+                    SubmitOptions {
+                        return_observation: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(reply.observation.is_some(), "{reply:?}");
+            f.close().await;
+        }
     }
 }

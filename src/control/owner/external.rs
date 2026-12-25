@@ -9,7 +9,7 @@ use crate::{
     host::{
         ActRequest, CanonicalMutation, ClientId, CompanionSignal, ExternalAction, ExternalHost,
         ExternalRegistry, ExternalReply, ExternalRequest, ExternalRoute, ExternalTurnState, Host,
-        HostCapabilities, HostError, HostOperations, LocalHost, ObserveResult, RequestId,
+        HostCapabilities, HostError, HostOperations, LocalHost, ObserveResult, RequestKey,
         RequestState, ReviewId, SubmissionOutcome, SubmitReply, SurfaceCapabilities,
     },
     models::{FrameDelivery, FrameRecipient, FrameView},
@@ -27,10 +27,21 @@ use RefusalCode::{InputUnavailable, StaleContext};
 pub(in crate::control) type Response = oneshot::Sender<Result<ExternalReply, HostError>>;
 pub(super) struct Mutation {
     pub client: ClientId,
-    pub id: RequestId,
+    pub id: RequestKey,
     pub hold: Option<HoldSpec>,
     pub refusal: Option<RefusalCode>,
+    pub incomplete: bool,
+    pub checkpoints: Vec<(u8, crate::host::HostObservation)>,
+    pub workflow: bool,
     reply: Option<Response>,
+}
+
+fn legacy_rejection(reason: crate::host::Rejection) -> RequestState {
+    RequestState::Submitted(Box::new(SubmitReply {
+        review_progress: None,
+        outcome: SubmissionOutcome::Rejected(reason),
+        observation: None,
+    }))
 }
 
 pub(super) struct Remote {
@@ -38,6 +49,7 @@ pub(super) struct Remote {
     pub tap: FrameTapState,
     pub connections: Vec<LocalConnection>,
     pub registry: ExternalRegistry,
+    pub repeats: std::collections::HashMap<Option<ClientId>, gate::RepeatGuard>,
     pub inflight: Option<Mutation>,
     pub view: Option<(ObservationViewport, FrameDelivery)>,
     pub hint: Option<(ClientId, Instant, crate::host::PointerHint)>,
@@ -47,6 +59,16 @@ pub(super) struct Remote {
     pub gate: crate::models::VoiceGateHint,
     last_signal: std::collections::HashMap<ClientId, u64>,
     last_report: Option<u64>,
+}
+
+fn workflow_capable(caps: &crate::desktop::Capabilities) -> bool {
+    // Evdev takeover on Wayland does not establish foreground/hit ownership.
+    caps.capture
+        && caps.input_injection
+        && caps.physical_input_monitoring
+        && caps
+            .intervention
+            .is_some_and(|i| i.source != crate::desktop::InterventionSource::Evdev)
 }
 
 impl Remote {
@@ -69,6 +91,7 @@ impl Remote {
             },
             connections: Vec::new(),
             registry,
+            repeats: Default::default(),
             inflight: None,
             view: None,
             hint: None,
@@ -124,6 +147,11 @@ impl Remote {
                 observe: live && caps.capture,
                 annotate: true,
                 act,
+                workflow_v1: native
+                    && live
+                    && workflow_capable(&caps)
+                    && config.execution_mode != ExecutionMode::Guide,
+                desktop_post_v1: act,
                 release: act,
                 get_result: true,
                 external_turn: true,
@@ -145,6 +173,7 @@ impl Remote {
                         .as_ref()
                         .is_some_and(|s| s.allow_text)),
             surface,
+            review: Some(ReviewStatus::from_config(config, ResumeGate::Ordinary)),
         }
     }
 
@@ -259,12 +288,13 @@ impl ControlHandle {
 
 impl Owner {
     pub(super) fn refresh_capabilities(&mut self) {
-        let caps = Remote::capabilities(
+        let mut caps = Remote::capabilities(
             self.index.instance_id,
             &self.config,
             self.desktop.as_ref(),
             self.overlay.as_ref(),
         );
+        caps.review = Some(self.review_status());
         self.remote.registry.set_capabilities(caps);
     }
 
@@ -305,6 +335,7 @@ impl Owner {
                 .voice_gate
                 .then(|| self.remote.gate.state(Instant::now())),
             policy_reason: self.remote.policy_reason,
+            review: Some(self.review_status()),
         }
     }
 
@@ -313,20 +344,16 @@ impl Owner {
         scope: ConnectionScope,
     ) -> Result<LocalConnection, ControlError> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if blocked(self.status.state)
-            || self.pending.is_some()
-            || scope == ConnectionScope::Adapter
+        if scope == ConnectionScope::Adapter
             || (scope == ConnectionScope::FrameTap
-                && (!self.config.frame_tap.enabled
+                && (blocked(self.status.state)
+                    || self.pending.is_some()
+                    || !self.config.frame_tap.enabled
                     || !self.overlay.is_visible_surface()
                     || !self.desktop.capabilities().capture_exclusion
                     // The first capture can establish the strategy. Sharing requires positive evidence.
                     || self.overlay.hud_diagnostics().is_some_and(|hud| !keeps_indicator_visible(hud))
-                    || self
-                        .remote
-                        .connections
-                        .iter()
-                        .any(|c| c.binding().scope == scope)))
+                    || self.active_tap.borrow().is_some()))
         {
             return Err(ControlError::Unavailable);
         }
@@ -347,6 +374,10 @@ impl Owner {
             connection_id: NEXT.fetch_add(1, Ordering::Relaxed),
             scope,
         });
+        if scope == ConnectionScope::FrameTap {
+            self.active_tap
+                .send_replace(Some(connection.binding().connection_id));
+        }
         self.remote.connections.push(connection.clone());
         Ok(connection)
     }
@@ -357,13 +388,14 @@ impl Owner {
             .view
             .take_if(|(_, delivery)| delivery.recipient == FrameRecipient::Client(client));
         self.remote.last_signal.remove(&client);
+        self.remote.repeats.remove(&Some(client));
         if self.remote.companion == Some(client) {
             self.close_voice_gate();
             self.remote.companion = None;
         }
     }
 
-    pub(super) fn disconnect_local(&mut self, id: u64) {
+    pub(super) fn disconnect_local(&mut self, id: u64) -> Option<ClientId> {
         if let Some(index) = self
             .remote
             .connections
@@ -376,10 +408,13 @@ impl Owner {
                 self.remote.tap = FrameTapState::Revoked;
             } else {
                 let client = connection.binding().registration_id;
+                self.shell.retire_callback(client);
                 self.forget_client(client);
                 self.remote.registry.retire_client(client);
+                return Some(client);
             }
         }
+        None
     }
 
     pub(super) fn revoke_connections(&mut self, tap_only: bool) {
@@ -434,6 +469,9 @@ impl Owner {
     ) -> Result<crate::host::ObservationAccess, ControlError> {
         if blocked(self.status.state) {
             return Err(ControlError::Blocked(self.status.state));
+        }
+        if self.shell.owns(client) && !self.shell.allows(client) {
+            return Err(ControlError::Unavailable);
         }
         self.remote
             .registry
@@ -573,11 +611,57 @@ impl Owner {
         })
     }
 
+    fn workflow_scope(&self, accepted: Instant) -> Result<block::WorkflowScope, RefusalCode> {
+        if self.config.execution_mode == ExecutionMode::Guide
+            || self.binding.kind != SurfaceKind::Native
+            || self.desktop.binding() != self.binding
+            || !workflow_capable(&self.desktop.capabilities())
+            || self.require_monitor().is_err()
+            || self.reconcile_after.is_some()
+        {
+            return Err(InputUnavailable);
+        }
+        let frame = self.client_observation.as_ref().ok_or(StaleContext)?;
+        let (view, _) = self.remote.view.as_ref().ok_or(StaleContext)?;
+        if (view.crop.width, view.crop.height) != view.source_raster
+            || view.source_bounds != frame.bounds
+            || view.topology_revision != self.topology
+        {
+            return Err(StaleContext);
+        }
+        let window = self
+            .desktop
+            .window_identity(frame)
+            .filter(|w| !w.id.trim().is_empty())
+            .ok_or(RefusalCode::PreflightUnavailable)?;
+        let outer = execution::window_geometry(self.desktop.as_ref(), frame)
+            .ok_or(RefusalCode::PreflightUnavailable)?
+            .outer_bounds;
+        let mut deadline = accepted + Duration::from_secs(block::WORKFLOW_DEADLINE_SECS);
+        if let Some(turn) = &self.turn {
+            deadline = deadline.min(turn.deadline);
+        }
+        if let Some(expiry) = self.authority.expires_at() {
+            deadline = deadline.min(expiry.into());
+        }
+        Ok(block::WorkflowScope {
+            deadline,
+            binding: self.binding.reference,
+            topology: self.topology,
+            layout: view.layout_revision,
+            window,
+            outer,
+            bounds: frame.bounds,
+            monitors: frame.monitors.clone(),
+            excluded_apps: self.config.privacy.excluded_apps.clone(),
+        })
+    }
+
     fn resolve_act(
         &self,
         client: ClientId,
         req: ActRequest,
-    ) -> Result<(Update, Option<HoldSpec>), RefusalCode> {
+    ) -> Result<ExternalAction, RefusalCode> {
         let ctx = self.client_view(client, req.observation)?;
         let mut region = None;
         let mut point = |p: &mut NormPoint| -> Result<(), RefusalCode> {
@@ -625,8 +709,9 @@ impl Owner {
                     }
                     _ => {}
                 }
-                Ok((u, None))
+                Ok(ExternalAction::Update(u))
             }
+            ExternalAction::Workflow(workflow) => Ok(ExternalAction::Workflow(workflow)),
             ExternalAction::Hold(mut spec) => {
                 if !self.remote.active()
                     || !crate::surface::external::valid_hold(&spec.inputs)
@@ -637,7 +722,7 @@ impl Owner {
                 if let HeldGroup::Button { anchor, .. } = &mut spec.inputs {
                     point(anchor)?;
                 }
-                Ok((spec.safety_update(), Some(spec)))
+                Ok(ExternalAction::Hold(spec))
             }
         }
     }
@@ -650,14 +735,42 @@ impl Owner {
     pub(super) async fn external_request(&mut self, request: ExternalRequest, reply: Response) {
         if matches!(
             request,
-            ExternalRequest::RegisterClient | ExternalRequest::TakeCommand { .. }
+            ExternalRequest::RegisterClient
+                | ExternalRequest::TakeCommand { .. }
+                | ExternalRequest::BindShell { .. }
+                | ExternalRequest::Capabilities { .. }
         ) {
             self.refresh_capabilities();
         }
+        if let ExternalRequest::BindShell {
+            client,
+            run_id,
+            session_id,
+            instance_id,
+            surface,
+        } = request
+        {
+            let result = self.bind_shell(client, run_id, session_id, instance_id, surface);
+            if result.is_err() && self.shell.pending(run_id) {
+                self.cancel_shell(crate::shell::ShellFailure::ShellAttachFailed)
+                    .await;
+            }
+            let _ = reply.send(result);
+            return;
+        }
         if let ExternalRequest::RetireClient { client } = &request {
+            if self.shell.owns(*client) {
+                self.shell_disconnected().await;
+                self.remote.registry.retire_client(*client);
+                self.forget_client(*client);
+                let _ = reply.send(Ok(ExternalReply::Acknowledged));
+                return;
+            }
             self.forget_client(*client);
+            let mut persistent = false;
             for connection in &self.remote.connections {
                 if connection.binding().registration_id == *client {
+                    persistent = true;
                     connection.revoke();
                 }
             }
@@ -670,11 +783,9 @@ impl Owner {
                 .registry
                 .turn()
                 .is_some_and(|t| t.active() && t.client == *client)
-                || self
-                    .remote
-                    .inflight
-                    .as_ref()
-                    .is_some_and(|m| m.client == *client)
+                || self.remote.inflight.as_ref().is_some_and(|m| {
+                    m.client == *client && (persistent || matches!(m.id, RequestKey::Explicit(_)))
+                })
             {
                 let _ = self.pause_for(PauseCause::ExternalInput).await;
             }
@@ -732,6 +843,7 @@ impl Owner {
                                 recording: false,
                                 microphone_active: self.speech.is_some(),
                                 pending_review: self.pending.is_some(),
+                                review: Some(self.review_status()),
                             }))
                         }
                         CompanionSignal::SubmitPrompt { text }
@@ -814,10 +926,18 @@ impl Owner {
         let busy = self.job.is_some()
             || self.pending.is_some()
             || self.remote.inflight.is_some()
-            || self.browser_check.is_some()
+            || self.shortcut_check.is_some()
             || blocked(self.status.state)
             || !self.authority.is_active();
+        let conflict = self.authority.current_owner();
         let state = match mutation {
+            _ if !self.shell.allows(client) => RequestState::Refused(InputUnavailable),
+            LegacySubmit { .. } if blocked(self.status.state) => {
+                legacy_rejection(crate::host::Rejection::Blocked(self.status.state))
+            }
+            LegacySubmit { .. } if conflict.is_some() => {
+                legacy_rejection(crate::host::Rejection::Busy(conflict.unwrap()))
+            }
             Act(ActRequest {
                 action: ExternalAction::Hold(spec),
                 ..
@@ -837,18 +957,13 @@ impl Owner {
                     RequestState::Refused(StaleContext)
                 }
             }
-            Finish { .. } => {
-                let state =
-                    self.remote
-                        .registry
-                        .finish(client, id, self.hold_state(), &self.held, now);
-                if state == RequestState::Completed {
-                    self.settle_turn().await;
-                }
-                state
-            }
             _ if busy || !self.held.clear() || self.holding.is_some() => {
                 RequestState::Refused(InputUnavailable)
+            }
+            Finish { .. } => {
+                self.remote
+                    .registry
+                    .finish(client, id, self.hold_state(), &self.held, now)
             }
             BeginTurn if self.turn.is_none() => {
                 self.begin_turn();
@@ -861,29 +976,58 @@ impl Owner {
                 let _ = self.present().await;
                 state
             }
-            Act(_) | Annotate(_) if self.turn.is_none() || self.remote.active() => {
-                let (observation, options, action) = match mutation {
-                    Act(req) => (req.observation, req.options, self.resolve_act(client, req)),
+            Act(_) | Annotate(_) | LegacySubmit { .. }
+                if self.turn.is_none()
+                    || self.remote.active()
+                    || matches!(id, RequestKey::Legacy(_)) =>
+            {
+                let header = |observation: ObservationRef| Envelope {
+                    session_id: self.status.session_id.clone(),
+                    generation_id: self.status.generation_id,
+                    seq: self.status.next_seq,
+                    scene_revision: self.status.scene_revision,
+                    observation_id: Some(observation.observation_id.get()),
+                    command_id: id.to_string(),
+                };
+                let (envelope, options, action) = match mutation {
+                    LegacySubmit {
+                        envelope,
+                        update,
+                        options,
+                    } => (envelope, options, Ok(ExternalAction::Update(update))),
+                    Act(req) => (
+                        header(req.observation),
+                        req.options,
+                        self.resolve_act(client, req),
+                    ),
                     Annotate(a) => (
-                        a.observation,
+                        header(a.observation),
                         SubmitOptions::default(),
                         self.client_view(client, a.observation).and_then(|_| {
                             if a.coordinates != CoordinateSpace::SourceNormalized {
                                 return Err(StaleContext);
                             }
-                            Ok((
-                                Update::SceneDelta {
-                                    base_revision: self.status.scene_revision,
-                                    changes: a.changes,
-                                },
-                                None,
-                            ))
+                            Ok(ExternalAction::Update(Update::SceneDelta {
+                                base_revision: self.status.scene_revision,
+                                changes: a.changes,
+                            }))
                         }),
                     ),
                     _ => unreachable!(),
                 };
-                let admitted = action.and_then(|(update, hold)| {
-                    let grant = if effect(&update).requires_execution_authority()
+                let admitted = action.and_then(|action| {
+                    let scope = if matches!(action, ExternalAction::Workflow(_)) {
+                        Some(self.workflow_scope(now)?)
+                    } else {
+                        None
+                    };
+                    let needs_grant = match &action {
+                        ExternalAction::Update(update) => {
+                            effect(update).requires_execution_authority()
+                        }
+                        _ => true,
+                    };
+                    let grant = if needs_grant
                         && self.config.execution_mode <= ExecutionMode::StepConfirm
                     {
                         Some(
@@ -894,16 +1038,19 @@ impl Owner {
                     } else {
                         None
                     };
-                    Ok((update, hold, grant))
+                    Ok((action, scope, grant))
                 });
                 match admitted {
                     Err(code) => RequestState::Refused(code),
-                    Ok((update, hold, grant)) => {
+                    Ok((action, scope, grant)) => {
                         self.remote.inflight = Some(Mutation {
                             client,
                             id,
-                            hold,
+                            hold: None,
+                            workflow: scope.is_some(),
+                            checkpoints: Vec::new(),
                             refusal: None,
+                            incomplete: false,
                             reply: Some(reply),
                         });
                         if grant.is_some() {
@@ -915,13 +1062,22 @@ impl Owner {
                             options,
                             ..Destination::new(self.proposal_origin())
                         };
-                        let envelope = Envelope {
-                            session_id: self.status.session_id.clone(),
-                            generation_id: self.status.generation_id,
-                            seq: self.status.next_seq,
-                            scene_revision: self.status.scene_revision,
-                            observation_id: Some(observation.observation_id.get()),
-                            command_id: id.0.to_string(),
+                        let update = match action {
+                            ExternalAction::Workflow(workflow) => {
+                                self.start_workflow(
+                                    envelope,
+                                    *workflow,
+                                    scope.unwrap(),
+                                    destination,
+                                );
+                                return;
+                            }
+                            ExternalAction::Hold(spec) => {
+                                let update = spec.safety_update();
+                                self.remote.inflight.as_mut().unwrap().hold = Some(spec);
+                                update
+                            }
+                            ExternalAction::Update(update) => update,
                         };
                         self.submit(envelope, update, destination).await;
                         return;
@@ -934,6 +1090,34 @@ impl Owner {
         let _ = reply.send(Ok(ExternalReply::Result(state)));
     }
 
+    fn start_workflow(
+        &mut self,
+        envelope: Envelope,
+        workflow: Workflow,
+        mut scope: block::WorkflowScope,
+        mut reply: Destination,
+    ) {
+        self.begin_turn();
+        scope.deadline = scope.deadline.min(self.turn.as_ref().unwrap().deadline);
+        reply.origin = self.proposal_origin();
+        self.next_proposal += 1;
+        let (run, first) = block::BlockRun::workflow(
+            workflow,
+            envelope.observation_id.unwrap(),
+            self.next_proposal,
+            scope,
+            self.config.execution_mode == ExecutionMode::DryRun,
+        );
+        if let Some(rejected) = self.reject(&envelope, &first, false) {
+            self.respond(reply, rejected);
+            return;
+        }
+        self.status.next_seq += 1;
+        self.block = Some(run);
+        // Even a leading Wait must pass through admission (including StepConfirm).
+        self.admit(first, reply);
+    }
+
     pub(super) fn external_result(
         &mut self,
         result: Result<ResultMsg, ControlError>,
@@ -943,15 +1127,89 @@ impl Owner {
             return;
         };
         let reviewing = self.pending.is_some();
-        let state = match (m.refusal, result) {
-            (Some(RefusalCode::ConfirmationUnavailable), Ok(ResultMsg::Block(outcome))) => {
+        let isolated = self.resume_gate == ResumeGate::HandoffPending;
+        let revoked = m.workflow
+            && (self.desktop.binding() != self.binding
+                || (m.reply.is_some()
+                    && (!self.authority.is_active() || self.token.is_cancelled()))
+                || matches!(
+                    m.refusal,
+                    Some(
+                        RefusalCode::SurfaceRevoked
+                            | RefusalCode::PolicyDenied
+                            | RefusalCode::ProtectedEntry
+                    )
+                ));
+        let discard_images = isolated || revoked;
+        let erase_protected = isolated || matches!(m.refusal, Some(RefusalCode::ProtectedEntry));
+        let observation =
+            observation.filter(|_| !discard_images && !reviewing && m.reply.is_some());
+        // A later edge can be refused after an earlier one landed.
+        let refusal = match &result {
+            Ok(ResultMsg::Block(_)) if isolated => Some(RefusalCode::ProtectedEntry),
+            _ if revoked => Some(m.refusal.unwrap_or(RefusalCode::SurfaceRevoked)),
+            Ok(
+                ResultMsg::AppliedUnverified { .. }
+                | ResultMsg::Verified(Evidence {
+                    verdict: Verdict::Uncertain { .. },
+                    ..
+                }),
+            ) => None,
+            _ => m.refusal,
+        };
+        let state = match (refusal, result) {
+            (Some(code), Ok(ResultMsg::Block(BlockOutcome::Completed { completed_steps })))
+                if discard_images =>
+            {
                 RequestState::Submitted(Box::new(SubmitReply {
-                    outcome: SubmissionOutcome::Block(outcome),
+                    review_progress: None,
+                    outcome: SubmissionOutcome::Block(BlockOutcome::Aborted {
+                        completed_steps,
+                        planned_steps: 0,
+                        state: self.status.state,
+                        reason: code.label().into(),
+                    }),
                     observation: None,
                 }))
             }
+            (
+                Some(code),
+                Ok(ResultMsg::Block(BlockOutcome::Aborted {
+                    completed_steps,
+                    planned_steps,
+                    state,
+                    ..
+                })),
+            ) if completed_steps > 0
+                || m.workflow
+                || m.incomplete
+                || reviewing
+                || m.reply.is_none()
+                || code == RefusalCode::ConfirmationUnavailable =>
+            {
+                // A bare refusal would lose already executed steps. Never echo
+                // free-form failure detail or a frame from the aborted block.
+                RequestState::Submitted(Box::new(SubmitReply {
+                    review_progress: None,
+                    outcome: SubmissionOutcome::Block(BlockOutcome::Aborted {
+                        completed_steps,
+                        planned_steps,
+                        state,
+                        reason: code.label().into(),
+                    }),
+                    observation: None,
+                }))
+            }
+            (_, Err(ControlError::Blocked(state))) if matches!(m.id, RequestKey::Legacy(_)) => {
+                legacy_rejection(crate::host::Rejection::Blocked(state))
+            }
             (Some(code), _) => RequestState::Refused(code),
             (_, Ok(msg)) => RequestState::Submitted(Box::new(SubmitReply {
+                review_progress: self
+                    .block
+                    .as_ref()
+                    .filter(|_| reviewing)
+                    .map(block::BlockRun::progress),
                 outcome: SubmissionOutcome::from_result(
                     msg,
                     self.status.review_id,
@@ -962,11 +1220,32 @@ impl Owner {
             })),
             (_, Err(_)) => RequestState::Refused(InputUnavailable),
         };
-        self.remote.registry.settle(m.client, m.id, state.clone());
-        if let Some(tx) = m.reply.take() {
-            let _ = tx.send(Ok(ExternalReply::Result(state)));
+        if erase_protected {
+            // The current caller still gets its receipt. No canonical payload survives.
+            self.remote.registry.forget_protected(m.client, m.id);
+        } else {
+            self.remote.registry.settle(m.client, m.id, state.clone());
         }
-        if reviewing {
+        if let Some(tx) = m.reply.take() {
+            let outgoing = match state {
+                RequestState::Submitted(reply) if m.workflow && !discard_images && !reviewing => {
+                    if !matches!(
+                        reply.outcome,
+                        SubmissionOutcome::Block(BlockOutcome::Completed { .. })
+                    ) {
+                        m.checkpoints.clear();
+                    }
+                    ExternalReply::Workflow {
+                        reply,
+                        checkpoints: std::mem::take(&mut m.checkpoints),
+                    }
+                }
+                state => ExternalReply::Result(state),
+            };
+            let _ = tx.send(Ok(outgoing));
+        }
+        m.checkpoints.clear();
+        if reviewing && !discard_images {
             self.remote
                 .transition(InReview(ReviewId(self.status.review_id.unwrap())));
             self.remote.inflight = Some(m);
@@ -1041,6 +1320,130 @@ impl Owner {
 
 #[cfg(test)]
 #[tokio::test]
+async fn first_step_partial_or_uncertain_refusal_keeps_a_sanitized_block_receipt() {
+    use crate::models::routing::{RoutingConfig, build_models};
+    for dispatch in [DispatchDisposition::Partial, DispatchDisposition::Uncertain] {
+        let mut owner = Owner::new(
+            ControlConfig::default(),
+            Arc::new(crate::desktop::FakeDesktop::new()),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            None,
+            build_models(&RoutingConfig::default()).unwrap(),
+            ControlRuntime::default(),
+        );
+        let (tx, rx) = oneshot::channel();
+        let client = owner
+            .remote
+            .registry
+            .register_client(Instant::now())
+            .client_scope;
+        owner.remote.inflight = Some(Mutation {
+            checkpoints: Vec::new(),
+            workflow: false,
+            client,
+            id: crate::host::RequestId(1).into(),
+            hold: None,
+            refusal: None,
+            incomplete: false,
+            reply: Some(tx),
+        });
+        owner.begin_turn();
+        let reply = Destination {
+            external: true,
+            ..Destination::new(owner.proposal_origin())
+        };
+        let block = ActionBlock::new(vec![ActionBlockStep::TypeText {
+            text: "secret".into(),
+        }])
+        .unwrap();
+        let (run, first) = block::BlockRun::start(block, None, 1, false);
+        owner.block = Some(run);
+        owner.open_attempt(&reply, &first);
+        let a = owner.attempt.as_ref().unwrap();
+        a.mark(1, dispatch);
+        a.refuse(RefusalCode::ProtectedEntry);
+        owner.record_policy();
+        owner
+            .complete(
+                Completion::Submitted(
+                    reply,
+                    None,
+                    None,
+                    Ok(ResultMsg::AppliedUnverified {
+                        receipt: Receipt {
+                            observation_id: 1,
+                            started_at: Instant::now(),
+                            completed_at: Instant::now(),
+                        },
+                        reason: "sensitive detail".into(),
+                    }),
+                ),
+                None,
+            )
+            .await;
+        let ExternalReply::Result(RequestState::Submitted(reply)) = rx.await.unwrap().unwrap()
+        else {
+            panic!("lost the aborted block")
+        };
+        assert!(reply.observation.is_none());
+        assert!(
+            matches!(&reply.outcome, SubmissionOutcome::Block(BlockOutcome::Aborted {
+            completed_steps: 0, planned_steps: 1, state: Paused, reason,
+        }) if reason == "protected_entry"),
+            "{reply:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn refusal_cannot_replace_an_uncertain_verdict() {
+    use crate::models::routing::{RoutingConfig, build_models};
+
+    let mut owner = Owner::new(
+        ControlConfig::default(),
+        Arc::new(crate::desktop::FakeDesktop::new()),
+        Arc::new(crate::overlay::FakeOverlay::new()),
+        None,
+        build_models(&RoutingConfig::default()).unwrap(),
+        ControlRuntime::default(),
+    );
+    let (tx, rx) = oneshot::channel();
+    owner.remote.inflight = Some(Mutation {
+        checkpoints: Vec::new(),
+        workflow: false,
+        client: owner
+            .remote
+            .registry
+            .register_client(Instant::now())
+            .client_scope,
+        id: crate::host::RequestId(1).into(),
+        hold: None,
+        refusal: Some(RefusalCode::StaleTarget),
+        incomplete: false,
+        reply: Some(tx),
+    });
+    let verdict = Verdict::Uncertain {
+        reason: "Target changed".into(),
+    };
+    owner.external_result(
+        Ok(ResultMsg::Verified(Evidence {
+            observation_id: 42,
+            verdict: verdict.clone(),
+            elapsed: Duration::ZERO,
+        })),
+        None,
+    );
+    let ExternalReply::Result(RequestState::Submitted(reply)) = rx.await.unwrap().unwrap() else {
+        panic!("lost the submitted receipt")
+    };
+    assert!(matches!(reply.outcome, SubmissionOutcome::Applied {
+        receipt, verification: crate::host::Assessment::Evidence(actual)
+    } if receipt.observation_id == 42 && actual == verdict));
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn registered_read_scope_and_derived_view_do_not_allocate_frames() {
     use crate::{
         desktop::FakeDesktop,
@@ -1099,4 +1502,72 @@ async fn registered_read_scope_and_derived_view_do_not_allocate_frames() {
         .unwrap();
     assert!(control.observation_access(client).await.is_err());
     control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn clean_controller_disconnect_releases_its_held_key() {
+    use crate::host::RequestId;
+    let (host, desktop) = crate::host::local::test_host().await;
+    let owner = host.control();
+    let connection = owner
+        .connect_local(ConnectionScope::Controller)
+        .await
+        .unwrap();
+    let client = connection.binding().registration_id;
+    owner
+        .request(ExternalRequest::BeginTurn {
+            client,
+            request_id: RequestId(1),
+        })
+        .await
+        .unwrap();
+    let ExternalReply::Image { viewport, .. } = host
+        .request(ExternalRequest::Observe {
+            client,
+            include_image: true,
+            monitor_id: None,
+            roi: None,
+            max_size: None,
+            since_observation_id: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("missing source")
+    };
+    let hold = host.request(ExternalRequest::Act {
+        client,
+        request_id: RequestId(2),
+        action: ActRequest {
+            observation: viewport.source,
+            coordinates: Default::default(),
+            options: Default::default(),
+            action: ExternalAction::Hold(HoldSpec {
+                duration_ms: 1000.try_into().unwrap(),
+                inputs: HeldGroup::Keys {
+                    keys: HeldKeys::One(["a".into()]),
+                    modifier: None,
+                },
+            }),
+        },
+    });
+    let disconnect = async {
+        while desktop.held_keys().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        owner
+            .disconnect_local(connection.binding().connection_id)
+            .await;
+    };
+    let (reply, ()) = tokio::time::timeout(Duration::from_millis(750), async {
+        tokio::join!(hold, disconnect)
+    })
+    .await
+    .unwrap();
+    reply.unwrap();
+    assert!(desktop.held_keys().is_empty());
+    let status = owner.status().await.unwrap();
+    assert_eq!(status.pause_cause, Some(PauseCause::ExternalInput));
+    assert_eq!(status.grant_owner, None);
+    owner.stop().await.unwrap();
 }

@@ -5,7 +5,9 @@ use tokio::time::Instant;
 
 use super::{HostError, ObserveResult, ReviewId, SubmitOptions, SubmitReply};
 use crate::{
-    control::{HoldSpec, PauseCause, ProposalOrigin, RefusalCode, SessionState, StepRef, Update},
+    control::{
+        Envelope, HoldSpec, PauseCause, ProposalOrigin, RefusalCode, SessionState, StepRef, Update,
+    },
     decimal,
     desktop::{
         CoordinateSpace, NormPoint, ObservationRef, ObservationViewport, Rect, SemanticSnapshot,
@@ -21,7 +23,7 @@ mod registry;
 mod requests;
 
 pub use registry::{ExternalRegistry, ExternalRoute};
-pub use requests::{MAX_REQUEST_BYTES, MAX_REQUEST_RECORDS};
+pub use requests::{MAX_REQUEST_BYTES, MAX_REQUEST_RECORDS, RequestKey};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ClientId(pub uuid::Uuid);
@@ -32,6 +34,7 @@ pub struct RequestId(#[serde(with = "decimal")] pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandDestination {
     LocalBrain,
+    AgentShell,
     External(ClientId),
 }
 
@@ -84,6 +87,10 @@ pub struct HostOperations {
     pub take_command: bool,
     pub companion: bool,
     pub read_session_events: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflow_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desktop_post_v1: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,6 +104,9 @@ pub struct HostCapabilities {
     pub client_scope: ClientId,
     pub action_admission: bool,
     pub text_entry: bool,
+    /// Owner policy at negotiation time. Absence means the policy is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::control::ReviewStatus>,
 }
 
 impl HostCapabilities {
@@ -113,6 +123,8 @@ impl HostCapabilities {
             caps.operations.release = false;
             caps.action_admission = false;
         }
+        caps.operations.workflow_v1 &= caps.operations.act && surface.kind == SurfaceKind::Native;
+        caps.operations.desktop_post_v1 &= caps.operations.act;
         if surface.kind != SurfaceKind::Native {
             caps.text_entry &= surface.gestures.text;
             surface.gestures.text = caps.text_entry;
@@ -162,6 +174,9 @@ pub struct SecondaryStatus {
     pub recording: bool,
     pub microphone_active: bool,
     pub pending_review: bool,
+    /// Current Owner policy, independent of any pending confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::control::ReviewStatus>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -169,6 +184,7 @@ pub struct SecondaryStatus {
 pub enum ExternalAction {
     Update(Update),
     Hold(HoldSpec),
+    Workflow(Box<crate::control::Workflow>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -200,6 +216,16 @@ fn include_image_default() -> bool {
 pub enum ExternalRequest {
     ReleaseAll,
     RegisterClient,
+    Capabilities {
+        client: ClientId,
+    },
+    BindShell {
+        client: ClientId,
+        run_id: uuid::Uuid,
+        session_id: String,
+        instance_id: uuid::Uuid,
+        surface: crate::surface::SurfaceBindingRef,
+    },
     RetireClient {
         client: ClientId,
     },
@@ -236,6 +262,12 @@ pub enum ExternalRequest {
         client: ClientId,
         request_id: RequestId,
         action: ActRequest,
+    },
+    LegacySubmit {
+        client: ClientId,
+        envelope: Envelope,
+        update: Update,
+        options: SubmitOptions,
     },
     Release {
         client: ClientId,
@@ -274,6 +306,26 @@ pub enum ExternalRequest {
 }
 
 impl ExternalRequest {
+    pub(crate) fn required_extensions(&self) -> Option<(ClientId, bool, bool)> {
+        let (client, workflow, post) = match self {
+            Self::Act { client, action, .. } => match &action.action {
+                ExternalAction::Workflow(_) => (*client, true, action.options.return_observation),
+                ExternalAction::Update(update) => {
+                    (*client, false, action.options.extended_post(update))
+                }
+                _ => return None,
+            },
+            Self::LegacySubmit {
+                client,
+                options,
+                update,
+                ..
+            } => (*client, false, options.extended_post(update)),
+            _ => return None,
+        };
+        (workflow || post).then_some((client, workflow, post))
+    }
+
     /// Validate before selecting either the local or attached observation path.
     pub fn validate_selectors(&self) -> Result<(), HostError> {
         if let Self::Observe {
@@ -306,13 +358,21 @@ pub enum CanonicalMutation {
     TakeCommand,
     Annotate(AnnotationRequest),
     Act(ActRequest),
+    LegacySubmit {
+        envelope: Envelope,
+        update: Update,
+        options: SubmitOptions,
+    },
     Release(StepRef),
-    Finish { turn_id: u64 },
+    Finish {
+        turn_id: u64,
+    },
 }
 
 pub struct RequestRecord {
-    pub request_id: RequestId,
-    pub canonical: CanonicalMutation,
+    pub request_id: RequestKey,
+    /// Erased when a shell retires, leaving only the outcome and its identity.
+    pub canonical: Option<CanonicalMutation>,
     pub state: RequestState,
 }
 
@@ -328,6 +388,18 @@ pub enum RequestState {
     Refused(RefusalCode),
 }
 
+impl RequestState {
+    pub(crate) fn is_pending(&self) -> bool {
+        match self {
+            Self::Pending | Self::InFlight(_) => true,
+            Self::Submitted(reply) => {
+                matches!(reply.outcome, super::SubmissionOutcome::Reviewing(_))
+            }
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExternalReply {
@@ -338,9 +410,53 @@ pub enum ExternalReply {
     },
     Semantic(SemanticSnapshot),
     Result(RequestState),
+    Workflow {
+        reply: Box<SubmitReply>,
+        checkpoints: Vec<(u8, super::HostObservation)>,
+    },
     Status(SecondaryStatus),
     Events(Vec<SessionEvent>),
     Acknowledged,
+}
+
+impl ExternalReply {
+    /// Do not let an invalid optional image set erase a landed receipt.
+    pub(crate) fn check_workflow_images(&mut self) {
+        use crate::control::{BlockOutcome, block::*};
+        let Self::Workflow { reply, checkpoints } = self else {
+            return;
+        };
+        let completed = match reply.outcome {
+            super::SubmissionOutcome::Block(BlockOutcome::Completed { completed_steps }) => {
+                completed_steps
+            }
+            super::SubmissionOutcome::Block(BlockOutcome::Aborted { .. }) => 0,
+            _ => {
+                checkpoints.clear();
+                reply.observation = None;
+                return;
+            }
+        };
+        let mut previous = 0;
+        if checkpoints.len() > MAX_WORKFLOW_CHECKPOINTS
+            || checkpoints.iter().any(|(ordinal, frame)| {
+                let invalid = *ordinal <= previous
+                    || usize::from(*ordinal) >= completed
+                    || frame.image.len() > MAX_WORKFLOW_JPEG_BYTES;
+                previous = *ordinal;
+                invalid
+            })
+        {
+            checkpoints.clear();
+        }
+        if reply
+            .observation
+            .as_ref()
+            .is_some_and(|frame| frame.image.len() > MAX_WORKFLOW_JPEG_BYTES)
+        {
+            reply.observation = None;
+        }
+    }
 }
 
 pub trait ExternalHost: Send + Sync {

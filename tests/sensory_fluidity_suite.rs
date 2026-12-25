@@ -748,7 +748,12 @@ impl Motor for SlowReader {
                             timed_pointer_states: vec![row(120, 0.3, false)],
                         }
                     }
-                    _ => return None,
+                    _ => {
+                        // The in-flight read stays blocked until cancelled. A new
+                        // capture after the final move can now complete.
+                        io.stall_capture.store(false, Ordering::Relaxed);
+                        return None;
+                    }
                 };
                 Some((Ok(event), (input, io, burst + 1)))
             },
@@ -1297,6 +1302,51 @@ impl Motor for NotifyMotor {
             }
         }))
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_move_refreshes_a_frame_taken_between_two_samples() {
+    let io = harness(vec![]);
+    let gate = Arc::new(Notify::new());
+    gate.notify_one();
+    let motor = Arc::new(NotifyMotor {
+        gate,
+        second_burst_gate: None,
+        rows: vec![row(0, 0.1, false), row(60, 0.7, false)],
+        second_rows: vec![],
+        on_second_burst_yield_delay_ms: None,
+    });
+    let control = start_control(
+        support::config(),
+        io.clone(),
+        io.clone(),
+        None,
+        ModelBundle {
+            decider: Arc::new(NoopDecider),
+            speech: io.clone(),
+            brain: io.clone(),
+            motor,
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap();
+    let result = submit(&control, Action::Move { target: query() })
+        .await
+        .unwrap();
+    assert!(matches!(result, ResultMsg::Executed { .. }));
+    // The producer samples once at ~33 ms before the final move at 60 ms.
+    let trace = io
+        .trace
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|e| matches!(*e, "observe" | "apply"))
+        .collect::<Vec<_>>();
+    assert_eq!(trace, ["observe", "apply", "observe", "apply", "observe"]);
+    assert_eq!(control.status().await.unwrap().observation_id, Some(3));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2002,23 +2052,27 @@ async fn sampled_press_preflights_the_intended_anchor_without_probing_motion_tic
         row(20, 0.7, true),
         row(40, 0.7, false),
     ])]);
-    io.preflight.lock().unwrap().push_back(CheckResult::Changed);
+    io.preflight
+        .lock()
+        .unwrap()
+        .extend([CheckResult::Matched, CheckResult::Changed]);
     let mut cfg = support::config();
     cfg.session_events.enabled = true;
     let control = io.start_with_config(cfg).await;
     let result = submit(&control, clicks(1)).await.unwrap();
-    assert!(matches!(result, ResultMsg::Failed(reason) if reason == "stale_target"));
-    let expected_anchor = row(20, 0.7, true)
-        .state
-        .point
-        .to_pixel(Rect {
-            x: -20,
-            y: 10,
-            width: 640,
-            height: 480,
-        })
-        .unwrap();
-    assert_eq!(*io.probes.lock().unwrap(), [Some(expected_anchor)]);
+    assert!(
+        matches!(&result, ResultMsg::AppliedUnverified { reason, .. } if reason == "stale_target")
+    );
+    assert_eq!(result.wire_payload()["retryable"], false);
+    let bounds = Rect {
+        x: -20,
+        y: 10,
+        width: 640,
+        height: 480,
+    };
+    let move0 = row(0, 0.2, false).state.point.to_pixel(bounds).unwrap();
+    let press = row(20, 0.7, true).state.point.to_pixel(bounds).unwrap();
+    assert_eq!(*io.probes.lock().unwrap(), [Some(move0), Some(press)]);
     {
         let applied = io.applied.lock().unwrap();
         assert!(matches!(

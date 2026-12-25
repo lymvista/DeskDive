@@ -1,16 +1,22 @@
 use super::*;
 use crate::{
     config::{
-        ProbeStage, ProbeStatus, ProviderProbeResult, default_config_dir,
+        ProbeStage, ProbeStatus, ProviderProbeResult, SecretValue, default_config_dir,
         persist::{save_recording_settings, save_runtime_settings_patch},
     },
     control::SessionResetOutcome,
+    daemon::{CurrentStatus, LocalIpcClient},
     overlay::{HudOptions, companion::SkinCatalog},
+    telemetry::ledger::HistoryStamp,
 };
 use crossterm::event::{self, Event, KeyEventKind, KeyModifiers};
-use futures::{FutureExt, StreamExt, stream::FuturesUnordered};
-use std::{process::Stdio, time::Duration};
-use tokio::{process::Command, time::timeout};
+use futures::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Fuse, FusedFuture},
+    stream::FuturesUnordered,
+};
+use std::{collections::VecDeque, process::Stdio, time::Duration};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -72,6 +78,10 @@ impl Console {
         app.models.set_config(cfg);
         app
     }
+    fn live_review(&self) -> Option<crate::control::ReviewStatus> {
+        self.status.as_ref()?.session.supervision.as_ref()?.review
+    }
+
     fn preferences(&self) -> Vec<Hint> {
         PREFERENCES
             .into_iter()
@@ -195,6 +205,23 @@ impl Console {
                         ))
                     }
                 }
+                b.blank();
+                let review = if self.connection == Connection::Connected {
+                    self.live_review()
+                } else {
+                    Some(setup::configured_review(&self.models.cfg))
+                };
+                setup::posture(b, ui, review);
+                let cfg_label = if self.connection == Connection::Connected {
+                    t(K::TuiClientConfigPath)
+                } else {
+                    t(K::CliConfiguration)
+                };
+                b.push(format!(
+                    "{cfg_label}    {}",
+                    ui.safe(&self.models.path.to_string_lossy())
+                ));
+                b.push(t(K::ModelsNextStart));
                 if sys.skins_error {
                     b.blank();
                     b.push(t(K::SkinDiscoveryFailed))
@@ -283,11 +310,14 @@ impl Console {
         &sys.scroll
     }
     pub fn paste(&mut self, text: &str) {
-        if let Some(draft) = self.uplink.as_mut().and_then(|job| job.draft.as_mut()) {
-            draft.insert(text);
-            return;
-        }
         match self.tab {
+            Tab::Live => {
+                if let Some(editor) = &mut self.prompt.editor
+                    && let Some(line) = paste_line(text)
+                {
+                    editor.insert(line);
+                }
+            }
             Tab::Models => self.models.paste(text),
             Tab::System => {
                 if let Some(editor) = &mut self.system.editing {
@@ -299,40 +329,10 @@ impl Console {
     }
     pub fn handle(&mut self, key: KeyCode) -> Action {
         self.notice = None;
-        if let Some(job) = &mut self.uplink
-            && let Some(editor) = &mut job.draft
-        {
-            match key {
-                Esc => job.draft = None,
-                Enter if editor.value.trim().is_empty() => self.notice = Some(K::ModelsRequired),
-                Enter => {
-                    job.sending = true;
-                    let text = job.draft.take().unwrap().value;
-                    return Action::Request(IpcRequest::UplinkSteer {
-                        job_ref: job.job_ref,
-                        text,
-                    });
-                }
-                _ => editor.key(key),
-            }
-            return Action::None;
-        }
         let ui = self.ui();
         let scroll = &self.scroll[self.tab as usize];
         let page = scroll.page.get().max(1);
         if self.root() {
-            if key == Enter
-                && self.connection == Connection::Connected
-                && let Some(job) = &mut self.uplink
-                && job.capabilities.steer
-                && !job.sending
-                && (self.tab == Tab::Live
-                    || (self.tab == Tab::Models
-                        && self.models.selected_uplink() == Some(&job.name)))
-            {
-                job.draft = Some(Editor::default());
-                return Action::None;
-            }
             match key {
                 Char('q') => return Action::Quit,
                 Char(n @ '1'..='4') => {
@@ -402,12 +402,22 @@ impl Console {
                     return Action::Request(IpcRequest::StatusCurrent);
                 }
                 Connection::Connected => {
+                    if let Some(action) = self.foreground_key(key, page) {
+                        return action;
+                    }
+                    let scroll = &self.scroll[Tab::Live as usize];
                     let resumable = self
                         .status
                         .as_ref()
                         .is_some_and(|s| resumable(s.session.state));
                     match key {
                         Char('p') if !resumable => return Action::Request(IpcRequest::Pause),
+                        Char('r')
+                            if resumable
+                                && self.live_review().is_some_and(|r| r.local_resume_required) =>
+                        {
+                            self.notice = Some(K::ReviewLocalResumeRequired);
+                        }
                         Char('r') if resumable => return Action::Request(IpcRequest::Resume),
                         Char('u') => {
                             return Action::Request(IpcRequest::UpdateSettings(
@@ -470,13 +480,12 @@ impl Console {
                             } else if self.connection != Connection::Connected {
                                 self.notice = Some(K::LiveNeedsDaemon)
                             } else if self.status.as_ref().is_some_and(|s| {
-                                s.permission_pending
-                                    || !matches!(
-                                        s.session.state,
-                                        SessionState::Ready
-                                            | SessionState::Listening
-                                            | SessionState::Paused
-                                    )
+                                !matches!(
+                                    s.session.state,
+                                    SessionState::Ready
+                                        | SessionState::Listening
+                                        | SessionState::Paused
+                                )
                             }) {
                                 self.notice = Some(K::PanelReplayBusy)
                             } else {
@@ -679,9 +688,9 @@ impl Console {
         }
         Action::None
     }
-    fn activity_refresh(&mut self, ledger: &JsonlLedger) {
-        if self.tab == Tab::Activity {
-            match ledger.usage_summary(1) {
+    fn apply_activity(&mut self, update: ActivityUpdate) {
+        if let Some(usage) = update.usage {
+            match usage {
                 Ok(summary) => {
                     self.usage = summary;
                     self.activity.usage_error = false
@@ -689,10 +698,9 @@ impl Console {
                 Err(_) => self.activity.usage_error = true,
             }
         }
-        if matches!(self.tab, Tab::Live | Tab::Activity) {
-            match ledger.history_records(7) {
-                Ok(mut records) => {
-                    records.sort_by_key(|r| std::cmp::Reverse(r.timestamp_ms));
+        if let Some(history) = update.history {
+            match history {
+                Ok(records) => {
                     self.activity.history_error = false;
                     let previous = self.history.get(self.activity.selected);
                     let same = previous.and_then(|old| {
@@ -714,122 +722,52 @@ impl Console {
             }
         }
     }
+    pub fn receive_current(&mut self, current: CurrentStatus) {
+        self.receive_with_handoff(
+            &IpcRequest::StatusCurrent,
+            Ok(IpcResponse::Status(current.status)),
+            current.handoff_stop_failed,
+        );
+    }
+
     pub fn receive(&mut self, request: &IpcRequest, result: io::Result<IpcResponse>) {
-        match request {
-            IpcRequest::Status | IpcRequest::StatusCurrent => {
-                if let Ok(IpcResponse::Status(data)) = &result
-                    && self
-                        .status
-                        .as_ref()
-                        .is_some_and(|old| old.instance == data.instance)
-                    && data.settings.revision < self.settings.revision
-                {
-                    return;
-                }
-                // A still notice belongs to one snapshot. Never carry a previous
-                // review or save result into the next status or a disconnected view.
-                if self.notice.is_some_and(|k| STILL_NOTICES.contains(&k)) {
-                    self.notice = None;
-                }
-            }
-            IpcRequest::UplinkList => {
-                if self.connection != Connection::Connected
-                    || self.status.as_ref().is_none_or(|s| s.active_jobs == 0)
-                {
-                    return;
-                }
-                let Ok(IpcResponse::Uplinks(list)) = result else {
-                    return;
-                };
-                let active = list
-                    .into_iter()
-                    .find_map(|info| Some((info.active_job?, info)));
-                match active {
-                    Some((job_ref, info)) => {
-                        if let Some(job) = &mut self.uplink
-                            && job.job_ref == job_ref
-                        {
-                            job.capabilities = info.capabilities;
-                        } else {
-                            self.uplink = Some(UplinkJob {
-                                name: info.name,
-                                job_ref,
-                                capabilities: info.capabilities,
-                                latest: None,
-                                cursor: 0,
-                                draft: None,
-                                sending: false,
-                            });
-                        }
-                    }
-                    None => self.uplink = None,
-                }
+        self.receive_with_handoff(request, result, None);
+    }
+
+    fn receive_with_handoff(
+        &mut self,
+        request: &IpcRequest,
+        result: io::Result<IpcResponse>,
+        handoff_stop_failed: Option<bool>,
+    ) {
+        if matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent) {
+            if let Ok(IpcResponse::Status(data)) = &result
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|old| old.instance == data.instance)
+                && data.settings.revision < self.settings.revision
+            {
                 return;
             }
-            IpcRequest::UplinkProgress {
-                job_ref, after_seq, ..
-            } => {
-                if let Some(job) = &mut self.uplink
-                    && job.job_ref == *job_ref
-                    && job.cursor == *after_seq
-                    && let Ok(IpcResponse::UplinkProgress(page)) = result
-                    && page.job_ref == *job_ref
-                    && page.next_cursor >= job.cursor
-                {
-                    if let Some(entry) = page
-                        .entries
-                        .into_iter()
-                        .filter(|entry| entry.seq > job.cursor && !entry.message.trim().is_empty())
-                        .max_by_key(|entry| entry.seq)
-                    {
-                        job.latest = Some(
-                            entry
-                                .message
-                                .chars()
-                                .take(512)
-                                .map(|c| if c.is_control() { ' ' } else { c })
-                                .collect(),
-                        );
-                    }
-                    job.cursor = page.next_cursor;
-                    if page.finished {
-                        job.capabilities.steer = false;
-                        job.draft = None;
-                    }
-                }
-                return;
+            // A still notice belongs to one snapshot. Never carry a previous
+            // review or save result into the next status or a disconnected view.
+            if self.notice.is_some_and(|k| STILL_NOTICES.contains(&k)) {
+                self.notice = None;
             }
-            IpcRequest::UplinkSteer { job_ref, .. } => {
-                if let Some(job) = &mut self.uplink
-                    && job.job_ref == *job_ref
-                {
-                    job.sending = false;
-                }
-                self.notice = Some(match result {
-                    Ok(IpcResponse::Steered(receipt)) if receipt.job_ref == *job_ref => {
-                        receipt.delivery.message()
-                    }
-                    Ok(IpcResponse::Error { code, .. }) if code == "steer_timeout" => {
-                        K::TuiTimedOut
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::TimedOut => K::TuiTimedOut,
-                    _ => K::UplinkSteerFailed,
-                });
-                return;
+        }
+        if let IpcRequest::Shell(req) = request {
+            if let Some(message) = self.prompt.receive(req, &result) {
+                self.notice = Some(message);
             }
-            _ => {}
+            return;
         }
         let status = matches!(request, IpcRequest::Status | IpcRequest::StatusCurrent);
+        if status && !matches!(result, Ok(IpcResponse::Status(_))) {
+            self.prompt = Default::default();
+        }
         let failure = match result {
             Ok(IpcResponse::Status(data)) if status => {
-                if data.active_jobs == 0
-                    || self
-                        .status
-                        .as_ref()
-                        .is_some_and(|s| s.instance != data.instance)
-                {
-                    self.uplink = None;
-                }
                 if let Some(previous) = &self.status
                     && (previous.recording.state != data.recording.state
                         || previous.recording.error_code != data.recording.error_code)
@@ -849,6 +787,16 @@ impl Console {
                 if let Some(notice) = data.still_export {
                     self.notice = Some(notice.message_key());
                 }
+                self.handoff_stop_failed = handoff_stop_failed == Some(true);
+                if self.handoff_stop_failed {
+                    self.notice = Some(K::HandoffStopFailedNotice);
+                } else if matches!(
+                    self.notice,
+                    Some(K::ReviewLocalResumeRequired | K::HandoffStopFailedNotice)
+                ) {
+                    self.notice = None;
+                }
+                self.prompt.sync(self.status.as_ref(), &data);
                 self.settings = data.settings.clone();
                 self.status = Some(data);
                 self.connection = Connection::Connected;
@@ -873,7 +821,6 @@ impl Console {
             },
             Err(e) => match e.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused if status => {
-                    self.uplink = None;
                     if self.connection != Connection::Starting {
                         self.connection = Connection::Stopped
                     }
@@ -921,7 +868,18 @@ impl Console {
                 }
                 return;
             }
-            Ok(IpcResponse::Reset(SessionResetOutcome::Reset { .. })) => K::TuiResetDone,
+            Ok(IpcResponse::Reset(SessionResetOutcome::Reset { .. })) => {
+                self.prompt = Default::default();
+                K::TuiResetDone
+            }
+            Ok(
+                IpcResponse::CommandOutcome(outcome) | IpcResponse::PromptReport { outcome, .. },
+            ) => {
+                if outcome.is_success() {
+                    return;
+                }
+                K::ActivityFailed
+            }
             Ok(IpcResponse::Reset(_)) => K::TuiResetBlocked,
             Ok(IpcResponse::Accepted) if matches!(request, IpcRequest::ReplayHistory { .. }) => {
                 K::ReplayHint
@@ -930,37 +888,15 @@ impl Console {
             _ => K::TuiUnavailable,
         };
         if status {
-            self.uplink = None;
             self.connection = Connection::Unavailable(failure)
         } else {
             self.notice = Some(failure)
         }
     }
     pub async fn send(&mut self, ipc: &dyn DaemonIpc, request: IpcRequest) -> io::Result<()> {
-        self.receive(&request, ipc.request(request.clone()).await);
+        let (result, failed) = request_with_handoff(ipc, &request).await;
+        self.receive_with_handoff(&request, result, failed);
         Ok(())
-    }
-
-    // Ask for one bounded page per status interval while a job is active.
-    // These read replies must not trigger another status refresh.
-    fn uplink_poll(&self, previous: &IpcRequest) -> Option<IpcRequest> {
-        if self.connection != Connection::Connected || self.status.as_ref()?.active_jobs == 0 {
-            return None;
-        }
-        match previous {
-            IpcRequest::StatusCurrent => Some(IpcRequest::UplinkList),
-            IpcRequest::UplinkList => {
-                let job = self.uplink.as_ref()?;
-                job.capabilities
-                    .progress
-                    .then_some(IpcRequest::UplinkProgress {
-                        job_ref: job.job_ref,
-                        after_seq: job.cursor,
-                        limit: Some(32),
-                    })
-            }
-            _ => None,
-        }
     }
 }
 
@@ -1101,6 +1037,8 @@ struct Restore {
 }
 impl Restore {
     fn restore(&self) {
+        #[cfg(target_os = "macos")]
+        let _ = crossterm::execute!(io::stdout(), event::DisableFocusChange);
         if self.paste {
             let _ = crossterm::execute!(io::stdout(), event::DisableBracketedPaste);
         }
@@ -1112,7 +1050,8 @@ impl Drop for Restore {
         self.restore()
     }
 }
-fn input() -> tokio::sync::mpsc::Receiver<io::Result<Event>> {
+type InputEvents = tokio::sync::mpsc::Receiver<io::Result<Event>>;
+fn input() -> InputEvents {
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::task::spawn_blocking(move || {
         while !tx.is_closed() {
@@ -1129,23 +1068,160 @@ fn input() -> tokio::sync::mpsc::Receiver<io::Result<Event>> {
     });
     rx
 }
-fn key(
-    event: Event,
-    paste: impl FnOnce(&str),
-) -> Result<Option<KeyCode>, crate::cli::ExitStatusCode> {
-    if let Event::Paste(value) = event {
-        paste(&value);
-        return Ok(None);
-    }
-    if let Event::Key(k) = event
-        && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-    {
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c') {
-            return Err(crate::cli::ExitStatusCode::SigInt);
+
+/// Read the entire clipboard or discard it, including any partial output on failure.
+pub async fn read_clipboard(mut cmd: Command) -> Option<SecretValue> {
+    const MAX_BYTES: u64 = 64 * 1024;
+    timeout(Duration::from_millis(500), async {
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut text = String::new();
+        let bytes = child
+            .stdout
+            .take()?
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut text)
+            .await
+            .ok()?;
+        if bytes as u64 > MAX_BYTES || !child.wait().await.ok()?.success() {
+            return None;
         }
-        return Ok(Some(k.code));
+        Some(SecretValue::new(text))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+type KeyResult = io::Result<Result<Option<KeyCode>, crate::cli::ExitStatusCode>>;
+
+pub struct PendingPaste {
+    read: Fuse<BoxFuture<'static, Option<SecretValue>>>,
+    keys: VecDeque<KeyCode>,
+    editing: bool,
+}
+impl Default for PendingPaste {
+    fn default() -> Self {
+        Self {
+            read: Fuse::terminated(),
+            keys: VecDeque::new(),
+            editing: false,
+        }
     }
-    Ok(None)
+}
+impl PendingPaste {
+    pub fn new(
+        read: impl Future<Output = Option<SecretValue>> + Send + 'static,
+        editing: bool,
+    ) -> Self {
+        Self {
+            read: read.boxed().fuse(),
+            keys: VecDeque::new(),
+            editing,
+        }
+    }
+
+    pub async fn console(&mut self, app: &mut Console, events: &mut InputEvents) -> KeyResult {
+        let live_editor = app.tab == Tab::Live && app.prompt.editor.is_some();
+        let accepts_paste = live_editor || app.tab == Tab::Models && app.models.accepts_paste();
+        self.next(
+            events,
+            accepts_paste,
+            live_editor || app.models.writing(),
+            |s| app.paste(s),
+        )
+        .await
+    }
+
+    async fn next(
+        &mut self,
+        events: &mut InputEvents,
+        accepts_paste: bool,
+        editing: bool,
+        paste: impl FnOnce(&str),
+    ) -> KeyResult {
+        // Check again after async replies and after every replayed key. Enter
+        // can close the draft or leave it open after a validation error.
+        if !accepts_paste || self.editing != editing {
+            *self = Self::default();
+        }
+        if self.read.is_terminated()
+            && let Some(key) = self.keys.pop_front()
+        {
+            return Ok(Ok(Some(key)));
+        }
+        let event = tokio::select! {
+            // Honor an already buffered Escape or focus change before committing.
+            biased;
+            Some(event) = events.recv() => event?,
+            text = &mut self.read => {
+                // A failed or rejected read must never submit the previous value.
+                if let Some(text) = text.filter(|text| paste_line(text.expose()).is_some()) {
+                    paste(text.expose());
+                    self.editing = true;
+                    return Ok(Ok(self.keys.pop_front()));
+                }
+                self.keys.clear();
+                return Ok(Ok(None));
+            }
+        };
+        Ok(self.key(event, accepts_paste, editing, paste))
+    }
+
+    fn key(
+        &mut self,
+        event: Event,
+        accepts_paste: bool,
+        editing: bool,
+        paste: impl FnOnce(&str),
+    ) -> Result<Option<KeyCode>, crate::cli::ExitStatusCode> {
+        // Never deliver a late clipboard result to a different field or draft.
+        if matches!(event, Event::Paste(_) | Event::FocusLost) {
+            *self = Self::default();
+        }
+        if let Event::Paste(value) = event {
+            paste(SecretValue::new(value).expose());
+            return Ok(None);
+        }
+        if let Event::Key(k) = event
+            && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat)
+        {
+            if cfg!(target_os = "macos")
+                && matches!(k.code, Char('v' | 'V'))
+                && k.modifiers
+                    .intersects(KeyModifiers::SUPER | KeyModifiers::META)
+            {
+                if accepts_paste && k.kind == KeyEventKind::Press {
+                    *self = Self::new(read_clipboard(Command::new("/usr/bin/pbpaste")), editing);
+                }
+                return Ok(None);
+            }
+            if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == Char('c') {
+                *self = Self::default();
+                return Err(crate::cli::ExitStatusCode::SigInt);
+            }
+            if !self.read.is_terminated() {
+                if matches!(
+                    k.code,
+                    Char(_) | Backspace | Delete | Left | Right | Home | End | Enter
+                ) {
+                    if self.keys.len() < 16 {
+                        self.keys.push_back(k.code);
+                    }
+                    return Ok(None);
+                }
+                // Esc and field/tab navigation take effect immediately.
+                *self = Self::default();
+            }
+            return Ok(Some(k.code));
+        }
+        Ok(None)
+    }
 }
 
 pub async fn run(
@@ -1156,24 +1232,117 @@ pub async fn run(
 ) -> Result<crate::cli::ExitStatusCode, Error> {
     run_with_session(path, hud, None, ipc, ledger).await
 }
+struct ActivityUpdate {
+    stamp: Option<HistoryStamp>,
+    history: Option<io::Result<Vec<HistoryRecord>>>,
+    usage: Option<io::Result<UsageSummary>>,
+}
+
+fn read_activity(
+    ledger: &JsonlLedger,
+    previous: Option<HistoryStamp>,
+    usage: bool,
+) -> ActivityUpdate {
+    const DAYS: usize = 7;
+    // Sample before reading. An append during the read invalidates the next tick.
+    let mut stamp = ledger
+        .history_stamp(DAYS, std::time::SystemTime::now())
+        .ok();
+    let history = (stamp.is_none() || stamp != previous).then(|| {
+        let result = ledger.history_records(DAYS).map(|mut records| {
+            records.sort_by_key(|r| std::cmp::Reverse(r.timestamp_ms));
+            records
+        });
+        if result.is_err() {
+            stamp = None;
+        }
+        result
+    });
+    ActivityUpdate {
+        stamp,
+        history,
+        usage: usage.then(|| ledger.usage_summary(1)),
+    }
+}
+
 enum Reply {
-    Ipc(IpcRequest, Box<io::Result<IpcResponse>>, Option<uuid::Uuid>),
+    Activity(Box<ActivityUpdate>),
+    Ipc(
+        IpcRequest,
+        Box<io::Result<IpcResponse>>,
+        Option<uuid::Uuid>,
+        Option<bool>,
+    ),
     Process(Action, Output),
 }
 async fn ipc_call(ipc: &dyn DaemonIpc, request: IpcRequest, instance: Option<uuid::Uuid>) -> Reply {
-    let reply = ipc.request(request.clone()).await;
-    Reply::Ipc(request, Box::new(reply), instance)
+    let (reply, failed) = request_with_handoff(ipc, &request).await;
+    Reply::Ipc(request, Box::new(reply), instance, failed)
+}
+
+async fn request_with_handoff(
+    ipc: &dyn DaemonIpc,
+    request: &IpcRequest,
+) -> (io::Result<IpcResponse>, Option<bool>) {
+    if *request == IpcRequest::StatusCurrent
+        && let Some(endpoint) = ipc.endpoint()
+    {
+        match LocalIpcClient::new(endpoint).current_status().await {
+            Ok(current) => {
+                return (
+                    Ok(IpcResponse::Status(current.status)),
+                    current.handoff_stop_failed,
+                );
+            }
+            // Older v2 peers may only understand Status.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::InvalidData
+                ) =>
+            {
+                return (ipc.request(IpcRequest::Status).await, None);
+            }
+            Err(e) => return (Err(e), None),
+        }
+    }
+    (ipc.request(request.clone()).await, None)
 }
 pub async fn run_with_session(
     path: &Path,
+    hud: HudOptions,
+    session: Option<String>,
+    ipc: &dyn DaemonIpc,
+    ledger: &JsonlLedger,
+) -> Result<crate::cli::ExitStatusCode, Error> {
+    Console::run_with_config(Some(path), hud, session, ipc, ledger).await
+}
+
+impl Console {
+    /// Preserve whether the operator selected a path when starting a new Owner.
+    pub async fn run_with_config(
+        explicit: Option<&Path>,
+        hud: HudOptions,
+        session: Option<String>,
+        ipc: &dyn DaemonIpc,
+        ledger: &JsonlLedger,
+    ) -> Result<crate::cli::ExitStatusCode, Error> {
+        run_console(explicit, hud, session, ipc, ledger).await
+    }
+}
+
+async fn run_console(
+    explicit: Option<&Path>,
     mut hud: HudOptions,
     session: Option<String>,
     ipc: &dyn DaemonIpc,
     ledger: &JsonlLedger,
 ) -> Result<crate::cli::ExitStatusCode, Error> {
     let root = default_config_dir().ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+    let default = root.join("deskdive.toml");
+    let path = explicit.unwrap_or(&default);
     let display = Display::detect();
-    let config = detect_config(path).map_err(|e| {
+    let config = setup::detect_settings(path, explicit.is_some()).map_err(|e| {
         let ui = display.ui(hud.locale);
         ui.text(if e.kind() == io::ErrorKind::InvalidData {
             K::TuiInvalidConfig
@@ -1183,13 +1352,17 @@ pub async fn run_with_session(
         .replace("{path}", &ui.safe(&path.to_string_lossy()))
     })?;
     let mut terminal = ratatui::try_init()?;
+    // An ASCII locale on Unix still needs paste boundaries to distinguish CR from Enter.
     let restore = Restore {
-        paste: !display.ascii,
+        paste: cfg!(unix) || !display.ascii,
     };
     if restore.paste {
         crossterm::execute!(io::stdout(), event::EnableBracketedPaste)?;
     }
+    #[cfg(target_os = "macos")]
+    crossterm::execute!(io::stdout(), event::EnableFocusChange)?;
     let mut events = input();
+    let mut clipboard = PendingPaste::default();
     let cfg = if let Some(cfg) = config {
         cfg
     } else {
@@ -1199,8 +1372,12 @@ pub async fn run_with_session(
         loop {
             terminal.draw(|frame| wizard.render(frame, ""))?;
             tokio::select! {
-                Some(event)=events.recv()=>{
-                    let k=match key(event?,|s|wizard.paste(s)){Ok(Some(k))=>k,Ok(None)=>continue, Err(code)=>return Ok(code)};
+                input = clipboard.next(&mut events, wizard.accepts_paste(), wizard.writing(), |s| wizard.paste(s)) => {
+                    let k = match input? {
+                        Ok(Some(k)) => k,
+                        Ok(None) => continue,
+                        Err(code) => return Ok(code),
+                    };
                     match wizard.handle(k){
                         WizardAction::Continue=>{}
                         WizardAction::Quit=>return Ok(crate::cli::ExitStatusCode::Ok),
@@ -1224,8 +1401,9 @@ pub async fn run_with_session(
     let mut app = Console::open(path, &root, cfg, &hud);
     let mut jobs = FuturesUnordered::new();
     let mut status_in_flight = false;
-    let mut uplink_in_flight = false;
-    let mut steer_timed_out = false;
+    let mut history_stamp = None;
+    let mut activity_pending = false;
+    let mut activity_in_flight = false;
     let mut refresh = true;
     let period = Duration::from_secs(1);
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
@@ -1236,29 +1414,44 @@ pub async fn run_with_session(
             refresh = false;
             status_in_flight = true;
             jobs.push(ipc_call(ipc, IpcRequest::StatusCurrent, None).boxed());
-            app.activity_refresh(ledger);
+            activity_pending = true;
+        }
+        if activity_pending && !activity_in_flight && matches!(app.tab, Tab::Live | Tab::Activity) {
+            activity_in_flight = true;
+            activity_pending = false;
+            let ledger = ledger.clone();
+            let previous = history_stamp.take();
+            let usage = app.tab == Tab::Activity;
+            jobs.push(
+                async move {
+                    let update = tokio::task::spawn_blocking(move || {
+                        read_activity(&ledger, previous, usage)
+                    })
+                    .await
+                    .unwrap_or_else(|e| ActivityUpdate {
+                        stamp: None,
+                        history: Some(Err(io::Error::other(e))),
+                        usage: None,
+                    });
+                    Reply::Activity(Box::new(update))
+                }
+                .boxed(),
+            );
         }
         terminal.draw(|f| {
             app.render(f);
-            // The job may disappear on the very next poll. Keep the warning until a keypress.
-            if steer_timed_out {
-                let width = f.area().width;
-                let x = margin(width);
-                f.render_widget(
-                    Line::from("Steer delivery unknown. Not retried.")
-                        .style(app.ui().style(false, true)),
-                    Rect::new(x, 1, width.saturating_sub(2 * x), 1),
-                );
-            }
         })?;
         tokio::select! {
             _=timer.tick()=>refresh=true,
-            Some(event)=events.recv()=>{
-                let k=match key(event?,|s|app.paste(s)){Ok(Some(k))=>k,Ok(None)=>continue, Err(code)=>return Ok(code)};
-                steer_timed_out = false;
+            input = clipboard.console(&mut app, &mut events) => {
+                let k = match input? {
+                    Ok(Some(k)) => k,
+                    Ok(None) => continue,
+                    Err(code) => return Ok(code),
+                };
                 let old=app.tab;
                 let action=app.handle(k);
-                if app.tab!=old{app.activity_refresh(ledger)}
+                if app.tab!=old{activity_pending=true}
                 match action{
                     Action::Quit=>return Ok(crate::cli::ExitStatusCode::Ok),
                     Action::None=>{}
@@ -1270,13 +1463,29 @@ pub async fn run_with_session(
                     _=>{
                         hud.locale=app.settings.locale;hud.anchor=app.settings.hud_anchor;
                         hud.style=app.settings.hud_style;hud.skin=app.settings.skin.clone();
-                        let cmd=command(Some(path),&hud,session.as_deref())?;
+                        let starting = action == Action::StartDaemon;
+                        // A redirected default must still be a default in the child.
+                        let config = if starting { explicit } else { Some(path) };
+                        let mut cmd=command(config,&hud,session.as_deref())?;
+                        if starting && app.models.cfg.control.review_policy == crate::control::ReviewPolicy::Unattended {
+                            terminal.draw(|frame| setup::confirm_unattended(frame, app.ui(), &app.models.cfg))?;
+                            match clipboard.next(&mut events, false, false, |_| {}).await? {
+                                Ok(Some(Char('U'))) => { cmd.args(["--review-policy", "unattended"]); }
+                                Err(code) => return Ok(code),
+                                _ => { app.connection = Connection::Stopped; continue; }
+                            }
+                        }
                         jobs.push(async move{let result=process(cmd,&action).await;Reply::Process(action,result)}.boxed())
                     }
                 }
             }
             Some(reply)=jobs.next(),if !jobs.is_empty()=>match reply{
-                Reply::Ipc(req,result,instance)=>{
+                Reply::Activity(mut update)=>{
+                    activity_in_flight=false;
+                    history_stamp=update.stamp.take();
+                    app.apply_activity(*update);
+                }
+                Reply::Ipc(req,result,instance,failed)=>{
                     let result = *result;
                     if req==IpcRequest::StatusCurrent{
                         status_in_flight=false;
@@ -1289,22 +1498,15 @@ pub async fn run_with_session(
                             start_pid=None;
                         }
                     }else{
-                        if matches!(req, IpcRequest::UplinkList | IpcRequest::UplinkProgress { .. }) {
-                            uplink_in_flight = false;
-                        } else {
+                        if !matches!(req, IpcRequest::Shell(crate::daemon::ShellRequest::Read { .. })) {
                             refresh = true;
                         }
                         if instance!=app.status.as_ref().and_then(|s|s.instance.as_ref().map(|i|i.nonce)){continue}
                     }
-                    let poll = !uplink_in_flight && matches!(result, Ok(IpcResponse::Status(_) | IpcResponse::Uplinks(_)));
-                    app.receive(&req,result);
-                    if matches!(req, IpcRequest::UplinkSteer { .. }) {
-                        steer_timed_out = app.notice == Some(K::TuiTimedOut);
-                    }
-                    if poll && let Some(next) = app.uplink_poll(&req) {
-                        let instance = app.status.as_ref().and_then(|s| s.instance.as_ref().map(|i| i.nonce));
-                        uplink_in_flight = true;
-                        jobs.push(ipc_call(ipc, next, instance).boxed());
+                    app.receive_with_handoff(&req,result,failed);
+                    if req == IpcRequest::StatusCurrent && let Some(read) = app.prompt.read() {
+                        let nonce = app.status.as_ref().and_then(|s| s.instance.as_ref().map(|i| i.nonce));
+                        jobs.push(ipc_call(ipc, read, nonce).boxed());
                     }
                 }
                 Reply::Process(action,result)=>match action{
@@ -1321,6 +1523,54 @@ pub async fn run_with_session(
             },
         }
     }
+}
+
+#[test]
+fn live_refresh_skips_unchanged_history_and_tracks_the_entire_utc_window() {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = JsonlLedger::new(dir.path().to_owned()).unwrap();
+    let initial = read_activity(&ledger, None, false);
+    assert!(initial.history.unwrap().unwrap().is_empty());
+    let unchanged = read_activity(&ledger, initial.stamp, false);
+    assert!(unchanged.history.is_none() && unchanged.usage.is_none());
+    let now = SystemTime::now();
+    let today = now.duration_since(UNIX_EPOCH).unwrap().as_secs() / 86400;
+    let path = |day| {
+        dir.path()
+            .join(format!("history-{}.jsonl", utc_date(day * 86_400_000)))
+    };
+    let file = path(today - 1);
+    fs::write(&file, b"").unwrap();
+    let added = read_activity(&ledger, unchanged.stamp, false);
+    assert!(added.history.is_some());
+    let set_time = || {
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap()
+    };
+    set_time();
+    let touched = read_activity(&ledger, added.stamp, false);
+    assert!(touched.history.is_some());
+    fs::write(&file, b"\n").unwrap();
+    set_time();
+    let resized = read_activity(&ledger, touched.stamp, false);
+    assert!(resized.history.is_some());
+    fs::rename(&file, path(today)).unwrap();
+    let renamed = read_activity(&ledger, resized.stamp, true);
+    assert!(renamed.history.is_some() && renamed.usage.is_some());
+    assert!(
+        ledger.history_stamp(7, now).unwrap()
+            != ledger
+                .history_stamp(7, now + Duration::from_secs(86_400))
+                .unwrap()
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -1361,12 +1611,12 @@ async fn probe_subprocess_passes_only_route_selectors_and_decodes_failure_latenc
     app.handle(Home);
     app.models.probe_result(name, role, result);
     let mut page = Page::new(app.ui(), 60);
-    app.models.render(&mut page, &app.scroll[1], None);
+    app.models.render(&mut page, &app.scroll[1]);
     assert!(!page.notice.contains("17 ms"));
     for _ in 0..4 {
         app.handle(Down);
     }
-    app.models.render(&mut page, &app.scroll[1], None);
+    app.models.render(&mut page, &app.scroll[1]);
     assert!(
         page.notice.contains("17 ms") && page.notice.contains(app.ui().text(K::ProbeAuthRequired))
     );

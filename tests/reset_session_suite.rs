@@ -19,7 +19,6 @@ async fn untrusted_commands_cannot_request_memory_writes_or_reset_safety() {
     for origin in [
         CommandOrigin::Model,
         CommandOrigin::Mcp,
-        CommandOrigin::Acp,
         CommandOrigin::ProvisionalSpeech,
     ] {
         for command in [

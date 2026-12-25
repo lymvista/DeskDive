@@ -8,7 +8,7 @@ pub enum ExternalRoute {
     Reply(ExternalReply),
     Reserved {
         client: ClientId,
-        request_id: RequestId,
+        request_id: RequestKey,
         applicable_turn: Option<u64>,
         mutation: CanonicalMutation,
     },
@@ -23,6 +23,7 @@ fn result(state: RequestState) -> ExternalRoute {
 struct Registration {
     last_activity: Instant,
     watermark: Option<RequestId>,
+    legacy_ordinal: u64,
 }
 
 /// One per daemon instance and Session. Request connection lifetimes never
@@ -32,6 +33,7 @@ pub struct ExternalRegistry {
     capabilities: HostCapabilities,
     clients: HashMap<ClientId, Registration>,
     turn: Option<ExternalTurn>,
+    shell_client: Option<ClientId>,
     command: Option<(CommandDestination, String)>,
     requests: Requests,
 }
@@ -43,6 +45,7 @@ impl ExternalRegistry {
             capabilities: capabilities.for_client(capabilities.client_scope),
             clients: HashMap::new(),
             turn: None,
+            shell_client: None,
             command: None,
             requests: Requests::default(),
         }
@@ -71,17 +74,58 @@ impl ExternalRegistry {
             Registration {
                 last_activity: now,
                 watermark: None,
+                legacy_ordinal: 0,
             },
         );
-        HostCapabilities {
-            client_scope: client,
-            ..self.capabilities.clone()
+        self.client_capabilities(client)
+    }
+
+    fn client_capabilities(&self, client: ClientId) -> HostCapabilities {
+        let mut caps = self.capabilities.for_client(client);
+        if self.shell_client == Some(client) {
+            caps.operations.take_command = false;
+            caps.operations.companion = false;
         }
+        caps
+    }
+
+    /// Owner verifies the live run and controller before binding its committed Turn.
+    pub fn bind_shell(
+        &mut self,
+        client: ClientId,
+        origin: ProposalOrigin,
+        now: Instant,
+    ) -> Result<HostCapabilities, HostError> {
+        if self.shell_client.is_some()
+            || self.turn.as_ref().is_some_and(ExternalTurn::active)
+            || self.capabilities.surface.kind != SurfaceKind::Native
+            || !self.capabilities.operations.external_turn
+            || origin.session_id != self.session_id
+        {
+            return Err(HostError::Unavailable("shell binding unavailable".into()));
+        }
+        self.touch(client, now)?;
+        self.shell_client = Some(client);
+        self.open_turn(client, origin, now);
+        Ok(self.client_capabilities(client))
+    }
+
+    fn open_turn(&mut self, client: ClientId, origin: ProposalOrigin, now: Instant) {
+        self.turn = Some(ExternalTurn {
+            id: origin.turn_id,
+            client,
+            origin,
+            state: ExternalTurnState::Working,
+            last_activity: now,
+        });
     }
 
     pub fn retire_client(&mut self, client: ClientId) {
-        self.clients.remove(&client);
-        self.requests.remove_client(client);
+        if self.clients.remove(&client).is_none() {
+            return;
+        }
+        let shell = self.shell_client.take_if(|id| *id == client).is_some();
+        self.requests.retire_client(client, shell);
         if matches!(&self.command, Some((CommandDestination::External(id), _)) if *id == client) {
             self.command = None;
         }
@@ -158,7 +202,9 @@ impl ExternalRegistry {
             return Err(HostError::Unavailable("command pending".into()));
         }
         if let CommandDestination::External(client) = destination
-            && (!self.capabilities.operations.take_command || !self.clients.contains_key(&client))
+            && (!self.capabilities.operations.take_command
+                || !self.clients.contains_key(&client)
+                || self.shell_client == Some(client))
         {
             return Err(HostError::Unavailable(
                 "command destination unavailable".into(),
@@ -178,59 +224,30 @@ impl ExternalRegistry {
         self.take(CommandDestination::LocalBrain)
     }
 
-    /// Resolve an omitted envelope observation before constructing ActRequest
-    /// or AnnotationRequest. A retry uses the original reference, even if the
-    /// client's latest observation has since changed.
-    pub fn resolve_observation(
-        &self,
-        client: ClientId,
-        id: RequestId,
-        explicit: Option<ObservationRef>,
-        latest: impl FnOnce() -> Option<ObservationRef>,
-    ) -> Result<ObservationRef, RefusalCode> {
-        let registration = self
-            .clients
-            .get(&client)
-            .ok_or(RefusalCode::ResultUnavailable)?;
-        if let Some(observation) = explicit {
-            return Ok(observation);
-        }
-        if let Some(record) = self.requests.find(client, id) {
-            return match &record.canonical {
-                CanonicalMutation::Act(a) => Ok(a.observation),
-                CanonicalMutation::Annotate(a) => Ok(a.observation),
-                _ => Err(RefusalCode::IdempotencyConflict),
-            };
-        }
-        if registration.watermark.is_some_and(|last| id.0 <= last.0) {
-            return Err(RefusalCode::ResultUnavailable);
-        }
-        latest().ok_or(RefusalCode::StaleContext)
-    }
-
     pub fn get_result(&self, client: ClientId, id: RequestId) -> RequestState {
         self.requests
-            .find(client, id)
-            .map(|record| record.state.clone())
+            .get_result(client, id)
             .unwrap_or(RequestState::Refused(RefusalCode::ResultUnavailable))
     }
 
-    pub fn settle(&mut self, client: ClientId, id: RequestId, state: RequestState) {
+    pub fn settle(&mut self, client: ClientId, id: impl Into<RequestKey>, state: RequestState) {
         if state == RequestState::Refused(RefusalCode::ProtectedEntry) {
             self.forget_protected(client, id);
         } else {
-            self.requests.settle(client, id, state);
+            self.requests.settle(client, id.into(), state);
         }
     }
 
     /// May also be called before reservation if protection is already known.
-    pub fn forget_protected(&mut self, client: ClientId, id: RequestId) {
-        if let Some(reg) = self.clients.get_mut(&client)
+    pub fn forget_protected(&mut self, client: ClientId, key: impl Into<RequestKey>) {
+        let key = key.into();
+        if let RequestKey::Explicit(id) = key
+            && let Some(reg) = self.clients.get_mut(&client)
             && reg.watermark.is_none_or(|last| last.0 < id.0)
         {
             reg.watermark = Some(id);
         }
-        self.requests.forget(client, id);
+        self.requests.forget(client, key);
     }
 
     /// Called by the serialized Owner before starting any capture, traversal,
@@ -244,11 +261,24 @@ impl ExternalRegistry {
         use ExternalRequest as R;
         let ops = self.capabilities.operations;
         request.validate_selectors()?;
+        if let Some((_, workflow, post)) = request.required_extensions()
+            && ((workflow && !ops.workflow_v1) || (post && !ops.desktop_post_v1))
+        {
+            return Err(HostError::Unavailable(
+                "Requested desktop operation unavailable".into(),
+            ));
+        }
         let unavailable = || HostError::Unavailable("external operation unavailable".into());
         let (client, id, mutation, enabled) = match request {
             R::RegisterClient => {
                 return Ok(ExternalRoute::Reply(ExternalReply::Registered(
                     self.register_client(now),
+                )));
+            }
+            R::Capabilities { client } => {
+                self.touch(client, now)?;
+                return Ok(ExternalRoute::Reply(ExternalReply::Registered(
+                    self.client_capabilities(client),
                 )));
             }
             R::RetireClient { client } => {
@@ -282,38 +312,73 @@ impl ExternalRegistry {
             R::Crop { client, .. } if ops.crop => return self.forward(client, request, now),
             R::Wait { client, .. } if ops.wait => return self.forward(client, request, now),
             R::Verify { client, .. } if ops.verify => return self.forward(client, request, now),
-            R::Companion { client, .. } if ops.companion => {
+            R::Companion { client, .. } if ops.companion && self.shell_client != Some(client) => {
                 return self.forward(client, request, now);
             }
             R::ReadSessionEvents { client, .. } if ops.read_session_events => {
                 return self.forward(client, request, now);
             }
             R::BeginTurn { client, request_id } => {
-                (client, request_id, M::BeginTurn, ops.external_turn)
+                (client, Some(request_id), M::BeginTurn, ops.external_turn)
             }
-            R::TakeCommand { client, request_id } => {
-                (client, request_id, M::TakeCommand, ops.take_command)
-            }
+            R::TakeCommand { client, request_id } => (
+                client,
+                Some(request_id),
+                M::TakeCommand,
+                ops.take_command && self.shell_client != Some(client),
+            ),
             R::Act {
                 client,
                 request_id,
                 action,
-            } => (client, request_id, M::Act(action), ops.act),
+            } => (client, Some(request_id), M::Act(action), ops.act),
+            R::LegacySubmit {
+                client,
+                envelope,
+                update,
+                options,
+            } => {
+                let enabled = if matches!(update, Update::SceneDelta { .. }) {
+                    ops.annotate
+                } else {
+                    ops.act
+                };
+                (
+                    client,
+                    None,
+                    M::LegacySubmit {
+                        envelope,
+                        update,
+                        options,
+                    },
+                    enabled,
+                )
+            }
             R::Annotate {
                 client,
                 request_id,
                 annotation,
-            } => (client, request_id, M::Annotate(annotation), ops.annotate),
+            } => (
+                client,
+                Some(request_id),
+                M::Annotate(annotation),
+                ops.annotate,
+            ),
             R::Release {
                 client,
                 request_id,
                 step,
-            } => (client, request_id, M::Release(step), ops.release),
+            } => (client, Some(request_id), M::Release(step), ops.release),
             R::Finish {
                 client,
                 request_id,
                 turn_id,
-            } => (client, request_id, M::Finish { turn_id }, ops.external_turn),
+            } => (
+                client,
+                Some(request_id),
+                M::Finish { turn_id },
+                ops.external_turn,
+            ),
             _ => return Err(unavailable()),
         };
         if !enabled {
@@ -325,42 +390,72 @@ impl ExternalRegistry {
     fn reserve(
         &mut self,
         client: ClientId,
-        id: RequestId,
+        id: Option<RequestId>,
         mutation: CanonicalMutation,
         now: Instant,
     ) -> Result<ExternalRoute, HostError> {
         use CanonicalMutation as M;
         self.touch(client, now)?;
         let mutation = mutation.normalized()?;
-        let active = self.turn.as_ref().filter(|turn| turn.active());
+        // Shell Finish closes callbacks while Owner still owns the Turn. Keep
+        // its identity for receipt lookups until the controller is retired.
+        let current = self
+            .turn
+            .as_ref()
+            .filter(|t| t.active() || self.shell_client.is_some());
         let turn = match &mutation {
             M::BeginTurn | M::TakeCommand => None,
             M::Finish { turn_id } => Some(*turn_id),
             M::Release(step) => Some(step.origin.turn_id),
-            M::Act(_) | M::Annotate(_) => active.filter(|t| t.client == client).map(|t| t.id),
+            M::Act(_) | M::Annotate(_) | M::LegacySubmit { .. } => {
+                current.filter(|t| t.client == client).map(|t| t.id)
+            }
         };
-        let watermark = &mut self.clients.get_mut(&client).unwrap().watermark;
-        if let Some(state) = self
-            .requests
-            .reserve(client, watermark, turn, id, &mutation)?
+        let registration = self.clients.get_mut(&client).unwrap();
+        let id = match id {
+            Some(id) => RequestKey::Explicit(id),
+            None => {
+                registration.legacy_ordinal = registration
+                    .legacy_ordinal
+                    .checked_add(1)
+                    .ok_or_else(|| HostError::Unavailable("legacy request IDs exhausted".into()))?;
+                RequestKey::Legacy(registration.legacy_ordinal)
+            }
+        };
+        if let Some(state) =
+            self.requests
+                .reserve(client, &mut registration.watermark, turn, id, &mutation)?
         {
             return Ok(result(state));
         }
-        let state = match &mutation {
-            M::TakeCommand => {
+        let state = match (&mutation, current) {
+            (M::Finish { turn_id }, Some(t))
+                if t.client == client
+                    && t.id == *turn_id
+                    && t.state == ExternalTurnState::Finished =>
+            {
+                RequestState::Completed
+            }
+            (_, Some(t)) if t.client == client && !t.active() => {
+                RequestState::Refused(RefusalCode::StaleContext)
+            }
+            (M::TakeCommand, _) => {
                 RequestState::Command(self.take(CommandDestination::External(client)))
             }
-            M::BeginTurn if active.is_some() => {
-                RequestState::Refused(RefusalCode::InputUnavailable)
+            (M::BeginTurn, Some(t)) if self.shell_client == Some(client) => {
+                RequestState::Begun(t.origin.clone())
             }
-            M::Release(step)
+            (M::BeginTurn, Some(_)) => RequestState::Refused(RefusalCode::InputUnavailable),
+            (M::Release(step), current)
                 if step.origin.session_id != self.session_id
-                    || !active
+                    || !current
                         .is_some_and(|t| t.client == client && t.id == step.origin.turn_id) =>
             {
                 RequestState::Refused(RefusalCode::StaleContext)
             }
-            M::Act(_) | M::Annotate(_) if active.is_some_and(|t| t.client != client) => {
+            (M::Act(_) | M::Annotate(_) | M::LegacySubmit { .. } | M::Finish { .. }, Some(t))
+                if t.client != client =>
+            {
                 RequestState::Refused(RefusalCode::StaleContext)
             }
             _ => {
@@ -390,14 +485,15 @@ impl ExternalRegistry {
     pub fn begin_turn(
         &mut self,
         client: ClientId,
-        id: RequestId,
+        id: impl Into<RequestKey>,
         now: Instant,
         allocate: impl FnOnce() -> Result<ProposalOrigin, RefusalCode>,
     ) -> RequestState {
+        let id = id.into();
         let Some(record) = self.requests.find(client, id) else {
             return RequestState::Refused(RefusalCode::ResultUnavailable);
         };
-        if record.canonical != CanonicalMutation::BeginTurn {
+        if record.canonical != Some(CanonicalMutation::BeginTurn) {
             return RequestState::Refused(RefusalCode::IdempotencyConflict);
         }
         if record.state != RequestState::Pending {
@@ -408,13 +504,7 @@ impl ExternalRegistry {
         } else {
             match allocate() {
                 Ok(origin) if origin.session_id == self.session_id => {
-                    self.turn = Some(ExternalTurn {
-                        id: origin.turn_id,
-                        client,
-                        origin: origin.clone(),
-                        state: ExternalTurnState::Working,
-                        last_activity: now,
-                    });
+                    self.open_turn(client, origin.clone(), now);
                     RequestState::Begun(origin)
                 }
                 Ok(_) => RequestState::Refused(RefusalCode::StaleContext),
@@ -459,15 +549,16 @@ impl ExternalRegistry {
     pub fn finish(
         &mut self,
         client: ClientId,
-        id: RequestId,
+        id: impl Into<RequestKey>,
         hold: HoldState,
         held: &HeldInputs,
         now: Instant,
     ) -> RequestState {
+        let id = id.into();
         let Some(record) = self.requests.find(client, id) else {
             return RequestState::Refused(RefusalCode::ResultUnavailable);
         };
-        let CanonicalMutation::Finish { turn_id } = record.canonical else {
+        let Some(CanonicalMutation::Finish { turn_id }) = record.canonical else {
             return RequestState::Refused(RefusalCode::IdempotencyConflict);
         };
         if record.state != RequestState::Pending {

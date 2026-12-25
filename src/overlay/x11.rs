@@ -63,6 +63,8 @@ pub(super) struct Windows {
     panel_mask: InputMask,
     face: FaceKind,
     review_viewport: Option<Rect>,
+    review_presentation: Option<u64>,
+    presented_ms: Option<u32>,
     reset: bool,
     work: WorkArea,
     monitors: std::cell::RefCell<Vec<crate::desktop::MonitorInfo>>,
@@ -257,6 +259,33 @@ impl<'c> Frame<'c> {
         Ok(())
     }
 
+    fn clear_canvas(&mut self, layer: &mut Layer) -> XResult<()> {
+        let window = layer.window;
+        // A window background holds a server reference even after FreePixmap.
+        // Remove it before shrinking the empty, non-interactive canvas.
+        self.pending.push(self.conn.change_window_attributes(
+            window,
+            &ChangeWindowAttributesAux::new().background_pixel(0),
+        )?);
+        self.pending
+            .push(self.conn.clear_area(false, window, 0, 0, 0, 0)?);
+        self.pending.push(self.conn.shape_rectangles(
+            SO::SET,
+            SK::BOUNDING,
+            ClipOrdering::UNSORTED,
+            window,
+            0,
+            0,
+            &[],
+        )?);
+        self.pending.push(
+            self.conn
+                .configure_window(window, &ConfigureWindowAux::new().width(1).height(1))?,
+        );
+        layer.backing = None;
+        Ok(())
+    }
+
     fn repair(&mut self, layer: &Layer, region: Rect) -> XResult<()> {
         if let Some(backing) = &layer.backing
             && let Some(r) = clip(region, backing.bounds)?
@@ -376,7 +405,7 @@ impl Windows {
     }
 
     fn connect() -> XResult<Self> {
-        let (conn, screen) = x11rb::connect(None)?;
+        let (conn, screen) = crate::session::connect_x11()?;
         let root = conn.setup().roots[screen].root;
         let version = conn.shape_query_version()?.reply()?;
         if (version.major_version, version.minor_version) < (1, 1) {
@@ -455,16 +484,10 @@ impl Windows {
             Ok(id)
         };
         let canvas = make(CANVAS_ATOM, EventMask::NO_EVENT)?;
-        conn.shape_rectangles(
-            SO::SET,
-            SK::INPUT,
-            ClipOrdering::UNSORTED,
-            canvas,
-            0,
-            0,
-            &[],
-        )?
-        .check()?;
+        for kind in [SK::INPUT, SK::BOUNDING] {
+            conn.shape_rectangles(SO::SET, kind, ClipOrdering::UNSORTED, canvas, 0, 0, &[])?
+                .check()?;
+        }
         let pill = make(
             PILL_ATOM,
             EventMask::KEY_PRESS
@@ -490,19 +513,13 @@ impl Windows {
             }],
         )?
         .check()?;
-        let sources = XInputSources::query(&conn)?;
+        let sources = XInputSources::watch(&conn, root)?;
         conn.xinput_xi_select_events(
             pill,
-            &[
-                xinput::EventMask {
-                    deviceid: Device::ALL_MASTER.into(),
-                    mask: vec![Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::MOTION],
-                },
-                xinput::EventMask {
-                    deviceid: Device::ALL.into(),
-                    mask: vec![Mask::HIERARCHY],
-                },
-            ],
+            &[xinput::EventMask {
+                deviceid: Device::ALL_MASTER.into(),
+                mask: vec![Mask::BUTTON_PRESS | Mask::BUTTON_RELEASE | Mask::MOTION],
+            }],
         )?
         .check()?;
         conn.change_window_attributes(
@@ -562,6 +579,8 @@ impl Windows {
             panel_mask: InputMask::Exact(None),
             face: FaceKind::Pill,
             review_viewport: None,
+            review_presentation: None,
+            presented_ms: None,
             reset: false,
             work,
             monitors: Default::default(),
@@ -623,6 +642,10 @@ impl Windows {
         // Disarm before any unmap can fail. Re-arm only once all
         // surfaces and their stacking order have been restored.
         let was_visible = self.visible;
+        if !visible {
+            self.review_presentation = None;
+            self.presented_ms = None;
+        }
         self.visible = false;
         let pill = self.pill.window;
         let c = &self.conn;
@@ -712,6 +735,7 @@ impl Windows {
         marker.check()?;
         while let Some(event) = self.conn.poll_for_event()? {
             if let Event::PropertyNotify(e) = &event
+                && e.response_type & 0x80 == 0
                 && e.window == self.pill.window
                 && e.atom == self.timestamp_atom
                 && e.sequence == sequence
@@ -724,6 +748,30 @@ impl Windows {
             self.queued.push_back(event);
         }
         Err("missing HUD presentation timestamp".into())
+    }
+
+    fn review_edge(&self, e: &xinput::ButtonPressEvent, pressed: bool) -> Option<UiInput> {
+        let presentation_id = self.review_presentation?;
+        let bounds = self.pill.backing.as_ref()?.bounds;
+        let local = (e.event_x >> 16, e.event_y >> 16);
+        // Reject coordinates from a different layout and events before the
+        // presentation barrier. XI2 server milliseconds wrap every 2^32 ticks.
+        if !self.visible
+            || self.face != FaceKind::Trusted
+            || e.root != self.root
+            || (e.time.wrapping_sub(self.presented_ms?) as i32) < 0
+            || (bounds.x + local.0, bounds.y + local.1) != (e.root_x >> 16, e.root_y >> 16)
+        {
+            return None;
+        }
+        Some(UiInput::ReviewEdge {
+            presentation_id,
+            local,
+            pressed,
+            source: self.sources.review_source(e.sourceid),
+            received_at: tokio::time::Instant::now(),
+            order: self.sources.review_order(e.sourceid, e.time),
+        })
     }
 
     fn inputs(&mut self) -> XResult<Vec<UiInput>> {
@@ -781,7 +829,7 @@ impl Windows {
                     self.ensure_above(e.window)?;
                 }
                 Event::XinputHierarchy(_) => {
-                    self.sources = XInputSources::devices(&self.conn)?;
+                    self.sources.hierarchy_changed(&self.conn)?;
                 }
                 Event::EnterNotify(e) if e.event == self.pill.window => {
                     inputs.push(UiInput::Motion(e.root_x.into(), e.root_y.into()));
@@ -800,10 +848,14 @@ impl Windows {
                 Event::XinputButtonRelease(e)
                     if e.response_type & 0x80 == 0
                         && e.event == self.pill.window
-                        && e.detail == 1
-                        && self.sources.physical_pointer(e.sourceid) =>
+                        && e.detail == 1 =>
                 {
-                    inputs.push(UiInput::Release(e.root_x >> 16, e.root_y >> 16));
+                    if !pre_marker && let Some(edge) = self.review_edge(&e, false) {
+                        inputs.push(edge);
+                    }
+                    if self.sources.physical_pointer(e.sourceid) {
+                        inputs.push(UiInput::Release(e.root_x >> 16, e.root_y >> 16));
+                    }
                 }
                 Event::LeaveNotify(e)
                     if e.event == self.panel.window && e.mode != NotifyMode::GRAB =>
@@ -869,22 +921,23 @@ impl Windows {
                         && e.event == self.pill.window
                         && e.detail == 1 =>
                 {
-                    let physical = self.sources.physical_pointer(e.sourceid);
-                    if physical {
+                    let source = self.sources.review_source(e.sourceid);
+                    if source == InputSource::Physical {
                         inputs.push(UiInput::Press(e.root_x >> 16, e.root_y >> 16));
                     }
                     inputs.push(UiInput::RootClick {
-                        source: if physical {
-                            InputSource::Physical
-                        } else {
-                            InputSource::Synthetic
-                        },
+                        source,
                         // XI2 positions are signed 16.16 fixed point.
                         local: (e.event_x >> 16, e.event_y >> 16),
                         root: (e.root_x >> 16, e.root_y >> 16),
                         time: e.time,
                         predates: pre_marker,
                     });
+                    // RootClick still handles Stop/Cancel on DOWN. Only the
+                    // shared review gesture can authorize Confirm/Run.
+                    if !pre_marker && let Some(edge) = self.review_edge(&e, true) {
+                        inputs.push(edge);
+                    }
                 }
                 Event::KeyPress(e) if e.event == self.pill.window && self.target.is_some() => {
                     if e.state
@@ -1218,7 +1271,16 @@ impl Surfaces for Windows {
     }
 
     fn presentation_time(&mut self) -> Result<Option<u32>, OverlayError> {
-        self.timestamp().map(Some).map_err(backend)
+        self.presented_ms = Some(self.timestamp().map_err(backend)?);
+        Ok(self.presented_ms)
+    }
+
+    fn confirms_on_release(&self) -> bool {
+        true
+    }
+
+    fn confirmation_hit(&mut self, hit: Option<(&ReviewPrompt, Rect, tokio::time::Instant)>) {
+        self.review_presentation = hit.map(|(prompt, _, _)| prompt.presentation_id);
     }
 
     fn confirm_pill_visible(&mut self) -> ResultOf<()> {
@@ -1438,7 +1500,10 @@ impl Windows {
                 }
             }
         }
-        if let Some(canvas) = update.canvas {
+        // Empty damage preserves both pixels and the uncomposited shape.
+        if let Some(canvas) = update.canvas
+            && !matches!(update.damage, Some([]))
+        {
             frame
                 .draw(
                     &mut self.canvas,
@@ -1448,6 +1513,8 @@ impl Windows {
                     !self.compositor,
                 )
                 .map_err(backend)?;
+        } else if update.damage.is_none() && self.canvas.backing.is_some() {
+            frame.clear_canvas(&mut self.canvas).map_err(backend)?;
         }
         if update.pill_dirty || self.reset {
             // Only the orb pulses. Its pixels never change the outer shape.
@@ -1600,7 +1667,7 @@ mod tests {
         if !isolated("isolated_xvfb_frame_tap_ack_matches_displayed_pixels")? {
             return Ok(());
         }
-        let (conn, screen) = x11rb::connect(None)?;
+        let (conn, screen) = crate::session::connect_x11()?;
         let root = &conn.setup().roots[screen];
         let options = HudOptions {
             style: crate::config::HudStyle::Pill,
@@ -1784,7 +1851,7 @@ mod tests {
         // preserve both the original bounding shape and surrounding colors.
         hud.draw_update(DrawUpdate {
             canvas: None,
-            damage: None,
+            damage: Some(&[]),
             pill: &pill,
             panel: None,
             panel_dirty: false,
@@ -1823,6 +1890,18 @@ mod tests {
         hud.poll()?;
         assert_eq!(pixel(window, 31, 23)?, 0xff4d5863);
         assert_eq!(pixel(window, 1, 1)?, 0);
+
+        // A full update with no raster releases the server-side background
+        // and leaves no stale pixels for Expose or remap to restore.
+        hud.draw(None, &pill, workspace, pill_bounds)?;
+        assert!(hud.canvas.backing.is_none());
+        assert!(conn.get_geometry(backing)?.reply().is_err());
+        let empty = conn.get_geometry(window)?.reply()?;
+        assert_eq!((empty.width, empty.height), (1, 1));
+        assert!(shape(SK::BOUNDING)?.is_empty());
+        assert!(shape(SK::INPUT)?.is_empty());
+        hud.poll()?;
+        assert!(hud.canvas.backing.is_none());
 
         conn.set_selection_owner(x11rb::NONE, hud.cm, x11rb::CURRENT_TIME)?
             .check()?;
@@ -1870,12 +1949,135 @@ mod tests {
             },
         )?;
         assert_eq!(input()?, [(0, 0, 1, 1)]);
+        assert!(hud.canvas.backing.is_none());
+        assert!(shape(SK::BOUNDING)?.is_empty());
         hud.set_visible(false)?;
         assert!(input()?.is_empty());
         hud.draw(None, &pill, workspace, pill_bounds)?;
         assert!(input()?.is_empty());
         hud.set_visible(true)?;
         assert_eq!(input()?, [(0, 0, 32, 24)]);
+        Ok(())
+    }
+
+    #[test]
+    fn isolated_xvfb_review_edges_keep_xi2_order_and_local_receipt() -> XResult<()> {
+        use crate::desktop::NativeEventOrder;
+        use tokio::time::Instant as Receipt;
+        if !isolated("isolated_xvfb_review_edges_keep_xi2_order_and_local_receipt")? {
+            return Ok(());
+        }
+        let mut hud = Windows::new()?;
+        let pill = Pixmap::new(40, 24).unwrap();
+        let bounds = Rect {
+            x: 16,
+            y: 32,
+            width: 40,
+            height: 24,
+        };
+        hud.draw(None, &pill, hud.workspace()?, bounds)?;
+        hud.set_visible(true)?;
+        hud.face = FaceKind::Trusted;
+        assert!(hud.confirms_on_release());
+        let prompt = ReviewPrompt {
+            review_id: 33,
+            presentation_id: 91,
+            details: ReviewDetails::from_summary("Move"),
+            deadline: Receipt::now() + Duration::from_secs(30),
+        };
+        hud.presentation_time()?;
+        hud.confirmation_hit(Some((&prompt, bounds, Receipt::now())));
+        hud.poll()?;
+        let devices = hud.conn.xinput_xi_query_device(Device::ALL)?.reply()?.infos;
+        let mouse = devices
+            .iter()
+            .find(|d| d.name == b"Xvfb mouse")
+            .unwrap()
+            .deviceid;
+        let xtest = devices
+            .iter()
+            .find(|d| d.name.ends_with(b" XTEST pointer"))
+            .unwrap()
+            .deviceid;
+        let root = hud.root;
+        let event = hud.pill.window;
+        let button = |sourceid, time| xinput::ButtonPressEvent {
+            event,
+            root,
+            detail: 1,
+            sourceid,
+            time,
+            deviceid: 2,
+            root_x: 20 << 16,
+            root_y: 35 << 16,
+            event_x: 4 << 16,
+            event_y: 3 << 16,
+            ..Default::default()
+        };
+        // Inject deterministic XI2 records at the event queue, without
+        // granting physical status to XTEST or an unknown device.
+        hud.presented_ms = Some(u32::MAX - 500);
+        hud.queued.extend([
+            Event::XinputButtonPress(button(mouse, u32::MAX - 501)),
+            Event::XinputButtonPress(button(xtest, u32::MAX - 5)),
+            Event::XinputButtonRelease(button(xtest, u32::MAX - 4)),
+            Event::XinputButtonPress(button(u16::MAX, u32::MAX - 3)),
+            Event::XinputButtonPress(button(mouse, u32::MAX - 2)),
+            Event::XinputButtonRelease(button(mouse, 3)),
+            Event::XinputHierarchy(Default::default()),
+            Event::XinputButtonRelease(button(mouse, 4)),
+        ]);
+        let start = Receipt::now();
+        let batch = hud.poll()?;
+        let end = Receipt::now();
+        assert!(
+            batch
+                .iter()
+                .any(|i| matches!(i, UiInput::RootClick { time, .. } if *time == u32::MAX-2))
+        );
+        let edges: Vec<_> = batch
+            .into_iter()
+            .filter_map(|input| {
+                if let UiInput::ReviewEdge {
+                    presentation_id,
+                    local,
+                    pressed,
+                    source,
+                    received_at,
+                    order,
+                } = input
+                {
+                    assert_eq!(presentation_id, 91);
+                    assert_eq!(local, (4, 3));
+                    assert!((start..=end).contains(&received_at));
+                    Some((source, pressed, order))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let order = |source_id, server_time_ms, hierarchy_generation| NativeEventOrder::X11 {
+            source_id,
+            server_time_ms,
+            hierarchy_generation,
+        };
+        assert_eq!(
+            edges,
+            [
+                (InputSource::Synthetic, true, order(xtest, u32::MAX - 5, 0)),
+                (InputSource::Synthetic, false, order(xtest, u32::MAX - 4, 0)),
+                (
+                    InputSource::Synthetic,
+                    true,
+                    order(u16::MAX, u32::MAX - 3, 0)
+                ),
+                (InputSource::Physical, true, order(mouse, u32::MAX - 2, 0)),
+                (InputSource::Physical, false, order(mouse, 3, 0)),
+                (InputSource::Physical, false, order(mouse, 4, 1))
+            ]
+        );
+        hud.confirmation_hit(None);
+        assert!(hud.review_edge(&button(mouse, 5), true).is_none());
         Ok(())
     }
 

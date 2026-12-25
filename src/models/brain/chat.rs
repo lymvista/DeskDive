@@ -19,7 +19,7 @@ pub(in crate::models) enum Protocol {
         disable_thinking: bool,
     },
     Anthropic {
-        thinking_budget: Option<u32>,
+        thinking: anthropic::Thinking,
     },
     Ollama {
         think: Option<Value>,
@@ -75,7 +75,7 @@ impl Chat {
                 }
             }
             "anthropic" => Protocol::Anthropic {
-                thinking_budget: anthropic::thinking_budget(profile)?,
+                thinking: anthropic::thinking(profile)?,
             },
             "ollama" => Protocol::Ollama {
                 think: ollama::think(profile)?,
@@ -182,12 +182,12 @@ impl Codec for Protocol {
                 .insert(0, json!({"role":"user","content":epoch.prefix}));
         }
         let path = match self {
-            Self::Anthropic { thinking_budget } => {
+            Self::Anthropic { thinking } => {
                 return Ok(anthropic::request(
                     &cfg.transport,
                     payload,
                     declarations,
-                    *thinking_budget,
+                    *thinking,
                     cfg.cache.anthropic_breakpoint == Some(true),
                 ));
             }

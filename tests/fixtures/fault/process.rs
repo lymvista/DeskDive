@@ -268,12 +268,13 @@ pub mod linux {
 
     pub struct Resident<'a> {
         home: &'a Home,
+        display: &'a Display,
         child: tokio::process::Child,
         identity: Value,
     }
 
     impl<'a> Resident<'a> {
-        pub async fn start(home: &'a Home, display: &Display) -> Self {
+        pub async fn start(home: &'a Home, display: &'a Display) -> Self {
             let mut cmd = home.command(&[
                 "daemon",
                 "run",
@@ -298,6 +299,7 @@ pub mod linux {
             assert!(pipe.is_empty(), "daemon bootstrap failed: {pipe}");
             let mut daemon = Self {
                 home,
+                display,
                 child,
                 identity: Value::Null,
             };
@@ -308,8 +310,14 @@ pub mod linux {
             daemon
         }
 
+        pub fn command(&self, args: &[&str]) -> Command {
+            let mut cmd = self.home.command(args);
+            self.display.attach(&mut cmd);
+            cmd
+        }
+
         async fn status(&self) -> Value {
-            let out = run(self.home.command(&["daemon", "status", "--json"])).await;
+            let out = run(self.command(&["daemon", "status", "--json"])).await;
             out.exit(0);
             let status: Value = serde_json::from_str(&out.stdout).unwrap();
             status["status"].clone()
@@ -326,7 +334,7 @@ pub mod linux {
         }
 
         pub async fn resume(&mut self) {
-            run(self.home.command(&["session", "resume", "--json"]))
+            run(self.command(&["session", "resume", "--json"]))
                 .await
                 .exit(0);
             self.check(false).await;
@@ -339,7 +347,7 @@ pub mod linux {
         }
 
         pub async fn stop(self) {
-            run(self.home.command(&["daemon", "stop", "--json"]))
+            run(self.command(&["daemon", "stop", "--json"]))
                 .await
                 .exit(0);
             let output = bounded(self.child.wait_with_output()).await.unwrap();

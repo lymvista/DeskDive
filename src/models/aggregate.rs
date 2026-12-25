@@ -29,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{
-    Brain, BrainEvent, BrainInput, CapabilityRole, Check, Ctx, FrameDelivery, FrameRecipient,
+    Brain, BrainEvent, BrainInput, BrainVisual, CapabilityRole, Check, Ctx, FrameDelivery,
     FrameView, Input, LifecycleAck, LifecycleCapabilities, LifecycleOperation, ModelBundle,
     ModelCapabilities, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, NoopDecider,
     OsPredicate, Output, Pcm, ProfileConfig, ResponseBinding, Speech, SpeechEvent, UsageScope,
@@ -42,16 +42,16 @@ use super::{
         transport::{Events, Recovery, Transport, invalid_response, output, receive, send},
     },
     exchange::{
-        ExchangeContext, ExchangeSnapshot,
+        CleanSource, ExchangeContext, ExchangeSnapshot, ToolBatches,
         bounded::{BoundedWire, Reports},
         usage::Billing,
     },
 };
 use crate::{
     config::EpochSnapshot,
-    control::{Action, Envelope, ExecutionMode, PointingCue, Update},
-    desktop::{Observation, ObservationRef, Rect},
-    surface::frame::FrameSequence,
+    control::{Action, Envelope, ExecutionMode, PointingCue, ResultMsg, Update},
+    desktop::{Observation, Rect},
+    surface::{SurfaceBindingRef, frame::FrameSequence},
 };
 
 /// Totals exposed by Brain::usage span completed attempts and prompt epochs.
@@ -60,15 +60,21 @@ pub const USAGE_SCOPE: UsageScope = UsageScope::Cumulative;
 
 enum Outbound {
     Message(Value),
+    ToolResult(String, ResultMsg),
     Flush(EpochRotation, Arc<EpochSnapshot>),
     Rotate(EpochRotation),
     Frame {
         image: Value,
-        id: u64,
-        revision: u64,
-        binding: Option<ResponseBinding>,
+        source: Box<CleanSource>,
+        binding: Option<(ResponseBinding, SurfaceBindingRef)>,
         pointing: Option<(PromptEpoch, PointingCue)>,
     },
+}
+
+struct FrameOffer {
+    binding: ResponseBinding,
+    surface: SurfaceBindingRef,
+    source: CleanSource,
 }
 
 impl From<Value> for Outbound {
@@ -91,8 +97,10 @@ struct Lifecycle {
     replacement: Option<(EpochRotation, Arc<EpochSnapshot>)>,
     mode: ExecutionMode,
     sequence: u64,
-    offered: Option<(ResponseBinding, u64)>,
-    clean: Option<(ResponseBinding, ObservationRef, u64)>,
+    offered: Option<FrameOffer>,
+    clean: Option<FrameOffer>,
+    marked: bool,
+    batches: ToolBatches,
 }
 
 fn epoch_id(epoch: PromptEpoch) -> Value {
@@ -241,29 +249,45 @@ impl Lifecycle {
             }
             Outbound::Frame {
                 image,
-                id,
-                revision,
+                source,
                 binding,
                 pointing,
             } => {
                 // The Owner can change turns while JPEG encoding is in flight.
-                if self.capabilities.frame_delivery
-                    && let Some(mut before) = binding
-                {
+                let current = self.latest(ctx)?;
+                if let Some((mut before, surface)) = binding {
                     if let Some(epoch) = self.epoch {
                         Self::resolve_opening_epoch(&mut before, epoch);
                     }
-                    if self.latest(ctx)?.is_none_or(|s| s.response != before) {
+                    if current
+                        .as_ref()
+                        .is_none_or(|s| s.response != before || s.surface != surface)
+                    {
                         return Ok(None);
                     }
                 }
-                self.frame(ctx, image, id, revision, pointing)?
+                self.frame(current, image, *source, pointing)?
+            }
+            Outbound::ToolResult(id, result) => {
+                // A late result cannot start a continuation after withdrawal or takeover.
+                if self
+                    .latest(ctx)?
+                    .is_some_and(|s| Some(&s.response) != self.response.as_ref())
+                    || !self.batches.settle(&id, Some(&result))?
+                {
+                    return Ok(None);
+                }
+                response(id, tool_result(result))
             }
             Outbound::Message(message) => {
                 // Pin proposals to the input that opened this response. A
                 // later Owner projection cannot authorize an earlier reply.
                 if matches!(message["type"].as_str(), Some("text" | "audio")) {
-                    self.response = self.latest(ctx)?.map(|s| s.response);
+                    let next = self.latest(ctx)?.map(|s| s.response);
+                    if message["type"] == "text" || self.response != next {
+                        self.batches = ToolBatches::default();
+                    }
+                    self.response = next;
                 }
                 message
             }
@@ -278,13 +302,12 @@ impl Lifecycle {
 
     fn frame(
         &mut self,
-        ctx: &Ctx,
+        current: Option<ExchangeSnapshot>,
         image: Value,
-        id: u64,
-        revision: u64,
+        source: CleanSource,
         pointing: Option<(PromptEpoch, PointingCue)>,
     ) -> Result<Value, ModelError> {
-        let mut input = json!({"type":"observation","scene_revision":revision});
+        let mut input = json!({"type":"observation","scene_revision":source.revision});
         input["observation"] = image;
         if pointing.is_some() {
             self.capabilities.require(LifecycleOperation::Pointing)?;
@@ -294,7 +317,7 @@ impl Lifecycle {
         }
         self.capabilities
             .require(LifecycleOperation::FrameDelivery)?;
-        let current = self.latest(ctx)?.ok_or_else(|| {
+        let current = current.ok_or_else(|| {
             ModelError::Config("Frame delivery requires an Owner exchange".into())
         })?;
         let binding = current.response;
@@ -304,17 +327,15 @@ impl Lifecycle {
         }) {
             return Err(ModelError::Cancelled);
         }
-        let source = ObservationRef {
-            surface_id: current.surface.surface_id,
-            observation_id: id.try_into().map_err(|_| invalid_response())?,
-        };
         let view = if let Some((epoch, cue)) = pointing {
             if self.epoch != Some(epoch)
-                || cue.observation_id != id
-                || !self
-                    .clean
-                    .as_ref()
-                    .is_some_and(|(b, s, r)| b == &binding && *s == source && *r == revision)
+                || cue.observation_id != source.id
+                || (cue.point.is_none() && !self.marked)
+                || !self.clean.as_ref().is_some_and(|clean| {
+                    clean.binding == binding
+                        && clean.surface == current.surface
+                        && clean.source.same_source(&source)
+                })
             {
                 return Err(ModelError::Cancelled);
             }
@@ -328,18 +349,22 @@ impl Lifecycle {
             FrameView::Clean
         };
         self.sequence += 1;
-        let delivery = FrameDelivery {
-            recipient: FrameRecipient::Inference(binding.exchange),
-            frame: FrameSequence {
-                stream_generation: ctx.generation_id,
+        let delivery = FrameDelivery::inference(
+            binding.exchange,
+            FrameSequence {
+                stream_generation: binding.origin.generation_id,
                 sequence: self.sequence,
             },
-            source,
+            current.surface.surface_id,
+            source.id,
             view,
-            acknowledged_baseline: None,
-        };
+        )?;
         input["delivery"] = json!(delivery);
-        self.offered = Some((binding, revision));
+        self.offered = Some(FrameOffer {
+            binding,
+            surface: current.surface,
+            source,
+        });
         self.pending = Some(LifecycleAck::Delivered(delivery));
         Ok(input)
     }
@@ -377,6 +402,7 @@ impl Lifecycle {
             {
                 let (rotation, _) = self.replacement.as_ref().ok_or_else(invalid_response)?;
                 self.clean = None;
+                self.marked = false;
                 Some(BrainEvent::BarrierReady(*rotation))
             }
             Some(LifecycleAck::Delivered(offered)) if value["type"] == "frame_delivery" => {
@@ -384,20 +410,20 @@ impl Lifecycle {
                 if ack != offered {
                     return Ok(None);
                 }
-                let (binding, revision) = self.offered.take().ok_or_else(invalid_response)?;
+                let offer = self.offered.take().ok_or_else(invalid_response)?;
                 let current = self.latest(ctx)?.ok_or(ModelError::Cancelled)?;
                 self.pending = None;
-                if current.response != binding
-                    || current.surface.surface_id != offered.source.surface_id
-                {
+                if current.response != offer.binding || current.surface != offer.surface {
                     return Ok(None);
                 }
+                let exchange = offer.binding.exchange;
                 let epoch = PromptEpoch {
-                    connection_id: binding.exchange.connection_id,
-                    prompt_epoch: binding.exchange.prompt_epoch,
+                    connection_id: exchange.connection_id,
+                    prompt_epoch: exchange.prompt_epoch,
                 };
-                if ack.view != FrameView::Decorated {
-                    self.clean = Some((binding, ack.source, revision));
+                self.marked = ack.view == FrameView::Decorated;
+                if ack.inference_ack(exchange, offered.frame, None).is_some() {
+                    self.clean = Some(offer);
                 }
                 Some(BrainEvent::FrameReceipt {
                     epoch,
@@ -840,11 +866,17 @@ fn read<T: DeserializeOwned>(value: Value) -> Result<T, ModelError> {
 }
 
 async fn observation(o: Observation, edge: u32) -> Result<Value, ModelError> {
-    let image = jpeg(o.frame, edge).await?;
-    Ok(json!({
+    let image = jpeg(o.frame.clone(), edge).await?;
+    Ok(observation_payload(&o, image))
+}
+
+fn observation_payload(o: &Observation, image: String) -> Value {
+    let mut payload = json!({
         "observation_id":o.observation_id, "bounds":o.bounds, "monitors":o.monitors,
-        "active_window":o.active_window, "pointer":o.pointer, "jpeg":image
-    }))
+        "active_window":o.active_window, "pointer":o.pointer
+    });
+    payload["jpeg"] = Value::String(image);
+    payload
 }
 
 impl Speech for Gateway {
@@ -870,7 +902,7 @@ async fn brain_input(
     edge: u32,
     owner: Option<ExchangeContext>,
 ) -> Result<Outbound, ModelError> {
-    let (mut frame, revision, pointing) = match item {
+    let (frame, revision, pointing) = match item {
         BrainInput::FlushEpoch {
             rotation,
             replacement,
@@ -879,7 +911,7 @@ async fn brain_input(
         BrainInput::Text(text) => return Ok(json!({"type":"text","text":text}).into()),
         BrainInput::Audio(pcm) => return Ok(json!({"type":"audio","pcm":pcm}).into()),
         BrainInput::ToolResult { command_id, result } => {
-            return Ok(response(command_id, tool_result(result)).into());
+            return Ok(Outbound::ToolResult(command_id, result));
         }
         BrainInput::Observation {
             observation,
@@ -892,38 +924,19 @@ async fn brain_input(
             cue,
         } => (observation, scene_revision, Some((epoch, cue))),
     };
-    let binding = owner.and_then(|o| o.latest()).map(|s| s.response);
-    if let Some(point) = pointing.and_then(|(_, cue)| cue.point) {
-        // Mark a derived raster only. Clear sends the original bytes again.
-        let (width, height) = frame.frame.dimensions();
-        let (cx, cy) = point
-            .to_pixel(Rect {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            })
-            .map_err(|_| invalid_response())?;
-        let pixels = Arc::make_mut(&mut frame.frame);
-        for dy in -12..=12 {
-            for dx in -12..=12 {
-                let color = match dx * dx + dy * dy {
-                    0..=4 | 81..=121 => [255, 57, 56, 255],
-                    64..=80 | 122..=144 => [255; 4],
-                    _ => continue,
-                };
-                if let Some(pixel) =
-                    pixels.get_pixel_mut_checked((cx + dx) as u32, (cy + dy) as u32)
-                {
-                    *pixel = image::Rgba(color);
-                }
-            }
-        }
-    }
+    let binding = owner
+        .and_then(|o| o.latest())
+        .map(|s| (s.response, s.surface));
+    let visual = BrainVisual {
+        source: &frame,
+        scene_revision: revision,
+    };
+    let image = visual
+        .http_jpeg(edge, pointing.and_then(|(_, cue)| cue.point))
+        .await?;
     Ok(Outbound::Frame {
-        id: frame.observation_id,
-        image: observation(frame, edge).await?,
-        revision,
+        source: Box::new(CleanSource::capture(visual.source, visual.scene_revision)),
+        image: observation_payload(&frame, image),
         binding,
         pointing,
     })
@@ -1063,11 +1076,23 @@ impl GatewayStream<BrainEvent> {
             // proposals for a replacement response.
             let already = self.lifecycle.interrupted;
             self.lifecycle.interrupted = true;
+            self.lifecycle.batches = ToolBatches::default();
+            self.lifecycle.offered = None;
+            self.lifecycle.clean = None;
+            self.lifecycle.marked = false;
+            self.lifecycle.pending = None;
+            self.lifecycle.replacement = None;
             batch.retain(|event| {
                 brain_control(event) || (already && matches!(event, BrainEvent::Finished))
             });
             if gateway.transport.websocket() || self.lifecycle.owner.is_some() {
                 self.pending.clear();
+            }
+        } else {
+            for event in &batch {
+                if let BrainEvent::ToolWithdrawn { command_id, .. } = event {
+                    self.lifecycle.batches.settle(command_id, None)?;
+                }
             }
         }
         Ok(batch)
@@ -1196,8 +1221,10 @@ fn brain_batch(
                         calls.push((envelope.command_id, Err(failure)));
                         continue;
                     }
-                    if !matches!(result, Ok(Update::Ready(Action::Stop))) {
-                        calls.push((id.clone(), Ok(())));
+                    if let Ok(update) = &result
+                        && !matches!(update, Update::Ready(Action::Stop))
+                    {
+                        calls.push((id.clone(), Ok(update.clone())));
                     }
                 }
                 BrainEvent::Update {
@@ -1233,6 +1260,14 @@ fn brain_batch(
     {
         corrections.recovery = Recovery::default();
     }
+    // Only accepted calls have local tool results. A protocol correction
+    // cannot advance the action refusal streak.
+    corrections.lifecycle.batches.admit(
+        calls
+            .into_iter()
+            .filter_map(|(id, result)| result.ok().map(|update| (id, update)))
+            .collect(),
+    );
     Ok(staged)
 }
 
@@ -1348,7 +1383,7 @@ mod tests {
         context::SessionContext,
         control::{ExecutionEpoch, ProposalOrigin},
         desktop::NormPoint,
-        models::{ConnectionId, ExchangeRef, brain::history::AnchorKind},
+        models::{ConnectionId, ExchangeRef, FrameRecipient, brain::history::AnchorKind},
         surface::SurfaceBindingRef,
     };
     use futures::SinkExt;
@@ -1679,6 +1714,59 @@ mod tests {
     }
 
     #[test]
+    fn gateway_rejects_replaced_pixels_and_rebound_surface_receipts() {
+        let initial = projection(&SessionContext::default());
+        let (owner, current) = ExchangeContext::open(initial, || None, ExchangeContext::current);
+        let mut state = Lifecycle {
+            owner: current,
+            capabilities: CAPABLE,
+            epoch: Some(ROTATION.epoch()),
+            ..Default::default()
+        };
+        let ctx = context(ExecutionMode::Standard);
+        let source = screen();
+        let current = state.latest(&ctx).unwrap();
+        let offer = |state: &mut Lifecycle, observation: &Observation, cue| {
+            state.frame(
+                current.clone(),
+                Value::Null,
+                CleanSource::capture(observation, 6),
+                cue,
+            )
+        };
+        let acknowledge = |state: &mut Lifecycle, frame: Value| {
+            let mut ack = json!({"type":"frame_delivery", "delivery":frame["delivery"]});
+            state
+                .acknowledge(&ctx, &mut ack, &UsageMeter::default())
+                .unwrap()
+        };
+        let clean = offer(&mut state, &source, None).unwrap();
+        assert!(acknowledge(&mut state, clean).is_some());
+        let cue = |point| {
+            Some((
+                ROTATION.epoch(),
+                PointingCue {
+                    observation_id: 17,
+                    point,
+                },
+            ))
+        };
+        assert!(matches!(
+            offer(&mut state, &source, cue(None)),
+            Err(ModelError::Cancelled)
+        ));
+        let mark = cue(Some(NormPoint { x: 0.5, y: 0.5 }));
+        assert!(matches!(
+            offer(&mut state, &screen(), mark),
+            Err(ModelError::Cancelled)
+        ));
+        let decorated = offer(&mut state, &source, mark).unwrap();
+        owner.send_modify(|s| s.surface.binding_generation += 1);
+        assert!(acknowledge(&mut state, decorated).is_none());
+        assert!(!state.marked);
+    }
+
+    #[test]
     fn retired_origin_cannot_acknowledge_a_frame_on_the_same_exchange() {
         let initial = projection(&SessionContext::default());
         let (owner, current) = ExchangeContext::open(initial, || None, ExchangeContext::current);
@@ -1688,7 +1776,14 @@ mod tests {
             ..Default::default()
         };
         let ctx = context(ExecutionMode::Standard);
-        let frame = state.frame(&ctx, Value::Null, 17, 6, None).unwrap();
+        let frame = state
+            .frame(
+                state.latest(&ctx).unwrap(),
+                Value::Null,
+                CleanSource::capture(&screen(), 6),
+                None,
+            )
+            .unwrap();
         owner.send_modify(|s| s.response.origin.turn_id += 1);
         let mut ack = json!({"type":"frame_delivery", "delivery":frame["delivery"]});
         let event = state
@@ -1746,7 +1841,7 @@ mod tests {
         }
         let mut partial = Lifecycle::default();
         partial.capabilities.pointing = true;
-        let result = partial.frame(&context(ExecutionMode::Standard), Value::Null, 17, 6, None);
+        let result = partial.frame(None, Value::Null, CleanSource::capture(&screen(), 6), None);
         assert!(matches!(
             result,
             Err(ModelError::Unsupported(LifecycleOperation::FrameDelivery))

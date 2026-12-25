@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures::{StreamExt, stream};
-use image::{RgbImage, RgbaImage, buffer::ConvertBuffer, codecs::jpeg::JpegEncoder};
+use image::{RgbaImage, codecs::jpeg::JpegEncoder};
 use tokio::{
     sync::{Mutex, mpsc},
     time::timeout,
@@ -349,15 +349,28 @@ async fn encode(frame: Arc<RgbaImage>) -> Result<Vec<u8>, ModelError> {
         return Err(ModelError::Config("Empty VLA image".into()));
     }
     tokio::task::spawn_blocking(move || {
-        let rgb: RgbImage = frame.convert();
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 90)
-            .encode_image(&rgb)
+            .encode_image(frame.as_ref())
             .map_err(|_| ModelError::Config("Cannot encode VLA image".into()))?;
         Ok(jpeg)
     })
     .await
     .map_err(|_| ModelError::Unavailable("JPEG encoder stopped".into()))?
+}
+
+#[tokio::test]
+async fn dexter_jpeg_matches_rgb_reference_regardless_of_alpha() {
+    use image::buffer::ConvertBuffer;
+    let frame = Arc::new(RgbaImage::from_fn(53, 31, |x, y| {
+        image::Rgba([(x * y) as u8, (3 * x) as u8, (5 * y) as u8, (x + y) as u8])
+    }));
+    let rgb: image::RgbImage = frame.convert();
+    let mut reference = Vec::new();
+    JpegEncoder::new_with_quality(&mut reference, 90)
+        .encode_image(&rgb)
+        .unwrap();
+    assert_eq!(encode(frame).await.unwrap(), reference);
 }
 
 fn state(obs: &Observation) -> Result<[f64; 5], ModelError> {

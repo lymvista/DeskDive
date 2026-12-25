@@ -47,7 +47,7 @@ impl EnginePresetId {
             "anthropic" => Self::Anthropic,
             "deepseek" | "deepseek-chat" => Self::DeepSeek,
             "cerebras" => Self::Cerebras,
-            "gemini" | "gemini-live" | "gemini-http" => Self::Gemini,
+            "gemini" | "gemini-live" | "gemini-http" | "gemini-decisions" => Self::Gemini,
             "qwen" | "qwen-omni-realtime" => Self::Qwen,
             "ollama" => Self::Ollama,
             "vllm" => Self::Vllm,
@@ -116,6 +116,7 @@ pub enum WireProtocol {
     OpenAiTranscribe,
     AnthropicMessages,
     GeminiHttp,
+    GeminiDecisions,
     GeminiLive,
     DashScopeRealtime,
     OllamaChat,
@@ -144,6 +145,7 @@ impl WireProtocol {
             }
             "anthropic" | "anthropic-messages" => Some(Self::AnthropicMessages),
             "gemini-http" => Some(Self::GeminiHttp),
+            "gemini-decisions" => Some(Self::GeminiDecisions),
             "gemini-live" => Some(Self::GeminiLive),
             "dashscope-realtime" | "qwen-omni-realtime" => Some(Self::DashScopeRealtime),
             "ollama" | "ollama-chat" => Some(Self::OllamaChat),
@@ -164,6 +166,7 @@ impl WireProtocol {
             Self::OpenAiTranscribe => "openai-transcribe",
             Self::AnthropicMessages => "anthropic-messages",
             Self::GeminiHttp => "gemini-http",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::GeminiLive => "gemini-live",
             Self::DashScopeRealtime => "dashscope-realtime",
             Self::OllamaChat => "ollama-chat",
@@ -183,6 +186,7 @@ impl WireProtocol {
             Self::OpenAiTranscribe => "openai-transcribe",
             Self::AnthropicMessages => "anthropic",
             Self::GeminiHttp => "gemini-http",
+            Self::GeminiDecisions => "gemini-decisions",
             Self::GeminiLive => "gemini-live",
             Self::DashScopeRealtime => "qwen-omni-realtime",
             Self::OllamaChat => "ollama",
@@ -507,6 +511,7 @@ impl Catalog {
                 }
             }
             "gemini-http" => WireProtocol::GeminiHttp,
+            "gemini-decisions" => WireProtocol::GeminiDecisions,
             "gemini-live" => WireProtocol::GeminiLive,
             "qwen" | "qwen-omni-realtime" => WireProtocol::DashScopeRealtime,
             "ollama" => WireProtocol::OllamaChat,
@@ -589,6 +594,7 @@ impl Catalog {
                     matches!(role, CapabilityRole::Speech | CapabilityRole::Brain)
                 }
                 WireProtocol::OpenAiDecisions
+                | WireProtocol::GeminiDecisions
                 | WireProtocol::SystemOne
                 | WireProtocol::LegacyVlx => {
                     matches!(role, CapabilityRole::Decide | CapabilityRole::Verify)
@@ -671,6 +677,7 @@ impl Catalog {
                         | "opencode"
                         | "opencode-systemone"
                         | "openai-decisions"
+                        | "gemini-decisions"
                         | "ollama"
                         | "openai"
                         | "openai-compat"
@@ -715,6 +722,7 @@ impl Catalog {
                         | "opencode"
                         | "opencode-systemone"
                         | "openai-decisions"
+                        | "gemini-decisions"
                         | "cloud-verify"
                         | "openai"
                         | "openai-compat"
@@ -1064,7 +1072,7 @@ fn capabilities_for(engine: EnginePresetId, protocol: WireProtocol) -> Capabilit
             decision_vision: engine != EnginePresetId::OpenCodeSystemOne,
             ..Capabilities::default()
         },
-        WireProtocol::OpenAiDecisions => Capabilities {
+        WireProtocol::OpenAiDecisions | WireProtocol::GeminiDecisions => Capabilities {
             decision_text: true,
             decision_vision: true,
             ..Capabilities::default()

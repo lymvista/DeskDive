@@ -397,6 +397,91 @@ async fn openai_decisions_matches_names_across_reordered_arrays_and_rejects_dupl
 }
 
 #[tokio::test]
+async fn gemini_decisions_uses_v1beta_endpoint_x_goog_key_and_multimodal_blocks() {
+    let (url, requests) = fixture::http(vec![
+        json!({"answers":{"command":{"type":"noul","noul":0.5,"confidence":0.5}}}),
+        json!({"answers":{"review":{"type":"noul","noul":0.15,"confidence":0.85}}}),
+        json!({"answers":{"stop":{"type":"noul","noul":0.99,"confidence":0.99},"effect":{"type":"noul","noul":0.04,"confidence":0.96}}}),
+        json!({"answers":{"candidate":{"type":"choice","choice":"candidate_1","confidence":0.9,"probabilities":{"candidate_0":0.1,"candidate_1":0.9}}}}),
+        json!({"answers":{"candidate":{"type":"score","score":0.88,"confidence":0.88,"probabilities":{"0":0.12,"1":0.88}}}}),
+    ]).await;
+    let d = routes(
+        &format!("{url}/proxy/v1beta/decisions/"),
+        "kind='gemini-decisions'\nmodel='gemini-decision-1'",
+        "",
+        None,
+    )
+    .unwrap()
+    .decider;
+    assert_eq!(
+        d.addressability(ctx(), "that one?".into()).await.unwrap(),
+        AddressabilityVerdict::Uncertain
+    );
+    assert_eq!(
+        d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
+        RiskEscalation::Allow
+    );
+    assert!(matches!(
+        d.verify_frames(ctx(), pair()).await.unwrap(),
+        Verdict::Contradicted { .. }
+    ));
+    assert_eq!(
+        d.rerank_candidates(ctx(), candidates()).await.unwrap(),
+        RerankVerdict::Selected { index: 1 }
+    );
+    let mut one = candidates();
+    one.candidates.pop();
+    assert_eq!(
+        d.rerank_candidates(ctx(), one).await.unwrap(),
+        RerankVerdict::Selected { index: 0 }
+    );
+    let requests = requests.await.unwrap();
+    assert!(
+        requests[0]
+            .headers
+            .starts_with("POST /proxy/v1beta/decisions HTTP")
+    );
+    assert!(
+        requests[0]
+            .headers
+            .to_ascii_lowercase()
+            .contains("x-goog-api-key:")
+    );
+    assert_eq!(requests[0].body["questions"]["command"]["type"], "noul");
+    assert_eq!(requests[1].body["questions"]["review"]["type"], "noul");
+    let body = &requests[2].body;
+    assert_eq!(body["model"], "gemini-decision-1");
+    assert_eq!(body["questions"]["effect"]["type"], "noul");
+    assert_eq!(body["questions"]["stop"]["type"], "noul");
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input[0]["type"], "text");
+    assert_eq!(input[1]["type"], "image");
+    assert_eq!(input[1]["mime_type"], "image/png");
+    assert!(
+        !input[1]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/")
+    );
+    assert_eq!(input[2]["type"], "image");
+    assert_eq!(input[2]["mime_type"], "image/png");
+    assert_ne!(input[1]["data"], input[2]["data"]);
+    assert_eq!(requests[3].body["questions"]["candidate"]["type"], "choice");
+    assert_eq!(
+        requests[3].body["questions"]["candidate"]["criteria"]["candidate_1"],
+        "Second"
+    );
+    assert_eq!(requests[4].body["questions"]["candidate"]["type"], "score");
+    assert_eq!(
+        requests[4].body["questions"]["candidate"]["criteria"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn implicit_systemone_keeps_both_legacy_endpoints() {
     for kind in ["vlx", "os_then_vlx", "systemone"] {
         let (url,requests)=fixture::http(vec![

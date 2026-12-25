@@ -372,6 +372,7 @@ impl ProviderForm {
                     | "ollama"
                     | "openai-transcribe"
                     | "openai-decisions"
+                    | "gemini-decisions"
                     | "cerebras"
                     | "sglang-omni"
                     | "openai-grounding"

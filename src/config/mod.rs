@@ -772,13 +772,14 @@ fn reference(name: &str, env: bool) -> Result<(), ModelError> {
     Ok(())
 }
 
-pub const PROVIDER_KINDS: [&str; 15] = [
+pub const PROVIDER_KINDS: [&str; 16] = [
     "openai-compat",
     "openai-responses",
     "anthropic",
     "deepseek-chat",
     "gemini-live",
     "gemini-http",
+    "gemini-decisions",
     "qwen-omni-realtime",
     "ollama",
     "sglang-omni",

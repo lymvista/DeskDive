@@ -150,6 +150,44 @@ fn microphone_and_grounding_space_are_strict_optional_v1_settings() {
 }
 
 #[test]
+fn provider_vision_format_defaults_to_none_and_rejects_invalid_values() {
+    use deskdive::config::VisionFormat;
+
+    assert_eq!(ProviderConfig::default().vision_format, None);
+    let default = AppConfig::from_toml_str("version = 1").unwrap();
+    assert!(!toml::to_string(&default).unwrap().contains("vision_format"));
+
+    for (raw, expected) in [("png", VisionFormat::Png), ("jpeg", VisionFormat::Jpeg)] {
+        let app = AppConfig::from_toml_str(&format!(
+            "version = 1\n[routing]\nmotor = 'ground'\n[providers.ground]\nkind = 'openai-grounding'\nmodel = 'grounder'\nvision_format = '{raw}'"
+        ))
+        .unwrap();
+        assert_eq!(app.providers["ground"].vision_format, Some(expected));
+        assert_eq!(
+            app.providers["ground"].profile().vision_format,
+            Some(expected)
+        );
+        let projected = to_routing_config(&app, None).unwrap();
+        assert_eq!(projected.profiles["ground"].vision_format, Some(expected));
+        let saved = toml::to_string(&app).unwrap();
+        assert_eq!(AppConfig::from_toml_str(&saved).unwrap(), app);
+
+        let legacy = RoutingConfig::from_toml_str(&format!(
+            "[routing]\nspeech = 'disabled'\nbrain = 'disabled'\nmotor = 'ground'\nverify = 'os'\n[profiles.ground]\nadapter = 'openai-grounding'\nmodel = 'grounder'\nvision_format = '{raw}'"
+        ))
+        .unwrap();
+        assert_eq!(legacy.profiles["ground"].vision_format, Some(expected));
+    }
+
+    for value in ["'PNG'", "'jpg'", "'webp'", "1"] {
+        let source = format!(
+            "version = 1\n[providers.ground]\nkind = 'openai-grounding'\nmodel = 'grounder'\nvision_format = {value}"
+        );
+        assert!(AppConfig::from_toml_str(&source).is_err());
+    }
+}
+
+#[test]
 fn v05_extensions_default_off_and_unversioned_sections_select_v1() {
     use deskdive::config::SurfaceSource;
 

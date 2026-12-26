@@ -1,15 +1,22 @@
 //! Shared HTTP and image handling for the two visual model roles.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageEncoder, RgbaImage, codecs::png::PngEncoder, imageops};
+use image::{
+    ImageEncoder, RgbaImage,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    imageops,
+};
 use serde_json::{Value, json};
 
-use crate::models::{
-    ModelError, ProfileConfig,
-    brain::{
-        deepseek, openai_compat,
-        transport::{self, Transport},
+use crate::{
+    config::VisionFormat,
+    models::{
+        ModelError, ProfileConfig,
+        brain::{
+            deepseek, openai_compat,
+            transport::{self, Transport},
+        },
+        exchange::{bounded::request_timeout, usage::Billing},
     },
-    exchange::{bounded::request_timeout, usage::Billing},
 };
 
 #[derive(Clone)]
@@ -19,6 +26,7 @@ pub struct Http {
     billing: Billing,
     timeout_secs: Option<u64>,
     pub vision_max_edge: Option<u32>,
+    pub vision_format: VisionFormat,
     anthropic: bool,
     chat_path: &'static str,
     chat_options: Value,
@@ -32,6 +40,9 @@ impl Http {
         } else {
             if transport::disable_thinking(profile) {
                 client.chat_options["chat_template_kwargs"] = json!({"enable_thinking":false});
+            }
+            if profile.adapter == "openai-grounding" {
+                client.vision_format = profile.vision_format.unwrap_or_default();
             }
             if let Some(cache) = &profile.cache {
                 openai_compat::cache(&mut client.chat_options, cache);
@@ -69,6 +80,7 @@ impl Http {
             billing: Billing::default(),
             timeout_secs: profile.timeout_secs,
             vision_max_edge: profile.vision_max_edge,
+            vision_format: VisionFormat::Png,
             anthropic: adapter == "anthropic",
             chat_path,
             chat_options: json!({"stream":false}),
@@ -196,6 +208,14 @@ fn transport_error(err: reqwest::Error) -> ModelError {
 }
 
 pub fn png_url(frame: &RgbaImage, limit: u32) -> Result<(String, (u32, u32)), ModelError> {
+    image_url(frame, limit, VisionFormat::Png)
+}
+
+pub fn image_url(
+    frame: &RgbaImage,
+    limit: u32,
+    format: VisionFormat,
+) -> Result<(String, (u32, u32)), ModelError> {
     let edge = frame.width().max(frame.height());
     let resized;
     let frame = if edge > limit {
@@ -211,15 +231,70 @@ pub fn png_url(frame: &RgbaImage, limit: u32) -> Result<(String, (u32, u32)), Mo
         frame
     };
     let mut encoded = Vec::new();
-    PngEncoder::new(&mut encoded)
-        .write_image(
-            frame,
-            frame.width(),
-            frame.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .map_err(|_| ModelError::Config("Cannot encode observation as PNG".into()))?;
-    let mut data = String::from("data:image/png;base64,");
+    let prefix = match format {
+        VisionFormat::Png => {
+            PngEncoder::new(&mut encoded)
+                .write_image(
+                    frame,
+                    frame.width(),
+                    frame.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|_| ModelError::Config("Cannot encode observation as PNG".into()))?;
+            "data:image/png;base64,"
+        }
+        VisionFormat::Jpeg => {
+            JpegEncoder::new_with_quality(&mut encoded, 95)
+                .encode_image(frame)
+                .map_err(|_| ModelError::Config("Cannot encode observation as JPEG".into()))?;
+            "data:image/jpeg;base64,"
+        }
+    };
+    let mut data = String::from(prefix);
     STANDARD.encode_string(encoded, &mut data);
     Ok((data, frame.dimensions()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vision_format_applies_only_to_openai_grounding_and_encodes_jpeg() {
+        let mut profile = ProfileConfig {
+            adapter: "openai-compat".into(),
+            endpoint: Some("http://127.0.0.1:1/v1".into()),
+            vision_format: Some(VisionFormat::Jpeg),
+            ..Default::default()
+        };
+        assert_eq!(
+            Http::chat(&profile, None).unwrap().vision_format,
+            VisionFormat::Png
+        );
+
+        profile.adapter = "openai-grounding".into();
+        assert_eq!(
+            Http::chat(&profile, None).unwrap().vision_format,
+            VisionFormat::Jpeg
+        );
+
+        profile.vision_format = None;
+        assert_eq!(
+            Http::chat(&profile, None).unwrap().vision_format,
+            VisionFormat::Png
+        );
+
+        let frame = RgbaImage::from_pixel(20, 10, image::Rgba([32, 64, 96, 255]));
+        let (png, png_size) = image_url(&frame, 10, VisionFormat::Png).unwrap();
+        let (jpg, jpg_size) = image_url(&frame, 10, VisionFormat::Jpeg).unwrap();
+        assert_eq!(png_size, (10, 5));
+        assert_eq!(jpg_size, (10, 5));
+        assert!(png.starts_with("data:image/png;base64,"));
+        let raw = STANDARD
+            .decode(jpg.strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        assert!(raw.starts_with(&[0xff, 0xd8]));
+        let decoded = image::load_from_memory(&raw).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (10, 5));
+    }
 }

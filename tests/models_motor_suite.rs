@@ -1572,3 +1572,76 @@ async fn configured_edge_scales_pixel_answers_but_cache_compares_original_bytes(
         (10, 5)
     );
 }
+
+#[tokio::test]
+async fn grounding_vision_format_defaults_to_png_and_supports_jpeg() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore, VisionFormat},
+        models::routing,
+    };
+
+    let (url, requests) = fixture::http(vec![json!({"x":9,"y":4,"space":"pixel"}); 4]).await;
+    let mut default = profile("openai-grounding", Some(url.clone()));
+    default.vision_max_edge = Some(10);
+    let mut png = profile("openai-grounding", Some(url.clone()));
+    png.vision_max_edge = Some(10);
+    png.vision_format = Some(VisionFormat::Png);
+    let mut jpeg = profile("openai-grounding", Some(url.clone()));
+    jpeg.vision_max_edge = Some(10);
+    jpeg.vision_format = Some(VisionFormat::Jpeg);
+
+    let app = AppConfig::from_toml_str(&format!(
+        r#"
+        version = 1
+        [routing]
+        motor = "ground"
+        [providers.ground]
+        kind = "openai-compat"
+        model = "grounder"
+        endpoint = "{url}/v1"
+        vision_max_edge = 10
+        vision_format = "jpeg"
+    "#
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let routed = routing::build_models_for_app(&app, &EnvFileStore::new(dir.path().join("env")))
+        .unwrap()
+        .motor;
+
+    for model in [
+        motor::build(&default, None).unwrap(),
+        motor::build(&png, None).unwrap(),
+        motor::build(&jpeg, None).unwrap(),
+        routed,
+    ] {
+        model
+            .run(
+                ctx(),
+                locate("Save"),
+                stream::iter([observation(1)]).boxed(),
+            )
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+    }
+    let requests = timeout(Duration::from_secs(1), requests)
+        .await
+        .unwrap()
+        .unwrap();
+    let url_of = |n: usize| {
+        requests[n].body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(url_of(0).starts_with("data:image/png;base64,"));
+    assert!(url_of(1).starts_with("data:image/png;base64,"));
+    for idx in [2, 3] {
+        let bytes = STANDARD
+            .decode(url_of(idx).strip_prefix("data:image/jpeg;base64,").unwrap())
+            .unwrap();
+        assert!(bytes.starts_with(&[0xff, 0xd8]));
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (10, 5));
+    }
+}

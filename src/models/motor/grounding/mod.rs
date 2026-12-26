@@ -178,7 +178,8 @@ async fn request(
     query: &str,
 ) -> Result<(Value, (u32, u32)), ModelError> {
     let edge = client.http.vision_max_edge.unwrap_or(MAX_EDGE);
-    let (url, size) = tokio::task::spawn_blocking(move || vision::png_url(&frame, edge))
+    let format = client.http.vision_format;
+    let (url, size) = tokio::task::spawn_blocking(move || vision::image_url(&frame, edge, format))
         .await
         .map_err(|_| ModelError::Unavailable("Image encoder stopped".into()))??;
     let (space, kind, x, y) = match client.space.unwrap_or(Space::Norm1000) {

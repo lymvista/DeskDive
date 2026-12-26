@@ -379,6 +379,8 @@ pub struct ProviderConfig {
     pub reasoning_effort: Option<String>,
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_format: Option<VisionFormat>,
     pub cache: Option<ProviderCacheConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
@@ -453,6 +455,14 @@ pub enum GroundingSpace {
     Pixel,
     Normalized,
     Norm1000,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionFormat {
+    #[default]
+    Png,
+    Jpeg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -906,6 +916,7 @@ impl ProviderConfig {
             reasoning_effort: self.reasoning_effort.clone(),
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
+            vision_format: self.vision_format,
         }
     }
 

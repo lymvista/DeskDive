@@ -507,6 +507,7 @@ enabled = false
 - `timeout_secs`: optional positive integer (`>= 1`).
 - `vision_max_edge`: optional positive pixel limit (`>= 1`); HTTP Brain defaults to `1280` without upscaling.
 - `vision_detail`: optional image detail (`auto`, `low`, `high`, or `original`); Gemini Live uses high resolution for omitted, `auto` or `high`, low for `low` and omits `mediaResolution` for `original`.
+- `vision_format`: optional `"png"` (default) or `"jpeg"` for `openai-grounding` motor requests. `"jpeg"` encodes RGB JPEG at quality 95 via the existing `image` crate to reduce RGBA PNG encoding and base64 transfer overhead on large frames; keep `"png"` for workers that require PNG (such as `engine/grounder/serve.py`).
 - `http_headers`: optional map of non-secret public HTTP headers sent on HTTP model and transcription requests only (never on proxy handshakes or WebSocket upgrades).
 - `transcription_language`: optional BCP 47 tag sent only on Speech transcription requests, independent of `[ui] locale`.
 - `supports_store_false`: opt-in confirmation that a Responses endpoint actually honors `store: false` for client-managed replay (unverified endpoints refuse replay).

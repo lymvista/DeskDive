@@ -27,6 +27,7 @@ pub fn normalize_v03(config: &RoutingConfig) -> Result<AppConfig, ModelError> {
                         reasoning_effort: p.reasoning_effort.clone(),
                         timeout_secs: p.timeout_secs,
                         vision_max_edge: p.vision_max_edge,
+                        vision_format: p.vision_format,
                         ..Default::default()
                     },
                 )

@@ -1158,6 +1158,12 @@ pub(crate) async fn models(
 fn desktop_error_fix(message: &str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         WAYLAND_FIX
+    } else if message.contains("Protected input field") {
+        "Move focus out of any password or protected input field and retry"
+    } else if message.contains("Protected content window") {
+        "Move or minimize capture-protected windows on the selected display and retry"
+    } else if message.contains("Unverified DeskDive HUD") {
+        "Stop any stale DeskDive process (`deskdive daemon stop`) and retry"
     } else {
         DISPLAY_FIX
     }
@@ -1779,5 +1785,25 @@ mod tests {
             assert!(!fix.contains("xvfb-run") && !fix.contains("-listen tcp"));
         }
         assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
+    }
+
+    #[test]
+    fn win32_coverage_errors_suggest_targeted_fixes() {
+        let focus = desktop_error_fix("Protected input field is focused");
+        assert!(focus.contains("password or protected input field"));
+        assert!(!focus.contains("--headless"));
+
+        let overlap = desktop_error_fix("Protected content window overlaps the selected display");
+        assert!(overlap.contains("capture-protected windows"));
+        assert!(!overlap.contains("--headless"));
+
+        let hud = desktop_error_fix("Unverified DeskDive HUD capture exclusion");
+        assert!(hud.contains("deskdive daemon stop"));
+        assert!(!hud.contains("--headless"));
+
+        assert_eq!(
+            desktop_error_fix("Desktop window enumeration failed"),
+            DISPLAY_FIX
+        );
     }
 }

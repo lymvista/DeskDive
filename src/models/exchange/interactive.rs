@@ -789,8 +789,21 @@ impl Live {
             }
         });
         let has_tools = tools.as_ref().is_some_and(|list| !list.is_empty());
-        let base =
-            brain.then(|| brain::base_instructions(self.motor, prefix.execution_mode, has_tools));
+        let base = brain.then(|| {
+            let mode = prefix.execution_mode;
+            let mut base = brain::base_instructions(self.motor, mode, has_tools);
+            if has_tools && matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm) {
+                base.push_str(
+                    " For spoken requests, use the conversation and latest screen to distinguish draft wording from speech addressed to you. \
+                     A recent click in a field is a clue, never permission to type. Reassess even if the caret stays there. \
+                     Wait for the complete thought. For a clear draft, apply self-corrections, remove fillers and lightly polish wording \
+                     while preserving facts, language and tone. Respect verbatim requests. Leave out asides and answer separately \
+                     if asked for feedback. When drafting, use the text tool only if available, insert only the intended wording and never submit it. \
+                     If the audience or target is unclear, ask before typing.",
+                );
+            }
+            base
+        });
         let negotiated = wire
             .setup(&mut socket, prefix, tools, base.as_deref())
             .await?;

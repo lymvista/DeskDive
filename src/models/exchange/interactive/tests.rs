@@ -695,6 +695,67 @@ fn client(listener: &TcpListener, dialect: &str) -> Live {
     .unwrap()
 }
 
+#[tokio::test]
+async fn spoken_draft_guidance_is_scoped_to_acting_realtime_brains() {
+    for (dialect, brain, tools, mode, expected) in [
+        ("gemini-live", true, true, ExecutionMode::Standard, true),
+        (
+            "openai-realtime",
+            true,
+            true,
+            ExecutionMode::StepConfirm,
+            true,
+        ),
+        (
+            "qwen-omni-realtime",
+            true,
+            true,
+            ExecutionMode::Standard,
+            true,
+        ),
+        ("gemini-live", true, true, ExecutionMode::Guide, false),
+        ("openai-realtime", true, true, ExecutionMode::DryRun, false),
+        ("gemini-live", true, false, ExecutionMode::Standard, false),
+        ("gemini-live", false, false, ExecutionMode::Standard, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut live = client(&listener, dialect);
+        live.tools = Some(tools);
+        let mut prefix = snapshot_with_memory();
+        prefix.execution_mode = mode;
+        let (connected, instructions) = tokio::join!(live.connect(brain, &prefix, false), async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            if dialect == "gemini-live" {
+                let setup = read(&mut ws).await;
+                write(&mut ws, json!({"setupComplete":{}})).await;
+                setup["setup"]["systemInstruction"]["parts"][0]["text"].clone()
+            } else {
+                write(&mut ws, json!({"type":"session.created"})).await;
+                let setup = read(&mut ws).await;
+                write(
+                    &mut ws,
+                    json!({"type":"session.updated","session":setup["session"]}),
+                )
+                .await;
+                setup["session"]["instructions"].clone()
+            }
+        });
+        connected.unwrap();
+        let text = instructions.as_str().unwrap_or_default();
+        for rule in [
+            "a clue",
+            "self-corrections",
+            "never submit",
+            "answer separately",
+        ] {
+            assert_eq!(text.contains(rule), expected, "{dialect} {mode:?}: {text}");
+        }
+        assert_eq!(text.contains("remember this"), brain);
+    }
+}
+
 impl Client {
     async fn open(dialect: &str) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

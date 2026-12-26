@@ -189,7 +189,7 @@ pub(in crate::models) fn declarations(motor: super::MotorMode) -> Vec<Value> {
             "action_block",
             "When blocks are enabled, propose 1 to 3 sequential steps. Use exactly one action per item. A review stops the sequence.",
             json!({"steps":{"type":"array","minItems":1,"maxItems":ActionBlock::MAX_STEPS,
-                "items":{"type":"object","additionalProperties":false,"properties":{
+                "items":{"type":"object","additionalProperties":false,"minProperties":1,"maxProperties":1,"properties":{
                     "move":{"type":"object","properties":{"target":target},"required":["target"]},
                     "click":{"type":"object","properties":{"target":target,
                         "button":{"type":"string","enum":["left","middle","right"]},
@@ -902,6 +902,24 @@ mod tests {
             );
             assert!(gateway_update(MotorMode::Direct, raw).is_ok());
         }
+    }
+
+    #[test]
+    fn block_items_require_exactly_one_action() {
+        use super::super::MotorMode;
+        for mode in [MotorMode::Direct, MotorMode::Grounded] {
+            let tools = declarations(mode);
+            let block = tools.iter().find(|t| t["name"] == "action_block").unwrap();
+            let item = &block["parameters"]["properties"]["steps"]["items"];
+            assert_eq!(item["minProperties"], json!(1));
+            assert_eq!(item["maxProperties"], json!(1));
+        }
+        let wait = json!({"wait":{"ms":1}});
+        let key = json!({"press_key":{"chord":["Tab"]}});
+        assert!(update("action_block", json!({"steps":[wait,key]})).is_ok());
+        assert!(update("action_block", json!({"steps":[{}]})).is_err());
+        let mixed = json!({"wait":{"ms":1},"press_key":{"chord":["Tab"]}});
+        assert!(update("action_block", json!({"steps":[mixed]})).is_err());
     }
 
     #[test]

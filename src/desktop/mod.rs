@@ -205,6 +205,12 @@ pub trait DesktopBackend: Send + Sync {
         false
     }
 
+    /// Effective proofs for the selected Wayland connection, including opt-in and liveness.
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    fn wayland_evidence(&self) -> Option<WaylandEvidence> {
+        None
+    }
+
     /// Press only. Owner independently schedules release and reconciles late completion.
     fn press_group(
         &self,
@@ -683,6 +689,9 @@ pub struct WaylandEvidence {
     pub live_takeover: Option<InterventionCapability>,
     pub compositor_authorized: bool,
     pub pointer_verified: bool,
+    pub keyboard_verified: bool,
+    pub virtual_pointer_verified: bool,
+    pub virtual_keyboard_verified: bool,
     pub release_verified: bool,
     pub hold_verified: bool,
     pub trusted_presentation: bool,
@@ -692,31 +701,54 @@ pub struct WaylandEvidence {
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 impl WaylandEvidence {
+    pub fn supports_pointer(self, wayland_input: bool) -> bool {
+        let has_takeover = self
+            .live_takeover
+            .is_some_and(|proof| proof.source == InterventionSource::Evdev);
+        wayland_input
+            && has_takeover
+            && (self.compositor_authorized || self.virtual_pointer_verified)
+            && self.pointer_verified
+            && self.release_verified
+    }
+
+    pub fn supports_keyboard(self, wayland_input: bool) -> bool {
+        let has_takeover = self
+            .live_takeover
+            .is_some_and(|proof| proof.source == InterventionSource::Evdev);
+        wayland_input
+            && has_takeover
+            && (self.compositor_authorized || self.virtual_keyboard_verified)
+            && self.keyboard_verified
+            && self.release_verified
+    }
+
+    pub fn supports_capture_exclusion(self) -> bool {
+        self.clean_exclusion
+    }
+
     pub fn capabilities(self, wayland_input: bool) -> Capabilities {
         let intervention = self
             .live_takeover
             .filter(|proof| proof.source == InterventionSource::Evdev);
         Capabilities {
             capture: true,
-            capture_exclusion: self.clean_exclusion,
+            capture_exclusion: self.supports_capture_exclusion(),
             physical_input_monitoring: intervention.is_some(),
             intervention,
-            input_injection: wayland_input
-                && intervention.is_some()
-                && self.compositor_authorized
-                && self.pointer_verified
-                && self.release_verified,
+            input_injection: self.supports_pointer(wayland_input)
+                || self.supports_keyboard(wayland_input),
             keyboard_confirmation: false,
         }
     }
 
     pub fn supports_hold(self, wayland_input: bool) -> bool {
-        self.capabilities(wayland_input).input_injection && self.hold_verified
+        self.supports_pointer(wayland_input) && self.hold_verified
     }
 
     pub fn supports_confirmation(self, wayland_input: bool) -> bool {
-        self.capabilities(wayland_input).input_injection
-            && self.clean_exclusion
+        self.supports_pointer(wayland_input)
+            && self.supports_capture_exclusion()
             && self.trusted_presentation
             && self.physical_approval
             && self.focus_and_hit_ownership

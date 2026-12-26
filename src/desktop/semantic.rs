@@ -1,9 +1,10 @@
-//! Snapshot traversal and focused-entry checks have independent budgets and capacity.
+//! Independent capacity for traversal, focused entry checks and background buttons.
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::{sync::Mutex, time::Instant};
+use tokio_util::sync::CancellationToken;
 
 use super::{DesktopError, Rect, WindowIdentity};
 use crate::{
@@ -124,8 +125,262 @@ pub struct SnapshotLimits {
     pub timeout: Duration,
 }
 
+/// Fixed maximums for allowlisted background button discovery.
+pub const MAX_DISCOVERY_LABELS: usize = 16;
+pub const MAX_DISCOVERY_BYTES: usize = 1024;
+
+#[cfg(windows)]
+use uia::BUTTON_TIMEOUT;
+#[cfg(not(windows))]
+const BUTTON_TIMEOUT: Duration = STATELESS_TIMEOUT;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackgroundActionIntent {
+    PressButton { application: String, label: String },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTargetBinding {
+    pub application: String,
+    pub pid: u32,
+    pub label: String,
+    pub window_id: Option<String>,
+    pub element_token: String,
+    pub destructive_or_ambiguous: bool,
+    pub webview_interior: bool,
+}
+
+impl std::fmt::Debug for BackgroundTargetBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundTargetBinding")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundDiscovery {
+    pub application: String,
+    pub labels: Vec<String>,
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for BackgroundDiscovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackgroundDiscovery")
+            .field("count", &self.labels.len())
+            .field("truncated", &self.truncated)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(crate) fn valid_button_label(label: &str) -> bool {
+    !label.is_empty()
+        && label != "?"
+        && label.len() <= MAX_DISCOVERY_BYTES
+        && label.trim() == label
+        && !label.contains(crate::config::policy::prohibited_identity_char)
+        && !label.contains(['\u{200b}', '\u{2028}', '\u{2029}', '\u{feff}'])
+}
+
+impl BackgroundDiscovery {
+    fn new(application: &str) -> Self {
+        Self {
+            application: application.to_owned(),
+            labels: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn add(&mut self, label: &str) {
+        // Keep whole selectable names. Removing characters could change the target.
+        if self.labels.len() >= MAX_DISCOVERY_LABELS || !valid_button_label(label) {
+            self.truncated = true;
+            return;
+        }
+        if !self.labels.iter().any(|s| s == label) {
+            self.labels.push(label.to_owned());
+            if serde_json::to_vec(self).expect("string labels").len() > MAX_DISCOVERY_BYTES {
+                self.labels.pop();
+                self.truncated = true;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackgroundPressOutcome {
+    AppliedUnverified,
+    NotDispatched,
+    Uncertain,
+}
+
+fn stale_button() -> DesktopError {
+    DesktopError::Preflight(crate::control::RefusalCode::StaleTarget)
+}
+
+fn web_content() -> DesktopError {
+    DesktopError::Unavailable("WebView and Electron page buttons are unsupported".into())
+}
+
+impl BackgroundTargetBinding {
+    fn check(&self, excluded_apps: &[String]) -> Result<(), DesktopError> {
+        check_application(&self.application, excluded_apps)?;
+        if self.webview_interior {
+            return Err(web_content());
+        }
+        if self.pid == 0 || self.element_token.is_empty() || !valid_button_label(&self.label) {
+            return Err(stale_button());
+        }
+        Ok(())
+    }
+}
+
+/// Serializes the final cancellation check with native entry. Never hold
+/// this lock across a platform call, including a potentially stalled press.
+#[derive(Clone)]
+pub struct PressFence {
+    cancel: CancellationToken,
+    deadline: Instant,
+    state: Arc<std::sync::Mutex<PressState>>,
+}
+
+#[derive(Default)]
+struct PressState {
+    entered: bool,
+    #[cfg(windows)]
+    permit: Option<(Arc<uia::InvokePermit>, BoxFuture<'static, ()>)>,
+}
+
+struct PendingPress(PressFence);
+
+impl Drop for PendingPress {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+impl PressFence {
+    fn new(cancel: CancellationToken, deadline: Instant) -> Self {
+        Self {
+            cancel,
+            deadline,
+            state: Arc::default(),
+        }
+    }
+
+    pub fn enter(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.entered || self.cancel.is_cancelled() || Instant::now() >= self.deadline {
+            return false;
+        }
+        state.entered = true;
+        true
+    }
+
+    fn close(&self) -> BackgroundPressOutcome {
+        let state = &mut *self.state.lock().unwrap();
+        #[cfg(windows)]
+        if let Some((permit, _cancelled)) = state.permit.take() {
+            state.entered = !permit.revoke();
+        }
+        self.cancel.cancel();
+        if state.entered {
+            BackgroundPressOutcome::Uncertain
+        } else {
+            BackgroundPressOutcome::NotDispatched
+        }
+    }
+}
+
+pub(crate) fn check_application(
+    application: &str,
+    excluded_apps: &[String],
+) -> Result<(), DesktopError> {
+    if application.trim().is_empty()
+        || application.len() > 256
+        || application.trim() != application
+        || application.contains(['/', '*', '?'])
+        || application.contains(crate::config::policy::prohibited_identity_char)
+        || app_excluded(excluded_apps, || Some(application))
+    {
+        return Err(DesktopError::Unavailable(
+            "Background application unavailable".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos", feature = "tray", feature = "wayland"))]
+mod buttons {
+    use super::*;
+
+    pub(super) const MAX_NODES: usize = 512;
+
+    pub(super) fn protected() -> DesktopError {
+        DesktopError::Preflight(crate::control::RefusalCode::ProtectedEntry)
+    }
+
+    pub(super) fn multiple() -> DesktopError {
+        DesktopError::Unavailable(
+            "Multiple matches. Choose a unique application and button label".into(),
+        )
+    }
+
+    pub(super) fn incomplete() -> DesktopError {
+        DesktopError::Unavailable("Incomplete button traversal".into())
+    }
+
+    /// An exact match is usable only after a complete pass over the eligible
+    /// controls. A truncated search can hide a second match.
+    pub(super) struct Buttons<T> {
+        discovery: BackgroundDiscovery,
+        label: Option<String>,
+        selected: Option<T>,
+        pub(super) web: bool,
+    }
+
+    impl<T> Buttons<T> {
+        pub(super) fn new(application: &str, label: Option<&str>) -> Self {
+            Self {
+                discovery: BackgroundDiscovery::new(application),
+                label: label.map(str::to_owned),
+                selected: None,
+                web: false,
+            }
+        }
+
+        pub(super) fn consider(&mut self, name: &str, control: T) -> Result<(), DesktopError> {
+            if let Some(wanted) = &self.label {
+                if wanted == name && self.selected.replace(control).is_some() {
+                    return Err(multiple());
+                }
+            } else {
+                self.discovery.add(name);
+            }
+            Ok(())
+        }
+
+        pub(super) fn selected(self) -> Result<T, DesktopError> {
+            self.selected.ok_or_else(|| {
+                if self.web {
+                    web_content()
+                } else {
+                    DesktopError::Unavailable("No matching native button".into())
+                }
+            })
+        }
+
+        pub(super) fn discovery(self) -> Result<BackgroundDiscovery, DesktopError> {
+            if self.web && self.discovery.labels.is_empty() {
+                return Err(web_content());
+            }
+            Ok(self.discovery)
+        }
+    }
+}
+
 /// Adapters must yield during native calls, use independent workers for the
-/// two methods and apply protection before returning flat snapshot nodes.
+/// three operations and apply protection before returning flat snapshot nodes.
 /// Check application identity before traversal. Determine protection before
 /// reading a name and descend only when SnapshotBuilder::push permits it.
 pub trait SemanticProvider: Send + Sync {
@@ -137,6 +392,66 @@ pub trait SemanticProvider: Send + Sync {
         limits: SnapshotLimits,
     ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>>;
     fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>>;
+    fn discover_buttons<'a>(
+        &'a self,
+        _application: &'a str,
+        _excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Button discovery unavailable".into(),
+            ))
+        })
+    }
+    fn resolve_press<'a>(
+        &'a self,
+        _application: &'a str,
+        _label: &'a str,
+        _excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundTargetBinding, DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Background semantic action unavailable".into(),
+            ))
+        })
+    }
+    fn recheck_press<'a>(
+        &'a self,
+        _binding: &'a BackgroundTargetBinding,
+        _excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Background semantic action unavailable".into(),
+            ))
+        })
+    }
+    fn press<'a>(
+        &'a self,
+        _binding: &'a BackgroundTargetBinding,
+        _excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        Box::pin(async {
+            Err(DesktopError::Unavailable(
+                "Background semantic action unavailable".into(),
+            ))
+        })
+    }
+    /// Adapters doing any preparation inside the worker must move the
+    /// fence to the last instruction before the one native invocation.
+    fn press_fenced<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded_apps: &'a [String],
+        fence: PressFence,
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        Box::pin(async move {
+            if !fence.enter() {
+                return Ok(BackgroundPressOutcome::NotDispatched);
+            }
+            self.press(binding, excluded_apps).await
+        })
+    }
 }
 
 /// Use the native application identifier, never the window title or a substring.
@@ -298,23 +613,29 @@ impl RestartBackoff {
 /// A separate slot and restart schedule per operation. Never queue an entry
 /// check behind a traversal or hold an Owner lock while the adapter runs.
 #[derive(Default)]
-struct Capacity(Mutex<RestartBackoff>);
+struct Capacity(Arc<Mutex<RestartBackoff>>);
 
 impl Capacity {
+    fn reserve(&self) -> Result<tokio::sync::OwnedMutexGuard<RestartBackoff>, DesktopError> {
+        let slot = self
+            .0
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| DesktopError::Unavailable("Semantic helper busy".into()))?;
+        if !slot.ready(Instant::now()) {
+            return Err(DesktopError::Unavailable(
+                "Semantic helper restarting".into(),
+            ));
+        }
+        Ok(slot)
+    }
+
     async fn run<'a, T>(
         &self,
         timeout: Duration,
         query: impl FnOnce() -> BoxFuture<'a, Result<T, DesktopError>>,
     ) -> Result<T, DesktopError> {
-        let mut health = self
-            .0
-            .try_lock()
-            .map_err(|_| DesktopError::Unavailable("Semantic helper busy".into()))?;
-        if !health.ready(Instant::now()) {
-            return Err(DesktopError::Unavailable(
-                "Semantic helper restarting".into(),
-            ));
-        }
+        let mut health = self.reserve()?;
         match tokio::time::timeout(timeout, query()).await {
             Ok(Ok(result)) => {
                 health.healthy();
@@ -340,6 +661,7 @@ pub struct SemanticCoordinator {
     provider: Arc<dyn SemanticProvider>,
     traversal: Capacity,
     entry: Capacity,
+    action: Capacity,
 }
 
 impl SemanticCoordinator {
@@ -348,6 +670,69 @@ impl SemanticCoordinator {
             provider,
             traversal: Capacity::default(),
             entry: Capacity::default(),
+            action: Capacity::default(),
+        }
+    }
+
+    fn press_worker(
+        &self,
+        binding: &BackgroundTargetBinding,
+        excluded_apps: &[String],
+        fence: PressFence,
+    ) -> Result<
+        impl Future<Output = Result<BackgroundPressOutcome, DesktopError>> + Send + 'static + use<>,
+        DesktopError,
+    > {
+        binding.check(excluded_apps)?;
+        let mut slot = self.action.reserve()?;
+        let provider = self.provider.clone();
+        let binding = binding.clone();
+        let excluded = excluded_apps.to_vec();
+        Ok(async move {
+            let result = provider.press_fenced(&binding, &excluded, fence).await;
+            if matches!(result, Err(DesktopError::Backend(_))) {
+                slot.failed(Instant::now());
+            } else {
+                slot.healthy();
+            }
+            result
+        })
+    }
+
+    pub(crate) async fn press_cancellable(
+        &self,
+        binding: &BackgroundTargetBinding,
+        excluded_apps: &[String],
+        cancel: CancellationToken,
+        deadline: Instant,
+    ) -> Result<BackgroundPressOutcome, DesktopError> {
+        use BackgroundPressOutcome::{NotDispatched, Uncertain};
+        let deadline = deadline.min(Instant::now() + BUTTON_TIMEOUT);
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Ok(NotDispatched);
+        }
+        let fence = PressFence::new(cancel.child_token(), deadline);
+        let _on_drop = PendingPress(fence.clone());
+        // Cancellation detaches the worker. Only its exit frees the slot.
+        let job = tokio::spawn(self.press_worker(binding, excluded_apps, fence.clone())?);
+        let result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(fence.close()),
+            _ = tokio::time::sleep_until(deadline) => return Ok(fence.close()),
+            result = job => result,
+        };
+        let interrupted = fence.close();
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Ok(interrupted);
+        }
+        match result {
+            Ok(Err(DesktopError::Backend(_) | DesktopError::Cancelled))
+                if interrupted == Uncertain =>
+            {
+                Ok(Uncertain)
+            }
+            Ok(result) => result,
+            Err(_) => Ok(interrupted),
         }
     }
 
@@ -416,6 +801,99 @@ impl SemanticProvider for SemanticCoordinator {
             self.entry
                 .run(STATELESS_TIMEOUT, || self.provider.focused_entry()),
         )
+    }
+
+    fn discover_buttons<'a>(
+        &'a self,
+        application: &'a str,
+        excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
+        Box::pin(async move {
+            check_application(application, excluded_apps)?;
+            let reply = self
+                .action
+                .run(BUTTON_TIMEOUT, || {
+                    self.provider.discover_buttons(application, excluded_apps)
+                })
+                .await?;
+            if reply.application != application {
+                return Err(stale_button());
+            }
+            let mut discovery = BackgroundDiscovery::new(application);
+            discovery.truncated = reply.truncated;
+            for label in reply.labels {
+                if discovery.labels.len() == MAX_DISCOVERY_LABELS {
+                    discovery.truncated = true;
+                    break;
+                }
+                discovery.add(&label);
+            }
+            Ok(discovery)
+        })
+    }
+
+    fn resolve_press<'a>(
+        &'a self,
+        application: &'a str,
+        label: &'a str,
+        excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundTargetBinding, DesktopError>> {
+        Box::pin(async move {
+            check_application(application, excluded_apps)?;
+            if !valid_button_label(label) {
+                return Err(DesktopError::InvalidInput("Invalid button label".into()));
+            }
+            let binding = self
+                .action
+                .run(BUTTON_TIMEOUT, || {
+                    self.provider
+                        .resolve_press(application, label, excluded_apps)
+                })
+                .await?;
+            binding.check(excluded_apps)?;
+            if binding.application != application || binding.label != label {
+                return Err(stale_button());
+            }
+            Ok(binding)
+        })
+    }
+
+    fn recheck_press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DesktopError>> {
+        Box::pin(async move {
+            binding.check(excluded_apps)?;
+            self.action
+                .run(BUTTON_TIMEOUT, || {
+                    self.provider.recheck_press(binding, excluded_apps)
+                })
+                .await
+        })
+    }
+
+    fn press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded_apps: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        Box::pin(self.press_cancellable(
+            binding,
+            excluded_apps,
+            CancellationToken::new(),
+            Instant::now() + BUTTON_TIMEOUT,
+        ))
+    }
+
+    fn press_fenced<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded_apps: &'a [String],
+        fence: PressFence,
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        // Wrapping a platform coordinator must preserve the caller's fence.
+        Box::pin(async move { self.press_worker(binding, excluded_apps, fence)?.await })
     }
 }
 
@@ -550,9 +1028,33 @@ mod tests {
     struct Provider {
         sample: Option<SemanticSnapshot>,
         calls: AtomicUsize,
+        ready: tokio::sync::Notify,
+        proceed: tokio::sync::Notify,
+        entered: tokio::sync::Notify,
+        finish: tokio::sync::Notify,
+        presses: AtomicUsize,
     }
 
     impl SemanticProvider for Provider {
+        fn press_fenced<'a>(
+            &'a self,
+            _: &'a BackgroundTargetBinding,
+            _: &'a [String],
+            fence: PressFence,
+        ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+            Box::pin(async move {
+                self.ready.notify_one();
+                self.proceed.notified().await;
+                if !fence.enter() {
+                    return Ok(BackgroundPressOutcome::NotDispatched);
+                }
+                self.presses.fetch_add(1, Ordering::Relaxed);
+                self.entered.notify_one();
+                self.finish.notified().await;
+                Ok(BackgroundPressOutcome::AppliedUnverified)
+            })
+        }
+
         fn snapshot<'a>(
             &'a self,
             _: SurfaceBindingRef,
@@ -681,6 +1183,136 @@ mod tests {
             ..BINDING
         };
         assert!(coordinator.snapshot(changed, 8, &[], LIMITS).await.is_err());
+    }
+
+    #[test]
+    fn discovery_omits_unsafe_and_oversized_labels_without_exposing_them_in_debug() {
+        let mut discovery = BackgroundDiscovery::new("player");
+        for label in ["", " ", "?", "fake\nconfirm", "\u{202e}hidden", "Pause"] {
+            discovery.add(label);
+        }
+        assert_eq!(discovery.labels, ["Pause"]);
+        for i in 0..50 {
+            discovery.add(&format!("{i}{}", "界".repeat(48)));
+        }
+        assert!(discovery.truncated);
+        assert!(discovery.labels.len() > 1);
+        assert!(discovery.labels.iter().map(String::len).sum::<usize>() <= MAX_DISCOVERY_BYTES);
+        assert!(!format!("{discovery:?}").contains("Pause"));
+        let mut discovery = BackgroundDiscovery::new("player");
+        for i in 0..50 {
+            discovery.add(&format!("Track {i}"));
+        }
+        assert_eq!(discovery.labels.len(), MAX_DISCOVERY_LABELS);
+        assert!(discovery.truncated);
+    }
+
+    fn button() -> BackgroundTargetBinding {
+        BackgroundTargetBinding {
+            application: "player".into(),
+            pid: 5,
+            label: "Pause".into(),
+            window_id: Some("42".into()),
+            element_token: "button:1".into(),
+            destructive_or_ambiguous: false,
+            webview_interior: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn press_cancellation_fences_native_entry_without_blocking_other_slots() {
+        use BackgroundPressOutcome::*;
+        for (after_entry, expected) in [(false, NotDispatched), (true, Uncertain)] {
+            let provider = Arc::new(Provider {
+                sample: Some(builder(LIMITS).finish()),
+                ..Default::default()
+            });
+            let coordinator = SemanticCoordinator::new(provider.clone());
+            let cancel = CancellationToken::new();
+            let binding = button();
+            let operation = coordinator.press_cancellable(
+                &binding,
+                &[],
+                cancel.clone(),
+                Instant::now() + STATELESS_TIMEOUT,
+            );
+            tokio::pin!(operation);
+            assert!(futures::poll!(&mut operation).is_pending());
+            provider.ready.notified().await;
+            if after_entry {
+                provider.proceed.notify_one();
+                provider.entered.notified().await;
+            }
+            let at = Instant::now();
+            cancel.cancel();
+            assert_eq!(operation.await.unwrap(), expected);
+            assert!(coordinator.press(&binding, &[]).await.is_err());
+            assert!(coordinator.snapshot(BINDING, 8, &[], LIMITS).await.is_ok());
+            assert_eq!(
+                coordinator.focused_entry().await.unwrap().sample.state,
+                EntryState::Protected
+            );
+            assert!(at.elapsed() <= Duration::from_millis(100));
+            if after_entry {
+                provider.finish.notify_one();
+            } else {
+                provider.proceed.notify_one();
+            }
+            tokio::task::yield_now().await;
+            assert_eq!(
+                provider.presses.load(Ordering::Relaxed),
+                usize::from(after_entry)
+            );
+            provider.proceed.notify_one();
+            provider.finish.notify_one();
+            assert_eq!(
+                coordinator.press(&binding, &[]).await.unwrap(),
+                AppliedUnverified
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_fence_refuses_late_and_duplicate_entries() {
+        let token = CancellationToken::new();
+        let fence = PressFence::new(token.clone(), Instant::now() + STATELESS_TIMEOUT);
+        assert!(fence.enter());
+        assert!(!fence.enter());
+        assert_eq!(fence.close(), BackgroundPressOutcome::Uncertain);
+        let cancelled = PressFence::new(token, Instant::now() + STATELESS_TIMEOUT);
+        assert_eq!(cancelled.close(), BackgroundPressOutcome::NotDispatched);
+        assert!(!cancelled.enter());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_press_retains_capacity_and_shares_the_native_fence_with_wrapped_providers() {
+        for started in [false, true] {
+            let provider = Arc::new(Provider::default());
+            let inner = Arc::new(SemanticCoordinator::new(provider.clone()));
+            let outer = SemanticCoordinator::new(inner.clone());
+            let binding = button();
+            if started {
+                provider.proceed.notify_one();
+            }
+            let outcome = outer.press(&binding, &[]).await.unwrap();
+            assert_eq!(
+                outcome,
+                if started {
+                    BackgroundPressOutcome::Uncertain
+                } else {
+                    BackgroundPressOutcome::NotDispatched
+                }
+            );
+            assert!(outer.press(&binding, &[]).await.is_err());
+            assert!(inner.press(&binding, &[]).await.is_err());
+            provider.proceed.notify_one();
+            provider.finish.notify_one();
+            tokio::task::yield_now().await;
+            assert_eq!(
+                provider.presses.load(Ordering::Relaxed),
+                usize::from(started)
+            );
+        }
     }
 
     #[test]

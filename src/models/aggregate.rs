@@ -563,6 +563,7 @@ pub fn build_with_lifecycle(
             brain_video: true,
             continuous_motor: true,
             visual_verification: true,
+            declared: super::CapabilityDeclaration::default(),
         },
     })
 }
@@ -1455,6 +1456,7 @@ mod tests {
             deadline: None,
             playback: None,
             playback_precision: Default::default(),
+            heard_revision: 0,
             tool: None,
         }
     }

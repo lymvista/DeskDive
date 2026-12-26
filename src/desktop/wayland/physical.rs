@@ -142,8 +142,9 @@ fn evdev(path: &Path) -> io::Result<Option<Device>> {
     let bitmap = |name| Bitmap::parse(&attr(name)?, libc::c_ulong::BITS);
     let keys = bitmap("capabilities/key")?;
     let escape = keys.has(KEY_ESC.into());
-    // Preserve relative motion and wheels on composite interfaces. Only an
-    // otherwise ineligible node needs proof of a physical clickpad.
+    // Pure EV_ABS multitouch does not supply relative displacement. A verified
+    // clickpad can still report physical buttons, but finger motion alone on
+    // these devices cannot trigger pointer takeover.
     let buttons_only = !escape && {
         let rel = bitmap("capabilities/rel")?;
         ![0, 1, 6, 8].into_iter().any(|axis| rel.has(axis))
@@ -261,7 +262,8 @@ fn read_sample(
             on_overlay: false,
         },
         _ if buttons_only => return Ok(None),
-        // Composite interfaces can also emit BTN_TOUCH and BTN_TOOL_*.
+        // Ignore contact flags and ABS_MT_* coordinates. They describe touch
+        // slots, not EV_REL pointer movement, even when axis codes coincide.
         (EV_KEY, BTN_TOUCH | 0x140..=0x148 | 0x14d..=0x14f, _) => return Ok(None),
         (EV_KEY, _, 0 | 1) => InputKind::Key {
             key: match code {
@@ -774,6 +776,7 @@ mod tests {
 
     #[test]
     fn pure_ev_abs_multitouch_touchpad_is_ignored() {
+        // Contact coordinates alone cannot supply a relative takeover vector.
         const EV_ABS: u16 = 3;
         let mut bytes = Vec::new();
         for (slot, x) in [(0, 120), (1, 360)] {

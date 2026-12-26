@@ -15,7 +15,7 @@ fn json_edits_replace_atomically_and_preserve_bom_mode_and_other_settings() {
             (
                 json!({"mcp":{"servers":{"custom":{"type":"local","command":["wrapper","mcp"]}}}}),
                 "/mcp/servers",
-                json!({"type":"local","command":[exe,"mcp"]}),
+                json!({"type":"local","command":[exe,"mcp"],"pool":true,"cwd":exe.parent().unwrap()}),
             )
         } else {
             (
@@ -61,6 +61,45 @@ fn json_edits_replace_atomically_and_preserve_bom_mode_and_other_settings() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn opencode_disconnect_owns_legacy_and_pooled_entries_but_preserves_local_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opencode.json");
+    let exe = env::current_exe().unwrap();
+    let cwd = exe.parent().unwrap().to_str().unwrap();
+    let host = HostKind::OpenCode;
+    for (options, managed) in [
+        (json!({}), true),
+        (json!({"pool":true}), true),
+        (json!({"pool":true,"cwd":cwd}), true),
+        (json!({"cwd":cwd}), true),
+        (json!({"pool":true,"cwd":"/tmp"}), false),
+        (json!({"pool":false}), false),
+        (json!({"pool":"true"}), false),
+        (json!({"pool":true,"enabled":false}), false),
+        (json!({"enabled":true}), false),
+    ] {
+        let mut entry = json!({"type":"local","command":[exe,"mcp"]});
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        let original = json!({"mcp":{"servers":{"deskdive":entry}}}).to_string();
+        fs::write(&path, &original).unwrap();
+        assert_eq!(connect(host, &exe, Some(&path)).unwrap(), AlreadyConnected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let removed = disconnect(host, Some(&path)).unwrap();
+        if managed {
+            assert_eq!(removed, Removed);
+            assert_eq!(fs::read_to_string(&path).unwrap().trim(), "{}");
+        } else {
+            assert_eq!(removed, AlreadyDisconnected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        assert_eq!(disconnect(host, Some(&path)).unwrap(), AlreadyDisconnected);
     }
 }
 

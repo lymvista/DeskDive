@@ -319,6 +319,9 @@ impl Effect {
 pub(super) fn effect(update: &Update) -> Effect {
     match update {
         Update::StillExport => Effect::StillExport,
+        _ if matches!(ControlValidation::background_target(update), Some((_, ""))) => {
+            Effect::ReadOnly
+        }
         Update::SemanticAction { .. } | Update::Block(_) => Effect::DesktopInput,
         Update::Ready(action) => match action {
             Action::Move { .. }
@@ -423,6 +426,41 @@ fn control_band(text: &str) -> Option<RiskBand> {
 
 pub(super) fn requires_review(update: &Update) -> bool {
     risk_band(update).is_some()
+}
+
+/// A generic label such as OK or Continue does not say what it commits.
+/// Unknown labels retain the local review requirement in every policy mode.
+pub(super) fn background_review(
+    update: &Update,
+    binding: &crate::desktop::semantic::BackgroundTargetBinding,
+    confirm: crate::config::BackgroundConfirmMode,
+) -> bool {
+    confirm == crate::config::BackgroundConfirmMode::Always
+        || binding.destructive_or_ambiguous
+        || requires_review(update)
+        || !matches!(
+            binding.label.to_ascii_lowercase().as_str(),
+            "pause"
+                | "play"
+                | "play/pause"
+                | "resume playback"
+                | "stop playback"
+                | "next track"
+                | "previous track"
+                | "mute"
+                | "unmute"
+                | "volume up"
+                | "volume down"
+                | "dismiss"
+                | "help"
+                | "refresh"
+                | "暂停"
+                | "播放"
+                | "静音"
+                | "取消静音"
+                | "上一首"
+                | "下一首"
+        )
 }
 
 pub(super) fn risk_band(update: &Update) -> Option<RiskBand> {
@@ -556,6 +594,7 @@ pub(super) fn summary(update: &Update) -> String {
 pub(super) fn details(
     update: &Update,
     application: Option<String>,
+    locale: crate::i18n::Locale,
 ) -> Arc<crate::overlay::ReviewDetails> {
     use crate::overlay::{ReviewAction, ReviewDetails};
     if application.is_some() && protected_entry(update) {
@@ -699,7 +738,13 @@ pub(super) fn details(
                     None
                 },
                 action,
-                target: if intent.eq_ignore_ascii_case("clipboard_paste") {
+                target: if intent.eq_ignore_ascii_case("press_button") {
+                    // The application field on click cards means unknown text
+                    // focus. Show the complete reviewed pair in the title.
+                    let phase = crate::i18n::I18nCatalog::new(locale)
+                        .text(crate::i18n::MsgKey::PhaseBackground);
+                    Some(format!("{phase}  {}", visible_payload(target)))
+                } else if intent.eq_ignore_ascii_case("clipboard_paste") {
                     (!target.is_empty()).then(|| visible_payload(target))
                 } else {
                     Some(target.trim().to_owned()).filter(|s| !s.is_empty())
@@ -1055,9 +1100,12 @@ mod tests {
                 expected_effect: "Paste".into(),
             },
         ] {
-            assert_eq!(details(&update, None).target.as_deref(), Some(visible));
+            assert_eq!(
+                details(&update, None, Default::default()).target.as_deref(),
+                Some(visible)
+            );
             assert!(summary(&update).ends_with(visible));
-            let redacted = details(&update, Some("Editor".into()));
+            let redacted = details(&update, Some("Editor".into()), Default::default());
             assert!(redacted.target.is_none() && redacted.effect.is_none());
             assert!(matches!(redacted.action,
                 crate::overlay::ReviewAction::Text { characters }
@@ -1070,7 +1118,7 @@ mod tests {
             count: 1,
         });
         assert_eq!(
-            details(&click, None).target.as_deref(),
+            details(&click, None, Default::default()).target.as_deref(),
             Some("Submit payment")
         );
     }

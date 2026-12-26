@@ -1,5 +1,4 @@
-//! KDE KWin integration shared by capture and input: non-destructive desktop
-//! entry registration and logical Wayland output discovery.
+//! KWin screenshot registration and logical Wayland output discovery.
 //!
 //! KWin gates privileged Wayland globals and D-Bus interfaces behind desktop
 //! entries. Registration is an explicit command rather than an import side
@@ -26,8 +25,8 @@ pub const WAYLAND_INTERFACES_FIELD: &str = "X-KDE-Wayland-Interfaces";
 pub const SCREENSHOT2_INTERFACE: &str = "org.kde.KWin.ScreenShot2";
 pub const FAKE_INPUT_INTERFACE: &str = "org_kde_kwin_fake_input";
 
-/// Permissions this branch needs KWin to grant. Later KDE branches append
-/// their own (field, interface) pair here instead of writing a second file.
+/// Input consent belongs to RemoteDesktop. Preserve existing entry fields
+/// without requesting any private Wayland input interface.
 fn requirements() -> Vec<(&'static str, &'static str)> {
     vec![(DBUS_RESTRICTED_FIELD, SCREENSHOT2_INTERFACE)]
 }
@@ -1091,15 +1090,12 @@ mod tests {
     }
 
     #[test]
-    fn merging_a_second_interface_does_not_drop_the_first() {
+    fn registration_preserves_legacy_permissions_without_requesting_them() {
         let existing = "[Desktop Entry]\nType=Application\nName=DeskDive\nNoDisplay=true\nExec=\"/usr/bin/deskdive\"\nX-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n";
         let merged = merge_desktop_entry(
             Some(existing),
             Path::new("/usr/bin/deskdive"),
-            &[
-                (DBUS_RESTRICTED_FIELD, SCREENSHOT2_INTERFACE),
-                (WAYLAND_INTERFACES_FIELD, FAKE_INPUT_INTERFACE),
-            ],
+            &requirements(),
         )
         .unwrap();
         assert!(
@@ -1110,6 +1106,10 @@ mod tests {
             merged.contains("X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n"),
             "{merged}"
         );
+        let fresh =
+            merge_desktop_entry(None, Path::new("/usr/bin/deskdive"), &requirements()).unwrap();
+        assert!(!fresh.contains(WAYLAND_INTERFACES_FIELD));
+        assert!(!fresh.contains(FAKE_INPUT_INTERFACE));
     }
 
     #[test]

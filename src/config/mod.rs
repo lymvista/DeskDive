@@ -351,7 +351,7 @@ impl<'de> Deserialize<'de> for PublicHttpHeaders {
     }
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: String,
@@ -376,7 +376,19 @@ pub struct ProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<crate::models::LifecycleCapabilities>,
     pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<i32>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplex: Option<bool>,
     pub vision_max_edge: Option<u32>,
     pub vision_detail: Option<String>,
     pub cache: Option<ProviderCacheConfig>,
@@ -487,6 +499,16 @@ pub struct ControlSettings {
     pub microphone: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grounding_space: Option<GroundingSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_format: Option<VisionImageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_format: Option<GroundingReplyFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_refine: Option<GroundingRefineMode>,
+    #[serde(default, skip_serializing_if = "BackgroundActionsConfig::is_default")]
+    pub background_actions: BackgroundActionsConfig,
 }
 
 pub const DEFAULT_MAX_HOLD_MS: u16 = 250;
@@ -527,6 +549,11 @@ impl Default for ControlSettings {
             speech_eot: None,
             microphone: None,
             grounding_space: None,
+            grounding_max_tokens: None,
+            vision_format: None,
+            grounding_format: None,
+            grounding_refine: None,
+            background_actions: BackgroundActionsConfig::default(),
         }
     }
 }
@@ -603,6 +630,8 @@ pub struct UiSettings {
     pub hud_anchor: HudAnchor,
     pub hud_style: HudStyle,
     pub onboarding_completed: bool,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub wayland_hud_keyboard: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,7 +819,7 @@ pub const PROVIDER_KINDS: [&str; 15] = [
     "aggregate",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ModelEdit {
     Add {
         name: String,
@@ -899,13 +928,24 @@ impl ProviderConfig {
             },
             api_key_env: self.api_key_env.clone(),
             thinking: self.thinking,
+            thinking_budget: self.thinking_budget,
             supports_store_false: self.supports_store_false,
             tools: self.tools,
             strict_confirmed_playback: self.strict_confirmed_playback,
             lifecycle: self.lifecycle,
             reasoning_effort: self.reasoning_effort.clone(),
+            temperature: self.temperature,
+            top_p: self.top_p,
+            voice: self.voice.clone(),
+            context_window: self.context_window,
+            duplex: self.duplex,
             timeout_secs: self.timeout_secs,
             vision_max_edge: self.vision_max_edge,
+            grounding_space: None,
+            grounding_max_tokens: None,
+            vision_format: None,
+            grounding_format: None,
+            grounding_refine: None,
         }
     }
 
@@ -928,6 +968,7 @@ impl ProviderConfig {
             self.model.as_deref(),
             self.endpoint.as_deref(),
             self.reasoning_effort.as_deref(),
+            self.voice.as_deref(),
             self.vision_detail.as_deref(),
             self.transcription_language.as_deref(),
             cache.and_then(|c| c.prompt_cache_key.as_deref()),
@@ -957,10 +998,30 @@ impl ProviderConfig {
             || self.model.as_ref().is_some_and(|s| s.trim().is_empty())
             || self.vision_max_edge == Some(0)
             || self.timeout_secs == Some(0)
+            || self.context_window == Some(0)
         {
             return Err(invalid(
-                "Invalid provider kind, model, timeout or vision size",
+                "Invalid provider kind, model, timeout, context window or vision size",
             ));
+        }
+        if self.thinking_budget.is_some()
+            && self
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+        {
+            return Err(invalid(
+                "Cannot combine thinking_budget with reasoning_effort on one provider",
+            ));
+        }
+        if self
+            .temperature
+            .is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t))
+            || self
+                .top_p
+                .is_some_and(|p| !p.is_finite() || !(0.0..=1.0).contains(&p))
+        {
+            return Err(invalid("Invalid temperature or top_p value"));
         }
         if let Some(protocol) = self.protocol.as_deref()
             && (protocol.trim().is_empty()
@@ -1145,6 +1206,12 @@ impl AppConfig {
             speech_endpoint(endpoint, "Invalid voice output endpoint")?;
         } else if self.voice_output.enabled {
             return Err(invalid("Voice output requires an endpoint"));
+        }
+        if let Some(name) = &self.voice_output.api_key_env {
+            reference(name, true)?;
+        }
+        if let Some(name) = &self.voice_output.credential_name {
+            reference(name, false)?;
         }
         if self.voice_output.sample_rate == Some(0)
             || self

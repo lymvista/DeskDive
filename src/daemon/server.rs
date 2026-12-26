@@ -625,6 +625,7 @@ impl DaemonServer {
             IpcResponse::PromptReport {
                 outcome,
                 failure: report.failure,
+                text: report.text,
             }
         } else {
             IpcResponse::CommandOutcome(outcome)

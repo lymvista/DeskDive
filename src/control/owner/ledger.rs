@@ -43,7 +43,7 @@ impl Owner {
         }
     }
 
-    pub(super) fn publish_observation(&mut self, frame: &Observation) {
+    pub(super) fn publish_observation(&mut self, frame: &Observation, client_frame: bool) {
         let Some(observation) = self.reference(frame.observation_id) else {
             return;
         };
@@ -52,6 +52,7 @@ impl Owner {
         }
         if !self.monitors.is_empty() && self.monitors != frame.monitors {
             self.topology += 1;
+            self.context.clear_screen();
             self.remote.semantic = None;
             let had_hint = self.remote.hint.is_some();
             self.retire_pointing();
@@ -87,6 +88,33 @@ impl Owner {
             .publish(scope, Publication::Capture(stamp))
             .is_ok()
         {
+            if self.protected_input || self.desktop.binding() != self.binding {
+                self.context.clear_screen();
+            } else if !client_frame {
+                // A client-only capture cannot supply a different monitor's
+                // foreground metadata to a running Brain exchange.
+                let window = self.desktop.window_identity(frame);
+                let app = window
+                    .as_ref()
+                    .and_then(|w| w.app.as_deref())
+                    .filter(|app| {
+                        self.binding.kind == SurfaceKind::Native
+                            && !crate::desktop::semantic::app_excluded(
+                                &self.config.privacy.excluded_apps,
+                                || Some(*app),
+                            )
+                            && self.policy.permits_app(app)
+                    });
+                self.context.observe_screen(
+                    observation,
+                    self.status.scene_revision,
+                    app,
+                    self.reconcile_after
+                        .is_none_or(|at| frame.captured_at >= at)
+                        && (self.binding.kind == SurfaceKind::Native
+                            || frame.captured_at.elapsed() <= execution::EXTERNAL_EVIDENCE_MAX_AGE),
+                );
+            }
             // Only a new foreground sample taken after both dispatch and
             // cleanup can establish the baseline for a new admission.
             if self.held.clear()
@@ -109,6 +137,7 @@ impl Owner {
     }
 
     pub(super) fn interrupted(&mut self, kind: InterventionKind) {
+        self.context.clear_screen();
         let prior_observation = self
             .local_observation_id()
             .and_then(|id| self.reference(id));
@@ -183,7 +212,9 @@ impl Owner {
                 crate::host::RequestState::InFlight(step.clone()),
             );
         }
-        let sensitive = gate::protected_entry(update) || update.node_ids().next().is_some();
+        let sensitive = gate::protected_entry(update)
+            || matches!(update, Update::SemanticAction { .. })
+            || update.node_ids().next().is_some();
         attempt.progress.get_mut().unwrap().defer_proposal = sensitive;
         self.remote.policy_reason = None;
         self.attempt = Some(Arc::new(attempt));
@@ -204,52 +235,50 @@ impl Owner {
         let Some(a) = self.attempt.clone() else {
             return;
         };
-        let (decision, refusal, proposed, evidence) = {
+        let (decision, proposed, evidence) = {
             let mut p = a.progress.lock().unwrap();
-            (
-                p.decision.take(),
-                p.refusal,
-                std::mem::take(&mut p.defer_proposal),
-                p.evidence,
-            )
+            let decision = p.decision.take();
+            if p.refusal == Some(RefusalCode::ProtectedEntry)
+                || decision == Some(PolicyDecision::Deny(PolicyReason::ProtectedEntry))
+            {
+                p.defer_proposal = false;
+                drop(p);
+                self.begin_handoff();
+                return;
+            }
+            let Some(decision) = decision else {
+                return;
+            };
+            (decision, std::mem::take(&mut p.defer_proposal), p.evidence)
         };
-        let protected = refusal == Some(RefusalCode::ProtectedEntry)
-            || decision == Some(PolicyDecision::Deny(PolicyReason::ProtectedEntry));
-        if protected {
-            self.begin_handoff();
-            return;
-        }
-        if decision.is_some() {
-            self.protected_input = false;
-            self.stream.set_protected_input(false);
-        }
-        if proposed && decision.is_some() {
+        self.protected_input = false;
+        self.stream.set_protected_input(false);
+        if proposed {
             self.emit(SessionFact::ActionProposed {
                 step: a.step.clone(),
                 effect: a.effect,
                 evidence,
             });
         }
-        if let Some(decision) = decision {
-            self.remote.policy_reason = match decision {
-                PolicyDecision::Pass => None,
-                PolicyDecision::Deny(reason) => Some(PolicyRestriction::Deny(reason)),
-                PolicyDecision::RequireReview { source, reason } => {
-                    Some(PolicyRestriction::RequireReview { source, reason })
-                }
-            };
-            self.emit(SessionFact::PolicyEvaluated {
-                step: a.step.clone(),
-                decision,
-                policy_revision: self.policy.gate.revision,
-            });
-        }
+        self.remote.policy_reason = match decision {
+            PolicyDecision::Pass => None,
+            PolicyDecision::Deny(reason) => Some(PolicyRestriction::Deny(reason)),
+            PolicyDecision::RequireReview { source, reason } => {
+                Some(PolicyRestriction::RequireReview { source, reason })
+            }
+        };
+        self.emit(SessionFact::PolicyEvaluated {
+            step: a.step.clone(),
+            decision,
+            policy_revision: self.policy.gate.revision,
+        });
     }
 
     pub(super) fn review_fact(&mut self, review_id: u64, disposition: ReviewDisposition) {
         if let Some(a) = &self.attempt {
             let progress = a.progress.lock().unwrap();
             if progress.refusal == Some(RefusalCode::ProtectedEntry) {
+                self.context.clear_screen();
                 self.protected_input = true;
                 self.stream.set_protected_input(true);
             }
@@ -439,6 +468,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn screen_truth_clears_on_capture_failure_redirection_and_protection() {
+        let mut owner = test_owner();
+        let mut client = owner.client_work();
+        client.capture(Default::default()).await.unwrap();
+        owner.record_work(&client);
+        assert!(
+            owner
+                .context
+                .interactive_projection()
+                .screen_truth
+                .is_none()
+        );
+        let mut work = owner.work();
+        let frame = work.capture(Default::default()).await.unwrap();
+        owner.record_work(&work);
+        let screen = |owner: &Owner| owner.context.interactive_projection().screen_truth;
+        assert_eq!(screen(&owner).unwrap().app_id.as_deref(), Some("Fake"));
+
+        let mut request = work.capture_request.clone();
+        request.monitor_id = Some("missing".into());
+        assert!(work.capture(request).await.is_err());
+        owner.record_work(&work);
+        assert!(screen(&owner).is_none());
+        owner.publish_observation(&frame, false);
+        assert!(screen(&owner).is_none());
+
+        owner.config.privacy.excluded_apps.push("fake".into());
+        let frame = work.capture(Default::default()).await.unwrap();
+        owner.publish_observation(&frame, false);
+        assert_eq!(screen(&owner).unwrap().app_id, None);
+        owner.interrupted(InterventionKind::Superseded {
+            reason: SupersessionReason::CommittedRedirect,
+            retired_origin: owner.proposal_origin(),
+        });
+        assert!(screen(&owner).is_none());
+        owner.config.privacy.excluded_apps.clear();
+        let frame = work.capture(Default::default()).await.unwrap();
+        owner.publish_observation(&frame, false);
+        assert!(screen(&owner).unwrap().fresh);
+        owner.isolate_handoff();
+        assert!(screen(&owner).is_none());
+        let frame = work.capture(Default::default()).await.unwrap();
+        owner.publish_observation(&frame, false);
+        assert!(screen(&owner).is_none());
+    }
+
+    #[tokio::test]
     async fn only_an_ungrounded_brain_can_recover_without_an_eligible_frame() {
         let mut owner = test_owner();
         let envelope = Envelope {
@@ -522,11 +598,11 @@ mod tests {
             };
             owner.settle_attempt(&Ok(result));
             owner.released(true);
-            owner.publish_observation(&before);
+            owner.publish_observation(&before, false);
             assert_eq!(owner.unresolved.len(), 1);
             assert_eq!(owner.unresolved[0].verification, disposition);
             let fresh = owner.desktop.observe(Default::default()).await.unwrap();
-            owner.publish_observation(&fresh);
+            owner.publish_observation(&fresh, false);
             assert!(owner.unresolved.is_empty());
             assert_eq!(
                 owner.context.tasks.last().unwrap().verification,
@@ -590,7 +666,7 @@ mod tests {
                 .all(PendingReceipt::needs_observation)
         );
         let fresh = owner.desktop.observe(Default::default()).await.unwrap();
-        owner.publish_observation(&fresh);
+        owner.publish_observation(&fresh, false);
         assert!(owner.unresolved.is_empty());
         let events = reader.read_after(0);
         assert!(events.iter().any(|ev|matches!(&ev.fact,SessionFact::ActuationSettled{step,held_inputs,..} if step==&pending && held_inputs.state==HeldInputState::ReleasePending)));

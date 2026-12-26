@@ -76,7 +76,8 @@ impl Session {
     }
 
     fn has_interruptible_output(&self) -> bool {
-        self.active_response.is_some()
+        self.response.busy()
+            || self.active_response.is_some()
             || !self.pending.is_empty()
             || self.visual.is_some()
             || self.speaking
@@ -118,11 +119,14 @@ impl Session {
     ) -> Result<bool, ModelError> {
         loop {
             let deadline = self
-                .visual
-                .as_ref()
-                .map_or(ctx.deadline, |wait| wait.deadline);
+                .delivery_deadline()
+                .map_or(ctx.deadline, |d| d.min(ctx.deadline));
+            let watchdog = self.response.wakeup();
             tokio::select! {
                 biased;
+                _ = tokio::time::sleep_until(watchdog.unwrap_or(deadline)), if watchdog.is_some() => {
+                    self.response.check(destination, &mut connection.socket).await?;
+                }
                 // A partial write cannot be skipped or retried on this socket.
                 _ = tokio::time::sleep_until(deadline) => {
                     return Err(ModelError::Transport("frame_delivery_timeout".into()));
@@ -233,7 +237,15 @@ impl Session {
         let previous = self.baseline.as_ref().map(|b| b.delivery);
         delivery.acknowledged_baseline = unchanged;
         if unchanged.is_none() {
-            connection.enqueue_image(ctx, jpeg).await?;
+            let combined = self.capabilities.combined_av_frames;
+            let audio = combined.then(|| std::mem::take(&mut self.buffered_mic));
+            self.delivery.writing(offered);
+            let deadline = self
+                .delivery_deadline()
+                .map_or(ctx.deadline, |d| d.min(ctx.deadline));
+            tokio::time::timeout_at(deadline, connection.enqueue_image(ctx, jpeg, audio))
+                .await
+                .map_err(|_| ModelError::Transport("frame_delivery_timeout".into()))??;
             if mark {
                 // Even a partially flushed mark may reach the peer during
                 // cancellation. Keep its replacement ready before polling reads.
@@ -251,28 +263,36 @@ impl Session {
             {
                 return Ok(());
             }
+            self.delivery.flushed(offered)?;
+            if combined {
+                self.audio = true;
+                self.awaiting_turn = true;
+                self.resumed = false;
+            }
         }
         if clear {
             self.marked_source = None;
         }
         if !self.eligible() || exchange != self.exchange() {
+            self.delivery.cancel();
             return Ok(());
         }
         if mark {
             return self.delivered(destination, delivery, None).await;
         }
         let Some(ack) = delivery.inference_ack(exchange, offered, previous) else {
+            self.delivery.cancel();
             return Ok(());
         };
-        let ready = self.visual.as_ref().map_or(Ok(false), |wait| {
-            wait.ready(self.active.as_ref(), revision, delivery, previous)
-        });
         // No candidate becomes reusable on encode, enqueue, or a failed
         // receipt. Recheck the binding after backpressure on the event queue.
         self.delivered(destination, delivery, Some(ack)).await?;
         if !self.eligible() || exchange != self.exchange() {
             return Ok(());
         }
+        let ready = self.visual.as_ref().map_or(Ok(false), |wait| {
+            wait.ready(self.active.as_ref(), revision, delivery, previous)
+        });
         self.marked_source = None;
         if let View::Screen { screen, jpeg, .. } = view {
             // A fresh ID may point at the same pixels. Keep the actual
@@ -318,6 +338,7 @@ impl Session {
         delivery: FrameDelivery,
         legacy: Option<crate::frame::FrameDelivery>,
     ) -> Result<(), ModelError> {
+        self.delivery.validate(delivery)?;
         if let (Some(epoch), Destination::Brain(events)) = (self.epoch, destination) {
             if self.owner.is_some() {
                 events
@@ -329,6 +350,7 @@ impl Session {
                     .await?;
             }
         }
+        self.delivery.delivered();
         Ok(())
     }
 
@@ -352,12 +374,13 @@ impl Session {
 
     pub(super) fn quiet(&self) -> bool {
         !self.awaiting_turn
+            && !self.response.busy()
             && self.visual.is_none()
             && !self.audio_pending
             && self.pending_interrupted.is_empty()
             && self.pending.is_empty()
             && self.deferred_tools.is_empty()
-            && self.encoding.is_empty()
+            && self.delivery.idle()
             && self.pointing.is_empty()
             && (self.latest.is_none() || !self.can_upload())
     }
@@ -367,7 +390,7 @@ impl Session {
         self.granted = false;
     }
 
-    fn next_sequence(&mut self) -> FrameSequence {
+    pub(super) fn next_sequence(&mut self) -> FrameSequence {
         self.sequence += 1;
         FrameSequence {
             stream_generation: self.exchange().connection_id.0,
@@ -383,6 +406,9 @@ impl Session {
             && !wait.target.accepts(&observation)
         {
             return;
+        }
+        if self.capabilities.combined_av_frames {
+            self.pointing.clear();
         }
         if self.latest.replace((observation, revision)).is_some() {
             let skipped = self.next_sequence();
@@ -420,7 +446,7 @@ impl Session {
                 _ => continue,
             };
             let offered = self.next_sequence();
-            self.encoding.push(
+            self.offer_frame(
                 async move {
                     let view = match cached {
                         Some(jpeg) => Ok(View::Clear(jpeg)),
@@ -477,7 +503,7 @@ impl Session {
                 })
                 .map(|base| (base.jpeg.clone(), base.delivery.frame));
             let marked = self.marked_source.is_some();
-            self.encoding.push(
+            self.offer_frame(
                 async move {
                     let data = match cached {
                         Some((jpeg, frame)) => Ok((jpeg, (!marked).then_some(frame))),
@@ -523,6 +549,16 @@ impl Session {
         loop {
             let mut drained = false;
             for _ in 0..MAX_COALESCED_OBSERVATIONS {
+                if self.capabilities.combined_av_frames
+                    && self.latest.is_some()
+                    && matches!(
+                        tokio::task::unconstrained(Pin::new(&mut *input).peek()).now_or_never(),
+                        Some(Some(BrainInput::Audio(_)))
+                    )
+                {
+                    drained = true;
+                    break;
+                }
                 match tokio::task::unconstrained(input.next()).now_or_never() {
                     None => {
                         drained = true;
@@ -544,7 +580,9 @@ impl Session {
                         self.queue_frame(observation, scene_revision);
                     }
                     Some(Some(BrainInput::ToolResult { command_id, result })) => {
-                        self.deferred_tools.push_back((command_id, result));
+                        if self.pending.contains_key(&command_id) {
+                            self.deferred_tools.push_back((command_id, result));
+                        }
                         return Ok(());
                     }
                     Some(Some(other)) => self.send_input(ctx, connection, other).await?,
@@ -552,7 +590,7 @@ impl Session {
             }
             if drained || self.visual.is_some() {
                 self.admit_pointing(connection.image_limit);
-                if self.encoding.is_empty() {
+                if self.delivery.idle() {
                     self.admit_latest(connection.image_limit);
                 }
                 return Ok(());
@@ -574,6 +612,27 @@ impl Session {
             self.revoke();
         }
         match item {
+            Some(BrainInput::Audio(pcm)) if self.capabilities.combined_av_frames => {
+                // A warm turn may also enqueue its first PCM and observation
+                // together. Never wait for a future capture to forward audio.
+                if self.delivery.idle()
+                    && self.can_upload()
+                    && matches!(
+                        tokio::task::unconstrained(Pin::new(&mut *input).peek()).now_or_never(),
+                        Some(Some(BrainInput::Observation { .. }))
+                    )
+                    && let Some(BrainInput::Observation {
+                        observation,
+                        scene_revision,
+                    }) = input.next().await
+                {
+                    self.bind_response();
+                    self.queue_frame(observation, scene_revision);
+                    self.admit_latest(connection.image_limit);
+                }
+                self.send_input(ctx, connection, BrainInput::Audio(pcm))
+                    .await?;
+            }
             Some(BrainInput::Observation {
                 observation,
                 scene_revision,
@@ -589,7 +648,7 @@ impl Session {
                         .pacer
                         .due_at(Instant::now())
                         .is_some_and(|due| Instant::now() >= due)
-                    && self.encoding.is_empty()
+                    && self.delivery.idle()
                 {
                     if had_cached {
                         self.drain_and_admit(
@@ -607,7 +666,9 @@ impl Session {
                 }
             }
             Some(BrainInput::ToolResult { command_id, result }) => {
-                self.deferred_tools.push_back((command_id, result));
+                if self.pending.contains_key(&command_id) {
+                    self.deferred_tools.push_back((command_id, result));
+                }
             }
             Some(other) => self.send_input(ctx, connection, other).await?,
             None => {
@@ -633,6 +694,7 @@ impl Session {
         events: &Events<BrainEvent>,
     ) -> Result<(), ModelError> {
         self.baseline = None;
+        self.response.disarm();
         self.done_while_pending = false;
         self.awaiting_turn = false;
         if self.owner.is_some()
@@ -721,6 +783,13 @@ impl Session {
                             .is_some_and(|s| s.matches(&observation, scene_revision)))
                     && self.can_upload()
                 {
+                    if self.capabilities.combined_av_frames {
+                        if self.visual.is_some() {
+                            return Ok(());
+                        }
+                        self.latest = None;
+                        self.pointing.clear();
+                    }
                     if let Some((last, revision, Some(point))) = self.pointing.back_mut()
                         && last.observation_id == cue.observation_id
                         && *revision == scene_revision
@@ -744,7 +813,11 @@ impl Session {
                     self.staged.stage(&item);
                 }
                 connection.dispatch(ctx, Outbound::Text(text)).await?;
+                if connection.after_screen.is_none() && !text.is_empty() {
+                    self.response.wait();
+                }
                 self.text_input = true;
+                self.resumed = false;
             }
             BrainInput::Audio(pcm) => {
                 if !self.capabilities.audio_input || pcm.is_empty() || !self.echo.microphone(&pcm) {
@@ -754,8 +827,13 @@ impl Session {
                 if !self.eligible() {
                     return Ok(());
                 }
+                if self.capabilities.combined_av_frames && !self.delivery.idle() {
+                    self.buffered_mic.extend(pcm);
+                    return Ok(());
+                }
                 connection.dispatch(ctx, Outbound::Audio(pcm)).await?;
                 self.audio = true;
+                self.resumed = false;
                 if self.audio_policy != AudioPolicy::Continuous {
                     self.audio_pending = true;
                     return Ok(());
@@ -766,10 +844,18 @@ impl Session {
                 ref result,
             } => {
                 // Withdrawal can cross an already queued local result.
-                let Some((name, _)) = self.pending.get(command_id) else {
+                let Some((name, key)) = self.pending.get(command_id) else {
                     return Ok(());
                 };
-                if !self.eligible() {
+                if !self.eligible()
+                    || key.connection_id != self.exchange().connection_id
+                    || key.turn.turn_id != self.turns_ended + 1
+                    || key.turn.session_id != ctx.session_id
+                    || self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.origin.generation_id != key.turn.generation_id)
+                {
                     return Ok(());
                 }
                 let target = PostAction::for_result(name, result, self.scene.observation_id);
@@ -800,13 +886,17 @@ impl Session {
                         })
                         .map(|(_, step)| step.clone());
                     self.retire_pointing();
+                    // An encode or audio wait from before the action cannot
+                    // satisfy the new post-action barrier.
+                    self.delivery.cancel();
+                    self.pointing.clear();
                     self.scene.observation_id = None;
                     if self.capabilities.vision && (self.owner.is_none() || step.is_some()) {
                         let deadline = state
                             .and_then(|s| s.deadline)
                             .unwrap_or(ctx.deadline)
                             .min(Instant::now() + Duration::from_secs(1));
-                        let gemini = self.capabilities.continuation
+                        let hold_result = self.capabilities.continuation
                             == Some(ContinuationTrigger::ToolResponse);
                         self.visual = Some(VisualWait {
                             command_id: command_id.clone(),
@@ -815,7 +905,7 @@ impl Session {
                             step,
                             pending: None,
                             offered: None,
-                            answer: gemini.then(|| output.take()),
+                            answer: hold_result.then(|| output.take()),
                         });
                         self.latest = self.latest.take().filter(|(frame, _)| {
                             self.visual
@@ -826,7 +916,7 @@ impl Session {
                             self.pacer
                                 .request(CapturePriority::VerificationOrContinuation);
                         }
-                        if gemini {
+                        if hold_result {
                             self.awaiting_turn = true;
                             return Ok(());
                         }
@@ -849,7 +939,7 @@ impl Session {
         id: &str,
         output: Value,
     ) -> Result<(), ModelError> {
-        let Some((name, _)) = self.pending.remove(id) else {
+        let Some((name, key)) = self.pending.remove(id) else {
             return Ok(());
         };
         self.done_while_pending = false;
@@ -858,7 +948,7 @@ impl Session {
                 ctx,
                 Outbound::Answers {
                     items: vec![Answer {
-                        id,
+                        id: &key.call_id,
                         name: &name,
                         output,
                         correction: false,
@@ -866,7 +956,11 @@ impl Session {
                     complete: self.pending.is_empty(),
                 },
             )
-            .await
+            .await?;
+        if self.pending.is_empty() && (connection.after_screen.is_none() || self.response.open()) {
+            self.response.wait();
+        }
+        Ok(())
     }
 
     pub(super) fn delivery_failure(output: &mut Value, code: RefusalCode) {
@@ -900,7 +994,7 @@ impl Session {
             self.scene.observation_id = None;
             self.retire_pointing();
             self.latest = None;
-            self.encoding.clear();
+            self.delivery.cancel();
             self.pacer.cancel();
         }
         if let Some(mut output) = wait.answer {
@@ -909,13 +1003,11 @@ impl Session {
             }
             self.answer_tool(ctx, connection, &wait.command_id, output)
                 .await?;
-        } else if let Some(trigger) = connection.after_screen.take() {
-            connection.send(ctx, trigger).await?;
         }
         Ok(())
     }
 
-    fn remember_id(ids: &mut VecDeque<String>, id: String) {
+    fn remember_id<T>(ids: &mut VecDeque<T>, id: T) {
         if ids.len() == 64 {
             ids.pop_front();
         }
@@ -930,7 +1022,7 @@ impl Session {
     }
 
     pub(super) fn stale_response(&self, id: Option<&str>) -> bool {
-        if self.active.is_some() && !self.eligible() {
+        if self.response.superseded() || (self.active.is_some() && !self.eligible()) {
             return true;
         }
         match id {
@@ -952,10 +1044,15 @@ impl Session {
         if usage.is_object() {
             self.usage.record(usage);
             connection.billing.settle_usage(usage);
+            let limit = match self.capabilities.context_window_tokens {
+                Some(8192) => 8192 - 2048,
+                Some(16384) => 16384 - 4096,
+                _ => CONTEXT_BUDGET,
+            };
             if crate::context::BudgetAction::live(
                 self.capabilities.usage,
                 usage["input_tokens"].as_u64().unwrap_or_default(),
-                Some(CONTEXT_BUDGET),
+                Some(limit),
             )
             .requires_socket_rotation()
             {
@@ -980,6 +1077,20 @@ impl Session {
             return false;
         }
         self.account(connection, usage);
+        if self.response.superseded() {
+            // Only the interrupted request can release the queued response.create.
+            if let Some(id) = id {
+                if !self.pending_interrupted.is_empty() && !self.pending_interrupted.contains(&id) {
+                    return false;
+                }
+                self.pending_interrupted.retain(|pending| pending != &id);
+                Self::remember_id(&mut self.retired_responses, id);
+            } else if let Some(id) = self.pending_interrupted.pop_front() {
+                Self::remember_id(&mut self.retired_responses, id);
+            }
+            self.response.retire(false);
+            return false;
+        }
         if id.is_none() && self.active.is_some() && !self.eligible() {
             return false;
         }
@@ -1025,8 +1136,18 @@ impl Session {
         }
         let events = connection
             .wire
-            .decode(packet, &|id| self.stale_response(id))?;
+            .decode(packet, &|id| self.resumed || self.stale_response(id))?;
+        if self.resumed {
+            // Track the replay cursor and terminal errors without restoring
+            // response or tool authority from the previous attachment.
+            return Ok(Some(false));
+        }
         for event in events {
+            match &event {
+                Event::Audio { pcm, .. } if pcm.is_empty() => continue,
+                Event::Text(text) | Event::Transcript(text) if text.is_empty() => continue,
+                _ => {}
+            }
             if matches!(
                 event,
                 Event::Audio { .. } | Event::Text(_) | Event::Calls(_) | Event::Interrupted
@@ -1047,10 +1168,33 @@ impl Session {
                         self.playback.awaiting_ack = false;
                     }
                 }
-                Event::Started(id) => {
+                Event::Progress => self.response.advance(),
+                Event::Listening => {
+                    if !self.response.open() && self.pending.is_empty() {
+                        self.response.disarm();
+                        self.awaiting_turn = false;
+                    }
+                }
+                Event::Committed => {
+                    if self.eligible() && self.pending.is_empty() && !self.response.superseded() {
+                        self.response.wait();
+                    }
+                }
+                Event::CallProgress(_) if !self.capabilities.tools => {
+                    return Err(ModelError::Protocol(
+                        "Structured tools unavailable for this session".into(),
+                    ));
+                }
+                Event::Started(id) | Event::CallProgress(id) if self.response.superseded() => {
+                    if let Some(id) = id
+                        && !self.ignored_response(&id)
+                    {
+                        Self::remember_id(&mut self.pending_interrupted, id);
+                    }
+                }
+                Event::CallProgress(ref id) | Event::Started(ref id) => {
                     self.bind_response();
-                    if (id.is_none() && self.active_response.is_some())
-                        || !self.eligible()
+                    if !self.eligible()
                         || id
                             .as_deref()
                             .is_some_and(|id| self.stale_response(Some(id)))
@@ -1058,12 +1202,23 @@ impl Session {
                         continue;
                     }
                     self.revoke();
-                    self.active_response = id;
+                    if !self.response.open() && matches!(event, Event::Started(_)) {
+                        connection.after_screen = None;
+                    }
+                    self.response
+                        .started(matches!(event, Event::CallProgress(_)));
+                    if id.is_some() {
+                        self.active_response.clone_from(id);
+                    }
                     self.interrupted = false;
                     self.awaiting_turn = true;
                     self.speaking = true;
                 }
                 Event::SpeechStopped => {
+                    if self.audio_policy == AudioPolicy::Continuous && self.audio && self.eligible()
+                    {
+                        self.response.wait();
+                    }
                     if self.audio_pending && self.visual.is_none() {
                         self.revoke();
                         connection.dispatch(ctx, Outbound::Respond).await?;
@@ -1071,7 +1226,11 @@ impl Session {
                         self.awaiting_turn = true;
                     }
                 }
-                Event::SpeechStarted | Event::Interrupted if self.echo.allows_activity() => {
+                Event::SpeechStarted | Event::Interrupted
+                    if (matches!(event, Event::Interrupted)
+                        && matches!(destination, Destination::Brain(_)))
+                        || self.echo.allows_activity() =>
+                {
                     if let Destination::Speech(events) = destination {
                         if !self.speaking {
                             self.speaking = true;
@@ -1082,38 +1241,13 @@ impl Session {
                         // Explicit interruptions can follow one another before
                         // turnComplete. A VAD onset is only a hint during output.
                         && (matches!(event, Event::Interrupted)
-                            || (!self.interrupted && self.has_interruptible_output()))
+                            || (!self.interrupted && (self.has_interruptible_output() || connection.after_screen.is_some())))
                     {
                         self.revoke();
                         self.echo.interrupted();
                         self.speaking = false;
                         self.awaiting_turn = matches!(event, Event::Interrupted);
-                        // Sample before Owner flushes playback. No network write
-                        // is allowed to stand between retirement and notification.
-                        let report = self
-                            .playback_report(true)
-                            .map(|msg| connection.wire.encode(msg));
-                        let cancelled = self.active_response.take();
-                        if let Some(id) = &cancelled {
-                            Self::remember_id(&mut self.pending_interrupted, id.clone());
-                        }
-                        connection.after_screen = None;
-                        let cancellation = self.capabilities.cancellation;
-                        self.interrupt(events, async {
-                            if cancellation
-                                && let Some(id) = cancelled
-                                && let Some(cancel) = connection.wire.cancel(&id)
-                            {
-                                send(&mut connection.socket, cancel).await?;
-                            }
-                            if let Some(report) = report {
-                                for frame in report.now {
-                                    send(&mut connection.socket, frame).await?;
-                                }
-                            }
-                            Ok(())
-                        })
-                        .await?;
+                        self.interrupt_output(events, connection).await?;
                         invalidated = true;
                     }
                 }
@@ -1150,13 +1284,19 @@ impl Session {
                         self.finish_utterance(events).await?;
                         self.audio_pending = false;
                         self.awaiting_turn = false;
-                    } else {
+                        self.response.disarm();
+                    } else if !text.is_empty() && self.eligible() {
                         StagedTurn::append_delta(&mut self.transcript, &text);
+                        self.response.wait();
                     }
                 }
                 Event::Audio { pcm, item } => {
                     if !self.capabilities.audio_output || !self.eligible() {
                         continue;
+                    }
+                    self.response.advance();
+                    if self.capabilities.supports_playback_ack && self.active_response.is_some() {
+                        self.playback.engine_turn.clone_from(&self.active_response);
                     }
                     self.playback.audio(item, pcm.len());
                     self.revoke();
@@ -1178,6 +1318,7 @@ impl Session {
                     if let Destination::Brain(events) = destination
                         && self.eligible()
                     {
+                        self.response.advance();
                         self.revoke();
                         self.interrupted = false;
                         self.awaiting_turn = true;
@@ -1205,7 +1346,12 @@ impl Session {
                 }
                 Event::Withdraw(ids) => {
                     if let Destination::Brain(events) = destination {
-                        for id in ids {
+                        for wire_id in ids {
+                            let id = self
+                                .pending
+                                .iter()
+                                .find(|(_, (_, key))| key.call_id == wire_id)
+                                .map_or(wire_id, |(local, _)| local.clone());
                             if self.visual.as_ref().is_some_and(|w| w.command_id == id) {
                                 self.visual = None;
                                 connection.after_screen = None;
@@ -1217,7 +1363,8 @@ impl Session {
                                 self.turn_withdrawn = true;
                                 self.staged.abort();
                             }
-                            if let Some((_, authority)) = pending {
+                            if let Some((_, key)) = pending {
+                                let authority = key.turn;
                                 self.batches.settle(&id, None)?;
                                 invalidated |= authority.turn_id == self.turns_ended + 1;
                                 events
@@ -1242,6 +1389,7 @@ impl Session {
                     ) {
                         continue;
                     }
+                    self.response.retire(false);
                     self.revoke();
                     if let Destination::Speech(events) = destination {
                         self.awaiting_turn = false;
@@ -1282,7 +1430,7 @@ impl Session {
                     }
                     self.audio_pending = false;
                     if matches!(status, Completion::Cancelled) {
-                        self.interrupt(events, async { Ok(()) }).await?;
+                        self.interrupt_output(events, connection).await?;
                         self.interrupted = false;
                         invalidated = true;
                     } else {
@@ -1297,14 +1445,7 @@ impl Session {
             self.invalidate();
             // Barge-in keeps this socket. Erase a visible cue without crediting
             // the retired observation to the next turn.
-            if let Some(clean) = self.marked_source.take()
-                && self.surface == self.snapshot().map(|s| s.surface)
-            {
-                connection
-                    .dispatch(ctx, Outbound::Image(&clean.jpeg))
-                    .await?;
-                self.uploaded();
-            }
+            self.restore_clean();
         }
         Ok(Some(invalidated))
     }
@@ -1312,10 +1453,44 @@ impl Session {
         self.visual = None;
         self.pacer.cancel();
         self.baseline = None;
-        self.encoding.clear();
+        self.delivery.cancel();
         self.pointing.clear();
         self.latest = None;
         self.scene = tools::Scene::default();
+    }
+
+    async fn interrupt_output(
+        &mut self,
+        events: &Events<BrainEvent>,
+        connection: &mut Connection,
+    ) -> Result<(), ModelError> {
+        // Sample before Owner flushes playback. Retire locally before any
+        // cancellation or playback write can block on the socket.
+        let report = self
+            .playback_report(true)
+            .map(|msg| connection.wire.encode(msg));
+        let cancelled = self.active_response.take();
+        if let Some(id) = &cancelled {
+            Self::remember_id(&mut self.pending_interrupted, id.clone());
+        }
+        connection.after_screen = None;
+        connection.wire.interrupted();
+        let cancellation = self.capabilities.cancellation;
+        self.interrupt(events, async {
+            if cancellation
+                && let Some(id) = cancelled
+                && let Some(cancel) = connection.wire.cancel(&id)
+            {
+                send(&mut connection.socket, cancel).await?;
+            }
+            if let Some(report) = report {
+                for frame in report.now {
+                    send(&mut connection.socket, frame).await?;
+                }
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub(super) async fn interrupt(
@@ -1333,6 +1508,7 @@ impl Session {
         }
         self.invalidate();
         self.playback = Playback::default();
+        self.response.retire(true);
         self.interrupted = true;
         self.turn_withdrawn = false;
         self.staged.abort();
@@ -1361,7 +1537,7 @@ impl Session {
         if !self.eligible() || self.interrupted {
             return Ok(());
         }
-        if !self.capabilities.tools {
+        if !self.capabilities.tools || calls.iter().any(|c| !connection.wire.allows_tool(&c.name)) {
             return Err(ModelError::Protocol(
                 "Structured tools unavailable for this session".into(),
             ));
@@ -1376,10 +1552,19 @@ impl Session {
                     "Live tool call requires a nonempty string id and name".into(),
                 ));
             }
-            if self.seen_calls.contains(&id) {
+            let repeated = self.seen_calls.iter().any(|key| {
+                key.connection_id == self.exchange().connection_id
+                    && key.turn.turn_id == self.turns_ended + 1
+                    && key.call_id == id
+            });
+            if repeated
+                && (self.audio_policy != AudioPolicy::Continuous
+                    || self.capabilities.combined_av_frames
+                    || self.capabilities.no_response_create)
+            {
                 continue;
             }
-            if self.pending.contains_key(&id) || !ids.insert(id.clone()) {
+            if self.pending.values().any(|(_, key)| key.call_id == id) || !ids.insert(id.clone()) {
                 return Err(ModelError::Protocol("Duplicate Live tool call id".into()));
             }
             let tool = if name == "observe" { "inspect" } else { &name };
@@ -1399,6 +1584,7 @@ impl Session {
         if batch.is_empty() {
             return Ok(());
         }
+        self.response.disarm();
         // Validate every sibling before reserving ids or advancing the scene.
         if batch.iter().any(|(_, _, update)| update.is_err()) {
             self.malformed_calls += 1;
@@ -1426,6 +1612,9 @@ impl Session {
                     },
                 )
                 .await?;
+            if connection.after_screen.is_none() {
+                self.response.wait();
+            }
             self.usage.record_retry();
             return Ok(());
         }
@@ -1452,10 +1641,23 @@ impl Session {
                     .map_or(ctx.generation_id, |a| a.origin.generation_id),
                 ..TurnAuthority::first(ctx)
             };
-            self.pending.insert(id.clone(), (name, authority));
-            if self.audio_policy != AudioPolicy::Continuous {
-                Self::remember_id(&mut self.seen_calls, id.clone());
-            }
+            let key = CallKey {
+                connection_id: self.exchange().connection_id,
+                turn: authority,
+                call_id: id,
+            };
+            // A settled wire id may recur on a later connection or turn. Keep
+            // its new local occurrence distinct from any delayed ToolResult.
+            let id = if self.epoch.is_some()
+                && (self.seen_calls.len() == 64
+                    || self.seen_calls.iter().any(|old| old.call_id == key.call_id))
+            {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                key.call_id.clone()
+            };
+            Self::remember_id(&mut self.seen_calls, key.clone());
+            self.pending.insert(id.clone(), (name, key));
             let update = update.map_err(|failure| failure.error)?;
             admitted.insert(id.clone(), update.clone());
             let mut event = self.scene.event(ctx, &mut self.seq, id, update);

@@ -121,6 +121,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             capabilities: WEnum::Value(caps),
         } = event
         {
+            state
+                .keyboard
+                .seat(seat, caps.contains(wl_seat::Capability::Keyboard), qh);
             let pointer = &mut state.pointer;
             if caps.contains(wl_seat::Capability::Pointer) {
                 pointer

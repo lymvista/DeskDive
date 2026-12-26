@@ -3,6 +3,7 @@ mod keyword;
 mod openai;
 
 pub use eot::with_eot;
+pub(crate) use keyword::PlaybackEcho;
 
 use std::sync::{Arc, Mutex};
 
@@ -105,9 +106,13 @@ pub(super) fn bind(
     let speech: Arc<dyn Speech> = match profile.adapter.as_str() {
         "disabled" => return Ok(Arc::new(Disabled)),
         "passthrough" => Arc::new(Passthrough),
-        "gemini-live" => {
-            Arc::new(super::brain::gemini_live::Live::new(profile, api_key)?.routed(billing, false))
-        }
+        "gemini-live" => Arc::new(
+            super::brain::gemini_live::Live::new(profile, api_key)?.routed(
+                billing,
+                false,
+                super::StructuredTools::None,
+            ),
+        ),
         "openai-realtime" => Arc::new(
             super::wire::realtime::OpenAiRealtime::client(
                 profile,
@@ -115,7 +120,7 @@ pub(super) fn bind(
                 super::brain::MotorMode::Unspecified,
                 true,
             )?
-            .routed(billing, false),
+            .routed(billing, false, super::StructuredTools::None),
         ),
         "openai-transcription" | "openai-transcribe" | "openai-stt" => {
             // A public RoutePlan can change after provider validation.
@@ -149,7 +154,7 @@ fn valid_language_tag(tag: &str) -> bool {
 // policy only while constructing a stream, never globally across sessions.
 pub type TurnCheck = fn(&[i16]) -> bool;
 
-fn loopback(url: &url::Url) -> bool {
+pub(super) fn loopback(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -159,7 +164,7 @@ fn loopback(url: &url::Url) -> bool {
 }
 
 pub(super) struct CapturePolicy {
-    echo: Option<Arc<dyn crate::audio::AudioBackend>>,
+    filter_echo: bool,
     eot: Option<eot::Sidecar>,
     hints: Option<watch::Sender<keyword::Gate>>,
     gate: Option<watch::Receiver<keyword::Gate>>,
@@ -216,7 +221,7 @@ pub(crate) fn open_microphone(
     };
     let samples = |ms: u64| (ms as usize).saturating_mul(16);
     let policy = CapturePolicy {
-        echo,
+        filter_echo: echo.is_some(),
         early: samples(config.early_asr_ms),
         silence: samples(config.min_silence_ms),
         minimum: samples(config.min_speech_ms),
@@ -255,7 +260,7 @@ pub(super) fn capture(
     // Match the owner's warm dialogue horizon. Cancellation owns capture,
     // and each HTTP upload gets a fresh deadline in BoundedWire.
     ctx.deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u32::MAX.into());
-    keyword::monitor(pcm, policy.gate.clone(), policy.echo.take(), |pcm| {
+    keyword::monitor(pcm, policy.gate.clone(), policy.filter_echo, |pcm| {
         open(ctx, pcm, Some(policy))
     })
 }
@@ -293,6 +298,47 @@ mod tests {
 
     fn clap() -> Pcm {
         [vec![12000; 320], vec![0; 1920]].concat()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_suppresses_leakage_but_keeps_near_speech_and_raw_stop_live() {
+        use crate::audio::{AudioBackend, MockAudio};
+
+        let (mic, pcm) = unbounded();
+        let audio = Arc::new(MockAudio::new());
+        let speaker = vec![4000; 24_000];
+        let echo = PlaybackEcho::default();
+        echo.speaker(&speaker);
+        audio.play_24k(speaker).await.unwrap();
+        let mut events = open_microphone(
+            &*passthrough_adapter(),
+            context(),
+            echo.capture(pcm.boxed()),
+            &Default::default(),
+            None,
+            Some(audio.clone()),
+        );
+        mic.unbounded_send(vec![1000; 320]).unwrap();
+        mic.unbounded_send(vec![7000; 320]).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![7000; 320])
+        );
+        // The aggregate power of the three claps is below the echo threshold.
+        mic.unbounded_send(clap().repeat(3)).unwrap();
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::EmergencyStop
+        );
+        assert!(audio.is_playing());
+        echo.interrupted();
+        mic.unbounded_send(vec![1000; 320]).unwrap();
+        drop(mic);
+        assert_eq!(
+            events.next().await.unwrap().unwrap(),
+            SpeechEvent::Audio(vec![1000; 320])
+        );
+        assert!(events.next().await.is_none());
     }
 
     #[tokio::test(start_paused = true)]

@@ -22,6 +22,7 @@ fn scene(pill: PillState) -> Scene {
 
 #[derive(Default)]
 struct TestSurfaces {
+    layer_keyboard: Option<bool>,
     excluded: bool,
     sharing: bool,
     clean_recording: bool,
@@ -59,6 +60,13 @@ struct TestSurfaces {
 }
 
 impl Surfaces for TestSurfaces {
+    fn supports_confirmation(&self) -> bool {
+        self.layer_keyboard.is_none()
+    }
+    fn supports_text_entry(&self) -> bool {
+        self.layer_keyboard.unwrap_or(true)
+    }
+
     fn confirm_pill_visible(&mut self) -> ResultOf<()> {
         if !self.visible || std::mem::take(&mut self.fail_visibility) {
             return Err(OverlayError::Unavailable("Pill not visible".into()));
@@ -2779,6 +2787,28 @@ fn posture_and_handoff_survive_transient_notices_and_preserve_stop() {
         );
         assert!(layout.resume.is_some() && layout.stop.is_some());
     }
+}
+
+#[test]
+fn layer_keyboard_opens_the_ready_editor_without_confirmation() {
+    let mut hud = live_on(960, 96);
+    let mut events = hud.events.stream();
+    hud.windows.layer_keyboard = Some(false);
+    show(&mut hud, PillState::Ready);
+    assert!(hud.layout.as_ref().unwrap().editor.is_none());
+    hud.windows.layer_keyboard = Some(true);
+    show(&mut hud, PillState::Ready);
+    assert!(!hud.windows.supports_confirmation());
+    let (x, y) = center(hud.layout.as_ref().unwrap().editor.unwrap());
+    hud.windows.inputs.push(UiInput::PillClick(x, y));
+    hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::BeginEdit
+    );
+    hud.windows.inputs = vec![UiInput::FocusLost, UiInput::PillClick(x, y)];
+    hud.poll().unwrap();
+    assert!(events.next().now_or_never().is_none());
 }
 
 #[test]

@@ -432,6 +432,45 @@ pub(super) async fn foreground(excluded_apps: &[String]) -> Option<(WindowIdenti
     .ok()?
 }
 
+// Match each AT-SPI top-level to one native client by bus PID and screen
+// bounds. Neither focus nor a window title establishes this association.
+#[cfg(any(feature = "tray", feature = "wayland"))]
+pub(super) async fn check_background_windows(
+    pid: u32,
+    bounds: Vec<Rect>,
+    excluded_apps: &[String],
+) -> Option<()> {
+    let apps = excluded_apps.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let (conn, screen) = session::connect_x11().ok()?;
+        let windows = WindowQuery {
+            conn: &conn,
+            root: conn.setup().roots[screen].root,
+        };
+        let mut matched = vec![false; bounds.len()];
+        for id in windows.client_list().ok()?? {
+            let rect = windows.window_bounds(id).ok()?;
+            let Some(index) = bounds.iter().position(|b| *b == rect) else {
+                continue;
+            };
+            if windows.client_identity(id, None).process_id? != pid {
+                continue;
+            }
+            let (instance, class) = windows.wm_class(id).ok()?;
+            if matched[index]
+                || semantic::app_excluded(&apps, || class)
+                || instance.is_some_and(|name| semantic::app_excluded(&apps, || Some(name)))
+            {
+                return None;
+            }
+            matched[index] = true;
+        }
+        matched.into_iter().all(|found| found).then_some(())
+    })
+    .await
+    .ok()?
+}
+
 impl WindowQuery<'_> {
     fn focus_within(&self, client: Window) -> XResult<bool> {
         let Some(mut id) = self.raw_focus_id()? else {
@@ -1032,6 +1071,61 @@ mod tests {
             },
             anchor,
         })
+    }
+
+    #[cfg(any(feature = "tray", feature = "wayland"))]
+    #[tokio::test]
+    async fn isolated_xvfb_background_window_exclusions() -> XResult<()> {
+        if std::env::var_os(CHILD).is_none() {
+            return run_xvfb("isolated_xvfb_background_window_exclusions", "buttons", "");
+        }
+        let (c, screen) = session::connect_x11()?;
+        let root = c.setup().roots[screen].root;
+        let front = client(&c, root, b"visible\0Public\0")?;
+        let back = client(&c, root, b"hidden\0Private\0")?;
+        c.configure_window(back, &ConfigureWindowAux::new().x(300))?
+            .check()?;
+        c.set_input_focus(xproto::InputFocus::PARENT, front, x11rb::CURRENT_TIME)?
+            .check()?;
+        let list = c.intern_atom(false, b"_NET_CLIENT_LIST")?.reply()?.atom;
+        let owner = c.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        let pid = std::process::id();
+        c.change_property32(
+            PropMode::REPLACE,
+            root,
+            list,
+            AtomEnum::WINDOW,
+            &[front, back],
+        )?
+        .check()?;
+        for id in [front, back] {
+            c.change_property32(PropMode::REPLACE, id, owner, AtomEnum::CARDINAL, &[pid])?
+                .check()?;
+        }
+        async fn allowed(pid: u32, bounds: Vec<Rect>, excluded: &str) -> bool {
+            check_background_windows(pid, bounds, &[excluded.into()])
+                .await
+                .is_some()
+        }
+        let windows = WindowQuery { conn: &c, root };
+        let a = windows.window_bounds(front)?;
+        let b = windows.window_bounds(back)?;
+        for excluded in [" PRIVATE ", "Hidden"] {
+            assert!(allowed(pid, vec![a], excluded).await);
+            assert!(!allowed(pid, vec![a, b], excluded).await);
+        }
+        assert!(allowed(pid, vec![b], "Public").await);
+        assert!(!allowed(pid + 1, vec![b], "Public").await);
+        c.configure_window(front, &ConfigureWindowAux::new().x(300))?
+            .check()?;
+        assert!(!allowed(pid, vec![b], "Other").await);
+        c.configure_window(front, &ConfigureWindowAux::new().x(0))?
+            .check()?;
+        c.delete_property(back, AtomEnum::WM_CLASS.into())?
+            .check()?;
+        assert!(!allowed(pid, vec![b], "Public").await);
+        assert_eq!(c.get_input_focus()?.reply()?.focus, front);
+        Ok(())
     }
 
     #[tokio::test]

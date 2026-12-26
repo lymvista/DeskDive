@@ -6,6 +6,7 @@ use crate::models::{ModelError, Routes, RoutingConfig};
 
 pub fn normalize_v03(config: &RoutingConfig) -> Result<AppConfig, ModelError> {
     let routes = &config.routing;
+    let motor = config.profiles.get(routes.motor.as_str());
     let app = AppConfig {
         providers: config
             .profiles
@@ -41,6 +42,11 @@ pub fn normalize_v03(config: &RoutingConfig) -> Result<AppConfig, ModelError> {
         },
         control: ControlSettings {
             verify_roi: config.verify_roi,
+            grounding_space: motor.and_then(|p| p.grounding_space),
+            grounding_max_tokens: motor.and_then(|p| p.grounding_max_tokens),
+            vision_format: motor.and_then(|p| p.vision_format),
+            grounding_format: motor.and_then(|p| p.grounding_format),
+            grounding_refine: motor.and_then(|p| p.grounding_refine),
             ..Default::default()
         },
         ..Default::default()
@@ -87,6 +93,15 @@ pub fn to_routing_config(
         };
         let provider = provider.resolved_access()?;
         let mut profile = provider.profile();
+        let mut separate = matches!(route, RoleRoute::WithModel { .. });
+        if role == "motor" {
+            profile.apply_grounding(&app.control);
+            separate |= profile.grounding_space.is_some()
+                || profile.grounding_max_tokens.is_some()
+                || profile.vision_format.is_some()
+                || profile.grounding_format.is_some()
+                || profile.grounding_refine.is_some();
+        }
         // Keep a v0.3 implicit endpoint only when the wire adapter can
         // reconstruct it without the original engine or region.
         if app.providers[name].endpoint.is_none() && profile.adapter != "qwen-omni-realtime" {
@@ -109,7 +124,6 @@ pub fn to_routing_config(
             reference(key, true)?;
             profile.api_key_env = Some(key.clone());
         }
-        let mut separate = matches!(route, RoleRoute::WithModel { .. });
         if profile.adapter == "openai-compat" && matches!(role, "verify" | "motor" | "speech") {
             profile.api_key_env = profile.credential_env().map(str::to_owned);
             profile.endpoint = provider.endpoint;

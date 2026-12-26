@@ -444,6 +444,7 @@ async fn play(
                         if session_id != sid || id != frame_id || observation_id.is_some_and(|value| value != oid) {
                             return Err(ModelError::Protocol("Mismatched obs_ack".into()));
                         }
+                        telemetry::record(|trace| trace.delivered_frames += 1);
                     }
                     Reply::Actions(action) => {
                         let Some((id, oid, started)) = pending.take() else {

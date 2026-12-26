@@ -65,6 +65,7 @@ pub(super) struct Work {
     pub location: Option<Location>,
     pub overlay: Arc<dyn Overlay>,
     pub capture_request: CaptureRequest,
+    pub capture_failed: std::sync::atomic::AtomicBool,
     /// Client captures return to their own slot and never become Brain feedback.
     pub client_frame: bool,
     pub last: Option<Observation>,
@@ -287,6 +288,17 @@ impl Work {
         request: CaptureRequest,
         stop: Option<&CancellationToken>,
     ) -> Result<Observation, ControlError> {
+        let result = self.observe(request, stop).await;
+        self.capture_failed
+            .store(result.is_err(), std::sync::atomic::Ordering::Relaxed);
+        result
+    }
+
+    async fn observe(
+        &self,
+        request: CaptureRequest,
+        stop: Option<&CancellationToken>,
+    ) -> Result<Observation, ControlError> {
         if stop.is_some_and(CancellationToken::is_cancelled)
             || self.ctx.cancellation_token.is_cancelled()
         {
@@ -369,6 +381,8 @@ impl Work {
             frame = capture().await?;
         }
         if frame.captured_at < receipt.completed_at {
+            self.capture_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             return Err(ResultMsg::AppliedUnverified {
                 receipt,
                 reason: "Action executed. No fresh observation available.".into(),
@@ -986,6 +1000,7 @@ impl Work {
             } => {
                 effect = expected_effect;
                 match intent.to_ascii_lowercase().as_str() {
+                    "press_button" => return self.press_button(&before).await,
                     "clipboard_paste" => {
                         let primitive = if target.is_empty() {
                             Primitive::Key {
@@ -1117,6 +1132,19 @@ impl Work {
                             started_at,
                             completed_at: Instant::now(),
                         };
+                        #[cfg(windows)]
+                        if name == "open_url" && self.policy.win32() {
+                            let cancel = self.ctx.cancellation_token.clone();
+                            return Ok(crate::desktop::win32::Launcher::reconcile_open_url(
+                                &target,
+                                receipt,
+                                cancel,
+                                |handler| async move {
+                                    native::reconcile_foreground(self, &handler, receipt).await
+                                },
+                            )
+                            .await);
+                        }
                         if name == "launch_app" && self.policy.win32() {
                             let result = native::reconcile_foreground(self, &target, receipt).await;
                             return Ok(match result {

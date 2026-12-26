@@ -10,7 +10,7 @@ use futures::{FutureExt, StreamExt};
 use reqwest::RequestBuilder;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, MutexGuard};
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use super::{
     ExchangeContext, ExchangeSnapshot, FrameDelivery, FrameView, LiveContext, ResponseBinding,
@@ -22,7 +22,7 @@ use crate::{
     control::{Evidence, ResultMsg, Update},
     models::{
         Brain, BrainEvent, BrainInput, BrainVisual, CapabilityRole, Ctx, Input, ModelError, Output,
-        ProfileConfig, Verdict,
+        ProfileConfig, StructuredTools, Verdict,
         brain::{
             MotorMode, Usage, UsageMeter, Vision, anthropic,
             chat::Call,
@@ -74,15 +74,18 @@ impl<'a> BoundedWire<'a> {
         reports: Reports<'a>,
         request: impl FnOnce() -> RequestBuilder,
     ) -> Result<Self, AttemptError> {
-        Self::start_checked(ctx, billing, timeout_secs, reports, || Ok(request())).await
+        Self::start_checked(ctx, billing, timeout_secs, reports, |_| {
+            Ok(Records::attempt(request()))
+        })
+        .await
     }
 
-    async fn start_checked(
+    async fn start_checked<F: Future<Output = Result<Records, AttemptError>>>(
         ctx: &Ctx,
         billing: &'a Billing,
         timeout_secs: Option<u64>,
         reports: Reports<'a>,
-        request: impl FnOnce() -> Result<RequestBuilder, ModelError>,
+        dispatch: impl FnOnce(Instant) -> Result<F, ModelError>,
     ) -> Result<Self, AttemptError> {
         // A fresh deadline covers admission, headers and the entire response body.
         let deadline = Instant::now()
@@ -91,9 +94,9 @@ impl<'a> BoundedWire<'a> {
         let (permit, records) = timeout_at(deadline, async {
             let permit = billing.reserve_http().await?;
             ctx.check_budget()?;
-            let request = request()?;
+            let pending = dispatch(deadline)?;
             trace::http_request();
-            Ok::<_, AttemptError>((permit, Records::attempt(request).await?))
+            Ok::<_, AttemptError>((permit, pending.await?))
         })
         .await
         .map_err(|_| ModelError::DeadlineExceeded)??;
@@ -180,6 +183,13 @@ pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     ) -> Result<RequestBuilder, ModelError>;
     fn absorb(&self, reply: &mut Self::Reply, record: Value) -> Result<bool, AttemptError>;
     fn text(reply: &Self::Reply) -> &str;
+    /// Only accumulated call identity and arguments advance streamed tool output.
+    fn tool_bytes(_reply: &Self::Reply) -> usize {
+        0
+    }
+    fn reasoning_bytes(_reply: &Self::Reply) -> usize {
+        0
+    }
     fn finish(
         &self,
         reply: Self::Reply,
@@ -194,8 +204,10 @@ pub(in crate::models) struct Settings {
     pub model: Option<String>,
     pub motor: MotorMode,
     pub cache: ProviderCacheConfig,
+    pub cached_prefix: bool,
     vision: Vision,
     timeout_secs: Option<u64>,
+    tools: bool,
     blocks: bool,
     still: bool,
     billing: Billing,
@@ -219,6 +231,7 @@ pub(in crate::models) struct Client<C> {
 struct Transcript {
     epoch: HttpEpoch,
     projection: Option<Arc<EpochSnapshot>>,
+    heard_revision: u64,
     replay_bytes: usize,
     still: bool,
     response: Option<ResponseBinding>,
@@ -242,6 +255,51 @@ struct Turn<'a> {
     live: Option<String>,
     owner: Option<(&'a ExchangeContext, &'a ExchangeSnapshot)>,
     offered: Option<FrameDelivery>,
+}
+
+struct ResponseWatch<'a> {
+    turn: &'a Turn<'a>,
+    epoch: &'a HttpEpoch,
+    events: &'a Events<BrainEvent>,
+    local_stall: bool,
+    last_progress: Option<Instant>,
+    wait_reported: bool,
+}
+
+impl ResponseWatch<'_> {
+    async fn wait<T>(
+        &mut self,
+        deadline: Instant,
+        pending: impl Future<Output = Result<T, AttemptError>>,
+    ) -> Result<T, AttemptError> {
+        const WAIT_CUE: Duration = Duration::from_secs(2);
+        const LOCAL_STALL: Duration = Duration::from_secs(8);
+        // First polled at dispatch, after admission. Headers do not count as progress.
+        let since = *self.last_progress.get_or_insert_with(Instant::now);
+        // The same read owns partial SSE lines until it yields a whole record.
+        tokio::pin!(pending);
+        // The profile deadline wins when the task wakes after both timers.
+        if !self.wait_reported && since + WAIT_CUE < deadline {
+            tokio::select! {
+                biased;
+                _ = sleep_until(since + WAIT_CUE) => {}
+                result = &mut pending => return result,
+            }
+            self.wait_reported = true;
+            let elapsed_ms = since.elapsed().as_millis() as u64;
+            tracing::warn!(elapsed_ms, "waiting_on_model");
+            self.turn.check_response(self.epoch)?;
+            self.events
+                .emit(BrainEvent::WaitingOnModel { elapsed_ms })
+                .await?;
+        }
+        tokio::select! {
+            biased;
+            _ = sleep_until(since + LOCAL_STALL), if self.local_stall && since + LOCAL_STALL < deadline =>
+                Err(ModelError::NoProgress("model_stalled".into()).into()),
+            result = &mut pending => result,
+        }
+    }
 }
 
 // Owner learns the installed HTTP epoch through EpochStarted. This can update
@@ -284,6 +342,20 @@ fn live_context(live: &LiveContext, item: &BrainInput) -> Option<String> {
             json!({
                 "effect":task.effect, "dispatch":task.dispatch,
                 "verification":task.verification, "refusal":task.refusal,
+            })
+        ));
+    }
+    if let Some(truth) = &live.screen_truth {
+        lines.push(format!(
+            "Current screen fact: {}",
+            json!({
+                "scene_revision": truth.scene_revision,
+                "app_id": truth.app_id,
+                "fresh": truth.fresh,
+                "latest_outcome": truth.latest_outcome.map(|t| json!({
+                    "effect": t.effect, "dispatch": t.dispatch,
+                    "verification": t.verification, "refusal": t.refusal,
+                })),
             })
         ));
     }
@@ -332,12 +404,13 @@ impl Transcript {
         Ok(())
     }
 
-    async fn prepare(
+    async fn prepare<C: Codec>(
         &mut self,
         ctx: &Ctx,
         item: &BrainInput,
         owner: Option<&ExchangeSnapshot>,
         config: &Settings,
+        codec: &C,
         events: &Events<BrainEvent>,
     ) -> Result<bool, ModelError> {
         let idle = self.pending.is_empty();
@@ -368,6 +441,7 @@ impl Transcript {
                 _ => self.projection.as_ref().is_none_or(|previous| {
                     previous.execution_mode != ctx.execution_mode
                         || self.still != config.still
+                        || self.heard_revision != owner.heard_revision
                         || previous.memory.is_some() != ctx.memory.enabled
                         || previous
                             .memory
@@ -399,6 +473,7 @@ impl Transcript {
                     config.usage.record_rotation();
                 }
                 self.projection = Some(snapshot);
+                self.heard_revision = owner.heard_revision;
                 installed = true;
             }
         }
@@ -414,7 +489,18 @@ impl Transcript {
         if installed || rotated {
             self.still = config.still;
             self.messages.clear();
-            self.completed = 0;
+            if config.cached_prefix && C::CHAT {
+                let base = crate::models::brain::base_instructions(
+                    config.motor,
+                    self.epoch.mode(),
+                    config.tools,
+                );
+                self.messages.push(json!({"role":"system","content":base}));
+            }
+            let prefix = self.epoch.render_prefix(config.cached_prefix);
+            self.messages
+                .extend(prefix.iter().map(|text| codec.user(text)));
+            self.completed = self.messages.len();
             self.replay_bytes = self.projection.as_ref().map_or(0, |s| s.summary.len());
             self.scene = Scene::default();
         }
@@ -506,14 +592,24 @@ impl<C: Codec> Client<C> {
         if let Some(edge) = profile.vision_max_edge {
             vision.vision_max_edge = edge;
         }
+        let cache = profile.cache.clone().unwrap_or_default();
+        let cached_prefix = match profile.adapter.as_str() {
+            "anthropic" => false,
+            "gemini-http" => cache.gemini_prefix == Some(true),
+            _ => cache
+                .cache_prompt
+                .unwrap_or(cache.id_slot.is_some() || cache.prompt_cache_key.is_some()),
+        };
         Ok(Self {
             config: Settings {
                 transport,
                 model: profile.model_id(),
                 motor,
-                cache: profile.cache.clone().unwrap_or_default(),
+                cache,
+                cached_prefix,
                 vision: vision.validate()?,
                 timeout_secs: profile.timeout_secs,
+                tools: profile.tools != Some(false),
                 blocks: false,
                 still: false,
                 billing: Billing::default(),
@@ -530,6 +626,8 @@ impl<C: Codec> Client<C> {
         // when it speaks a protocol whose hosted preset has a default.
         if let Some(route) = billing.route() {
             config.model.clone_from(&route.model);
+            config.tools &= route.capabilities.structured_tools
+                && route.capabilities.declared.structured_tools != StructuredTools::None;
             if let Some(edge) = route.vision_max_edge {
                 config.vision.vision_max_edge = edge;
             }
@@ -542,24 +640,45 @@ impl<C: Codec> Client<C> {
     fn request(&self, history: &Transcript, turn: &Turn<'_>) -> Result<RequestBuilder, ModelError> {
         let cfg = &self.config;
         let epoch = &history.epoch;
-        let mut tools = declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still);
-        if C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
+        let mut tools = if cfg.tools {
+            declarations_for_mode(cfg.motor, epoch.mode(), cfg.blocks, cfg.still)
+        } else {
+            Vec::new()
+        };
+        if cfg.tools && C::CHAT && epoch.mode() != crate::control::ExecutionMode::Guide {
             tools::allow_finish_on_success(&mut tools);
         }
-        let mut messages: Vec<_> = history
-            .messages
-            .iter()
-            .chain(&turn.items)
-            .cloned()
-            .collect();
-        if let Some(context) = &turn.live {
-            messages.push(self.codec.user(context));
+        let mut messages = history.messages.clone();
+        // Tool outputs must immediately follow their calls, including signed replay.
+        let live = turn.live.as_deref().map(|text| self.codec.user(text));
+        if cfg.cached_prefix && history.pending.is_empty() {
+            messages.extend(live);
+            messages.extend_from_slice(&turn.items);
+        } else {
+            messages.extend_from_slice(&turn.items);
+            messages.extend(live);
         }
         if let Some(image) = &turn.image {
             self.codec
                 .attach_image(&mut messages, image, &cfg.vision.image_detail)?;
         }
-        self.codec.request(cfg, tools, epoch, messages)
+        let request = self.codec.request(cfg, tools, epoch, messages)?;
+        if C::CHAT && !cfg.tools {
+            // Chat codecs serialize an empty array even on text-only endpoints.
+            let (client, request) = request.build_split();
+            let mut request = request.map_err(|_| invalid_response())?;
+            let bytes = request
+                .body()
+                .and_then(|body| body.as_bytes())
+                .ok_or_else(invalid_response)?;
+            let mut body: Value = serde_json::from_slice(bytes).map_err(|_| invalid_response())?;
+            body.as_object_mut()
+                .ok_or_else(invalid_response)?
+                .remove("tools");
+            *request.body_mut() = None;
+            return Ok(RequestBuilder::from_parts(client, request).json(&body));
+        }
+        Ok(request)
     }
 
     async fn complete(
@@ -571,12 +690,20 @@ impl<C: Codec> Client<C> {
         events: &Events<BrainEvent>,
     ) -> Result<Assistant, AttemptError> {
         let cfg = &self.config;
+        let mut watch = ResponseWatch {
+            turn,
+            epoch: &history.epoch,
+            events,
+            local_stall: cfg.transport.is_direct_http_loopback(),
+            last_progress: None,
+            wait_reported: false,
+        };
         let mut wire = BoundedWire::start_checked(
             ctx,
             &cfg.billing,
             cfg.timeout_secs,
             Reports::Cumulative(Some(&cfg.usage)),
-            || {
+            |deadline| {
                 turn.check_response(&history.epoch)?;
                 let request = self.request(history, turn)?;
                 if retry {
@@ -587,21 +714,36 @@ impl<C: Codec> Client<C> {
                 } else {
                     history.epoch.count_upload(&cfg.usage);
                 }
-                Ok(request)
+                Ok(watch.wait(deadline, Records::attempt(request)))
             },
         )
         .await?;
         let mut reply = C::Reply::default();
         let mut completed = false;
-        while let Some(record) = wire.next().await.map_err(|e| {
-            if C::text(&reply).is_empty() {
-                e
-            } else {
-                e.non_retryable()
-            }
-        })? {
+        let mut saw_tool_delta = false;
+        let mut tool_bytes = 0;
+        let mut reasoning_bytes = 0;
+        loop {
+            let next = watch.wait(wire.deadline, wire.next()).await;
+            let Some(record) = next.map_err(|e| {
+                if C::text(&reply).is_empty() {
+                    e
+                } else {
+                    e.non_retryable()
+                }
+            })?
+            else {
+                break;
+            };
             if completed {
                 continue;
+            }
+            if !saw_tool_delta && crate::models::voice_output::has_tool_delta(&record) {
+                saw_tool_delta = true;
+                turn.check_response(&history.epoch)?;
+                if let Some((owner, _)) = turn.owner {
+                    owner.notify_tool_delta();
+                }
             }
             let offset = C::text(&reply).len();
             completed = self
@@ -609,6 +751,14 @@ impl<C: Codec> Client<C> {
                 .absorb(&mut reply, record)
                 .map_err(|e| if offset == 0 { e } else { e.non_retryable() })?;
             let delta = &C::text(&reply)[offset..];
+            let bytes = C::tool_bytes(&reply);
+            let reasoning = C::reasoning_bytes(&reply);
+            if !delta.is_empty() || bytes > tool_bytes || reasoning > reasoning_bytes || completed {
+                watch.last_progress = Some(Instant::now());
+                watch.wait_reported = false;
+            }
+            tool_bytes = bytes;
+            reasoning_bytes = reasoning;
             if !delta.is_empty() {
                 turn.check_response(&history.epoch)?;
                 events.emit(BrainEvent::TextDelta(delta.into())).await?;
@@ -659,6 +809,7 @@ impl<C: Codec> Client<C> {
             match history.epoch.batch(
                 config.motor,
                 reply.calls.iter(),
+                config.tools,
                 C::CHAT,
                 config.blocks,
                 config.still,
@@ -667,14 +818,22 @@ impl<C: Codec> Client<C> {
                 Err(batch) => {
                     // A malformed export may contain a path. Never echo or persist
                     // its raw arguments in a correction request.
-                    if reply
-                        .calls
-                        .iter()
-                        .any(|call| call.name == "save_screenshot")
+                    if !config.tools
+                        || reply
+                            .calls
+                            .iter()
+                            .any(|call| call.name == "save_screenshot")
                     {
                         return Err(batch.error);
                     }
                     recovery.retry(batch.error)?;
+                    if let Some((owner, _)) = turn.owner {
+                        tokio::select! {
+                            biased;
+                            _ = ctx.cancellation_token.cancelled() => return Err(ModelError::Cancelled),
+                            result = owner.reset_for_correction() => result?,
+                        }
+                    }
                     let answers = reply
                         .calls
                         .iter()
@@ -779,7 +938,14 @@ impl<C: Codec> Brain for Client<C> {
                 history.enter(ctx.generation_id, snapshot.as_ref().map(|s| &s.response))?;
                 let idle = history.pending.is_empty();
                 if history
-                    .prepare(&ctx, &item, snapshot.as_ref(), &client.config, &events)
+                    .prepare(
+                        &ctx,
+                        &item,
+                        snapshot.as_ref(),
+                        &client.config,
+                        &client.codec,
+                        &events,
+                    )
                     .await?
                     && matches!(item, BrainInput::RotateEpoch(_))
                 {
@@ -921,7 +1087,8 @@ pub(in crate::models) mod tests {
     };
     use futures::{TryStreamExt, stream};
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::watch;
 
     fn context() -> Ctx {
         Ctx {
@@ -968,11 +1135,12 @@ pub(in crate::models) mod tests {
             deadline: None,
             playback_precision: Default::default(),
             playback: None,
+            heard_revision: 0,
             tool: None,
         }
     }
 
-    async fn reply(listener: &TcpListener, events: &[Value]) -> Value {
+    async fn read_request(listener: &TcpListener) -> (TcpStream, Value) {
         let socket = tokio::time::timeout(Duration::from_secs(5), listener.accept())
             .await
             .unwrap()
@@ -989,6 +1157,11 @@ pub(in crate::models) mod tests {
             .unwrap();
         let mut body = vec![0; size.parse().unwrap()];
         socket.read_exact(&mut body).await.unwrap();
+        (socket.into_inner(), serde_json::from_slice(&body).unwrap())
+    }
+
+    pub(crate) async fn reply(listener: &TcpListener, events: &[Value]) -> Value {
+        let (mut socket, body) = read_request(listener).await;
         let data: String = events
             .iter()
             .map(|event| format!("data: {event}\n\n"))
@@ -998,7 +1171,227 @@ pub(in crate::models) mod tests {
             data.len()
         );
         socket.write_all(response.as_bytes()).await.unwrap();
-        serde_json::from_slice(&body).unwrap()
+        body
+    }
+
+    struct PendingHttp {
+        socket: TcpStream,
+        events: Output<BrainEvent>,
+        _owner: watch::Sender<ExchangeSnapshot>,
+        tool_delta: watch::Receiver<u64>,
+        correction_reset: tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>,
+        cancellation: tokio_util::sync::CancellationToken,
+    }
+
+    impl PendingHttp {
+        async fn start(timeout_secs: u64) -> Self {
+            use crate::{
+                config::{AppConfig, EnvFileStore},
+                models::{Catalog, RoutePlan},
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let app = AppConfig::from_toml_str(&format!(
+                r#"
+                version = 1
+                [routing]
+                brain = "local_vlm"
+                [providers.local_vlm]
+                kind = "openai-compat"
+                timeout_secs = {timeout_secs}
+                endpoint = "http://{}/v1"
+                model = "test"
+                "#,
+                listener.local_addr().unwrap()
+            ))
+            .unwrap();
+            let model = RoutePlan::resolve(&app, &Catalog::builtin())
+                .unwrap()
+                .bind(&app, &EnvFileStore::new("unused"), None)
+                .unwrap();
+            let ctx = Ctx {
+                deadline: Instant::now() + Duration::from_secs(20),
+                ..context()
+            };
+            let input = stream::iter([BrainInput::Text("test".into())]).boxed();
+            let cancellation = ctx.cancellation_token.clone();
+            let (_owner, tool_delta, correction_reset, mut events) =
+                ExchangeContext::open_with_tool_delta(
+                    snapshot(&SessionContext::default(), 1),
+                    || None,
+                    || model.brain.open(ctx, input),
+                );
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(BrainEvent::EpochStarted { .. }))
+            ));
+            let (socket, _) = tokio::select! {
+                request = read_request(&listener) => request,
+                event = events.next() => panic!("before request: {event:?}"),
+            };
+            Self {
+                socket,
+                events,
+                _owner,
+                tool_delta,
+                correction_reset,
+                cancellation,
+            }
+        }
+
+        async fn send(&mut self, data: &str) {
+            self.socket.write_all(data.as_bytes()).await.unwrap();
+        }
+
+        async fn first_text(&mut self, tail: &str) {
+            let first = json!({"choices":[{"delta":{"content":"first"}}]});
+            self.send(&format!("{SSE_HEADERS}data: {first}\n\n{tail}"))
+                .await;
+            assert_eq!(
+                self.events.next().await.unwrap().unwrap(),
+                BrainEvent::TextDelta("first".into())
+            );
+        }
+
+        async fn empty_tool_deltas(&mut self) {
+            let empty = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""}}]}}]});
+            self.send(&format!("data: {empty}\n\ndata: {empty}\n\n"))
+                .await;
+            // Confirm the body reached the decoder before advancing the clock.
+            tokio::select! {
+                changed = self.tool_delta.changed() => changed.unwrap(),
+                event = self.events.next() => panic!("expected speech cutover: {event:?}"),
+            }
+        }
+
+        async fn wait_cue(&mut self) {
+            tokio::time::pause();
+            let event = self.events.next().await;
+            tokio::time::resume();
+            assert!(
+                matches!(
+                    event,
+                    Some(Ok(BrainEvent::WaitingOnModel {
+                        elapsed_ms: 2000..3000
+                    }))
+                ),
+                "{event:?}"
+            );
+        }
+
+        async fn stall(&mut self) {
+            tokio::time::pause();
+            let after_cue = Instant::now();
+            let event = self.events.next().await;
+            assert!(
+                matches!(event, Some(Err(ModelError::NoProgress(ref reason))) if reason == "model_stalled"),
+                "{event:?}"
+            );
+            assert!((5900..6100).contains(&after_cue.elapsed().as_millis()));
+            assert!(self.events.next().await.is_none());
+        }
+    }
+
+    const SSE_HEADERS: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    #[tokio::test]
+    async fn http_watchdog_respects_shorter_header_deadline() {
+        let mut http = PendingHttp::start(1).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            http.events.next().await,
+            Some(Err(ModelError::DeadlineExceeded))
+        ));
+    }
+
+    #[tokio::test]
+    async fn http_watchdog_retires_loopback_without_headers() {
+        let mut http = PendingHttp::start(20).await;
+        http.wait_cue().await;
+        http.stall().await;
+    }
+
+    #[tokio::test]
+    async fn http_watchdog_keeps_sse_data_until_delayed_blank_line() {
+        let mut http = PendingHttp::start(20).await;
+        let second = json!({"choices":[{"delta":{"content":"second"}}]});
+        http.first_text(&format!("data: {second}\n")).await;
+        http.wait_cue().await;
+        http.send("\ndata: [DONE]\n\n").await;
+        assert_eq!(
+            http.events.next().await.unwrap().unwrap(),
+            BrainEvent::TextDelta("second".into())
+        );
+        assert_eq!(
+            http.events.next().await.unwrap().unwrap(),
+            BrainEvent::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_pending_correction_reset() {
+        let mut http = PendingHttp::start(20).await;
+        let call = json!({"index":0,"id":"bad","function":{"name":"inspect","arguments":"{"}});
+        let record =
+            json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
+        http.send(&format!("{SSE_HEADERS}data: {record}\n\ndata: [DONE]\n\n"))
+            .await;
+        let ack = tokio::select! {
+            ack = http.correction_reset.recv() => ack.unwrap(),
+            event = http.events.next() => panic!("expected correction: {event:?}"),
+        };
+        assert!(http.events.next().now_or_never().is_none());
+        http.cancellation.cancel();
+        assert!(matches!(
+            http.events.next().now_or_never(),
+            Some(Some(Err(ModelError::Cancelled)))
+        ));
+        assert!(ack.is_closed());
+    }
+
+    #[tokio::test]
+    async fn http_watchdog_counts_private_reasoning_without_emitting_text() {
+        let mut http = PendingHttp::start(20).await;
+        let start = Instant::now();
+        http.send(SSE_HEADERS).await;
+        let reasoning = json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]});
+        for _ in 0..5 {
+            http.send(&format!("data: {reasoning}\n\n")).await;
+            http.wait_cue().await;
+        }
+        assert!(start.elapsed() > Duration::from_secs(8));
+        let final_text = json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]});
+        http.send(&format!("data: {final_text}\n\ndata: [DONE]\n\n"))
+            .await;
+        assert_eq!(
+            http.events.next().await.unwrap().unwrap(),
+            BrainEvent::TextDelta("Done".into())
+        );
+        assert_eq!(
+            http.events.next().await.unwrap().unwrap(),
+            BrainEvent::Finished
+        );
+    }
+
+    #[tokio::test]
+    async fn http_watchdog_empty_tool_deltas_cut_speech_without_resetting_wait() {
+        let mut http = PendingHttp::start(20).await;
+        http.first_text("").await;
+        http.wait_cue().await;
+        http.empty_tool_deltas().await;
+        http.stall().await;
+    }
+
+    #[tokio::test]
+    async fn http_watchdog_late_headers_do_not_restart_wait() {
+        let mut http = PendingHttp::start(20).await;
+        http.wait_cue().await;
+        http.send(SSE_HEADERS).await;
+        http.send("data: {\"choices\":[],\"usage\":{\"input_tokens\":1}}\n\n")
+            .await;
+        http.empty_tool_deltas().await;
+        http.stall().await;
     }
 
     pub(in crate::models) async fn two_frames(adapter: &str, records: &[Value]) -> Value {
@@ -1102,8 +1495,10 @@ pub(in crate::models) mod tests {
             owner_request(&*model, &listener, snapshot(&session, 4), "second", &large).await;
         assert_eq!(first["messages"][0], second["messages"][0]);
         assert_eq!(first["messages"][1], second["messages"][1]);
-        assert_eq!(second["messages"][2]["content"], "ok");
-        assert_eq!(second["messages"][3]["content"], "second");
+        assert_eq!(second["messages"][0]["role"], "system");
+        assert_eq!(second["messages"][2]["content"], "first");
+        assert_eq!(second["messages"][3]["content"], "ok");
+        assert_eq!(second["messages"][4]["content"], "second");
         assert!(!second.to_string().contains("temporary"));
         assert_eq!(first["tools"], second["tools"]);
         assert_eq!(model.usage().rotations, 0);
@@ -1120,8 +1515,8 @@ pub(in crate::models) mod tests {
         ));
         assert_eq!(model.usage().rotations, 1);
         assert_eq!(third["cache_prompt"], true);
-        assert_eq!(third["messages"].as_array().unwrap().len(), 2);
-        let prefix = third["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(third["messages"].as_array().unwrap().len(), 3);
+        let prefix = third["messages"][1]["content"].as_str().unwrap();
         assert!(prefix.contains("second") && !prefix.contains("old"));
         assert!(prefix.len() < large.len());
     }
@@ -1314,6 +1709,49 @@ pub(in crate::models) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cached_objective_and_task_facts_follow_committed_items_and_precede_the_prompt() {
+        use crate::{
+            context::TaskRecord,
+            control::{Effect, StepRef},
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut profile = profile("openai-compat", &listener);
+        profile.cache = Some(ProviderCacheConfig {
+            cache_prompt: Some(true),
+            ..Default::default()
+        });
+        let model = brain::build(&profile, None).unwrap();
+        let mut session = SessionContext::default();
+        session.set_objective(1, "old objective");
+        owner_request(
+            &*model,
+            &listener,
+            snapshot(&session, 1),
+            "first",
+            "accepted",
+        )
+        .await;
+        session.set_objective(2, "current objective");
+        session.record_task(TaskRecord::new(
+            StepRef {
+                origin: snapshot(&session, 2).response.origin,
+                proposal_id: 3,
+                step_index: 0,
+            },
+            Effect::DesktopInput,
+        ));
+        let (_, body) =
+            owner_request(&*model, &listener, snapshot(&session, 2), "second", "done").await;
+        let messages = &body["messages"];
+        assert_eq!(messages[1]["content"], "first");
+        assert_eq!(messages[2]["content"], "accepted");
+        let live = messages[3]["content"].as_str().unwrap();
+        assert!(live.starts_with("Current objective: \"current objective\"\nTask outcome:"));
+        assert_eq!(messages[4]["content"], "second");
+        assert!(!messages.to_string().contains("old objective"));
     }
 
     #[tokio::test]

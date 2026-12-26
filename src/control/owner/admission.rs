@@ -53,6 +53,7 @@ pub(super) fn uses_frame_coordinates(update: &Update) -> bool {
 pub enum AdmissionDecision {
     Allow,
     Plan(crate::control::ResolvedAction),
+    PlanButton { observation_id: u64 },
     Review { review_id: u64 },
     Block(Reason),
     RepeatBlocked,
@@ -100,7 +101,9 @@ impl SafetyAdmission {
             && !policy.review_actions.contains(&ActionClass::Drag);
         // Local restrictions and native launch identity must be settled before
         // sending an otherwise admissible proposal to optional risk advice.
-        let resolve_first = work.entry.is_some()
+        let background = super::ControlValidation::background_target(update).is_some();
+        let resolve_first = background
+            || work.entry.is_some()
             || (!streaming_drag && *policy != Default::default())
             || matches!(update, Update::SemanticAction { intent, .. } if intent.eq_ignore_ascii_case("launch_app"));
         if !resolve_first && base == AdmissionDecision::Allow {
@@ -135,26 +138,38 @@ impl SafetyAdmission {
             Some(code) => Ok(AdmissionDecision::Block(code.label().into())),
             None => Err(err),
         };
-        let pin = match work.resolve(update, &frame, frame.bounds).await {
-            Ok(pin) => pin,
-            Err(err) => return refusal(err),
-        };
-        if matches!(base, AdmissionDecision::Allow)
-            && let super::ResolvedStep::LaunchApp(id) = &pin.step
-            && gate::needs_builtin_review(
-                work.review_policy,
-                gate::risky_launch_id(id).then_some(RiskBand::HighImpact),
-            )
-        {
-            base = AdmissionDecision::Review {
-                review_id: self.review_id,
+        let decision = if background {
+            let action = match work.resolve_button(update).await {
+                Ok(action) => action,
+                Err(err) => return refusal(err),
             };
-        }
-        let decision = match work.evaluate(&frame, &pin).await {
-            Ok(decision) => decision,
-            Err(err) => return refusal(err),
+            match work.evaluate_action(&frame, action, None).await {
+                Ok(decision) => decision,
+                Err(err) => return refusal(err),
+            }
+        } else {
+            let pin = match work.resolve(update, &frame, frame.bounds).await {
+                Ok(pin) => pin,
+                Err(err) => return refusal(err),
+            };
+            if matches!(base, AdmissionDecision::Allow)
+                && let super::ResolvedStep::LaunchApp(id) = &pin.step
+                && gate::needs_builtin_review(
+                    work.review_policy,
+                    gate::risky_launch_id(id).then_some(RiskBand::HighImpact),
+                )
+            {
+                base = AdmissionDecision::Review {
+                    review_id: self.review_id,
+                };
+            }
+            let decision = match work.evaluate(&frame, &pin).await {
+                Ok(decision) => decision,
+                Err(err) => return refusal(err),
+            };
+            let _ = attempt.resolved.set(pin);
+            decision
         };
-        let _ = attempt.resolved.set(pin);
         if resolve_first
             && base == AdmissionDecision::Allow
             && decision == super::PolicyDecision::Pass
@@ -165,9 +180,9 @@ impl SafetyAdmission {
         }
         match decision.restrict(
             base,
-            work.overlay
-                .supports_confirmation()
-                .then_some(self.review_id),
+            (work.overlay.supports_confirmation()
+                && (!background || work.overlay.is_visible_surface()))
+            .then_some(self.review_id),
         ) {
             Ok(AdmissionDecision::Allow) if nodes => {
                 // Risk and policy checks can outlive the tree used to resolve
@@ -234,6 +249,12 @@ impl SafetyAdmission {
         }
         if mode == ExecutionMode::DryRun {
             let frame = work.before().await?;
+            if super::ControlValidation::background_target(update).is_some() {
+                work.resolve_button(update).await?;
+                return Ok(AdmissionDecision::PlanButton {
+                    observation_id: frame.observation_id,
+                });
+            }
             let action = match update {
                 Update::Ready(Action::Wait(delay)) => super::ResolvedAction::wait(&frame, *delay),
                 _ => work.resolve(update, &frame, frame.bounds).await?,

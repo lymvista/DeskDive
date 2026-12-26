@@ -92,6 +92,39 @@ async fn handshake(listener: &TcpListener) -> (Socket, Value) {
     (socket, setup["tools"][0]["functionDeclarations"].take())
 }
 
+#[tokio::test]
+async fn gemini_live_probe_uses_the_selected_voice_and_generation_settings() {
+    use deskdive::config::{EnvFileStore, ProviderConfig};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = ProviderConfig {
+        kind: "gemini-live".into(),
+        endpoint: Some(format!("ws://{}", listener.local_addr().unwrap())),
+        model: Some("fixture".into()),
+        api_key_env: Some("CARGO_PKG_NAME".into()),
+        voice: Some("Puck".into()),
+        thinking_budget: Some(128),
+        temperature: Some(0.25),
+        top_p: Some(0.75),
+        ..Default::default()
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(temp.path().join("env"));
+    let ((_, setup), authenticated) = tokio::join!(
+        live_setup(&listener),
+        deskdive::models::routing::authenticate_realtime(&provider, &store)
+    );
+    assert!(authenticated);
+    assert_eq!(
+        setup["generationConfig"],
+        json!({
+            "responseModalities":["AUDIO"],"mediaResolution":"MEDIA_RESOLUTION_HIGH",
+            "speechConfig":{"voiceConfig":{"prebuiltVoiceConfig":{"voiceName":"Puck"}}},
+            "thinkingConfig":{"thinkingBudget":128},"temperature":0.25,"topP":0.75
+        })
+    );
+}
+
 fn live_context(session_id: &str) -> Ctx {
     Ctx {
         budget: None,

@@ -2,6 +2,165 @@ use deskdive::desktop::*;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+#[path = "control_support.rs"]
+pub mod support;
+
+fn control_settings(settings: &str) -> deskdive::control::ControlConfig {
+    let app = deskdive::config::AppConfig::from_toml_str(&format!(
+        "version = 1\n[routing]\n[control]\n{settings}"
+    ))
+    .unwrap();
+    (&app).into()
+}
+
+#[tokio::test]
+async fn interrupt_on_external_input_changes_takeover_only_for_other_injectors() {
+    use InputSource::*;
+    use deskdive::control::{PauseCause, SessionState};
+
+    for (settings, source, cause) in [
+        ("", ExternalInjected, None),
+        ("", Physical, Some(PauseCause::PhysicalTakeover)),
+        ("interrupt_on_external_input = true", Synthetic, None),
+        (
+            "interrupt_on_external_input = true",
+            ExternalInjected,
+            Some(PauseCause::ExternalInput),
+        ),
+    ] {
+        let io = Arc::new(support::Harness::default());
+        let owner = io.start_with_config(control_settings(settings)).await;
+        let event = |key: &str| InputEvent {
+            source,
+            at: tokio::time::Instant::now(),
+            server_time_ms: None,
+            kind: InputKind::Key {
+                key: key.into(),
+                pressed: true,
+            },
+        };
+        assert_eq!(event("F8").f8_edge(true).is_some(), source == Physical);
+        io.input.push(event("Escape"));
+        let status = owner.status().await.unwrap();
+        assert_eq!(status.pause_cause, cause);
+        assert_eq!(
+            status.state,
+            if cause.is_some() {
+                SessionState::Paused
+            } else {
+                SessionState::Ready
+            }
+        );
+        owner.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unknown_text_focus_confirm_requires_a_matching_ax_window_and_local_review() {
+    use deskdive::{
+        control::{Action, ControlError, ResultMsg, ReviewRejection, Update, start_control},
+        models::{ModelBundle, NoopDecider},
+    };
+    use futures::{future::BoxFuture, stream::BoxStream};
+
+    struct Quartz(Arc<support::Harness>);
+    impl DesktopBackend for Quartz {
+        fn capabilities(&self) -> Capabilities {
+            let mut caps = self.0.capabilities();
+            caps.intervention.as_mut().unwrap().source = InterventionSource::QuartzEventTap;
+            caps
+        }
+        fn text_entry_evidence(&self) -> BoxFuture<'_, Result<TextEntryEvidence, DesktopError>> {
+            self.0.text_entry_evidence()
+        }
+        fn observe(
+            &self,
+            request: CaptureRequest,
+        ) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            self.0.observe(request)
+        }
+        fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+            self.0.preflight(target)
+        }
+        fn apply(
+            &self,
+            id: u64,
+            action: Primitive,
+            token: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            self.0.apply(id, action, token)
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            self.0.events()
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            self.0.release_all_inputs()
+        }
+    }
+
+    const CONFIRM: &str = "unknown_text_focus = 'confirm'";
+    for (settings, id, review) in [
+        ("", "42", false),
+        (CONFIRM, "43", false),
+        (CONFIRM, "42", true),
+    ] {
+        let io = Arc::new(support::Harness {
+            window: 42.into(),
+            entry: Some(TextEntryEvidence::UnknownFocus {
+                application: "Editor".into(),
+                window_id: id.into(),
+            }),
+            ..Default::default()
+        });
+        let owner = start_control(
+            control_settings(settings),
+            Arc::new(Quartz(io.clone())),
+            io.clone(),
+            None,
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                speech: io.clone(),
+                brain: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        let envelope = support::envelope(&owner.status().await.unwrap());
+        let result = owner
+            .submit(envelope, Update::Ready(Action::Text("draft".into())))
+            .await;
+        assert_eq!(
+            owner.status().await.unwrap().review_id.is_some(),
+            review,
+            "{result:?}"
+        );
+        if review {
+            assert!(matches!(result, Ok(ResultMsg::Nack { .. })));
+            assert_eq!(
+                io.last_review().details.application.as_deref(),
+                Some("Editor")
+            );
+        } else if id != "42" {
+            assert!(
+                matches!(
+                    result,
+                    Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged))
+                ),
+                "{result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(ResultMsg::Failed(reason)) if reason == "entry_evidence_required")
+            );
+        }
+        assert!(io.applied.lock().unwrap().is_empty());
+        owner.stop().await.unwrap();
+    }
+}
+
 fn primary() -> MonitorInfo {
     MonitorInfo {
         id: "4K".into(),
@@ -221,6 +380,69 @@ fn window_activation_requires_acceptance_and_the_exact_foreground_hwnd() {
         activation_result(0, true, 0),
         Err(DesktopError::InvalidInput(_))
     ));
+}
+
+#[tokio::test]
+async fn open_url_reconciles_only_a_unique_handler_and_the_exact_foreground_hwnd() {
+    use deskdive::{
+        control::{Evidence, ResultMsg},
+        models::Verdict,
+    };
+    use win32_plan::{activation_result, pick_launch_window, reconcile_url_handler};
+
+    let now = tokio::time::Instant::now();
+    let receipt = Receipt {
+        observation_id: 1,
+        started_at: now,
+        completed_at: now,
+    };
+    let windows = [
+        win32_window("0x10", "Example", "msedge.exe"),
+        win32_window("0x20", "Example", "chrome.exe"),
+        win32_window("0x30", "Example", "chrome.exe"),
+    ];
+    let handler = Some(r"C:\Browser\chrome.exe");
+    for (path, count, foreground, observation_id, verified) in [
+        (None, 2, 0x20, 2, false),
+        (Some("Chrome"), 2, 0x20, 2, false),
+        (handler, 1, 0x10, 2, false),
+        (handler, 2, 0x10, 2, false),
+        (handler, 2, 0, 2, false),
+        (handler, 3, 0x20, 2, false),
+        (handler, 2, 0x20, 1, false),
+        (handler, 2, 0x20, 2, true),
+    ] {
+        let candidates = &windows[..count];
+        let result = reconcile_url_handler(path.map(str::to_owned), receipt, |exe| async move {
+            let FocusMatch::Unique(matched) = pick_launch_window(candidates, &exe)? else {
+                return Err(DesktopError::Unavailable("No unique handler window".into()).into());
+            };
+            assert_eq!(matched.id, "0x20");
+            activation_result(0x20, true, foreground)?;
+            Ok(Evidence {
+                observation_id,
+                verdict: Verdict::Confirmed {
+                    reason: "Window focused".into(),
+                },
+                elapsed: now.elapsed(),
+            })
+        })
+        .await;
+        if verified {
+            assert!(matches!(
+                result,
+                ResultMsg::Verified(Evidence {
+                    observation_id: 2,
+                    ..
+                })
+            ));
+        } else {
+            assert!(
+                matches!(result, ResultMsg::AppliedUnverified { receipt: original, .. } if original == receipt)
+            );
+            assert_eq!(result.wire_payload()["retryable"], false);
+        }
+    }
 }
 
 #[test]

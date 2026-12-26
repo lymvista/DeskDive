@@ -169,15 +169,32 @@ fn copilot_config_path(
         .join(".copilot/mcp-config.json"))
 }
 
+fn opencode_pool_cwd(command: &str) -> Option<&str> {
+    Path::new(command)
+        .parent()
+        .filter(|dir| dir.is_absolute() && !dir.as_os_str().is_empty())
+        .and_then(Path::to_str)
+}
+
 fn is_managed_opencode(entry: &Value) -> bool {
     entry.as_object().is_some_and(|obj| {
-        obj.len() == 2
+        let pool = obj.get("pool");
+        let cwd = obj.get("cwd");
+        obj.len() == 2 + usize::from(pool.is_some()) + usize::from(cwd.is_some())
+            && pool.is_none_or(|value| value == true)
             && obj.get("type") == Some(&json!("local"))
             && obj
                 .get("command")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| {
-                    arr.len() == 2 && arr[0].as_str().is_some_and(our_executable) && arr[1] == "mcp"
+                    arr.len() == 2
+                        && arr[0].as_str().is_some_and(|cmd| {
+                            our_executable(cmd)
+                                && cwd.is_none_or(|value| {
+                                    opencode_pool_cwd(cmd).is_some_and(|dir| value == dir)
+                                })
+                        })
+                        && arr[1] == "mcp"
                 })
     })
 }
@@ -293,10 +310,11 @@ fn edit_opencode_json(map: &mut Map<String, Value>, binary: Option<&str>) -> io:
         if servers.contains_key("deskdive") {
             return Ok(false);
         }
-        servers.insert(
-            "deskdive".into(),
-            json!({"type":"local","command":[command,"mcp"]}),
-        );
+        let mut entry = json!({"type":"local","command":[command,"mcp"],"pool":true});
+        if let Some(dir) = opencode_pool_cwd(command) {
+            entry["cwd"] = json!(dir);
+        }
+        servers.insert("deskdive".into(), entry);
     } else {
         let Some(mcp) = map.get_mut("mcp").and_then(Value::as_object_mut) else {
             return Ok(false);

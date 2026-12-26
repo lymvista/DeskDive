@@ -31,6 +31,19 @@ pub(crate) async fn native<T: Send + 'static>(
         .map_err(|_| DesktopError::Backend("AX worker stopped".into()))?
 }
 
+// A stale NSWorkspace sample may be overruled only by a timely positive
+// match. A hung application retains this slot, never the capture pool.
+pub(crate) async fn confirm_frontmost(
+    expected: i32,
+    query: impl FnOnce() -> Option<i32> + Send + 'static,
+) -> bool {
+    static FOCUS: Mutex<()> = Mutex::const_new(());
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let task = native(&FOCUS, HelperKind::SemanticSnapshot, move || Ok(query()));
+    matches!(timeout_at(deadline, task).await, Ok(Ok(Some(pid)))
+        if pid == expected && Instant::now() < deadline)
+}
+
 // Only root acquisition can return a retryable failure. Busy slots, worker
 // errors, exclusions and a completed (even partial) traversal are terminal.
 pub(crate) async fn retry_snapshot<T, F>(
@@ -71,4 +84,24 @@ where
         return Err(timed_out());
     }
     sample.map_err(|_| DesktopError::Unavailable("AX focused window unavailable".into()))
+}
+
+#[tokio::test]
+async fn foreground_confirmation_is_bounded_and_does_not_replace_a_stalled_worker() {
+    assert!(confirm_frontmost(42, || Some(42)).await);
+    assert!(!confirm_frontmost(42, || Some(41)).await);
+    assert!(!confirm_frontmost(42, || None).await);
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (finished, done) = oneshot::channel();
+    assert!(
+        !confirm_frontmost(42, move || {
+            let _ = blocked.recv_timeout(Duration::from_secs(2));
+            let _ = finished.send(());
+            Some(42)
+        })
+        .await
+    );
+    assert!(!confirm_frontmost(42, || Some(42)).await);
+    release.send(()).unwrap();
+    done.await.unwrap();
 }

@@ -2275,7 +2275,7 @@ async fn frame_tap_badge_is_localized_and_offscreen_rendering_cannot_ack_sharing
     };
     let mut glyphs = Vec::new();
     for (locale, expected) in Locale::ALL.into_iter().zip([
-        "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE",
+        "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE", "CANLI",
     ]) {
         assert_eq!(
             I18nCatalog::new(locale).text(MsgKey::FrameTapLiveBadge),

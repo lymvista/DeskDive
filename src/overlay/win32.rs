@@ -8,6 +8,11 @@ use std::{
     time::Duration,
 };
 use tiny_skia::Pixmap;
+use windows::Win32::{
+    Foundation::HWND as WindowHandle,
+    System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+    UI::Accessibility::{CAccPropServices, IAccPropServices, NotifyWinEvent, PROPID_ACC_NAME},
+};
 use windows_sys::{
     Win32::{
         Foundation::{
@@ -34,13 +39,14 @@ use super::hud_snapshot::Exclusion;
 use super::native::{Surfaces, UiInput};
 use super::*;
 use crate::desktop::win32::{
-    CaptureGuard, ConfirmationHit, OverlayRelease, PILL_PROPERTY, PIXEL_PROOF, REVIEW_SCROLL_HIT,
-    ReviewScrollHit, VISIBILITY_HOOK, WGC_DISPLAYS, capture_excluded, enumerate_topology,
-    exclude_from_capture,
+    Apartment, CaptureGuard, ConfirmationHit, OverlayRelease, PILL_PROPERTY, PIXEL_PROOF,
+    REVIEW_SCROLL_HIT, ReviewScrollHit, VISIBILITY_HOOK, WGC_DISPLAYS, capture_excluded,
+    enumerate_topology, exclude_from_capture,
     gdi::{Dib, PhysicalPixels},
     is_own_input, pixels, reserve_clean_capture, set_confirmation_hit, take_overlay_press,
     take_overlay_release, take_overlay_wheel, wgc,
 };
+use crate::desktop::win32_plan::live_region::{Announcement, labels};
 
 const CLASS: PCWSTR = w!("DeskDive.Layer");
 
@@ -58,6 +64,8 @@ fn flush() -> ResultOf<()> {
 
 #[derive(Default)]
 struct Pending {
+    announce: bool,
+    labels: String,
     inputs: Vec<UiInput>,
     pill: HWND,
     panel: HWND,
@@ -90,6 +98,74 @@ impl Pending {
 // outside DispatchMessageW. Buffer them without retaining a pointer to Windows.
 thread_local! {
     static PENDING: RefCell<Pending> = RefCell::default();
+}
+
+// The HUD thread passes the scene alongside its next raster update. Never
+// expose the editor, review, command, or voice surfaces to the live region.
+pub(super) fn stage_annotations(scene: &Scene, workspace: Rect, suppressed: bool) {
+    PENDING.with_borrow_mut(|pending| {
+        if pending.announce {
+            pending.labels = labels(scene, workspace, suppressed);
+        }
+    });
+}
+
+struct LiveRegion {
+    props: IAccPropServices,
+    state: Announcement,
+    // Release the COM interface before leaving its owning apartment.
+    _apartment: Apartment,
+}
+
+impl LiveRegion {
+    fn new() -> Option<Self> {
+        if std::env::var("DESKDIVE_ANNOUNCE_ANNOTATIONS").as_deref() != Ok("1") {
+            return None;
+        }
+        let apartment = Apartment::enter().ok()?;
+        let props =
+            unsafe { CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        Some(Self {
+            props,
+            state: Announcement::default(),
+            _apartment: apartment,
+        })
+    }
+
+    fn update(&mut self, hwnd: HWND, name: Option<String>, visible: bool) {
+        let hwnd = WindowHandle(hwnd);
+        self.state.update(name, visible, |text, notify| unsafe {
+            let Some(text) = text else {
+                return self
+                    .props
+                    .ClearHwndProps(hwnd, OBJID_CLIENT as u32, CHILDID_SELF, &[PROPID_ACC_NAME])
+                    .is_ok();
+            };
+            let wide: Vec<_> = text.encode_utf16().chain([0]).collect();
+            if self
+                .props
+                .SetHwndPropStr(
+                    hwnd,
+                    OBJID_CLIENT as u32,
+                    CHILDID_SELF,
+                    PROPID_ACC_NAME,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                )
+                .is_err()
+            {
+                return false;
+            }
+            if notify {
+                NotifyWinEvent(
+                    EVENT_OBJECT_LIVEREGIONCHANGED,
+                    hwnd,
+                    OBJID_CLIENT,
+                    CHILDID_SELF as i32,
+                );
+            }
+            true
+        });
+    }
 }
 
 // WinUser.h defines this message alongside TrackMouseEvent. windows-sys
@@ -573,6 +649,7 @@ fn protected_layers() -> ResultOf<(Layer, Layer, Layer)> {
 }
 
 pub(super) struct Windows {
+    live_region: Option<LiveRegion>,
     canvas: Layer,
     workspace: Option<Rect>,
     passive: Option<Layer>,
@@ -619,11 +696,14 @@ impl Windows {
                 return Err(backend(io::Error::last_os_error()));
             }
         }
+        let live_region = LiveRegion::new();
         PENDING.with_borrow_mut(|s| {
+            s.announce = live_region.is_some();
             s.pill = pill.hwnd;
             s.panel = panel.hwnd;
         });
         Ok(Self {
+            live_region,
             wake: Arc::new(Mutex::new(canvas.hwnd as isize)),
             canvas,
             workspace: None,
@@ -637,6 +717,42 @@ impl Windows {
             target: None,
             pixels,
         })
+    }
+
+    fn draw_layers(&mut self, u: DrawUpdate<'_>, annotations: Option<&Pixmap>) -> ResultOf<()> {
+        self.refresh_exclusion()?;
+        let Some(pixels) = annotations else {
+            self.withdraw_annotations()?;
+            return self.draw_update(u);
+        };
+        if self.exclusion != Exclusion::All
+            || u.face == FaceKind::Trusted
+            || hud_snapshot::clean_recording()
+        {
+            self.withdraw_annotations()?;
+            return Err(OverlayError::Unavailable(
+                "Passive annotations unavailable".into(),
+            ));
+        }
+        self.review_scroll_hit(None);
+        let upload = self.passive.is_none() || (u.canvas.is_some() && u.damage.is_none());
+        let workspace = u.workspace;
+        if self.passive.is_none() {
+            self.passive = Some(Layer::new(WS_DISABLED)?);
+        }
+        if upload {
+            self.passive
+                .as_mut()
+                .unwrap()
+                .draw(pixels, workspace, None)?;
+        }
+        self.draw_update(u)?;
+        if self.visible && self.capture_guard.is_none() {
+            self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
+            unsafe { ShowWindow(self.passive.as_ref().unwrap().hwnd, SW_SHOWNOACTIVATE) };
+            flush()?;
+        }
+        Ok(())
     }
 
     fn withdraw_annotations(&mut self) -> ResultOf<()> {
@@ -811,39 +927,16 @@ impl Surfaces for Windows {
         u: DrawUpdate<'_>,
         annotations: Option<&Pixmap>,
     ) -> ResultOf<()> {
-        self.refresh_exclusion()?;
-        let Some(pixels) = annotations else {
-            self.withdraw_annotations()?;
-            return self.draw_update(u);
-        };
-        if self.exclusion != Exclusion::All
-            || u.face == FaceKind::Trusted
-            || hud_snapshot::clean_recording()
-        {
-            self.withdraw_annotations()?;
-            return Err(OverlayError::Unavailable(
-                "Passive annotations unavailable".into(),
-            ));
+        let trusted = u.face == FaceKind::Trusted;
+        let result = self.draw_layers(u, annotations);
+        if let Some(region) = &mut self.live_region {
+            let mut name = PENDING.with_borrow_mut(|s| std::mem::take(&mut s.labels));
+            if result.is_err() || trusted || self.canvas.bounds.is_none() {
+                name.clear();
+            }
+            region.update(self.canvas.hwnd, Some(name), self.visible);
         }
-        self.review_scroll_hit(None);
-        let upload = self.passive.is_none() || (u.canvas.is_some() && u.damage.is_none());
-        let workspace = u.workspace;
-        if self.passive.is_none() {
-            self.passive = Some(Layer::new(WS_DISABLED)?);
-        }
-        if upload {
-            self.passive
-                .as_mut()
-                .unwrap()
-                .draw(pixels, workspace, None)?;
-        }
-        self.draw_update(u)?;
-        if self.visible && self.capture_guard.is_none() {
-            self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
-            unsafe { ShowWindow(self.passive.as_ref().unwrap().hwnd, SW_SHOWNOACTIVATE) };
-            flush()?;
-        }
-        Ok(())
+        result
     }
 
     fn draw_update(&mut self, u: DrawUpdate<'_>) -> ResultOf<()> {
@@ -962,6 +1055,9 @@ impl Surfaces for Windows {
 
     fn set_visible(&mut self, visible: bool) -> Result<(), OverlayError> {
         if !visible {
+            if let Some(region) = &mut self.live_region {
+                region.update(self.canvas.hwnd, None, false);
+            }
             self.confirmation_hit(None);
             self.review_scroll_hit(None);
         }
@@ -985,6 +1081,9 @@ impl Surfaces for Windows {
             && (self.exclusion != Exclusion::All || hud_snapshot::clean_recording());
         if declined {
             self.passive = None;
+            if let Some(region) = &mut self.live_region {
+                region.update(self.canvas.hwnd, Some(String::new()), false);
+            }
         }
         if self.passive.is_some() || self.exclusion != Exclusion::All {
             self.capture_guard = Some(reserve_clean_capture().map_err(backend)?);
@@ -992,6 +1091,9 @@ impl Surfaces for Windows {
         self.show_layers(SW_SHOWNOACTIVATE);
         self.visible = true;
         flush()?;
+        if let Some(region) = &mut self.live_region {
+            region.update(self.canvas.hwnd, None, self.canvas.bounds.is_some());
+        }
         if self.target.is_some() {
             self.focus_editor()?;
         }
@@ -1051,6 +1153,9 @@ impl Surfaces for Windows {
 
 impl Drop for Windows {
     fn drop(&mut self) {
+        if let Some(region) = &mut self.live_region {
+            region.update(self.canvas.hwnd, Some(String::new()), false);
+        }
         self.review_scroll_hit(None);
         let _ = self.set_visible(false);
         *VISIBILITY_HOOK.lock().unwrap() = None;
@@ -1064,6 +1169,91 @@ impl Drop for Windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive desktop with DESKDIVE_ANNOUNCE_ANNOTATIONS=1"]
+    fn live_name_tracks_the_displayed_canvas_without_activation() {
+        use windows::Win32::{
+            System::Variant::VARIANT, UI::Accessibility::AccessibleObjectFromEvent,
+        };
+
+        let foreground = unsafe { GetForegroundWindow() };
+        let mut windows = Windows::new().unwrap();
+        assert!(windows.live_region.is_some());
+        let hwnd = windows.canvas.hwnd;
+        let styles = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let read_name = || unsafe {
+            assert_eq!(GetForegroundWindow(), foreground);
+            assert_eq!(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & styles, styles);
+            let mut accessible = None;
+            let mut child = VARIANT::default();
+            AccessibleObjectFromEvent(
+                WindowHandle(hwnd),
+                OBJID_CLIENT as u32,
+                CHILDID_SELF,
+                &mut accessible,
+                &mut child,
+            )
+            .unwrap();
+            accessible
+                .unwrap()
+                .get_accName(&child)
+                .map(|name| name.to_string())
+                .unwrap_or_default()
+        };
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 24,
+        };
+        let pixels = Pixmap::new(bounds.width, bounds.height).unwrap();
+        let scene = Scene {
+            revision: 1,
+            bounds,
+            pill: PillState::Ready,
+            shapes: vec![OverlayShape::Label {
+                at: NormPoint { x: 0.5, y: 0.5 },
+                text: "Save".into(),
+            }],
+        };
+        let paint = |windows: &mut Windows, handoff| {
+            stage_annotations(&scene, bounds, handoff);
+            windows
+                .draw_with_annotations(
+                    DrawUpdate {
+                        canvas: Some(&pixels),
+                        recording_canvas: None,
+                        recording_tiles: None,
+                        pill: &pixels,
+                        panel: None,
+                        panel_dirty: false,
+                        workspace: bounds,
+                        pill_bounds: bounds,
+                        damage: None,
+                        pill_dirty: true,
+                        pill_damage: None,
+                        dock_id: "",
+                        face: FaceKind::Pill,
+                        pill_input: None,
+                        panel_input: None,
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+        paint(&mut windows, false);
+        windows.set_visible(true).unwrap();
+        assert_eq!(read_name(), "Save");
+        windows.set_visible(false).unwrap();
+        assert_eq!(read_name(), "");
+        windows.set_visible(true).unwrap();
+        assert_eq!(read_name(), "Save");
+        paint(&mut windows, true);
+        assert_eq!(read_name(), "");
+        drop(windows);
+        assert_eq!(unsafe { GetForegroundWindow() }, foreground);
+    }
 
     #[test]
     fn canvas_none_never_uploads_a_blank_desktop() {

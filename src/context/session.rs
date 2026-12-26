@@ -1,9 +1,10 @@
-use super::BudgetAction;
+use super::{BudgetAction, projection::ScreenTruthFact};
 use crate::{
     config::{MemorySnapshot, MemoryStore},
     control::{
         DispatchDisposition, Effect, EvidenceRefs, RefusalCode, StepRef, VerificationDisposition,
     },
+    desktop::ObservationRef,
     models::brain::history::{AnchorKind, PinnedAnchors, SessionMemory},
 };
 
@@ -64,6 +65,7 @@ pub struct SessionContext {
     pub pins: Vec<PinnedAnchor>,
     pub conversation: SessionMemory,
     pub tasks: Vec<TaskRecord>,
+    pub(super) screen_truth: Option<(ObservationRef, ScreenTruthFact)>,
     pub memory: Option<MemorySnapshot>,
     pub local_evictions: u64,
     // Only replacements invalidate an installed prefix. Ordinary commits,
@@ -75,6 +77,51 @@ pub struct SessionContext {
 
 impl SessionContext {
     pub const MAX_TASKS: usize = 64;
+
+    /// Owner publishes only the authorized identifier, never window titles.
+    pub(crate) fn observe_screen(
+        &mut self,
+        observation: ObservationRef,
+        scene_revision: u64,
+        app_id: Option<&str>,
+        fresh: bool,
+    ) {
+        // Omit oversized identities. A shortened ID could describe a different app.
+        let app_id = app_id.filter(|id| {
+            !id.trim().is_empty()
+                && id.len() <= 256
+                && !id.contains(crate::config::policy::prohibited_identity_char)
+        });
+        if let Some((source, fact)) = &mut self.screen_truth
+            && source.surface_id == observation.surface_id
+            && fact.scene_revision == scene_revision
+            && fact.app_id.as_deref() == app_id
+            && app_id.is_some()
+        {
+            *source = observation;
+            if fact.fresh != fresh {
+                fact.fresh = fresh;
+                self.context_revision += 1;
+            }
+            return;
+        }
+        self.screen_truth = Some((
+            observation,
+            ScreenTruthFact {
+                scene_revision,
+                app_id: app_id.map(str::to_owned),
+                fresh,
+                latest_outcome: None,
+            },
+        ));
+        self.context_revision += 1;
+    }
+
+    pub(crate) fn clear_screen(&mut self) {
+        if self.screen_truth.take().is_some() {
+            self.context_revision += 1;
+        }
+    }
 
     pub fn set_objective(&mut self, turn_id: u64, text: impl Into<String>) {
         self.objective = Some(Objective {
@@ -99,17 +146,41 @@ impl SessionContext {
     /// Record a projection only. Owner keeps any unresolved execution receipt
     /// independently until reconciliation, including after eviction or reset.
     pub fn record_task(&mut self, mut record: TaskRecord) {
-        if let Some(prior) = self.tasks.iter_mut().find(|task| task.step == record.step) {
-            record.retain_prior(prior);
-            if *prior == record {
-                return;
+        let latest =
+            if let Some(index) = self.tasks.iter().position(|task| task.step == record.step) {
+                let prior = &mut self.tasks[index];
+                record.retain_prior(prior);
+                if *prior == record {
+                    return;
+                }
+                *prior = record;
+                index + 1 == self.tasks.len()
+            } else {
+                if self.tasks.len() == Self::MAX_TASKS {
+                    self.tasks.remove(0);
+                }
+                self.tasks.push(record);
+                true
+            };
+        if latest
+            && let Some((source, fact)) = &mut self.screen_truth
+            && let Some(task) = self.tasks.last()
+            && let Some(dispatch) = task.dispatch
+        {
+            fact.latest_outcome = Some(task.into());
+            if matches!(
+                dispatch,
+                DispatchDisposition::Dispatched
+                    | DispatchDisposition::Partial
+                    | DispatchDisposition::Uncertain
+            ) && task.evidence.observed_after != Some(*source)
+                && task
+                    .evidence
+                    .dispatched_against
+                    .is_none_or(|at| at.observation_id >= source.observation_id)
+            {
+                fact.fresh = false;
             }
-            *prior = record;
-        } else {
-            if self.tasks.len() == Self::MAX_TASKS {
-                self.tasks.remove(0);
-            }
-            self.tasks.push(record);
         }
         self.context_revision += 1;
     }
@@ -254,6 +325,56 @@ mod tests {
             proposal_id,
             step_index: 0,
         }
+    }
+
+    #[test]
+    fn only_a_fresh_observation_can_refresh_an_unverified_screen() {
+        use crate::{control::ExecutionMode, models::CapabilityRole};
+        let mut context = SessionContext::default();
+        let mode = ExecutionMode::Standard;
+        let mut http = context.http_projection(mode, 1_024, 2_048).unwrap();
+        let epoch = http.prompt_epoch();
+        let source = |id: u64| ObservationRef {
+            surface_id: 5,
+            observation_id: id.try_into().unwrap(),
+        };
+        let current =
+            |context: &SessionContext| context.interactive_projection().screen_truth.unwrap();
+        context.observe_screen(source(1), 8, Some("Player"), true);
+        let mut task = TaskRecord::new(step(1), Effect::DesktopInput);
+        task.dispatch = Some(DispatchDisposition::Dispatched);
+        task.evidence.dispatched_against = Some(source(1));
+        task.verification = Some(VerificationDisposition::Unavailable);
+        context.record_task(task);
+        assert!(!current(&context).fresh);
+        assert_eq!(
+            current(&context).latest_outcome.unwrap().verification,
+            Some(VerificationDisposition::Unavailable)
+        );
+        context.observe_screen(source(2), 8, Some("Player"), true);
+        assert!(current(&context).fresh);
+        assert_eq!(
+            current(&context).latest_outcome.unwrap().verification,
+            Some(VerificationDisposition::Unavailable)
+        );
+        context.observe_screen(source(3), 9, Some("Player"), true);
+        assert!(current(&context).latest_outcome.is_none());
+        http.prepare(&context, mode);
+        assert_eq!(http.prompt_epoch(), epoch);
+        assert!(!http.snapshot().reference_prefix().contains("Player"));
+        assert!(
+            context
+                .handover(CapabilityRole::Verify, mode)
+                .live
+                .screen_truth
+                .is_none()
+        );
+        for invalid in ["", "secret\ntitle", &"x".repeat(257)] {
+            context.observe_screen(source(4), 9, Some(invalid), true);
+            assert!(current(&context).app_id.is_none());
+        }
+        context.reset();
+        assert!(context.interactive_projection().screen_truth.is_none());
     }
 
     #[test]

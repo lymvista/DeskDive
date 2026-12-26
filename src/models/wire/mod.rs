@@ -1,8 +1,11 @@
 //! Protocol-specific framing for realtime and decision exchanges.
 pub(super) mod decisions;
+pub(super) mod gemini_decisions;
 pub(super) mod realtime;
+pub(super) mod sglang_omni;
 pub(super) mod systemone;
 pub(super) mod turn;
+pub(super) mod vllm_omni;
 
 use super::{
     InteractiveCapabilities, ModelError, NegotiatedSession, PlaybackKey, PlaybackPrecision,

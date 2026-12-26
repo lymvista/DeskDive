@@ -17,6 +17,7 @@ use cpal::{
 use tokio::sync::watch;
 
 use super::{rate::Converter, *};
+use crate::models::speech::PlaybackEcho;
 use crate::recording::audio::timestamp_ns;
 
 #[cfg(target_os = "windows")]
@@ -29,6 +30,7 @@ pub(super) use wasapi::capture;
 pub(super) struct CpalAudio {
     microphone: Option<String>,
     output: Mutex<Output>,
+    echo: PlaybackEcho,
     tap: Option<Arc<AudioTap>>,
     voice_state: Arc<Mutex<VoiceDeviceState>>,
 }
@@ -38,6 +40,7 @@ impl CpalAudio {
         Self {
             microphone,
             output: Mutex::default(),
+            echo: PlaybackEcho::default(),
             tap,
             voice_state: Arc::default(),
         }
@@ -168,7 +171,7 @@ impl AudioBackend for CpalAudio {
             self.tap.clone(),
             self.voice_state.clone(),
         ));
-        capture_stream(rx)
+        self.echo.capture(capture_stream(rx))
     }
 
     fn play_24k(&self, pcm: Pcm) -> BoxFuture<'_, Result<(), AudioError>> {
@@ -214,6 +217,7 @@ impl AudioBackend for CpalAudio {
             // Destroy the stream, including callback-local samples, device
             // buffers and the receiver awaited by any blocked producers.
             output.player = None;
+            self.echo.interrupted();
             Ok(())
         })
     }
@@ -273,6 +277,11 @@ impl CpalAudio {
                     }
                     slot = tx.reserve() => {
                         let Ok(slot) = slot else { return Ok(()) };
+                        let output = self.output.lock().unwrap();
+                        if output.generation != generation {
+                            return Ok(());
+                        }
+                        self.echo.speaker(packet);
                         progress.packets.fetch_add(1, Ordering::Release);
                         slot.send(Packet {
                             source: packet.to_vec(),

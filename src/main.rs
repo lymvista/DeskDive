@@ -221,9 +221,9 @@ fn bind_runtime(
         BrainPlan::Disabled => ("disabled", "unknown", None),
     };
     let runtime = ControlRuntime {
-        voice_output: deskdive::models::voice_output::build(
+        voice_output: deskdive::models::voice_output::build_with_store(
             &app.voice_output,
-            None,
+            store,
             meter.clone(),
         )?,
         pricing: Some(Arc::new(move |usage| {

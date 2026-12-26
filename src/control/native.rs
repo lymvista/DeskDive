@@ -1,4 +1,4 @@
-//! Fixed native launchers only. Never pass model text to a command interpreter
+//! Fixed native operations. Never pass model text to a command interpreter
 //! or let a child inherit the MCP transport.
 use std::process::Stdio;
 
@@ -6,6 +6,195 @@ use tokio::process::Command;
 use url::Url;
 
 use super::*;
+use crate::desktop::semantic::{
+    self, BackgroundActionIntent, BackgroundPressOutcome, BackgroundTargetBinding,
+    SemanticCoordinator, SemanticProvider,
+};
+
+tokio::task_local! { static BACKGROUND_PROVIDER: Arc<dyn SemanticProvider>; }
+
+impl ControlHandle {
+    /// Bind one semantic provider at session construction. Owner still
+    /// enforces the same native surface, allowlist and review policy.
+    pub async fn start_with_background_provider(
+        config: ControlConfig,
+        desktop: Arc<dyn DesktopBackend>,
+        overlay: Arc<dyn Overlay>,
+        audio: Option<Arc<dyn AudioBackend>>,
+        models: ModelBundle,
+        provider: Arc<dyn SemanticProvider>,
+    ) -> Result<Self, ControlError> {
+        BACKGROUND_PROVIDER
+            .scope(
+                provider,
+                start_control(config, desktop, overlay, audio, models),
+            )
+            .await
+    }
+}
+
+pub(super) struct BackgroundActions {
+    settings: crate::config::BackgroundActionsConfig,
+    excluded: Vec<String>,
+    provider: SemanticCoordinator,
+}
+
+impl BackgroundActions {
+    pub fn new(config: &ControlConfig, desktop: &dyn DesktopBackend) -> Option<Self> {
+        let settings = &config.background_actions;
+        if !settings.enabled
+            || settings.allowed_apps.is_empty()
+            || desktop.binding().kind != SurfaceKind::Native
+        {
+            return None;
+        }
+        let provider = match BACKGROUND_PROVIDER.try_with(Arc::clone) {
+            Ok(provider) => SemanticCoordinator::new(provider),
+            Err(_)
+                if desktop
+                    .capabilities()
+                    .intervention
+                    .is_some_and(|i| i.source == crate::desktop::InterventionSource::Fake) =>
+            {
+                return None;
+            }
+            Err(_) => semantic::platform(Instant::now())?,
+        };
+        Some(Self {
+            settings: settings.clone(),
+            excluded: config.privacy.excluded_apps.clone(),
+            provider,
+        })
+    }
+}
+
+impl execution::Policy {
+    pub(super) fn buttons(&self, app: &str) -> Result<&BackgroundActions, ControlError> {
+        let Some(actions) = &self.background else {
+            return Err(DesktopError::Unavailable("Background actions unavailable".into()).into());
+        };
+        semantic::check_application(app, &actions.excluded)?;
+        if !actions
+            .settings
+            .allowed_apps
+            .iter()
+            .any(|allowed| allowed == app)
+        {
+            return Err(
+                DesktopError::Unavailable("Background application unavailable".into()).into(),
+            );
+        }
+        Ok(actions)
+    }
+}
+
+impl work::Work {
+    pub(super) async fn discover_buttons(&self, app: &str) -> Result<String, ControlError> {
+        let actions = self.policy.buttons(app)?;
+        if !self.policy.permits_app(app) || self.desktop.binding() != self.binding {
+            return Err(
+                DesktopError::Unavailable("Background application unavailable".into()).into(),
+            );
+        }
+        let labels = self
+            .wait(actions.provider.discover_buttons(app, &actions.excluded))
+            .await?;
+        Ok(serde_json::to_string(&labels).expect("string labels"))
+    }
+
+    pub(super) async fn resolve_button(
+        &self,
+        update: &Update,
+    ) -> Result<policy::PolicyAction, ControlError> {
+        let BackgroundActionIntent::PressButton { application, label } =
+            ControlValidation::background_intent(update)
+                .ok_or_else(|| ControlError::InvalidRequest("Expected press_button".into()))?;
+        let actions = self.policy.buttons(&application)?;
+        let binding = self
+            .wait(
+                actions
+                    .provider
+                    .resolve_press(&application, &label, &actions.excluded),
+            )
+            .await
+            .map_err(|error| self.button_error(error))?;
+        let require_review = gate::background_review(update, &binding, actions.settings.confirm);
+        Ok(policy::PolicyAction::PressButton {
+            binding,
+            require_review,
+        })
+    }
+
+    fn button_error(&self, error: ControlError) -> ControlError {
+        if let ControlError::Desktop(DesktopError::Preflight(code)) = &error
+            && let Some(attempt) = &self.attempt
+        {
+            return attempt.refuse(*code);
+        }
+        error
+    }
+
+    pub(super) async fn recheck_button(&self) -> Result<&BackgroundTargetBinding, ControlError> {
+        let attempt = self.attempt.as_ref().expect("admitted button");
+        if self.desktop.binding() != self.binding || self.binding.kind != SurfaceKind::Native {
+            return Err(attempt.refuse(RefusalCode::SurfaceRevoked));
+        }
+        let binding = attempt
+            .button()
+            .ok_or_else(|| attempt.refuse(RefusalCode::StaleTarget))?;
+        let actions = self.policy.buttons(&binding.application)?;
+        self.wait(actions.provider.recheck_press(binding, &actions.excluded))
+            .await
+            .map_err(|error| self.button_error(error))?;
+        Ok(binding)
+    }
+
+    pub(super) async fn press_button(
+        &self,
+        before: &Observation,
+    ) -> Result<ResultMsg, ControlError> {
+        let attempt = self.attempt.as_ref().expect("admitted button");
+        let binding = self.recheck_button().await?;
+        self.preflight(before, None).await?;
+        let actions = self.policy.buttons(&binding.application)?;
+        let started_at = Instant::now();
+        // The worker owns cancellation at this edge. Dropping its receipt
+        // via Work::wait could misreport a late invocation as never sent.
+        let outcome = actions
+            .provider
+            .press_cancellable(
+                binding,
+                &actions.excluded,
+                self.ctx.cancellation_token.clone(),
+                self.ctx.deadline.min(attempt.deadline),
+            )
+            .await
+            .map_err(|error| self.button_error(error.into()))?;
+        let observation_id = before.observation_id;
+        let (dispatch, reason) = match outcome {
+            BackgroundPressOutcome::NotDispatched => {
+                return Ok(ResultMsg::Failed("Background press not dispatched".into()));
+            }
+            BackgroundPressOutcome::Uncertain => (
+                DispatchDisposition::Uncertain,
+                "Background press delivery uncertain",
+            ),
+            BackgroundPressOutcome::AppliedUnverified => (
+                DispatchDisposition::Dispatched,
+                "Background press acknowledged. Effect unverified.",
+            ),
+        };
+        attempt.mark(observation_id, dispatch);
+        Ok(ResultMsg::AppliedUnverified {
+            receipt: Receipt {
+                observation_id,
+                started_at,
+                completed_at: Instant::now(),
+            },
+            reason: reason.into(),
+        })
+    }
+}
 
 #[cfg(target_os = "macos")]
 use crate::desktop::macos as platform;

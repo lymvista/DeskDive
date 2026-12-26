@@ -41,10 +41,30 @@ impl ReviewApproval {
     }
 }
 
+/// A background button stays in the attempt's immutable policy binding.
+/// Its review has a source observation and no screen-space destination.
+#[derive(Clone)]
+pub(super) enum ReviewPin {
+    Desktop(ResolvedAction),
+    Button { observation_id: u64, bounds: Rect },
+}
+
+impl ReviewPin {
+    fn baseline(&self) -> (u64, Rect) {
+        match self {
+            Self::Desktop(pin) => (pin.observation_id, pin.bounds),
+            Self::Button {
+                observation_id,
+                bounds,
+            } => (*observation_id, *bounds),
+        }
+    }
+}
+
 pub(super) struct Pending {
     pub prompt: ReviewPrompt,
     pub update: Update,
-    pub(super) pin: Option<ResolvedAction>,
+    pub(super) pin: Option<ReviewPin>,
     entry: Option<TextEntryEvidence>,
     pub(super) entry_due: Option<Instant>,
     pub(super) entry_watch: Option<BoxFuture<'static, Result<(), ReviewRejection>>>,
@@ -119,12 +139,19 @@ impl Work {
     async fn refresh_review(
         &mut self,
         before: &Observation,
-        pin: &ResolvedAction,
+        pin: &ReviewPin,
         nodes: Option<&Update>,
     ) -> Result<Observation, ControlError> {
         let frame = self.capture(self.capture_request.clone()).await?;
-        gate::recheck(self.desktop.as_ref(), before, &frame, pin)
-            .map_err(ControlError::ReviewRejected)?;
+        match pin {
+            ReviewPin::Desktop(pin) => gate::recheck(self.desktop.as_ref(), before, &frame, pin)
+                .map_err(ControlError::ReviewRejected)?,
+            ReviewPin::Button { .. } => {
+                self.recheck_button()
+                    .await
+                    .map_err(|_| ControlError::ReviewRejected(ReviewRejection::TargetChanged))?;
+            }
+        }
         if let Some(update) = nodes {
             self.check_nodes(update, &frame).await.map_err(|code| {
                 self.attempt.as_ref().unwrap().refuse(code);
@@ -244,7 +271,7 @@ impl Owner {
             // The overlay needs an absolute bound even during its first draw.
             // The owner only arms the operator timer when the pin is ready.
             deadline: work.ctx.deadline,
-            details: gate::details(&update, application),
+            details: gate::details(&update, application, self.local_locale),
         };
         self.pending = Some(Pending {
             prompt: prompt.clone(),
@@ -280,24 +307,41 @@ impl Owner {
                     return Err(ControlError::ReviewRejected(ReviewRejection::FocusChanged));
                 }
                 scene.bounds = frame.bounds;
-                let pin = if let Some(pin) = work.attempt.as_ref().and_then(|a| a.resolved.get()) {
-                    ResolvedAction {
-                        observation_id: frame.observation_id,
-                        ..pin.clone()
-                    }
-                } else if let Update::Ready(Action::Wait(delay)) = update {
-                    ResolvedAction::wait(&frame, delay)
+                let (pin, preview) = if work.attempt.as_ref().and_then(|a| a.button()).is_some() {
+                    work.recheck_button().await?;
+                    work.recheck_policy_target(&frame).await?;
+                    (
+                        ReviewPin::Button {
+                            observation_id: frame.observation_id,
+                            bounds: frame.bounds,
+                        },
+                        None,
+                    )
                 } else {
-                    work.resolve(&update, &frame, original_bounds.unwrap_or(frame.bounds))
-                        .await?
+                    let pin =
+                        if let Some(pin) = work.attempt.as_ref().and_then(|a| a.resolved.get()) {
+                            ResolvedAction {
+                                observation_id: frame.observation_id,
+                                ..pin.clone()
+                            }
+                        } else if let Update::Ready(Action::Wait(delay)) = update {
+                            ResolvedAction::wait(&frame, delay)
+                        } else {
+                            work.resolve(&update, &frame, original_bounds.unwrap_or(frame.bounds))
+                                .await?
+                        };
+                    if !gate::on_display(&pin, &frame.monitors) {
+                        return Err(ControlError::InvalidRequest(
+                            "Target outside captured display".into(),
+                        ));
+                    }
+                    if work.attempt.is_some() {
+                        work.evaluate(&frame, &pin).await?;
+                    }
+                    let preview = pin.preview();
+                    (ReviewPin::Desktop(pin), preview)
                 };
-                if !gate::on_display(&pin, &frame.monitors) {
-                    return Err(ControlError::InvalidRequest(
-                        "Target outside captured display".into(),
-                    ));
-                }
                 if let Some(a) = &work.attempt {
-                    work.evaluate(&frame, &pin).await?;
                     a.progress.lock().unwrap().evidence.reviewed =
                         Some(work.target(&frame, None).await?.observation);
                 }
@@ -309,7 +353,7 @@ impl Owner {
                     scene,
                     context,
                     prompt,
-                    pin.preview(),
+                    preview,
                     timeout,
                     scope.map(|s| s.deadline),
                 )
@@ -420,7 +464,7 @@ impl Owner {
             return;
         };
         let entry = pending.entry.clone();
-        let baseline = (pin.observation_id, pin.bounds);
+        let baseline = pin.baseline();
         let mut work = self.work();
         let nodes = pending
             .update
@@ -430,8 +474,9 @@ impl Owner {
         let mut scene = self.scene();
         scene.pill = PillState::Running;
         let context = self.hud_context();
-        if let Some(source) = self.motion.activate(released_at, self.config.deadband_px) {
-            self.begin_takeover(source, "motion", true);
+        if let Some((source, started)) = self.motion.activate(released_at, self.config.deadband_px)
+        {
+            self.begin_takeover(started, source, "motion", true);
             let cause = if source == InputSource::Physical {
                 PauseCause::PhysicalTakeover
             } else {
@@ -509,6 +554,9 @@ impl Owner {
                 if !self.permits(&approval.proposal)
                     || approval.proposal != reply.origin
                     || !self.intervention_available()
+                    || (matches!(pin, ReviewPin::Button { .. })
+                        && (!self.overlay.supports_confirmation()
+                            || !self.overlay.is_visible_surface()))
                     || approval.presentation_id() != pending.prompt.presentation_id =>
             {
                 ReviewRejection::AuthorityLost
@@ -542,7 +590,7 @@ impl Owner {
                 .unwrap()
                 .refusal
                 .unwrap_or(RefusalCode::StaleTarget);
-            if a.semantic.is_some()
+            if (a.semantic.is_some() || a.button().is_some())
                 && matches!(
                     reason,
                     ReviewRejection::FocusChanged

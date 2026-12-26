@@ -2425,6 +2425,9 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
         }),
         compositor_authorized: true,
         pointer_verified: true,
+        keyboard_verified: true,
+        virtual_pointer_verified: false,
+        virtual_keyboard_verified: false,
         release_verified: true,
         hold_verified: true,
         trusted_presentation: true,
@@ -2455,13 +2458,6 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
             },
         ),
         (
-            "pointer verification",
-            WaylandEvidence {
-                pointer_verified: false,
-                ..complete
-            },
-        ),
-        (
             "release verification",
             WaylandEvidence {
                 release_verified: false,
@@ -2473,6 +2469,15 @@ fn wayland_stage_three_and_four_require_every_independent_proof() {
         assert!(!evidence.supports_hold(true), "{missing}");
         assert!(!evidence.supports_confirmation(true), "{missing}");
     }
+    let keyboard = WaylandEvidence {
+        pointer_verified: false,
+        ..complete
+    };
+    assert!(keyboard.capabilities(true).input_injection);
+    assert!(keyboard.supports_keyboard(true));
+    assert!(!keyboard.supports_pointer(true));
+    assert!(!keyboard.supports_hold(true));
+    assert!(!keyboard.supports_confirmation(true));
     for source in [InterventionSource::XInput2, InterventionSource::Fake] {
         let evidence = WaylandEvidence {
             live_takeover: Some(InterventionCapability {
@@ -2574,14 +2579,20 @@ async fn forced_wayland_remains_capture_only_on_unproven_gnome_and_kde() {
         wayland_input: true,
         ..Default::default()
     };
-    let expected_tool = if kde {
+    let capture_only = if kde {
         CaptureTool::KWin
     } else {
         CaptureTool::Portal
     };
-    for d in [
-        desktop::desktop_for(Session::Wayland).unwrap(),
-        desktop::platform_desktop_with_settings(&opt_in).unwrap(),
+    for (d, expected_tool) in [
+        (
+            desktop::desktop_for(Session::Wayland).unwrap(),
+            capture_only,
+        ),
+        (
+            desktop::platform_desktop_with_settings(&opt_in).unwrap(),
+            CaptureTool::Portal,
+        ),
     ] {
         assert_eq!(d.capture_backend(), Some(expected_tool.name()));
         assert_eq!(

@@ -309,7 +309,7 @@ pub(super) fn expression(
         P::Running
             if matches!(
                 phase,
-                Some(Moving | Clicking | Dragging | Scrolling | Typing)
+                Some(Moving | Clicking | Dragging | Scrolling | Typing | BackgroundAction)
             ) =>
         {
             Acting

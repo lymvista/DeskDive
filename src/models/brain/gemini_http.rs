@@ -64,15 +64,22 @@ pub(in crate::models) fn generation_config(
         ));
     }
     if let Some(level) = level {
-        if profile.thinking == Some(false)
-            || !matches!(
-                level.as_str(),
-                "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH"
-            )
-        {
-            return Err(ModelError::Config("Invalid Gemini reasoning_effort".into()));
+        if level == "NONE" {
+            if profile.thinking == Some(true) {
+                return Err(ModelError::Config("Invalid Gemini reasoning_effort".into()));
+            }
+            config["thinkingConfig"] = json!({"thinkingBudget":0});
+        } else {
+            if (profile.thinking == Some(false) && level != "MINIMAL")
+                || !matches!(
+                    level.as_str(),
+                    "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH"
+                )
+            {
+                return Err(ModelError::Config("Invalid Gemini reasoning_effort".into()));
+            }
+            config["thinkingConfig"] = json!({"thinkingLevel":level});
         }
-        config["thinkingConfig"] = json!({"thinkingLevel":level});
     } else if let Some(budget) = profile
         .thinking_budget
         .or_else(|| profile.thinking.map(|on| if on { -1 } else { 0 }))
@@ -285,4 +292,31 @@ fn generation_defaults_and_live_only_voice_are_validated_before_transport() {
     profile.thinking_budget = None;
     profile.temperature = Some(f32::NAN);
     assert!(generation_config(&profile, None).is_err());
+
+    // reasoning_effort = "none" maps to thinkingBudget = 0 and composes with thinking = false.
+    let mut none_profile = ProfileConfig::default();
+    none_profile.reasoning_effort = Some("none".into());
+    assert_eq!(
+        generation_config(&none_profile, None).unwrap()["thinkingConfig"],
+        json!({"thinkingBudget":0})
+    );
+    none_profile.thinking = Some(false);
+    assert_eq!(
+        generation_config(&none_profile, None).unwrap()["thinkingConfig"],
+        json!({"thinkingBudget":0})
+    );
+    none_profile.thinking = Some(true);
+    assert!(generation_config(&none_profile, None).is_err());
+
+    // thinking = false + reasoning_effort = "minimal" is valid for Gemini models that
+    // reject thinkingBudget = 0 and require thinkingLevel = "MINIMAL".
+    let mut minimal_profile = ProfileConfig::default();
+    minimal_profile.thinking = Some(false);
+    minimal_profile.reasoning_effort = Some("minimal".into());
+    assert_eq!(
+        generation_config(&minimal_profile, None).unwrap()["thinkingConfig"],
+        json!({"thinkingLevel":"MINIMAL"})
+    );
+    minimal_profile.reasoning_effort = Some("low".into());
+    assert!(generation_config(&minimal_profile, None).is_err());
 }

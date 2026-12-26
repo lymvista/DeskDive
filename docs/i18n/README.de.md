@@ -1,61 +1,37 @@
+---
+name: deskdive
+description: Native Rust-Desktop-Steuerung für jedes KI-Modell oder Coding-Agent unter Linux, macOS und Windows. Ein Binary unter 21 MiB mit Pause bei Eingabe, lokalem Confirm und stdio-MCP.
+---
+
 <div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/deskdive-logo-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="../../assets/deskdive-logo-light.png">
-  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="300">
+  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-# DeskDive
+<p><strong>Ein einzelnes Rust-Binary unter 21 MiB gibt jedem KI-Modell oder Coding-Agent native Desktop-Steuerung.</strong></p>
 
-**Gib jedem KI-Modell oder Coding-Agent native Desktop-Augen und Hände auf Linux, macOS und Windows.**
-**Ein einzelnes Rust-Binary (`<= 21 MiB`). Jedes Modell. Physische Eingabe pausiert sofort, Confirm bleibt außerhalb von MCP.**
-
-<sub>Upgrade von v0.4? Siehe <a href="https://deskdive.dev/notes/v0-5-architecture/de/">v0.5.0 Architektur- und Upgrade-Hinweis</a>.</sub>
-
-<p>
-  <a href="../../README.md">English</a> |
-  <a href="../../README.zh-CN.md">简体中文</a> |
-  <strong>Deutsch</strong> |
-  <a href="../../docs/i18n/README.ja.md">日本語</a> |
-  <a href="../../docs/i18n/README.ko.md">한국어</a> |
-  <a href="../../docs/i18n/README.es.md">Español</a> |
-  <a href="../../docs/i18n/README.pt-BR.md">Português</a> |
-  <a href="../../docs/i18n/README.ru.md">Русский</a>
-</p>
+<p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <strong>Deutsch</strong> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
 <p>
   <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>
   <a href="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="../../Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/Rust-111214?style=flat-square&amp;logo=rust&amp;logoColor=white"></a>
   <a href="../../LICENSE-MIT"><img alt="MIT / Apache-2.0" src="https://img.shields.io/badge/MIT%20%2F%20Apache--2.0-111214?style=flat-square"></a>
   <a href="https://deskdive.dev/"><img alt="Linux · macOS · Windows" src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-262B36?style=flat-square"></a>
   <a href="https://deskdive.dev/de/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
-<p>
-  <a href="https://deskdive.dev/mcp-coding-agents/"><img alt="MCP" src="https://img.shields.io/badge/MCP-D94E28?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-1F242D?style=flat-square&amp;logo=anthropic&amp;logoColor=white"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Codex" src="https://img.shields.io/badge/Codex-1F242D?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Cursor" src="https://img.shields.io/badge/Cursor-1F242D?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="OpenCode" src="https://img.shields.io/badge/OpenCode-1F242D?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Copilot" src="https://img.shields.io/badge/Copilot-1F242D?style=flat-square&amp;logo=githubcopilot&amp;logoColor=white"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Antigravity" src="https://img.shields.io/badge/Antigravity-1F242D?style=flat-square"></a>
-  <a href="../../docs/configuration.md"><img alt="Ollama" src="https://img.shields.io/badge/Ollama-1F242D?style=flat-square&amp;logo=ollama&amp;logoColor=white"></a>
-  <a href="../../docs/configuration.md"><img alt="DeepSeek" src="https://img.shields.io/badge/DeepSeek-1F242D?style=flat-square"></a>
-  <a href="../../docs/configuration.md"><img alt="Gemini" src="https://img.shields.io/badge/Gemini-1F242D?style=flat-square&amp;logo=googlegemini&amp;logoColor=white"></a>
-</p>
 
-<p><sub><strong>Offizielle Website &amp; Downloads:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> und <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub></p>
+<img alt="DeskDive steuert Google Chrome und Excalidraw mit HUD-Ausschluss, lokalem Confirm-Dialog und Sofortstopp" src="../../assets/deskdive-demo.gif" width="880">
 
-<img alt="DeskDive steuert Google Chrome und Excalidraw mit HUD-Ausschluss, lokalem Confirm-Gate und Sofortstopp" src="../../assets/deskdive-demo.gif" width="880">
-
-<sub>X11-Lauf: HUD bleibt außerhalb der Screenshots, Reset stoppt bei lokalem <code>Confirm action?</code>, Stop in <code>10.74 ms</code>, Cancel in <code>15.89 ms</code>.</sub>
+<sub>Live-Lauf: Das schwebende HUD bleibt in Screenshots unsichtbar, riskante Aktionen stoppen bei einem lokalen Confirm-Dialog, Stop reagiert in ~11 ms.</sub>
 
 </div>
 
-- **Menschliche Eingaben haben Vorrang.** Physische Maus- oder Tastatureingaben pausieren Läufe und lösen gehaltene Tasten. `Confirm`-Karten erfordern einen lokalen Klick und sind für MCP unerreichbar.
-- **Nativer OS-Daemon ohne Browser-Runtime.** Direkte Nutzung von `MIT-SHM`, `ScreenShot2`, `ScreenCaptureKit` und `Win32` mit Click-Through-HUD und ohne CUDA-Pflicht.
-- **Im bestehenden Agent oder eigenständig.** Per stdio-MCP an 6 Coding-Agents anbinden, lokale Foreground-CLIs starten oder offline mit `Ollama` betreiben.
+- **Du behältst die Kontrolle.** Maus- oder Tastatureingaben pausieren Läufe und lösen gehaltene Tasten. Riskante Schritte warten auf einen lokalen `Confirm`-Klick außerhalb von MCP.
+- **Natives Tempo ohne Browser-Ballast.** Ein gestripptes Rust-Binary unter `21 MiB` nutzt direkt das Betriebssystem, ohne Electron und ohne GPU-Pflicht.
+- **Passt in deinen bestehenden Workflow.** Binde 6 Coding-Agents per stdio-MCP an, starte lokale Agent-CLIs oder arbeite offline mit `Ollama`.
 
 ---
 
@@ -68,6 +44,13 @@ Füge diesen Prompt in Claude Code, Codex, OpenCode, Cursor, Antigravity oder Gi
 ```text
 Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
 ```
+
+#### Beispielaufgaben für deinen Agent
+
+- "Prüfe den offenen Browser-Tab, finde heraus, warum sich die Seitenleiste auf schmalen Bildschirmen überlappt, und korrigiere das CSS."
+- "Öffne die App-Einstellungen, gehe den Export-Ablauf durch und melde defekte Bedienelemente."
+- "Markiere im Guide-Modus die Proxy-Einstellungen auf dem Bildschirm, ohne etwas anzuklicken."
+- "Beobachte das Build-Terminal und sage mir Bescheid, sobald es fertig ist oder ein Fehler auftritt."
 
 ### Direkt installieren und prüfen (ohne API-Key)
 
@@ -108,12 +91,14 @@ deskdive doctor --json
 
 </details>
 
+<sub>Upgrade von v0.4? Siehe <a href="https://deskdive.dev/notes/v0-5-architecture/de/">v0.5.0 Architektur- und Upgrade-Hinweis</a>.</sub>
+
 ### Vier Nutzungswege
 
 ![Zwei Wege zur Verbindung von Coding-Agents mit DeskDive: eingehendes stdio-MCP und ausgehende Foreground-CLIs](../../assets/deskdive-agent-flow.png)
 
 1. **Desktop-Tools per MCP für deinen Coding-Agent**: `deskdive connect claude-code` (auch `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 stdio-Tools, `workflow_v1` mit bis zu 12 Schritten).
-2. **Installierten Foreground-Agent starten**: `agent_shell` bietet 14 benannte CLIs plus `custom` (eigene Auth bleibt erhalten; `dsh` hat kein `connect dsh`; `cline` benötigt `desktop = "off"`).
+2. **Installierten Foreground-Agent starten**: `agent_shell` bietet 14 benannte CLIs plus `custom` (eigene Auth bleibt erhalten; Details je CLI unter [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes)).
 3. **Lokal mit Ollama arbeiten**: `brain` auf `http://127.0.0.1:11434` legen, mit `max_session_micro_usd = 0` kostenpflichtige Cloud-Aufrufe sperren und lokale Defaults nutzen ([Local-First](https://deskdive.dev/local-first/) · [Kostenlimits](https://deskdive.dev/skydive-cost-math/)).
 4. **Live-Sprache, Annotationen oder Guide-Modus**: Ziele nur markieren, ohne einen Klick auszulösen (Guide injiziert keine Eingaben).
 
@@ -129,16 +114,18 @@ deskdive doctor --json
 
 ## Über 4 Desktop-Umgebungen verifiziert
 
-Die gestrippten `acc5e6b`-Referenzbuilds liegen bei **`14.3-18.1 MiB`** unter dem Limit von `21 MiB` (`392` `Cargo.lock`-Pakete; Windows-Release nutzt `msvc`, `15.191 MiB` ist GNU-Ref).
+![Offizielle DeskDive-Binary-Größen und Plattformzeiten](../../assets/deskdive-benchmarks.png)
 
-| Umgebung | Ref-Größe | Messwerte | Umfang |
+Die offiziellen gestrippten Release-Binaries liegen bei **`14.4-18.8 MiB`** unter dem Limit von `21 MiB`.
+
+| Plattform | Binary-Größe | Messwerte | Aktueller Umfang |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.182 MiB` | `5.74 ms` 1080p-Capture, `10.74 ms` Stop-Ack, `2,791/0/12` auf `X11 :98` (`066d12e`) | Capture, Eingabe, HUD, lokales Confirm |
-| **Linux Wayland** | `18.057 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0 <-> 1.5` | Nur Capture; native Eingabe & `evdev` offen |
-| **macOS ARM64** | `14.342 MiB` | `5.57-10.63 ms p50` Übernahme, `60.7 ms` Vision-OCR (M4) | ScreenCaptureKit-Skalierung; USB-HID offen |
-| **Windows x64** | `15.191 MiB` (GNU-Ref) | `2.57 ms` QMP-Esc, `69.09 ms` UIA FocusedEntry | WGC vs GDI `unmeasured`; Release nutzt `msvc` |
+| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p-Capture, `10.74 ms` Stop-Ack | Capture, Eingabe, HUD und lokales Confirm |
+| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x`-Skalierung | Nur Capture; native Eingabe wartet auf Hardware-Test |
+| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` Übernahme, `60.7 ms` Vision-OCR | Nativer Capture; USB-HID offen |
+| **Windows x64** | `18.76 MiB` | `2.6 ms` Escape-Freigabe, `69.1 ms` UIA-Fokusprüfung | Natives Capture & Eingabe; Details in den Docs |
 
-Alle 6 Builds, Deltas und Hardware-Grenzen: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
+Vollständige Build-Matrizen, Tests und Hardware-Grenzen: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 
 ---
 
@@ -146,7 +133,7 @@ Alle 6 Builds, Deltas und Hardware-Grenzen: [docs/benchmarks.md](../../docs/benc
 
 ![Vier-Schichten-Architektur von DeskDive](../../assets/deskdive-how-it-works.png)
 
-Vier Schichten trennen Sicherheit vom Modell: Einstieg (`ui`, `mcp`, `agent_shell`, CLI, HUD), Single-Writer-Daemon (`0600` Unix-Socket in `0700`-Ordner oder SID-Named-Pipe) mit `PolicyGate` und lokalem `Confirm`, 5-Rollen-Router mit `workflow_v1` sowie vier native Backends plus optionales `ExternalSurface` und `Frame Tap`. Siehe [docs/architecture.md](../../docs/architecture.md).
+DeskDive hält Sicherheitsprüfungen außerhalb des Modells. Jede Anfrage aus UI, CLI, MCP-Host oder Foreground-Agent läuft über einen einzelnen lokalen Daemon, der Rechte und lokale `Confirm`-Abfragen prüft, bevor er an austauschbare Modelle und native OS-Backends weiterleitet. Siehe [docs/architecture.md](../../docs/architecture.md).
 
 ---
 
@@ -165,8 +152,6 @@ Keine eingebaute Telemetrie oder Absturzübertragung. Details zu `zeroize` und L
 
 ## DeskDive vs OpenAI Skydive
 
-![Gemessene DeskDive-Builds und Plattformzeiten](../../assets/deskdive-benchmarks.png)
-
 | Dimension | DeskDive | OpenAI Skydive |
 | --- | --- | --- |
 | Lizenz | `MIT OR Apache-2.0` | Proprietär |
@@ -182,7 +167,7 @@ Datierte Preise und regionale Hinweise: [Vergleich](https://deskdive.dev/openai-
 ## FAQ
 
 - **Brauche ich eine GPU oder einen API-Key?** Nein. `self-check`, `doctor` und Standard-`motor`/`verify` laufen ohne CUDA; `Ollama` funktioniert lokal.
-- **Ersetzt DeskDive meinen Coding-Agent?** Nein. Hosts starten `deskdive mcp` ohne Einstellungsänderung, oder DeskDive startet installierte CLIs (`dsh` ohne `connect dsh`; `cline` mit `desktop = "off"`).
+- **Ersetzt DeskDive meinen Coding-Agent?** Nein. Hosts starten `deskdive mcp` ohne Einstellungsänderung, oder DeskDive startet installierte CLIs. Kompatibilität je CLI: [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes).
 - **Was läuft auf Wayland, macOS und Windows?** X11 vollständig; Wayland aktuell nur Capture; macOS und Windows nativ mit dokumentierten Lücken in [docs/benchmarks.md](../../docs/benchmarks.md).
 - **Welche Daten verlassen meinen Rechner?** Nur `127.0.0.1`, `::1` und `localhost` bleiben lokal; LAN und Cloud empfangen konfigurierte Daten. Siehe [what-leaves-your-computer](https://deskdive.dev/what-leaves-your-computer/).
 - **Kann MCP Confirm bestätigen?** Nein. `Confirm` braucht einen lokalen HUD-Klick. `Unattended` gilt nur ab lokalem Start und lässt Sperren sowie geschützte Felder aktiv.
@@ -195,3 +180,19 @@ Datierte Preise und regionale Hinweise: [Vergleich](https://deskdive.dev/openai-
 - **Handbücher**: [Architecture](../../docs/architecture.md) · [Configuration](../../docs/configuration.md) · [CLI &amp; TUI](../../docs/cli-and-tui.md) · [Host Protocol](../../docs/host-protocol.md) · [Realtime](../../docs/realtime.md) · [Session Events](../../docs/session-events.md) · [Benchmarks](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Windows](../../docs/windows.md) · [Wayland &amp; X11](../../docs/wayland.md)
 - **Web & KI**: [deskdive.dev](https://deskdive.dev/de/) · [v0.5.0 Note](https://deskdive.dev/notes/v0-5-architecture/de/) · [Privacy](https://deskdive.dev/what-leaves-your-computer/) · [`latest.json`](https://deskdive.dev/latest.json) · [`llms.txt`](https://deskdive.dev/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
 - **Community**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+
+<sub><strong>Offizielle Website &amp; Downloads:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> und <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub>
+
+---
+
+## Star History
+
+Wenn DeskDive dir Zeit spart oder deinen Agents auf dem Desktop hilft, gib dem Repository gern einen Stern.
+
+<a href="https://www.star-history.com/#lymvista/DeskDive&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+  </picture>
+</a>

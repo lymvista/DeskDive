@@ -5,6 +5,30 @@ pub fn is_cursor(layer: i32, cursor_level: i32, owner: Option<&str>, title: Opti
     layer == cursor_level && owner == Some("Window Server") && title == Some("Cursor")
 }
 
+// Hit testing only. The exclusion pass must see even the Dock backdrop.
+// Only an inactive, full-display com.apple.dock backdrop at kCGDockWindowLevel
+// with an absent, empty, or generic Dock title is mouse-transparent across
+// application windows; smaller surfaces, titled overlays, active Dock states,
+// and non-Dock windows still block the anchor.
+pub fn is_dock_backdrop(
+    layer: i32,
+    dock_level: i32,
+    bundle_id: Option<&str>,
+    owner: Option<&str>,
+    title: Option<&str>,
+    exact_screen_fit: bool,
+    active: bool,
+) -> bool {
+    layer == dock_level
+        && !active
+        && exact_screen_fit
+        && bundle_id.is_some_and(|id| bundle_id_matches("com.apple.dock", id))
+        && match title {
+            None | Some("") | Some("Dock") => true,
+            Some(name) => owner.is_some_and(|o| !o.is_empty() && name == o),
+        }
+}
+
 // There is no qualified WKWebView preview exception. The only other
 // mouse-transparent overlay we can prove is our own registered Canvas.
 pub fn is_canvas(id: u32, pid: i32, canvas: u32) -> bool {

@@ -474,6 +474,31 @@ CFDictionaryRef dd_test_anchor_window(uint32_t kind) {
     };
 }
 
+// Mirror real macOS Dock window metadata: localized owner + absent title (0),
+// English "Dock" title (1), non-full-display Dock surface (2), titled Dock
+// overlay (3), and non-Dock-level menu overlay (4).
+CFDictionaryRef dd_test_dock_window(uint32_t kind) {
+    int layer = kind == 4
+        ? CGWindowLevelForKey(kCGPopUpMenuWindowLevelKey)
+        : CGWindowLevelForKey(kCGDockWindowLevelKey);
+    CGRect frame = kind == 2 ? CGRectMake(0, 0, 400, 300) : CGRectMake(0, 0, 1440, 900);
+    NSDictionary *bounds = CFBridgingRelease(CGRectCreateDictionaryRepresentation(frame));
+    NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithDictionary:@{
+        (__bridge NSString *)kCGWindowOwnerName: kind == 0 ? @"程序坞" : @"Dock",
+        (__bridge NSString *)kCGWindowOwnerPID: @(NSProcessInfo.processInfo.processIdentifier),
+        (__bridge NSString *)kCGWindowLayer: @(layer),
+        (__bridge NSString *)kCGWindowAlpha: @(1.0),
+        (__bridge NSString *)kCGWindowNumber: @(200 + kind),
+        (__bridge NSString *)kCGWindowBounds: bounds
+    }];
+    if (kind == 1 || kind == 2 || kind == 4) {
+        dict[(__bridge NSString *)kCGWindowName] = @"Dock";
+    } else if (kind == 3) {
+        dict[(__bridge NSString *)kCGWindowName] = @"Mission Control";
+    }
+    return (__bridge_retained CFDictionaryRef)dict;
+}
+
 // Recompile the resident owner with a scripted producer. The sample queue,
 // lifecycle, host-tick barrier, CVPixelBuffer and destination are real.
 #undef dispatch_time

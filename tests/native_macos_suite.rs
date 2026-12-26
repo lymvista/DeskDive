@@ -507,6 +507,49 @@ fn only_the_exact_native_cursor_can_be_ignored_at_the_anchor() {
 }
 
 #[test]
+fn only_the_inactive_full_display_dock_backdrop_can_be_ignored_at_the_anchor() {
+    let level = 20; // kCGDockWindowLevel (not the key 7).
+    let b = Some("com.apple.dock");
+    let dock = |layer, bundle, owner, title, fit, active| {
+        filter::is_dock_backdrop(layer, level, bundle, owner, title, fit, active)
+    };
+    for (owner, title) in [
+        (Some("Dock"), Some("Dock")),
+        (Some("Dock"), Some("")),
+        (Some("Dock"), None),
+        (Some("程序坞"), None),
+        (Some("程序坞"), Some("程序坞")),
+        (None, None),
+    ] {
+        assert!(dock(level, b, owner, title, true, false));
+    }
+    let bad = [
+        (7, b, Some("Dock"), Some("Dock"), true, false),
+        (level + 1, b, Some("Dock"), Some("Dock"), true, false),
+        (level, b, Some("Dock"), Some("Dock"), false, false),
+        (level, b, Some("Dock"), Some("Dock"), true, true),
+        (level, b, Some("Dock"), Some("Mission Control"), true, false),
+        (level, b, Some("程序坞"), Some("Dialog"), true, false),
+        (
+            level,
+            Some("com.example.Dock"),
+            Some("Dock"),
+            Some("Dock"),
+            true,
+            false,
+        ),
+        (level, None, Some("Dock"), Some("Dock"), true, false),
+    ];
+    for (layer, bundle, owner, title, fit, active) in bad {
+        assert!(!dock(layer, bundle, owner, title, fit, active));
+    }
+    let hit = function_body(MAC_SCREEN, "fn window_in_list(");
+    assert!(hit.contains("CGWindowLevelForKey(7)"));
+    assert!(hit.contains("filter::is_dock_backdrop("));
+    assert!(!hit.contains("kCGWindowAlpha"));
+}
+
+#[test]
 fn recording_waits_for_a_display_commit_and_suppresses_until_stop() {
     use std::time::Duration;
     let (send, mut display) = tokio::sync::mpsc::channel(1);
@@ -1785,6 +1828,7 @@ fn ax_worker_retains_native_capacity_until_the_query_really_returns() {
     let ax = include_str!("../src/desktop/semantic/ax.rs");
     assert!(ax.contains("static SNAPSHOT: Mutex<()>"));
     assert!(ax.contains("static ENTRY: Mutex<()>"));
+    assert!(ax.contains("static FOCUS: Mutex<()>"));
     let worker = include_str!("../src/desktop/macos/ax_worker.rs");
     let native = function_body(worker, "async fn native<");
     assert!(native.contains(".try_lock()"));
@@ -1797,6 +1841,10 @@ fn ax_worker_retains_native_capacity_until_the_query_really_returns() {
     assert!(function_body(ax, "fn snapshot<'a>(").contains("retry_snapshot("));
     assert!(function_body(ax, "fn focused_entry(").contains("native(&ENTRY,"));
     assert!(!function_body(ax, "fn focused_entry(").contains("retry_snapshot("));
+    let focus = function_body(ax, "async fn focused_pid(");
+    assert!(focus.contains(".run(STATELESS_TIMEOUT,"));
+    assert!(focus.contains("native(&FOCUS,"));
+    assert!(!focus.contains("retry_snapshot("));
     let entry = function_body(ax, "async fn text_entry(");
     assert!(!entry.contains("retry_snapshot("));
     assert!(entry.contains(".run(STATELESS_TIMEOUT,"));

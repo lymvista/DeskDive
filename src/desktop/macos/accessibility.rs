@@ -23,6 +23,17 @@ pub(in crate::desktop) fn check_trust() -> Result<(), ProtectedEntryReason> {
     protected::check_trust(unsafe { IsSecureEventInputEnabled() != 0 }, trusted())
 }
 
+pub(in crate::desktop) fn focused_pid() -> Result<i32, ProtectedEntryReason> {
+    if !trusted() {
+        return Err(ProtectedEntryReason::Untrusted);
+    }
+    let _pool = objc::Pool::new();
+    let system = OwnedCF::system()?;
+    let (status, value) = system.copy_attribute(c"AXFocusedApplication")?;
+    let app = protected::ax_focused_application(status, value)?.element()?;
+    app.pid()
+}
+
 pub(in crate::desktop) fn entry()
 -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     check_trust()?;

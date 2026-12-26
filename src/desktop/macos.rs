@@ -776,9 +776,26 @@ impl Driver for MacDesktop {
         let driver = self.clone();
         let target = target.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || screen::preflight(&driver, &target))
-                .await
-                .unwrap_or(CheckResult::Unavailable)
+            let first = tokio::task::spawn_blocking({
+                let driver = driver.clone();
+                let target = target.clone();
+                move || screen::preflight(&driver, &target, None)
+            })
+            .await
+            .unwrap_or(screen::Preflight::Decided(CheckResult::Unavailable));
+            match first {
+                screen::Preflight::Decided(result) => result,
+                screen::Preflight::ConfirmFrontmost(pid) => {
+                    if semantic::ax::focused_pid().await != Some(pid) {
+                        return CheckResult::Unavailable;
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        screen::preflight(&driver, &target, Some(pid))
+                    })
+                    .await
+                    .map_or(CheckResult::Unavailable, screen::Preflight::into_result)
+                }
+            }
         })
     }
 

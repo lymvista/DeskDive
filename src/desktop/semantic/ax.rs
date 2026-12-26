@@ -29,6 +29,22 @@ struct Ax(Instant);
 // a Tokio blocking-pool thread or a succession of abandoned replacement workers.
 static SNAPSHOT: Mutex<()> = Mutex::const_new(());
 static ENTRY: Mutex<()> = Mutex::const_new(());
+static FOCUS: Mutex<()> = Mutex::const_new(());
+
+// Mismatch-only preflight confirmation. Keeps AX off Tokio's blocking pool and
+// returns None on busy, timeout, backoff, untrusted, or query failure.
+pub(in crate::desktop) async fn focused_pid() -> Option<i32> {
+    static DRIVER: LazyLock<Capacity> = LazyLock::new(Capacity::default);
+    DRIVER
+        .run(STATELESS_TIMEOUT, || {
+            Box::pin(native(&FOCUS, HelperKind::SemanticEntry, || {
+                Ok(accessibility::focused_pid())
+            }))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+}
 
 fn checked_entry() -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     let result = accessibility::entry();
@@ -460,5 +476,11 @@ mod tests {
                 .unwrap(),
             4
         );
+    }
+
+    #[tokio::test]
+    async fn busy_focus_slot_returns_none_without_blocking() {
+        let _held = FOCUS.lock().await;
+        assert_eq!(focused_pid().await, None);
     }
 }

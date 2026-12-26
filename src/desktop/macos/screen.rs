@@ -573,6 +573,10 @@ unsafe extern "C" {
 // NSRunningApplication and its NSString are autoreleased. Copy the identifier
 // while the calling thread's pool is still alive. Never substitute an owner name.
 pub(super) fn bundle_id(pid: i32) -> Option<String> {
+    app_info(pid).map(|(id, _)| id)
+}
+
+fn app_info(pid: i32) -> Option<(String, bool)> {
     if pid <= 0 {
         return None;
     }
@@ -587,8 +591,34 @@ pub(super) fn bundle_id(pid: i32) -> Option<String> {
             return None;
         }
         let id = CStr::from_ptr(text).to_str().ok()?;
-        (!id.trim().is_empty()).then(|| id.to_owned())
+        if id.trim().is_empty() {
+            return None;
+        }
+        let active = msg!(app, c"isActive", objc::ObjcBool) != objc::NO;
+        Some((id.to_owned(), active))
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_APP_INFO: std::cell::RefCell<Option<(String, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn dock_app_info(pid: i32) -> Option<(String, bool)> {
+    #[cfg(test)]
+    if let Some(stub) = TEST_APP_INFO.with(|cell| cell.borrow().clone()) {
+        return Some(stub);
+    }
+    app_info(pid)
+}
+
+fn exact_display_fit(screens: &[Screen], rect: CGRect) -> bool {
+    screens.iter().any(|s| {
+        (s.points.origin.x - rect.origin.x).abs() < 1.0
+            && (s.points.origin.y - rect.origin.y).abs() < 1.0
+            && (s.points.size.width - rect.size.width).abs() < 1.0
+            && (s.points.size.height - rect.size.height).abs() < 1.0
+    })
 }
 
 fn window_rect(dict: CFRef) -> Option<CGRect> {
@@ -767,7 +797,28 @@ pub(super) fn front_window(
             0,
         )?
     };
-    window_in_list(&list, screens, apps, anchor, capture)
+    let mut focus = FocusCheck::Strict(None);
+    window_in_list(&list, screens, apps, anchor, capture, &mut focus)
+}
+
+#[derive(Clone, Copy)]
+enum FocusCheck {
+    Strict(Option<i32>),
+    Confirmed(i32),
+}
+
+pub(super) enum Preflight {
+    Decided(CheckResult),
+    ConfirmFrontmost(i32),
+}
+
+impl Preflight {
+    pub(super) fn into_result(self) -> CheckResult {
+        match self {
+            Self::Decided(result) => result,
+            Self::ConfirmFrontmost(_) => CheckResult::Unavailable,
+        }
+    }
 }
 
 fn window_in_list(
@@ -776,6 +827,7 @@ fn window_in_list(
     apps: &[String],
     anchor: Option<CGPoint>,
     capture: bool,
+    focus: &mut FocusCheck,
 ) -> Option<(WindowInfo, WindowIdentity)> {
     for dict in list {
         unsafe {
@@ -800,25 +852,46 @@ fn window_in_list(
             }
             let layer = msg!(layer, c"intValue", i32);
             if layer != 0 {
-                if let Some(p) = anchor
-                    && window_rect(*dict)?.contains(&p)
-                {
+                if let Some(p) = anchor {
+                    let rect = window_rect(*dict)?;
+                    if !rect.contains(&p) {
+                        continue;
+                    }
+                    let owner = string(window::kCGWindowOwnerName.cast());
+                    let title = string(window::kCGWindowName.cast());
                     if filter::is_cursor(
                         layer,
                         CGWindowLevelForKey(19), // kCGCursorWindowLevelKey
-                        string(window::kCGWindowOwnerName.cast()),
-                        string(window::kCGWindowName.cast()),
+                        owner,
+                        title,
                     ) {
                         continue;
                     }
-                    // Only the canvas is permanently mouse-transparent. A
-                    // visible Pill or panel can still intercept the press.
+                    // Only the canvas and the inactive full-display Dock
+                    // backdrop pass through. A visible Pill, panel, or
+                    // interactive Dock surface still blocks the anchor.
                     let id = msg!(
                         value(window::kCGWindowNumber.cast()),
                         c"unsignedIntValue",
                         u32
                     );
                     let pid = msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32);
+                    let dock_level = CGWindowLevelForKey(7); // kCGDockWindowLevelKey
+                    if layer == dock_level
+                        && let Some((bundle, active)) = dock_app_info(pid)
+                        && !semantic::app_excluded(apps, || Some(bundle.as_str()))
+                        && filter::is_dock_backdrop(
+                            layer,
+                            dock_level,
+                            Some(&bundle),
+                            owner,
+                            title,
+                            exact_display_fit(screens, rect),
+                            active,
+                        )
+                    {
+                        continue;
+                    }
                     if !filter::is_canvas(id, pid, HUD.lock().ok()?.snapshot()?.0[0]) {
                         return None;
                     }
@@ -842,7 +915,14 @@ fn window_in_list(
                 let workspace = msg!(class(c"NSWorkspace"), c"sharedWorkspace", objc::Id);
                 let front = msg!(workspace, c"frontmostApplication", objc::Id);
                 if msg!(front, c"processIdentifier", i32) != pid {
-                    return None;
+                    match focus {
+                        FocusCheck::Confirmed(confirmed) if *confirmed == pid => {}
+                        FocusCheck::Strict(mismatch) => {
+                            *mismatch = Some(pid);
+                            return None;
+                        }
+                        FocusCheck::Confirmed(_) => return None,
+                    }
                 }
             }
             let identity = window_identity(pid, id);
@@ -868,9 +948,13 @@ fn window_in_list(
     None
 }
 
-pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckResult {
+pub(super) fn preflight(
+    driver: &MacDesktop,
+    target: &TargetBinding,
+    confirmed_pid: Option<i32>,
+) -> Preflight {
     let Ok(displays) = screens() else {
-        return CheckResult::Unavailable;
+        return Preflight::Decided(CheckResult::Unavailable);
     };
     let Some(pin) = driver
         .core
@@ -878,15 +962,15 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
         .into_iter()
         .find(|m| m.observation_id == target.observation.observation_id.get())
     else {
-        return CheckResult::Unavailable;
+        return Preflight::Decided(CheckResult::Unavailable);
     };
     if !displays.iter().map(Screen::info).eq(pin.monitors) {
-        return CheckResult::Changed;
+        return Preflight::Decided(CheckResult::Changed);
     }
     let point = match target.anchor {
         Some((x, y)) => {
             let Some(display) = displays.iter().find(|s| s.pixels.contains(x, y)) else {
-                return CheckResult::Changed;
+                return Preflight::Decided(CheckResult::Changed);
             };
             Some(display.to_point(x, y))
         }
@@ -895,19 +979,24 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
     let _pool = Pool::new();
     let apps = driver.exclusions();
     let Some(list) = window::copy_window_info(window::kCGWindowListOptionOnScreenOnly, 0) else {
-        return CheckResult::Unavailable;
+        return Preflight::Decided(CheckResult::Unavailable);
     };
     // One ordering for all three passes. No hit-test exemptions or desktop
     // filtering may narrow the source used to prove exclusion.
     if !apps.is_empty() {
         match list_coverage(pin.bounds, apps, &displays, &list) {
-            AppCoverage::Uncertain => return CheckResult::Unavailable,
-            AppCoverage::Excluded => return CheckResult::Changed,
+            AppCoverage::Uncertain => return Preflight::Decided(CheckResult::Unavailable),
+            AppCoverage::Excluded => return Preflight::Decided(CheckResult::Changed),
             AppCoverage::Covered => {}
         }
     }
-    let Some((window, identity)) = window_in_list(&list, &displays, apps, None, false) else {
-        return CheckResult::Unavailable;
+    let mut focus = confirmed_pid.map_or(FocusCheck::Strict(None), FocusCheck::Confirmed);
+    let Some((window, identity)) = window_in_list(&list, &displays, apps, None, false, &mut focus)
+    else {
+        return match focus {
+            FocusCheck::Strict(Some(pid)) => Preflight::ConfirmFrontmost(pid),
+            _ => Preflight::Decided(CheckResult::Unavailable),
+        };
     };
     let binding = driver.binding();
     let live = SurfaceEvidence {
@@ -921,14 +1010,16 @@ pub(super) fn preflight(driver: &MacDesktop, target: &TargetBinding) -> CheckRes
             visible_frame_bounds: None,
         }),
         hit: point.and_then(|point| {
-            window_in_list(&list, &displays, apps, Some(point), false).map(|(_, hit)| hit)
+            let mut hit_focus = FocusCheck::Strict(None);
+            window_in_list(&list, &displays, apps, Some(point), false, &mut hit_focus)
+                .map(|(_, hit)| hit)
         }),
     };
     let sampled = target.anchor.map(|anchor| viewport::ResolvedPoint {
         anchor,
         region: None,
     });
-    target.check(binding.kind, None, &live, sampled.as_ref())
+    Preflight::Decided(target.check(binding.kind, None, &live, sampled.as_ref()))
 }
 
 #[cfg(test)]
@@ -1104,6 +1195,7 @@ mod tests {
     #[link(name = "deskdive_capture_fixture", kind = "static")]
     unsafe extern "C" {
         fn dd_test_anchor_window(kind: u32) -> CFRef;
+        fn dd_test_dock_window(kind: u32) -> CFRef;
         fn dd_test_filter_orders_uses_by_batch() -> bool;
         fn dd_test_capture(
             screens: *mut Screenshot,
@@ -1122,12 +1214,79 @@ mod tests {
         for kind in 1..=4 {
             let overlay = OwnedCF(unsafe { dd_test_anchor_window(kind) });
             let list = CFArray::from_copyable(&[overlay.0, document.0]);
-            let hit = window_in_list(&list, &[], &[], Some(CGPoint::new(5., 5.)), false);
+            let mut focus = FocusCheck::Strict(None);
+            let hit = window_in_list(
+                &list,
+                &[],
+                &[],
+                Some(CGPoint::new(5., 5.)),
+                false,
+                &mut focus,
+            );
             assert_eq!(
                 hit.map(|(_, identity)| identity.id),
                 (kind == 1).then(|| "100".to_owned()),
                 "overlay {kind}"
             );
+        }
+    }
+
+    #[test]
+    fn inactive_full_display_dock_backdrop_passes_through_while_other_dock_surfaces_block() {
+        let _pool = Pool::new();
+        let document = OwnedCF(unsafe { dd_test_anchor_window(0) });
+        let screens = [display(0., 0., 2.)];
+        let probe = |kind, stub: (&str, bool), apps: &[String]| {
+            TEST_APP_INFO.with(|cell| *cell.borrow_mut() = Some((stub.0.to_owned(), stub.1)));
+            let overlay = OwnedCF(unsafe { dd_test_dock_window(kind) });
+            let list = CFArray::from_copyable(&[overlay.0, document.0]);
+            let mut focus = FocusCheck::Strict(None);
+            let result = window_in_list(
+                &list,
+                &screens,
+                apps,
+                Some(CGPoint::new(5., 5.)),
+                false,
+                &mut focus,
+            );
+            TEST_APP_INFO.with(|cell| *cell.borrow_mut() = None);
+            result.map(|(_, identity)| identity.id)
+        };
+        // Localized owner with absent title (macOS 15+) and English "Dock" title both pass through.
+        assert_eq!(probe(0, ("com.apple.dock", false), &[]), Some("100".into()));
+        assert_eq!(probe(1, ("com.apple.dock", false), &[]), Some("100".into()));
+        // Smaller Dock surface, titled Dock overlay, wrong layer, active Dock, spoofed bundle, or excluded Dock all block.
+        assert_eq!(probe(2, ("com.apple.dock", false), &[]), None);
+        assert_eq!(probe(3, ("com.apple.dock", false), &[]), None);
+        assert_eq!(probe(4, ("com.apple.dock", false), &[]), None);
+        assert_eq!(probe(0, ("com.apple.dock", true), &[]), None);
+        assert_eq!(probe(1, ("com.example.spoof", false), &[]), None);
+        assert_eq!(
+            probe(0, ("com.apple.dock", false), &["com.apple.dock".into()]),
+            None
+        );
+    }
+
+    #[test]
+    fn frontmost_mismatch_records_pid_for_bounded_confirmation_and_rejects_other_pids() {
+        let _pool = Pool::new();
+        let document = OwnedCF(unsafe { dd_test_anchor_window(0) });
+        let list = CFArray::from_copyable(&[document.0]);
+        let own = std::process::id() as i32;
+        let mut strict = FocusCheck::Strict(None);
+        let initial = window_in_list(&list, &[], &[], None, false, &mut strict);
+        // When this test process is not frontmost, strict mode records our PID
+        // for AX confirmation; confirmed mode accepts only that exact PID.
+        if initial.is_none() {
+            assert!(matches!(strict, FocusCheck::Strict(Some(pid)) if pid == own));
+            let mut confirmed = FocusCheck::Confirmed(own);
+            assert_eq!(
+                window_in_list(&list, &[], &[], None, false, &mut confirmed)
+                    .map(|(_, identity)| identity.id),
+                Some("100".into())
+            );
+            let mut wrong = FocusCheck::Confirmed(own + 1);
+            assert!(window_in_list(&list, &[], &[], None, false, &mut wrong).is_none());
         }
     }
 

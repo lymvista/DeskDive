@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>Direct v0.5.1 archives, SHA256SUMS verification, and OS first-run notes</summary>
+<summary>Direct v0.5.2 archives, SHA256SUMS verification, and OS first-run notes</summary>
 
 | Platform | Archive (`SHA256SUMS` alongside) | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: Release builds ship via GitHub Actions while production signing completes setup; verify checksums against [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**: Release builds ship via GitHub Actions while production signing completes setup; verify checksums against [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**: Unsigned and not notarized yet. Run `xattr -d com.apple.quarantine "$(command -v deskdive)"` after verifying checksums, then grant Screen Recording and Accessibility. [docs/macos.md](docs/macos.md)
 - **Linux X11 / Wayland**: Includes `--features wayland`, targets `GLIBC 2.39` (Ubuntu 24.04). KDE Plasma users run `deskdive register` once. [docs/wayland.md](docs/wayland.md)
 - Official downloads live only on GitHub Releases and `deskdive.dev`. Signing status: [SECURITY.md](SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![DeskDive official release binary sizes and native platform timings](assets/deskdive-benchmarks.png)
 
-Official stripped release binaries span **`14.4-18.8 MiB`** across Linux, macOS, and Windows, all below the `25 MiB` ceiling.
+Official stripped release binaries span **`14.8-19.5 MiB`** across Linux, macOS, and Windows, all below the `25 MiB` ceiling.
 
 | Platform | Binary size | Measured highlights | Current scope |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p capture, `10.74 ms` Stop ack | Full capture, input, HUD, and local Confirm |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` scaling | Capture-only; native input pending hardware pass |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` takeover, `60.7 ms` Vision OCR | Native capture and scaling; USB HID pending |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` Escape release, `69.1 ms` UIA focus check | Native capture and input; hardware details in docs |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p capture, `10.74 ms` Stop ack | Full capture, input, HUD, and local Confirm |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` scaling | Capture-only; native input pending hardware pass |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` takeover, `60.7 ms` Vision OCR | Native capture and scaling; USB HID pending |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` Escape release, `69.1 ms` UIA focus check | Native capture and input; hardware details in docs |
 
 Complete build matrices, test suites, and hardware-gated limits: [docs/benchmarks.md](docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 

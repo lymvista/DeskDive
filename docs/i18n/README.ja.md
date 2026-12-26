@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>v0.5.1 直リンクアーカイブ・SHA256SUMS 検証・初回起動メモ</summary>
+<summary>v0.5.2 直リンクアーカイブ・SHA256SUMS 検証・初回起動メモ</summary>
 
 | プラットフォーム | アーカイブ（`SHA256SUMS` 同梱） | ターゲット |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**：正式署名の準備中は GitHub Actions ビルドをチェックサム付きで配布します。照合先： [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**：正式署名の準備中は GitHub Actions ビルドをチェックサム付きで配布します。照合先： [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**：未署名・未公証です。照合後に `xattr -d com.apple.quarantine "$(command -v deskdive)"` を実行し、画面収録とアクセシビリティを許可してください。 [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**：`--features wayland` 同梱、`GLIBC 2.39`（Ubuntu 24.04）基準。KDE Plasma は初回のみ `deskdive register` が必要です。 [docs/wayland.md](../../docs/wayland.md)
 - 公式配布は GitHub Releases と `deskdive.dev` のみです。署名状況： [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![DeskDive 公式リリースバイナリのサイズと各プラットフォーム計測値](../../assets/deskdive-benchmarks.png)
 
-公式の精簡リリースバイナリは **`14.4-18.8 MiB`** で、すべて上限 `25 MiB` を下回ります。
+公式の精簡リリースバイナリは **`14.8-19.5 MiB`** で、すべて上限 `25 MiB` を下回ります。
 
 | プラットフォーム | バイナリサイズ | 実測ハイライト | 対応範囲 |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p 取得、`10.74 ms` Stop 応答 | 取得・入力・HUD・Confirm 全対応 |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`、Sway `1.0-1.5x` 拡大縮小 | 取得のみ；入力は実機検証待ち |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` 解放、`60.7 ms` Vision OCR | ネイティブ取得と拡大縮小；USB HID 未測 |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` Escape 解放、`69.1 ms` UIA フォーカス確認 | ネイティブ取得・入力；詳細はベンチマーク文書参照 |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p 取得、`10.74 ms` Stop 応答 | 取得・入力・HUD・Confirm 全対応 |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`、Sway `1.0-1.5x` 拡大縮小 | 取得のみ；入力は実機検証待ち |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` 解放、`60.7 ms` Vision OCR | ネイティブ取得と拡大縮小；USB HID 未測 |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` Escape 解放、`69.1 ms` UIA フォーカス確認 | ネイティブ取得・入力；詳細はベンチマーク文書参照 |
 
 全ビルド一覧・テスト詳細・実機制限：[docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/)。
 

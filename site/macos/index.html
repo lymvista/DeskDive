@@ -99,12 +99,12 @@
       <div class="wrap">
         <div class="article-section">
           <h2>Install and verify on macOS</h2>
-          <p>Both <code>aarch64-apple-darwin</code> (Apple Silicon) and <code>x86_64-apple-darwin</code> (Intel) archives target macOS 11.0+ (<code>MACOSX_DEPLOYMENT_TARGET=11.0</code>). In release <code>v0.5.1</code>, unpacked binaries measure 14.358 MiB (Apple Silicon, <code>15,055,504 B</code>) and 15.428 MiB (Intel, <code>16,177,272 B</code>).</p>
+          <p>Both <code>aarch64-apple-darwin</code> (Apple Silicon) and <code>x86_64-apple-darwin</code> (Intel) archives target macOS 11.0+ (<code>MACOSX_DEPLOYMENT_TARGET=11.0</code>). In release <code>v0.5.2</code>, unpacked binaries measure 14.800 MiB (Apple Silicon, <code>15,519,360 B</code>) and 15.876 MiB (Intel, <code>16,646,736 B</code>).</p>
           <div class="code-panel">
             <div class="code-panel-head"><span>Shell installer (detects arm64 / x86_64, verifies SHA256SUMS)</span><button class="copy-btn" type="button" data-copy-target="mac-inst">Copy</button></div>
             <pre id="mac-inst"><code>curl -fsSL https://deskdive.dev/install.sh | sh</code></pre>
           </div>
-          <p>For manual archive verification commands and checksum mismatch steps, see <a href="../verify-downloads/">Official Downloads &amp; Verification</a>. To build from source with Rust 1.89+, run <code>cargo install --locked --git https://github.com/lymvista/DeskDive --tag v0.5.1</code>.</p>
+          <p>For manual archive verification commands and checksum mismatch steps, see <a href="../verify-downloads/">Official Downloads &amp; Verification</a>. To build from source with Rust 1.89+, run <code>cargo install --locked --git https://github.com/lymvista/DeskDive --tag v0.5.2</code>.</p>
           <div class="callout">
             <strong>Unsigned macOS binary notice</strong>
             <p>macOS release archives are currently unsigned and not notarized. Gatekeeper may prompt when running a downloaded binary. Always verify <code>SHA256SUMS</code> first before removing quarantine attributes or authorizing execution.</p>

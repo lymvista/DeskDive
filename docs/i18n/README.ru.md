@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>Прямые архивы v0.5.1, проверка SHA256SUMS и заметки первого запуска</summary>
+<summary>Прямые архивы v0.5.2, проверка SHA256SUMS и заметки первого запуска</summary>
 
 | Платформа | Архив (рядом `SHA256SUMS`) | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: Пока настраивается рабочая подпись, сборки выходят из GitHub Actions с проверкой [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**: Пока настраивается рабочая подпись, сборки выходят из GitHub Actions с проверкой [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**: Пока без подписи и нотаризации. После проверки хеша выполните `xattr -d com.apple.quarantine "$(command -v deskdive)"` и выдайте права Запись экрана и Универсальный доступ. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: Включает `--features wayland`, база `GLIBC 2.39` (Ubuntu 24.04). В KDE Plasma один раз запустите `deskdive register`. [docs/wayland.md](../../docs/wayland.md)
 - Официальные загрузки только на GitHub Releases и `deskdive.dev`. Статус подписи: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![Размеры официальных релизных сборок DeskDive и тайминги платформ](../../assets/deskdive-benchmarks.png)
 
-Официальные релизные бинарники занимают **`14.4-18.8 MiB`**, все ниже лимита `25 MiB`.
+Официальные релизные бинарники занимают **`14.8-19.5 MiB`**, все ниже лимита `25 MiB`.
 
 | Платформа | Размер | Ключевые замеры | Текущий охват |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p, `10.74 ms` Stop | Захват, ввод, HUD и локальный Confirm |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway масштаб `1.0-1.5x` | Только захват; нативный ввод ждёт железа |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` отпуск, Vision OCR `60.7 ms` | Нативный захват и масштаб; USB HID не проверен |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` отпуск Escape, `69.1 ms` фокус UIA | Нативный захват и ввод; детали в документации |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p, `10.74 ms` Stop | Захват, ввод, HUD и локальный Confirm |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway масштаб `1.0-1.5x` | Только захват; нативный ввод ждёт железа |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` отпуск, Vision OCR `60.7 ms` | Нативный захват и масштаб; USB HID не проверен |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` отпуск Escape, `69.1 ms` фокус UIA | Нативный захват и ввод; детали в документации |
 
 Полная таблица сборок, тестов и ограничений железа: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 

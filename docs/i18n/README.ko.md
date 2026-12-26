@@ -1,61 +1,37 @@
+---
+name: deskdive
+description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도구. 21 MiB 미만 단일 바이너리로 물리 입력 일시 정지, 로컬 Confirm, stdio MCP를 지원합니다.
+---
+
 <div align="center">
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../../assets/deskdive-logo-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="../../assets/deskdive-logo-light.png">
-  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="300">
+  <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-# DeskDive
+<p><strong>21 MiB 미만의 단일 Rust 바이너리로 어떤 AI 모델이나 코딩 Agent에도 네이티브 데스크톱 제어 능력을 제공합니다.</strong></p>
 
-**Linux, macOS, Windows에서 어떤 AI 모델이나 코딩 Agent에도 네이티브 데스크톱 제어 능력을 제공합니다.**
-**단일 경량 Rust 바이너리(`<= 21 MiB`). 모델 자유. 물리 입력 시 일시 정지, 로컬 Confirm은 MCP 외부에 격리됩니다.**
-
-<sub>v0.4에서 업그레이드하시나요? <a href="https://deskdive.dev/notes/v0-5-architecture/ko/">v0.5.0 아키텍처 및 업그레이드 안내</a>를 참고하세요.</sub>
-
-<p>
-  <a href="../../README.md">English</a> |
-  <a href="../../README.zh-CN.md">简体中文</a> |
-  <a href="../../docs/i18n/README.de.md">Deutsch</a> |
-  <a href="../../docs/i18n/README.ja.md">日本語</a> |
-  <strong>한국어</strong> |
-  <a href="../../docs/i18n/README.es.md">Español</a> |
-  <a href="../../docs/i18n/README.pt-BR.md">Português</a> |
-  <a href="../../docs/i18n/README.ru.md">Русский</a>
-</p>
+<p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <strong>한국어</strong> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
 <p>
   <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>
   <a href="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/lymvista/DeskDive/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="../../Cargo.toml"><img alt="Rust" src="https://img.shields.io/badge/Rust-111214?style=flat-square&amp;logo=rust&amp;logoColor=white"></a>
   <a href="../../LICENSE-MIT"><img alt="MIT / Apache-2.0" src="https://img.shields.io/badge/MIT%20%2F%20Apache--2.0-111214?style=flat-square"></a>
   <a href="https://deskdive.dev/"><img alt="Linux · macOS · Windows" src="https://img.shields.io/badge/Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-262B36?style=flat-square"></a>
   <a href="https://deskdive.dev/ko/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
-<p>
-  <a href="https://deskdive.dev/mcp-coding-agents/"><img alt="MCP" src="https://img.shields.io/badge/MCP-D94E28?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Claude Code" src="https://img.shields.io/badge/Claude%20Code-1F242D?style=flat-square&amp;logo=anthropic&amp;logoColor=white"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Codex" src="https://img.shields.io/badge/Codex-1F242D?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Cursor" src="https://img.shields.io/badge/Cursor-1F242D?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="OpenCode" src="https://img.shields.io/badge/OpenCode-1F242D?style=flat-square"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Copilot" src="https://img.shields.io/badge/Copilot-1F242D?style=flat-square&amp;logo=githubcopilot&amp;logoColor=white"></a>
-  <a href="../../skills/deskdive/SKILL.md"><img alt="Antigravity" src="https://img.shields.io/badge/Antigravity-1F242D?style=flat-square"></a>
-  <a href="../../docs/configuration.md"><img alt="Ollama" src="https://img.shields.io/badge/Ollama-1F242D?style=flat-square&amp;logo=ollama&amp;logoColor=white"></a>
-  <a href="../../docs/configuration.md"><img alt="DeepSeek" src="https://img.shields.io/badge/DeepSeek-1F242D?style=flat-square"></a>
-  <a href="../../docs/configuration.md"><img alt="Gemini" src="https://img.shields.io/badge/Gemini-1F242D?style=flat-square&amp;logo=googlegemini&amp;logoColor=white"></a>
-</p>
-
-<p><sub><strong>공식 웹사이트 및 다운로드:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> 및 <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub></p>
 
 <img alt="Google Chrome과 Excalidraw를 제어하는 DeskDive: HUD 제외, 로컬 Confirm, 즉시 중지" src="../../assets/deskdive-demo.gif" width="880">
 
-<sub>X11 실행 데모: HUD는 프레임에서 제외되고 캔버스 초기화는 로컬 <code>Confirm action?</code>에서 대기합니다. Stop <code>10.74 ms</code>, Cancel <code>15.89 ms</code>.</sub>
+<sub>실제 실행 화면: HUD는 스크린샷에서 숨겨지고 위험 작업은 로컬 확인 창에서 멈추며, 중지는 약 11 ms 안에 반응합니다.</sub>
 
 </div>
 
-- **사용자 입력이 자동 실행보다 우선합니다.** 마우스나 키보드를 움직이면 즉시 일시 정지하고 눌린 키를 해제합니다. `Confirm` 카드는 로컬 클릭만 허용되며 MCP로 승인할 수 없습니다.
-- **브라우저 런타임 없는 네이티브 데몬.** `MIT-SHM`, `ScreenShot2`, `ScreenCaptureKit`, `Win32`를 직접 호출하며 기본 설정에 CUDA가 필요 없습니다.
-- **기존 Agent 연동 및 단독 실행 모두 지원.** stdio MCP로 6개 호스트에 연결하거나 설치된 포그라운드 CLI를 실행하고, `Ollama`로 오프라인 실행할 수 있습니다.
+- **제어권은 항상 사용자에게 있습니다.** 마우스나 키보드를 움직이면 즉시 일시 정지하고 눌린 키를 해제합니다. `Confirm` 창은 로컬 클릭만 허용되며 MCP로 우회할 수 없습니다.
+- **브라우저 런타임 없는 네이티브 속도.** `21 MiB` 미만의 단일 Rust 바이너리가 OS와 직접 통신하며 Electron과 GPU가 필요 없습니다.
+- **기존 워크플로우에 바로 연결.** stdio MCP로 6개 호스트에 연결하거나 설치된 CLI를 실행하고, `Ollama`로 오프라인 실행할 수 있습니다.
 
 ---
 
@@ -68,6 +44,13 @@
 ```text
 Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
 ```
+
+#### Agent에게 이렇게 요청해 보세요
+
+- "열려 있는 브라우저 탭에서 좁은 화면일 때 사이드바가 겹치는 원인을 찾고 CSS를 수정해 줘."
+- "로컬 앱 설정 창을 열어 내보내기 흐름을 점검하고 동작하지 않는 컨트롤을 알려 줘."
+- "Guide 모드에서 아무것도 클릭하지 말고 프록시 설정 위치만 화면에 표시해 줘."
+- "빌드가 실행 중인 터미널을 지켜보다가 끝나거나 오류가 나면 알려 줘."
 
 ### 직접 설치 및 확인(API 키 불필요)
 
@@ -108,12 +91,14 @@ deskdive doctor --json
 
 </details>
 
+<sub>v0.4에서 업그레이드하시나요? <a href="https://deskdive.dev/notes/v0-5-architecture/ko/">v0.5.0 아키텍처 및 업그레이드 안내</a>를 참고하세요.</sub>
+
 ### 4가지 사용 방법
 
 ![코딩 Agent와 DeskDive를 연결하는 두 가지 방향: 인바운드 stdio MCP와 아웃바운드 포그라운드 CLI](../../assets/deskdive-agent-flow.png)
 
 1. **코딩 Agent에 MCP 데스크톱 도구 연결**: `deskdive connect claude-code`(`codex`, `opencode`, `cursor`, `antigravity`, `github-copilot` 지원; 도구 6개, 최대 12단계 `workflow_v1`).
-2. **설치된 포그라운드 Agent 실행**: `agent_shell`에서 14개 프리셋과 `custom` 제공(기존 인증 유지, `dsh`는 `connect dsh` 없음, `cline`은 `desktop = "off"` 필수).
+2. **설치된 포그라운드 Agent 실행**: `agent_shell`에서 14개 프리셋과 `custom` 제공(기존 인증 유지. CLI별 호환 정보는 [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes) 참고).
 3. **로컬 Ollama 오프라인 실행**: `brain`을 `http://127.0.0.1:11434`로 지정하고 `max_session_micro_usd = 0`으로 과금 클라우드 호출을 차단하며 기본 로컬 `motor`/`verify` 유지([로컬 설정](https://deskdive.dev/local-first/) · [비용 한도](https://deskdive.dev/skydive-cost-math/)).
 4. **실시간 음성, 주석, Guide 모드**: 화면을 강조 표시만 하고 클릭하지 않습니다(모드 변경 전 입력 없음).
 
@@ -129,16 +114,18 @@ deskdive doctor --json
 
 ## 4개 데스크톱 환경 검증 요약
 
-`acc5e6b` 참조 빌드는 **`14.3-18.1 MiB`**(상한 `21 MiB`, `Cargo.lock` `392`개 패키지; 공식 Windows 배포본은 `msvc`, 아래 `15.191 MiB`는 GNU 참조치).
+![DeskDive 공식 릴리스 바이너리 크기 및 플랫폼 측정값](../../assets/deskdive-benchmarks.png)
 
-| 환경 | 참고 크기 | 측정 요약 | 지원 범위 |
+공식 릴리스 바이너리 크기는 **`14.4-18.8 MiB`**이며 모두 상한 `21 MiB` 미만입니다.
+
+| 플랫폼 | 바이너리 크기 | 측정 요약 | 지원 범위 |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.182 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop, `2,791/0/12`(`X11 :98`, `066d12e`) | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
-| **Linux Wayland** | `18.057 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0 <-> 1.5` | 캡처 전용; 입력 및 `evdev` 실기기 대기 |
-| **macOS ARM64** | `14.342 MiB` | `5.57-10.63 ms p50` 해제, M4 Vision OCR `60.7 ms` | ScreenCaptureKit 축소; USB HID 미측정 |
-| **Windows x64** | `15.191 MiB`(GNU 참조) | `2.57 ms` QMP Esc, `69.09 ms` UIA FocusedEntry | WGC/GDI 비교 `unmeasured`; 배포본은 `msvc` |
+| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답 | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
+| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` 배율 | 캡처 전용; 네이티브 입력 실기기 대기 |
+| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` 해제, `60.7 ms` Vision OCR | 네이티브 캡처 및 배율; USB HID 미측정 |
+| **Windows x64** | `18.76 MiB` | `2.6 ms` Escape 해제, `69.1 ms` UIA 포커스 확인 | 네이티브 캡처·입력; 세부 한계는 문서 참고 |
 
-전체 6개 빌드와 미측정 한계: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
+전체 빌드 표, 테스트 내역, 하드웨어 한계: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 
 ---
 
@@ -146,7 +133,7 @@ deskdive doctor --json
 
 ![DeskDive 4계층 아키텍처](../../assets/deskdive-how-it-works.png)
 
-모델 외부에 안전 장치를 두는 4계층 구조입니다. 진입 계층(`ui`, `mcp`, `agent_shell`, CLI, HUD), 단일 작성자 데몬(`0700` 디렉터리 내 `0600` Unix 소켓 또는 SID 제한 Named Pipe) + `PolicyGate`, 5역할 라우터와 `workflow_v1`, 4개 네이티브 백엔드 및 선택형 `ExternalSurface`/`Frame Tap`. [docs/architecture.md](../../docs/architecture.md) 참고.
+DeskDive는 안전 검사를 모델 바깥에 둡니다. UI, CLI, MCP 호스트, 포그라운드 Agent의 모든 요청은 단일 로컬 데몬을 거쳐 권한과 로컬 `Confirm`을 확인한 뒤 모델과 네이티브 OS 백엔드로 전달됩니다. [docs/architecture.md](../../docs/architecture.md)를 참고하세요.
 
 ---
 
@@ -165,8 +152,6 @@ deskdive doctor --json
 
 ## DeskDive vs OpenAI Skydive
 
-![DeskDive 측정 빌드 및 플랫폼 지연 시간](../../assets/deskdive-benchmarks.png)
-
 | 항목 | DeskDive | OpenAI Skydive |
 | --- | --- | --- |
 | 라이선스 | `MIT OR Apache-2.0` | 독점 상용 |
@@ -182,7 +167,7 @@ deskdive doctor --json
 ## 자주 묻는 질문
 
 - **GPU나 유료 API 키가 필요한가요?** 아니요. `self-check`, `doctor`, 기본 `motor`/`verify`는 CUDA가 필요 없으며 `Ollama`로 오프라인 실행됩니다.
-- **기존 코딩 Agent를 대체하나요?** 아니요. 기존 설정을 유지하며 `deskdive mcp`를 연결하거나 설치된 CLI를 실행합니다(`dsh`는 `connect dsh` 없음, `cline`은 `desktop = "off"`).
+- **기존 코딩 Agent를 대체하나요?** 아니요. 기존 설정을 유지하며 `deskdive mcp`를 연결하거나 설치된 CLI를 실행합니다. CLI별 호환 정보: [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes).
 - **Wayland, macOS, Windows 지원 범위는?** X11 전체 지원, Wayland 캡처 전용, macOS·Windows 네이티브 지원(미측정 항목: [docs/benchmarks.md](../../docs/benchmarks.md)).
 - **어떤 데이터가 기기 밖으로 나가나요?** `127.0.0.1`, `::1`, `localhost`만 기기 안에 남습니다. 상세: [what-leaves-your-computer](https://deskdive.dev/what-leaves-your-computer/).
 - **MCP가 Confirm을 대신 누를 수 있나요?** 아니요. 로컬 HUD 클릭이 필수입니다. `Unattended`는 로컬 시작 전용이며 차단 규칙과 보호 입력은 유지됩니다.
@@ -195,3 +180,19 @@ deskdive doctor --json
 - **가이드**: [Architecture](../../docs/architecture.md) · [Configuration](../../docs/configuration.md) · [CLI &amp; TUI](../../docs/cli-and-tui.md) · [Host Protocol](../../docs/host-protocol.md) · [Realtime](../../docs/realtime.md) · [Session Events](../../docs/session-events.md) · [Benchmarks](../../docs/benchmarks.md) · [macOS](../../docs/macos.md) · [Windows](../../docs/windows.md) · [Wayland &amp; X11](../../docs/wayland.md)
 - **웹 및 AI**: [deskdive.dev](https://deskdive.dev/ko/) · [v0.5.0 Note](https://deskdive.dev/notes/v0-5-architecture/ko/) · [Privacy](https://deskdive.dev/what-leaves-your-computer/) · [`latest.json`](https://deskdive.dev/latest.json) · [`llms.txt`](https://deskdive.dev/llms.txt) · [`SKILL.md`](../../skills/deskdive/SKILL.md)
 - **커뮤니티**: [Discussions](https://github.com/lymvista/DeskDive/discussions) · [CONTRIBUTING.md](../../CONTRIBUTING.md) · [GOVERNANCE.md](../../GOVERNANCE.md) · [CODE_OF_CONDUCT.md](../../CODE_OF_CONDUCT.md) · [ACCESSIBILITY.md](../../ACCESSIBILITY.md) · [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status) · [NOTICE](../../NOTICE) · [`MIT`](../../LICENSE-MIT) OR [`Apache-2.0`](../../LICENSE-APACHE)
+
+<sub><strong>공식 웹사이트 및 다운로드:</strong> <a href="https://deskdive.dev/">deskdive.dev</a> 및 <a href="https://github.com/lymvista/DeskDive/releases">GitHub Releases</a>.</sub>
+
+---
+
+## Star History
+
+DeskDive가 도움이 되었다면 저장소에 Star를 눌러 응원해 주세요.
+
+<a href="https://www.star-history.com/#lymvista/DeskDive&amp;Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date&amp;theme=dark">
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=lymvista/DeskDive&amp;type=Date">
+  </picture>
+</a>

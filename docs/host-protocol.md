@@ -110,6 +110,12 @@ Standard execution applies the active review policy. Guide refuses workflows. Dr
 
 With `shell_v1` in `StatusCurrent`, select a configured profile or pass an empty profile to select the local Brain. A caller generates a UUID for `Start` and uses the same ID for `Read` or `Cancel`. If the acknowledgement is lost, read the result without replaying Start. Only one terminal reply is retained until the next accepted start or reset. Status contains no reply text. A required callback must use the invocation's `mcp --attach-only` binding. An absent or stale Owner ends the callback.
 
+#### Host and preset compatibility notes
+
+- `deskdive connect <host>` configures the 6 supported MCP hosts (`claude-code`, `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`).
+- `dsh` has no `deskdive connect dsh` command; use it via the `agent_shell` preset or manual stdio MCP configuration.
+- `cline` does not accept MCP desktop delivery in `agent_shell` and requires `desktop = "off"`.
+
 ## 4. `RefusalCode` and `PolicyDecision`
 
 Exact `RefusalCode` values (`snake_case`):

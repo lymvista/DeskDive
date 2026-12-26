@@ -519,7 +519,11 @@ Ollama Cloud credentials: only HTTPS requests targeting `ollama.com` resolve the
 
 ## Optional local recording, screenshots, watch, and EOT
 
-- `[recording]` (human-initiated only via CLI/TUI/popover; never exposed to AI models or MCP): `output_dir`, `include_hud` (`true` by default), `max_disk_mb` (optional cap; old recordings are never auto-deleted).
+- **Live video streams stay in memory**: macOS reusable ScreenCaptureKit observation streams (`[screenshots] macos_stream_idle_secs`), realtime video frames sent to live models, and local `frame_tap` streams never write video files to local disk.
+- `[recording]` (human-initiated only via CLI/TUI/popover; never exposed to AI models or MCP): `output_dir`, `include_hud` (`true` by default), `max_disk_mb` (optional disk cap), and opt-in automatic history cleanup:
+  - `auto_cleanup` (`false` by default): when `false`, existing recordings are never auto-deleted and reaching `max_disk_mb` fails or stops cleanly with `DiskFull`. When `true`, DeskDive automatically prunes older completed DeskDive-managed regular files (`deskdive-YYYYMMDD-HHMMSS*.mp4`, ordered by their UTC filename timestamp) before starting a recording, when hitting `max_disk_mb` during capture, and upon finalization. Unrelated user files, symlinks, subdirectories, and active `.part.mp4`/sidecar files are never deleted.
+  - `max_files`: optional non-negative integer cap on retained completed DeskDive recordings when `auto_cleanup = true` (set `0` to discard completed recordings on stop so no local videos remain).
+  - `max_age_hours`: optional positive integer (`>= 1`) retention age in hours when `auto_cleanup = true`.
 - `[screenshots]` (Still Export, off by default): set `dir` to enable one clean frame export per turn via `save_screenshot` in `"standard"` or `"step_confirm"`. Paths and image bytes never enter model feedback or memory.
 - `[watch]`: optional passive monitor (`enabled = false`, `interval_ms = 2000`, `allow_remote = false`, optional `max_calls`, `condition`).
 - `[control.speech_eot]`: optional external HTTP end-of-turn sidecar (`enabled = false`, optional `endpoint`, `timeout_ms`, `threshold`).

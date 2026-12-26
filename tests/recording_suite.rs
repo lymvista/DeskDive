@@ -7,12 +7,15 @@ use std::{
 
 use deskdive::{
     audio::{AudioTap, TapSource},
-    config::RecordingSettings,
+    config::{AppConfig, RecordingSettings},
     overlay::hud_snapshot::Exclusion,
     recording::{
         ActiveRecordingSession, FakeRecordingBackend, RecordingBackend, RecordingController,
         RecordingError, RecordingErrorCode, RecordingStartRequest, RecordingState, RecordingStatus,
-        audio::AudioMixer, storage::RecordingFile,
+        audio::AudioMixer,
+        storage::{
+            CleanupSummary, RecordingFile, cleanup_recordings, parse_managed_recording_name,
+        },
     },
 };
 use tokio::sync::watch;
@@ -289,6 +292,205 @@ fn opt_in_cap_counts_active_part_and_sidecars_once_and_retains_existing_files() 
     );
     assert_eq!(fs::read(movie).unwrap(), vec![7; 1024 * 1024 - 4]);
     assert_eq!(fs::read(sidecar).unwrap(), [3, 4]);
+}
+
+fn cleanup_cfg(
+    dir: &Path,
+    auto_cleanup: bool,
+    max_files: Option<u32>,
+    max_age_hours: Option<u64>,
+    max_disk_mb: Option<u64>,
+) -> RecordingSettings {
+    RecordingSettings {
+        auto_cleanup,
+        max_files,
+        max_age_hours,
+        max_disk_mb,
+        ..settings(dir)
+    }
+}
+
+#[test]
+fn auto_cleanup_parser_policies_and_safety_boundaries() {
+    assert_eq!(
+        parse_managed_recording_name("deskdive-20000229-123456.mp4"),
+        Some((951_827_696, 1))
+    );
+    assert_eq!(
+        parse_managed_recording_name("deskdive-20000229-123456-2.mp4"),
+        Some((951_827_696, 2))
+    );
+    assert_eq!(
+        parse_managed_recording_name("deskdive-20000229-123456-10.mp4"),
+        Some((951_827_696, 10))
+    );
+    for bad in [
+        "old.mp4",
+        "deskdive-custom.mp4",
+        ".deskdive-20000229-123456-123.part.mp4",
+        "deskdive-20010229-123456.mp4",
+        "deskdive-20000229-240000.mp4",
+        "deskdive-20000229-123456-1.mp4",
+        "deskdive-20000229-123456-02.mp4",
+    ] {
+        assert_eq!(parse_managed_recording_name(bad), None, "{bad}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let files = [
+        "vacation.mp4",
+        "deskdive-20250101-000000.mp4",
+        "deskdive-20250102-000000.mp4",
+        "deskdive-20250102-000000-2.mp4",
+        "deskdive-20250102-000000-10.mp4",
+        "deskdive-20990101-000000.mp4",
+    ]
+    .map(|n| dir.path().join(n));
+    for f in &files {
+        fs::write(f, vec![5u8; 64]).unwrap();
+    }
+    let now = UNIX_EPOCH
+        + Duration::from_secs(
+            parse_managed_recording_name("deskdive-20250102-120000.mp4")
+                .unwrap()
+                .0,
+        );
+
+    // Disabled by default: never deletes even when limits are set.
+    let off = cleanup_cfg(dir.path(), false, Some(0), Some(1), Some(1));
+    assert_eq!(
+        cleanup_recordings(dir.path(), &off, now).unwrap(),
+        CleanupSummary::default()
+    );
+    assert!(files[1].exists());
+
+    // Age drops 36h-old file; keeps 12h-old, future-dated, and non-DeskDive files.
+    let by_age = cleanup_cfg(dir.path(), true, None, Some(24), None);
+    assert_eq!(
+        cleanup_recordings(dir.path(), &by_age, now)
+            .unwrap()
+            .removed_files,
+        1
+    );
+    assert!(!files[1].exists() && files[2].exists() && files[5].exists() && files[0].exists());
+
+    // Numeric suffix order keeps -10 and future when max_files = 2.
+    let by_count = cleanup_cfg(dir.path(), true, Some(2), None, None);
+    assert_eq!(
+        cleanup_recordings(dir.path(), &by_count, now)
+            .unwrap()
+            .removed_files,
+        2
+    );
+    assert!(
+        !files[2].exists()
+            && !files[3].exists()
+            && files[4].exists()
+            && files[5].exists()
+            && files[0].exists()
+    );
+
+    // Config validation: max_files = 0 allowed, max_age_hours = 0 rejected.
+    let ok = AppConfig::from_toml_str("version = 1\n[routing]\nbrain = 'disabled'\n[recording]\nauto_cleanup = true\nmax_files = 0\nmax_age_hours = 1\n").unwrap();
+    assert!(
+        ok.recording.auto_cleanup
+            && ok.recording.max_files == Some(0)
+            && ok.recording.max_age_hours == Some(1)
+    );
+    assert!(AppConfig::from_toml_str("version = 1\n[routing]\nbrain = 'disabled'\n[recording]\nauto_cleanup = true\nmax_age_hours = 0\n").is_err());
+}
+
+#[test]
+fn auto_cleanup_disk_cap_and_symlink_safety() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old_m, new_m) = (
+        dir.path().join("deskdive-20250101-000000.mp4"),
+        dir.path().join("deskdive-20250101-000001.mp4"),
+    );
+    fs::write(&old_m, vec![1u8; 600 * 1024]).unwrap();
+    fs::write(&new_m, vec![2u8; 600 * 1024]).unwrap();
+    let cfg = cleanup_cfg(dir.path(), true, None, None, Some(1));
+    let when = UNIX_EPOCH + Duration::from_secs(1_735_689_602);
+    let _part = RecordingFile::prepare(&cfg, when).unwrap();
+    assert!(!old_m.exists() && new_m.exists());
+
+    let user_big = dir.path().join("keep-me.mp4");
+    fs::write(&user_big, vec![3u8; 1024 * 1024]).unwrap();
+    assert_eq!(
+        RecordingFile::prepare(&cfg, when).err().unwrap().code,
+        RecordingErrorCode::DiskFull
+    );
+    assert!(user_big.exists());
+
+    #[cfg(unix)]
+    {
+        let (link_dir, ext_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let target = ext_dir.path().join("outside.mp4");
+        fs::write(&target, b"keep").unwrap();
+        let link = link_dir.path().join("deskdive-20200101-000000.mp4");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let zero = cleanup_cfg(link_dir.path(), true, Some(0), None, None);
+        assert_eq!(
+            cleanup_recordings(link_dir.path(), &zero, when)
+                .unwrap()
+                .removed_files,
+            0
+        );
+        assert!(fs::symlink_metadata(&link).is_ok() && fs::read(&target).unwrap() == b"keep");
+    }
+}
+
+#[tokio::test]
+async fn controller_auto_cleanup_handles_zero_retention_rolling_keep_and_live_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join("deskdive-20240101-000000.mp4");
+    fs::write(&stale, b"stale").unwrap();
+    let ctrl = RecordingController::with_backend(
+        cleanup_cfg(dir.path(), true, Some(0), None, None),
+        None,
+        None,
+        Arc::new(FakeRecordingBackend::default()),
+    );
+    ctrl.start().await.unwrap();
+    assert!(!stale.exists());
+    let done = ctrl.stop().await.unwrap();
+    assert_eq!((done.state, done.last_file), (RecordingState::Idle, None));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    ctrl.update_settings(cleanup_cfg(dir.path(), true, Some(1), None, None));
+    ctrl.start().await.unwrap();
+    let first = PathBuf::from(ctrl.stop().await.unwrap().last_file.unwrap());
+    ctrl.start().await.unwrap();
+    let second = PathBuf::from(ctrl.stop().await.unwrap().last_file.unwrap());
+    assert!(!first.exists() && second.exists() && fs::read_dir(dir.path()).unwrap().count() == 1);
+
+    let live_dir = tempfile::tempdir().unwrap();
+    let old_m = live_dir.path().join("deskdive-20240101-000000.mp4");
+    fs::write(&old_m, vec![11; 1024 * 1024 - 8]).unwrap();
+    let live = RecordingController::with_backend(
+        settings(live_dir.path()),
+        None,
+        None,
+        Arc::new(FakeRecordingBackend::default()),
+    );
+    let mut events = live.subscribe();
+    live.start().await.unwrap();
+    live.update_settings(cleanup_cfg(live_dir.path(), true, None, None, Some(1)));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        events
+            .wait_for(|s| s.state == RecordingState::Recording && s.elapsed_secs.unwrap_or(0) >= 1)
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(!old_m.exists());
+    let finished = live.stop().await.unwrap();
+    assert_eq!(
+        (finished.state, finished.error_code),
+        (RecordingState::Idle, None)
+    );
+    assert!(Path::new(finished.last_file.as_ref().unwrap()).exists());
 }
 
 fn settings(dir: &Path) -> RecordingSettings {

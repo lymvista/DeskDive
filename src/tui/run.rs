@@ -239,8 +239,12 @@ impl Console {
                 let limit = rec.max_disk_mb.map_or_else(
                     || unlimited.to_owned(),
                     |mb| {
-                        let note = unlimited.find(['(', '（']).map_or("", |i| &unlimited[i..]);
-                        format!("{mb} {note}")
+                        if rec.auto_cleanup {
+                            mb.to_string()
+                        } else {
+                            let note = unlimited.find(['(', '（']).map_or("", |i| &unlimited[i..]);
+                            format!("{mb} {note}")
+                        }
                     },
                 );
                 let values = [

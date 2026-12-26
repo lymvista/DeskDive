@@ -177,8 +177,17 @@ impl Coordinator {
                     return;
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let limit = self.settings.lock().unwrap().max_disk_mb;
-                    let error = active.file.check_limit(limit).err();
+                    let settings = self.settings.lock().unwrap().clone();
+                    let mut error = active.file.check_limit(settings.max_disk_mb).err();
+                    if error.as_ref().is_some_and(|e| e.code == Code::DiskFull)
+                        && settings.auto_cleanup
+                    {
+                        error = active
+                            .file
+                            .cleanup(&settings, SystemTime::now())
+                            .and_then(|_| active.file.check_limit(settings.max_disk_mb))
+                            .err();
+                    }
                     if error.is_some() || self.status.borrow().error_code.is_some() {
                         let _ = self.finish(active, error);
                         return;
@@ -294,19 +303,25 @@ impl Coordinator {
             && outcome
                 .as_ref()
                 .is_err_and(|e| e.code == Code::CleanUnsupported);
-        let file = if outcome.is_ok() || clean_prefix {
-            Some(active.file.finalize().inspect_err(|e| self.fail(e))?)
+        let settings = self.settings.lock().unwrap().clone();
+        let finalized = outcome.is_ok() || clean_prefix;
+        let file = if finalized {
+            active
+                .file
+                .finalize_with_cleanup(&settings, SystemTime::now())
+                .inspect_err(|e| self.fail(e))?
         } else {
             let _ = fs::remove_file(active.file.temp_path());
             None
         };
-        let settings = self.settings.lock().unwrap().clone();
         self.status.send_modify(|s| {
             s.elapsed_secs = None;
             s.output_dir = settings.resolved_dir().map(|p| p.display().to_string());
             s.include_hud = settings.include_hud;
             if let Some(path) = file {
                 s.last_file = Some(path.display().to_string());
+            } else if finalized {
+                s.last_file = None;
             }
             if let Ok(outcome) = &outcome {
                 s.has_audio = outcome.has_audio;

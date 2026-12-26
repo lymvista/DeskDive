@@ -336,6 +336,26 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
 }
 
 /// Persist operator recording settings without rewriting untouched sections or comments.
+fn set_opt_u64(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    val: Option<u64>,
+) -> io::Result<()> {
+    match val {
+        Some(n) => {
+            let mut value = Value::from(i64::try_from(n).map_err(|_| io::ErrorKind::InvalidInput)?);
+            if let Some(old) = table.get(key).and_then(Item::as_value) {
+                *value.decor_mut() = old.decor().clone();
+            }
+            table.insert(key, Item::Value(value));
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+    Ok(())
+}
+
 pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io::Result<AppConfig> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -380,19 +400,16 @@ pub fn save_recording_settings(path: &Path, settings: &RecordingSettings) -> io:
         }
         table.insert("include_hud", Item::Value(value));
     }
-    match settings.max_disk_mb {
-        Some(limit) => {
-            let mut value =
-                Value::from(i64::try_from(limit).map_err(|_| io::ErrorKind::InvalidInput)?);
-            if let Some(old) = table.get("max_disk_mb").and_then(Item::as_value) {
-                *value.decor_mut() = old.decor().clone();
-            }
-            table.insert("max_disk_mb", Item::Value(value));
+    set_opt_u64(table, "max_disk_mb", settings.max_disk_mb)?;
+    if settings.auto_cleanup || table.contains_key("auto_cleanup") {
+        let mut value = Value::from(settings.auto_cleanup);
+        if let Some(old) = table.get("auto_cleanup").and_then(Item::as_value) {
+            *value.decor_mut() = old.decor().clone();
         }
-        None => {
-            table.remove("max_disk_mb");
-        }
+        table.insert("auto_cleanup", Item::Value(value));
     }
+    set_opt_u64(table, "max_files", settings.max_files.map(u64::from))?;
+    set_opt_u64(table, "max_age_hours", settings.max_age_hours)?;
     save_document(path, doc, io::ErrorKind::InvalidInput)
 }
 
@@ -623,6 +640,7 @@ macos_stream_idle_secs = 3
                 output_dir: None,
                 include_hud: false,
                 max_disk_mb: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -632,6 +650,7 @@ macos_stream_idle_secs = 3
                 output_dir: None,
                 include_hud: false,
                 max_disk_mb: None,
+                ..Default::default()
             }
         );
         let text = fs::read_to_string(&path).unwrap();
@@ -640,5 +659,46 @@ macos_stream_idle_secs = 3
         assert!(text.contains("# overlay"));
         assert!(!text.contains("output_dir"));
         assert!(!text.contains("max_disk_mb"));
+        assert!(!text.contains("auto_cleanup"));
+    }
+
+    #[test]
+    fn recording_auto_cleanup_settings_roundtrip_and_preserve_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "version = 1\n[routing]\nbrain = 'disabled'\n[recording]\ninclude_hud = true\nauto_cleanup = false # prune\nmax_files = 5 # count\nmax_age_hours = 24 # age\n",
+        )
+        .unwrap();
+        let on = RecordingSettings {
+            max_disk_mb: Some(256),
+            auto_cleanup: true,
+            max_files: Some(0),
+            max_age_hours: Some(12),
+            ..Default::default()
+        };
+        assert_eq!(save_recording_settings(&path, &on).unwrap().recording, on);
+        let text = fs::read_to_string(&path).unwrap();
+        for want in [
+            "auto_cleanup = true # prune",
+            "max_files = 0 # count",
+            "max_age_hours = 12 # age",
+        ] {
+            assert!(text.contains(want), "{text}");
+        }
+        let off = RecordingSettings {
+            auto_cleanup: false,
+            max_files: None,
+            max_age_hours: None,
+            ..on
+        };
+        assert_eq!(save_recording_settings(&path, &off).unwrap().recording, off);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("auto_cleanup = false # prune")
+                && !text.contains("max_files")
+                && !text.contains("max_age_hours")
+        );
     }
 }

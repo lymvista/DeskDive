@@ -611,6 +611,9 @@ pub struct RecordingSettings {
     pub output_dir: Option<String>,
     pub include_hud: bool,
     pub max_disk_mb: Option<u64>,
+    pub auto_cleanup: bool,
+    pub max_files: Option<u32>,
+    pub max_age_hours: Option<u64>,
 }
 
 impl Default for RecordingSettings {
@@ -619,6 +622,9 @@ impl Default for RecordingSettings {
             output_dir: None,
             include_hud: true,
             max_disk_mb: None,
+            auto_cleanup: false,
+            max_files: None,
+            max_age_hours: None,
         }
     }
 }
@@ -1199,6 +1205,7 @@ impl AppConfig {
             return Err(invalid("Invalid wake words or speech timing"));
         }
         if self.recording.max_disk_mb == Some(0)
+            || self.recording.max_age_hours == Some(0)
             || self.recording.output_dir.as_deref().is_some_and(|dir| {
                 dir.trim().is_empty() || dir.contains(['\0', '\r', '\n']) || looks_secret(dir)
             })

@@ -9,7 +9,7 @@ Run `deskdive ui` in any terminal (local or over SSH):
 - **First-run wizard** (when no `deskdive.toml` exists yet):
   1. Choose interface language (auto-selects from your system locale across 8 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`).
   2. Pick a model provider preset or skip configuration for now.
-  3. Choose execution mode (`Standard`, `Confirm all`, `Dry run` or `Guide`) and pacing.
+  3. Choose an [execution mode](configuration.md#options-reference) (`Standard`, `Confirm each step`, `Dry run` or `Guide`). Press `c` to cycle through [pacing settings](configuration.md#pacing-grounding-and-hud-settings) and `Enter` to save.
 - **Four console views** (switch with `1`-`4` or `Tab`, exit with `q`):
   - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
   - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.

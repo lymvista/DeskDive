@@ -3,6 +3,35 @@ use std::process::Command;
 const BIN: &str = env!("CARGO_BIN_EXE_deskdive");
 
 #[test]
+fn closed_stderr_preserves_the_config_exit_code_and_json_error() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("invalid.toml");
+    std::fs::write(&path, "[routing]\nunknown = true\n").unwrap();
+    for json in [false, true] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = Command::new(BIN)
+            .args(["run", "--headless", "--text-only", "--config"])
+            .arg(&path)
+            .args(json.then_some("--json"))
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("DESKDIVE_SESSION")
+            .stderr(writer)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        if json {
+            let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(error["ok"], false);
+            assert_eq!(error["error"], "config");
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+    }
+}
+
+#[test]
 fn help_describes_all_four_commands_and_their_options() {
     for (args, options) in [
         (

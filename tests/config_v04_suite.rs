@@ -866,6 +866,65 @@ grounding_refine = "auto"
 }
 
 #[test]
+fn legacy_profiles_keep_sampling_voice_and_realtime_settings() {
+    let source = r#"[routing]
+speech = "passthrough"
+brain = "live"
+motor = "direct"
+verify = "os"
+
+[profiles.live]
+adapter = "gemini-live"
+model = "m"
+thinking_budget = 512
+temperature = 0.4
+top_p = 0.9
+voice = "Kore"
+
+[profiles.omni]
+adapter = "vllm-omni"
+model = "m"
+endpoint = "ws://127.0.0.1:8000/v1/realtime"
+context_window = 8192
+duplex = true
+"#;
+    let app = AppConfig::from_toml_str(source).unwrap();
+    let live = &app.providers["live"];
+    assert_eq!(live.thinking_budget, Some(512));
+    assert_eq!(live.temperature, Some(0.4));
+    assert_eq!(live.top_p, Some(0.9));
+    assert_eq!(live.voice.as_deref(), Some("Kore"));
+    let omni = &app.providers["omni"];
+    assert_eq!(omni.context_window, Some(8192));
+    assert_eq!(omni.duplex, Some(true));
+
+    let migrated = preview_legacy_toml(source).unwrap().toml;
+    assert_eq!(AppConfig::from_toml_str(&migrated).unwrap(), app);
+}
+
+#[test]
+fn legacy_profiles_keep_the_v1_value_limits() {
+    let load = |settings: &str| {
+        AppConfig::from_toml_str(&format!(
+            "[routing]\nspeech = 'disabled'\nbrain = 'p'\nmotor = 'direct'\nverify = 'os'\n[profiles.p]\nadapter = 'openai-compat'\nmodel = 'm'\n{settings}\n"
+        ))
+    };
+    load("temperature = 2.0\ntop_p = 1.0\ncontext_window = 1").unwrap();
+    for (settings, expected) in [
+        ("temperature = 2.5", "Invalid temperature or top_p value"),
+        ("top_p = 1.2", "Invalid temperature or top_p value"),
+        ("context_window = 0", "context window"),
+        (
+            "thinking_budget = 512\nreasoning_effort = 'low'",
+            "Cannot combine thinking_budget with reasoning_effort",
+        ),
+    ] {
+        let error = load(settings).unwrap_err().to_string();
+        assert!(error.contains(expected), "{settings}: {error}");
+    }
+}
+
+#[test]
 fn legacy_file_round_trips_without_an_edit() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("legacy.toml");

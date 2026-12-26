@@ -403,6 +403,96 @@ fn normalized_vision_rows_are_bounded_top_left_pixels_with_no_semantic_authority
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_vision_row_encoder_filters_noisy_observations_and_clamps_bounds() {
+    use std::ffi::{CString, c_char};
+
+    #[repr(C)]
+    struct DDVisionRow {
+        text: *const c_char,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    }
+
+    unsafe extern "C" {
+        fn dd_vision_encode_rows(
+            width: usize,
+            height: usize,
+            items: *const DDVisionRow,
+            count: usize,
+            output: *mut u8,
+            capacity: usize,
+        ) -> usize;
+    }
+
+    let encode = |specs: &[(String, [f64; 4])]| -> serde_json::Value {
+        let texts: Vec<CString> = specs
+            .iter()
+            .map(|(text, _)| CString::new(text.as_str()).unwrap())
+            .collect();
+        let rows: Vec<DDVisionRow> = texts
+            .iter()
+            .zip(specs)
+            .map(|(text, (_, [x, y, width, height]))| DDVisionRow {
+                text: text.as_ptr(),
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+            })
+            .collect();
+        let mut buf = vec![0u8; 64 * 1024];
+        let len = unsafe {
+            dd_vision_encode_rows(
+                400,
+                200,
+                rows.as_ptr(),
+                rows.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(len > 0 && len <= buf.len());
+        let decoded = ocr::Ocr::decode(&buf[..len], (400, 200))
+            .expect("encoded macOS Vision rows must satisfy Ocr::decode");
+        json!(decoded)
+    };
+
+    // Whitespace-only, control-char, NaN, and out-of-bounds observations must not poison valid rows.
+    let mixed = encode(&[
+        ("   ".into(), [0.1, 0.1, 0.2, 0.2]),
+        ("bad\ttext".into(), [0.1, 0.1, 0.2, 0.2]),
+        ("bad\nline".into(), [0.1, 0.1, 0.2, 0.2]),
+        ("outside".into(), [1.5, 0.0, 0.2, 0.2]),
+        ("nan".into(), [f64::NAN, 0.0, 0.2, 0.2]),
+        ("Save".into(), [0.25, 0.5, 0.25, 0.25]),
+        ("Edge".into(), [5.551_115_123_125_783e-17, 0.0, 1.0, 1.0]),
+    ]);
+    assert_eq!(mixed["truncated"], false);
+    assert_eq!(mixed["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(mixed["rows"][0]["text"], "Save");
+    assert_eq!(mixed["rows"][1]["text"], "Edge");
+
+    // Trailing invalid observations after 60 valid rows must not set truncated = true.
+    let mut exact: Vec<(String, [f64; 4])> = (0..60)
+        .map(|i| (format!("row-{i}"), [0.1, 0.1, 0.2, 0.2]))
+        .collect();
+    exact.push(("   ".into(), [0.1, 0.1, 0.2, 0.2]));
+    exact.push(("out".into(), [2.0, 2.0, 0.1, 0.1]));
+    let not_truncated = encode(&exact);
+    assert_eq!(not_truncated["rows"].as_array().unwrap().len(), 60);
+    assert_eq!(not_truncated["truncated"], false);
+
+    // A 61st valid observation sets truncated = true.
+    exact.push(("row-60".into(), [0.1, 0.1, 0.2, 0.2]));
+    let truncated = encode(&exact);
+    assert_eq!(truncated["rows"].as_array().unwrap().len(), 60);
+    assert_eq!(truncated["truncated"], true);
+}
+
 #[tokio::test]
 async fn supervisor_reaps_crash_timeout_and_cancelled_helper_before_handoff() {
     use tokio::process::Command;

@@ -4448,6 +4448,66 @@ fn explicit_config_rejects_linked_or_non_private_credentials_before_network() {
 }
 
 #[test]
+fn provider_edit_drops_a_gemini_voice_the_new_protocol_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("custom.toml");
+    std::fs::write(
+        &file,
+        r#"version = 1
+[routing]
+speech = "passthrough"
+brain = "live"
+[providers.live]
+kind = "gemini-live"
+voice = "Kore" # chosen
+[providers.spare]
+kind = "gemini-live"
+voice = "Kore"
+[providers.stale]
+kind = "gemini-http"
+model = "old"
+voice = "Kore"
+[providers.pinned]
+kind = "gemini-live"
+protocol = "gemini-live"
+voice = "Kore"
+"#,
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = management(dir.path(), args);
+        cmd.arg("--config")
+            .arg(&file)
+            .env_remove("DESKDIVE_SESSION");
+        json_result(cmd, 0)
+    };
+    let edit = |args: &[&str]| {
+        run(&[&["provider", "edit"], args].concat());
+        run(&["provider", "list"])["providers"].clone()
+    };
+
+    let kept = edit(&["live", "--model", "fixture"]);
+    assert_eq!(kept["live"]["voice"], "Kore");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("# chosen"));
+
+    let moved = edit(&["live", "--rename", "http", "--kind", "gemini-http"]);
+    assert_eq!(moved["http"]["kind"], "gemini-http");
+    assert!(moved["http"].get("voice").is_none());
+
+    let decisions = edit(&["spare", "--kind", "gemini-decisions", "--model", "fixture"]);
+    assert!(decisions["spare"].get("voice").is_none());
+
+    let cleaned = edit(&["stale", "--model", "new"]);
+    assert!(cleaned["stale"].get("voice").is_none());
+    run(&["provider", "route", "brain", "stale"]);
+
+    let pinned = edit(&["pinned", "--kind", "gemini-http"]);
+    assert_eq!(pinned["pinned"]["voice"], "Kore");
+    let ignored = edit(&["pinned", "--protocol", "openai-chat", "--model", "fixture"]);
+    assert!(ignored["pinned"].get("voice").is_none());
+}
+
+#[test]
 fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("custom.toml");

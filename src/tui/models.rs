@@ -165,9 +165,14 @@ fn endpoint(p: &ProviderConfig) -> Option<String> {
     if let Some(ep) = &p.endpoint {
         return Some(ep.clone());
     }
+    // Saving drops a voice the protocol rejects, so it must not hide the endpoint.
+    let p = ProviderConfig {
+        voice: None,
+        ..p.clone()
+    };
     ROLES.into_iter().find_map(|role| {
         Catalog
-            .resolve_provider(&p.kind, p, role)
+            .resolve_provider(&p.kind, &p, role)
             .ok()
             .map(|r| r.endpoint.0)
     })

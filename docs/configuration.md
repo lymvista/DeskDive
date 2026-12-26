@@ -511,6 +511,9 @@ enabled = false
 - `timeout_secs`: optional positive integer (`>= 1`).
 - `vision_max_edge`: optional positive pixel limit (`>= 1`); HTTP Brain defaults to `1280` without upscaling.
 - `vision_detail`: optional image detail (`auto`, `low`, `high`, or `original`); Gemini Live uses high resolution for omitted, `auto` or `high`, low for `low` and omits `mediaResolution` for `original`.
+- `voice`: optional [preset voice](https://ai.google.dev/gemini-api/docs/live-api/capabilities#change-voice-and-language) for Gemini Live replies, such as `"Kore"`. Set it on the provider bound to `brain`. Gemini HTTP and Gemini Decisions reject it.
+- `reasoning_effort`, `thinking_budget`, `thinking`: optional thinking controls for Gemini Live and Gemini HTTP. Leave all three unset for the model default, or choose one that your model supports. `reasoning_effort` (`minimal`, `low`, `medium`, `high` or `xhigh`) sends `thinkingLevel`. `thinking_budget` sends `thinkingBudget` in tokens, where `-1` lets the model decide and `0` requests no thinking. `thinking = true` or `false` sends a budget of `-1` or `0`. [Supported values](https://ai.google.dev/gemini-api/docs/thinking#thinking-levels) depend on the model: `gemini-live-1` and `gemini-4-live` support neither budgets nor `xhigh`, so use only `reasoning_effort` up to `high` there.
+- `temperature` (`0` to `2`), `top_p` (`0` to `1`): optional sampling values sent only to Gemini Live and Gemini HTTP. A Gemini HTTP `decide` route uses `temperature = 0` when it is unset.
 - `http_headers`: optional map of non-secret public HTTP headers sent on HTTP model and transcription requests only (never on proxy handshakes or WebSocket upgrades).
 - `transcription_language`: optional BCP 47 tag sent only on Speech transcription requests, independent of `[ui] locale`.
 - `supports_store_false`: opt-in confirmation that a Responses endpoint actually honors `store: false` for client-managed replay (unverified endpoints refuse replay).

@@ -106,6 +106,8 @@ macos_stream_idle_secs = 0  # Keep one-shot capture.
 # kind = "gemini-live"
 # model = "gemini-4-live"
 # api_key_env = "GEMINI_API_KEY"
+# voice = "Kore"                # Optional preset voice.
+# reasoning_effort = "minimal"  # Or "low", "medium", "high".
 
 # Qwen Omni Realtime (voice + screen): set speech = "passthrough", brain = "qwen".
 # [providers.qwen]
@@ -144,6 +146,9 @@ macos_stream_idle_secs = 0  # Keep one-shot capture.
 # kind = "gemini-http"
 # model = "<your-model-id>"
 # api_key_env = "GEMINI_API_KEY"
+# reasoning_effort = "low"  # Supported levels depend on the model.
+# temperature = 1.0         # 0 to 2.
+# top_p = 0.95              # 0 to 1.
 
 # Local Ollama (explicit local model tag required, no API key needed):
 # For models that support disabling thinking, `thinking = false` sends

@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>v0.5.1 官方直链归档、SHA256SUMS 校验与各系统首启说明</summary>
+<summary>v0.5.2 官方直链归档、SHA256SUMS 校验与各系统首启说明</summary>
 
 | 平台 | 归档包（旁附 `SHA256SUMS`） | 目标三元组 |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**：正式签名流程推进期间，官方包由 GitHub Actions 构建并通过校验和分发，请核对 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**：正式签名流程推进期间，官方包由 GitHub Actions 构建并通过校验和分发，请核对 [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**：暂未签名和公证。核对校验和后执行 `xattr -d com.apple.quarantine "$(command -v deskdive)"`，再授予屏幕录制与辅助功能权限。 [docs/macos.md](docs/macos.md)
 - **Linux X11 / Wayland**：内置 `--features wayland`，基线 `GLIBC 2.39`（Ubuntu 24.04）。KDE Plasma 用户首次需运行一次 `deskdive register`。 [docs/wayland.md](docs/wayland.md)
 - 官方下载仅限 GitHub Releases 与 `deskdive.dev`。签名现状： [SECURITY.md](SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![DeskDive 官方发行包体积与各平台核心耗时](assets/deskdive-benchmarks.png)
 
-Linux、macOS 与 Windows 官方精简发行包体积在 **`14.4-18.8 MiB`** 之间，全部低于 `25 MiB` 上限。
+Linux、macOS 与 Windows 官方精简发行包体积在 **`14.8-19.5 MiB`** 之间，全部低于 `25 MiB` 上限。
 
 | 平台 | 发行体积 | 核心实测 | 当前范围 |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p 截图，`10.74 ms` 停止确认 | 采集、操控、HUD 与本机 Confirm 全量可用 |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`，Sway `1.0-1.5x` 缩放 | 仅采集；原生操控待真机验证 |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` 接管释放，`60.7 ms` Vision OCR | 原生采集与缩放；USB HID 待测 |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` Esc 释放，`69.1 ms` UIA 焦点检查 | 原生采集与操控；硬件细节见基准文档 |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p 截图，`10.74 ms` 停止确认 | 采集、操控、HUD 与本机 Confirm 全量可用 |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`，Sway `1.0-1.5x` 缩放 | 仅采集；原生操控待真机验证 |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` 接管释放，`60.7 ms` Vision OCR | 原生采集与缩放；USB HID 待测 |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` Esc 释放，`69.1 ms` UIA 焦点检查 | 原生采集与操控；硬件细节见基准文档 |
 
 完整构建矩阵、测试记录与待测硬件限制见 [docs/benchmarks.md](docs/benchmarks.md) 与 [inside-deskdive](https://deskdive.dev/inside-deskdive/)。
 

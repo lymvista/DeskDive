@@ -95,9 +95,23 @@ share_annotations = false
 # Still Export is off by default. Set dir to allow the Brain to request
 # save_screenshot in standard or step_confirm (one frame per turn).
 # Each save shows a local notice and needs approval in step_confirm.
+# Note: live video/observation streams (macos_stream_idle_secs, realtime video,
+# Frame Tap) stay in memory and never write video files to disk.
 [screenshots]
 macos_stream_idle_secs = 0  # Keep one-shot capture.
 # dir = "/path/to/saved-stills"
+
+# Optional local screen recording (default off; human-initiated only via
+# CLI/TUI/popover, never exposed to AI models or MCP).
+# Set auto_cleanup = true to prune older completed DeskDive-managed recordings
+# (`deskdive-YYYYMMDD-HHMMSS*.mp4`) automatically without touching unrelated files.
+# [recording]
+# output_dir = "/path/to/recordings"
+# include_hud = true
+# max_disk_mb = 512
+# auto_cleanup = false  # Opt-in; when true, applies max_age_hours, max_files, and max_disk_mb.
+# max_files = 5         # Optional cap on kept DeskDive recordings (0 = retain none on disk).
+# max_age_hours = 24    # Optional positive retention window in hours (>= 1).
 
 # --- Optional provider templates (uncomment and select in [routing]) ---
 

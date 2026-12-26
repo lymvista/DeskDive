@@ -255,6 +255,7 @@ async fn recording_requests_pick_up_saved_preferences_without_restarting() {
         output_dir: Some(output.display().to_string()),
         include_hud: false,
         max_disk_mb: Some(1),
+        ..Default::default()
     };
     save_recording_settings(&path, &settings).unwrap();
     let IpcResponse::Recording(idle) = server.request(IpcRequest::RecordStatus).await else {

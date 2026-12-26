@@ -571,6 +571,66 @@ async fn decision_and_grounding_share_the_cap_and_chat_settings() {
 }
 
 #[tokio::test]
+async fn grounding_token_limit_is_local_to_motor_and_incomplete_points_are_not_cached() {
+    let answer = |finish| {
+        json!({"choices":[{"finish_reason":finish,"message":{"content":
+            {"point":[500,500],"space":"norm1000"}
+        }}]})
+    };
+    let (url, requests) = fixture::http(vec![
+        json!({"choices":[{"message":{"content":{"verdict":"ignore"}}}]}),
+        answer("length"),
+        answer("stop"),
+    ])
+    .await;
+    let bundle = routes(
+        &url,
+        "kind='openai-compat'\nmodel='gpt-4o'\nmax_tokens=64",
+        "motor='check'",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        bundle
+            .decider
+            .addressability(ctx(), "that one?".into())
+            .await
+            .unwrap(),
+        AddressabilityVerdict::Ignore
+    );
+
+    // A complete-looking point is still unusable when generation hit the cap.
+    let locate = |id| {
+        bundle.motor.run(
+            ctx(),
+            MotorGoal::Locate {
+                query: Target::Query("Downloads".into()),
+            },
+            stream::iter([observation(id)]).boxed(),
+        )
+    };
+    assert!(matches!(
+        locate(1).try_next().await,
+        Err(ModelError::Protocol(_))
+    ));
+    assert!(matches!(
+        locate(2).try_next().await.unwrap(),
+        Some(MotorEvent::Target {
+            observation_id: 2,
+            ..
+        })
+    ));
+
+    let requests = tokio::time::timeout(Duration::from_secs(5), requests)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(requests[0].body.get("max_tokens").is_none());
+    assert_eq!(requests[1].body["max_tokens"], 64);
+    assert_eq!(requests[2].body["max_tokens"], 64);
+}
+
+#[tokio::test]
 async fn remote_risk_failures_require_review_and_preserve_cancellation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut profile = profile(

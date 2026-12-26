@@ -65,6 +65,132 @@ fn text(value: &str) -> Update {
 }
 
 #[tokio::test]
+async fn four_turns_replace_screen_truth_after_failed_action_and_external_app_switches() {
+    use deskdive::{
+        config::{MemoryRevision, MemorySnapshot, ProviderCacheConfig},
+        session_events::{SessionEventStream, SessionFact},
+    };
+    use serde_json::{Value, json};
+
+    struct Unchanged;
+    impl Verify for Unchanged {
+        fn assess(&self, _: Ctx, _: Check) -> BoxFuture<'static, Result<Verdict, ModelError>> {
+            Box::pin(async {
+                Ok(Verdict::Contradicted {
+                    reason: "Unchanged".into(),
+                })
+            })
+        }
+    }
+
+    let click = json!({"choices":[{"message":{"tool_calls":[{
+        "id":"first", "type":"function",
+        "function":{"name":"click","arguments":r#"{"target":"Play"}"#}
+    }]},"finish_reason":"tool_calls"}]});
+    // Deliberately inconsistent narration must never become execution evidence.
+    let done =
+        json!({"choices":[{"message":{"content":"Playback started"},"finish_reason":"stop"}]});
+    let (endpoint, server) =
+        fixture::http(vec![click, done.clone(), done.clone(), done.clone(), done]).await;
+    let mut profile = fixture::profile("openai-compat", Some(endpoint));
+    profile.cache = Some(ProviderCacheConfig {
+        cache_prompt: Some(true),
+        ..Default::default()
+    });
+    let io = Arc::new(Harness::default());
+    let mut bundle = models(&io);
+    bundle.brain = brain::build(&profile, None).unwrap();
+    bundle.verify = Arc::new(Unchanged);
+    let mut cfg = config();
+    cfg.session_events.enabled = true;
+    cfg.memory.enabled = true;
+    cfg.memory.snapshot = Some(MemorySnapshot {
+        profile: cfg.memory.profile.clone(),
+        revision: MemoryRevision(1),
+        text: "Local reference".into(),
+    });
+    let desktop = Arc::new(FakeDesktop::new());
+    let owner = start_control(cfg, desktop.clone(), io, None, bundle)
+        .await
+        .unwrap();
+    let reader = owner.session_events().await.unwrap();
+    for (index, app) in ["org.player", "org.editor", "org.files", "org.clock"]
+        .into_iter()
+        .enumerate()
+    {
+        desktop.set_active_window(Some(WindowInfo {
+            id: index.to_string(),
+            title: "Private title".into(),
+            app: Some(app.into()),
+            editable: None,
+            bounds: None,
+        }));
+        let outcome = timeout(
+            Duration::from_secs(5),
+            owner.command_with_origin(
+                CommandOrigin::LocalText,
+                format!("Describe the current screen in turn {index}"),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if index == 0 {
+            assert_eq!(outcome, CommandOutcome::Failed);
+        }
+    }
+    let requests = timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(requests.len(), 5);
+    for (i, app) in [
+        "org.player",
+        "org.player",
+        "org.editor",
+        "org.files",
+        "org.clock",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let messages = requests[i].body["messages"].as_array().unwrap();
+        let facts: Vec<Value> = messages
+            .iter()
+            .flat_map(|msg| {
+                let text = msg["content"]
+                    .as_str()
+                    .or_else(|| msg["content"][0]["text"].as_str())
+                    .unwrap_or("");
+                text.lines()
+                    .filter_map(|line| line.strip_prefix("Current screen fact: "))
+                    .map(|fact| serde_json::from_str(fact).unwrap())
+            })
+            .collect();
+        assert_eq!(facts.len(), 1, "request {i}");
+        assert_eq!(facts[0]["app_id"], app);
+        assert_eq!(facts[0]["fresh"], true);
+        if i == 1 {
+            assert_eq!(facts[0]["latest_outcome"]["verification"], "contradicted");
+        } else {
+            assert!(facts[0]["latest_outcome"].is_null());
+        }
+        assert!(!messages[0].to_string().contains("Current screen fact"));
+        assert!(!requests[i].body.to_string().contains("Private title"));
+    }
+    let receipts: Vec<_> = reader
+        .read_after(0)
+        .into_iter()
+        .filter_map(|event| match event.fact {
+            SessionFact::VerificationSettled { disposition, .. } => Some(disposition),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts, [VerificationDisposition::Contradicted]);
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn lost_explicit_capture_monitor_never_falls_back_to_another_output() {
     for full_desktop in [false, true] {
         let io = Arc::new(Harness::default());

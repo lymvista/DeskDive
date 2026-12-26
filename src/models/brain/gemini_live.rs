@@ -51,6 +51,8 @@ struct GeminiLive {
     model: String,
     stable_prefix: bool,
     generation_config: Value,
+    // None once output transcription owns the current turn.
+    fallback: Option<String>,
 }
 
 /// Only `original` leaves the resolution up to Gemini Live.
@@ -117,7 +119,8 @@ impl Live {
                 .cache
                 .as_ref()
                 .is_some_and(|c| c.gemini_prefix == Some(true)),
-            generation_config: generation_config(vision)?,
+            fallback: Some(String::new()),
+            generation_config: super::gemini_http::generation_config(profile, Some(vision))?,
         };
         Ok(Self::with_wire(transport, wire, motor, false, profile))
     }
@@ -132,7 +135,7 @@ fn gemini_declarations(mut tools: Vec<Value>) -> Vec<Value> {
 
 impl InteractiveWire for GeminiLive {
     fn setup<'a>(
-        &'a self,
+        &'a mut self,
         socket: &'a mut Socket,
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
@@ -192,7 +195,8 @@ impl InteractiveWire for GeminiLive {
                 json!({"toolResponse":{"functionResponses":responses}})
             }
             Outbound::Respond => unreachable!("Gemini generates its own response"),
-            Outbound::Playback { .. } | Outbound::Truncate { .. } => return Frames::default(),
+            Outbound::AudioVideo { .. } | Outbound::PlaybackAck { .. }
+            | Outbound::Playback { .. } | Outbound::Truncate { .. } => return Frames::default(),
         }.into()
     }
 
@@ -210,36 +214,54 @@ impl InteractiveWire for GeminiLive {
         }
         let content = &value["serverContent"];
         let eligible = content["interrupted"] != true && !stale(None);
+        if content["interrupted"] == true {
+            self.fallback = Some(String::new());
+            events.push(Event::Interrupted);
+        }
+        let withdrawn = value["toolCallCancellation"]["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|id| id.as_str().map(String::from).ok_or_else(invalid_response))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut calls = Vec::new();
         if eligible && let Some(call) = value.get("toolCall") {
-            let calls = call["functionCalls"]
+            for call in call["functionCalls"]
                 .as_array()
                 .filter(|calls| !calls.is_empty())
                 .ok_or_else(|| {
                     ModelError::Protocol("Expected a nonempty functionCalls array".into())
-                })?;
-            events.push(Event::Calls(
-                calls
-                    .iter()
-                    .map(|call| ToolCall {
-                        id: call["id"].as_str().unwrap_or_default().into(),
-                        name: call["name"].as_str().unwrap_or_default().into(),
-                        args: Ok(if call["name"] == "save_screenshot" {
-                            call["args"].clone()
-                        } else {
-                            call.get("args")
-                                .filter(|v| !v.is_null())
-                                .cloned()
-                                .unwrap_or_else(|| json!({}))
-                        }),
-                    })
-                    .collect(),
-            ));
+                })?
+            {
+                let id = call["id"].as_str().unwrap_or_default();
+                if withdrawn.iter().any(|old| old == id) {
+                    continue;
+                }
+                calls.push(ToolCall {
+                    id: id.into(),
+                    name: call["name"].as_str().unwrap_or_default().into(),
+                    args: Ok(if call["name"] == "save_screenshot" {
+                        call["args"].clone()
+                    } else {
+                        call.get("args")
+                            .filter(|v| !v.is_null())
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                    }),
+                });
+            }
         }
-        if content["interrupted"] == true {
-            events.push(Event::Interrupted);
+        if !withdrawn.is_empty() {
+            events.push(Event::Withdraw(withdrawn));
+        }
+        if !calls.is_empty() {
+            events.push(Event::Calls(calls));
         }
         if let Some(text) = content["inputTranscription"]["text"].as_str() {
             events.push(Event::Transcript(text.into()));
+        }
+        if content["inputTranscription"]["finished"] == true && content["interrupted"] != true {
+            events.push(Event::Committed);
         }
         if eligible {
             for part in content["modelTurn"]["parts"]
@@ -247,28 +269,39 @@ impl InteractiveWire for GeminiLive {
                 .into_iter()
                 .flatten()
             {
+                if part["thought"] == true {
+                    continue;
+                }
                 if let Some(data) = part.get("inlineData") {
                     events.push(Event::Audio {
                         pcm: decode_audio(data)?,
                         item: None,
                     });
                 }
-                if let Some(text) = part["text"].as_str() {
-                    events.push(Event::Text(text.into()));
+                if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty())
+                    && let Some(fallback) = &mut self.fallback
+                {
+                    fallback.push_str(text);
+                    if content["turnComplete"] != true {
+                        events.push(Event::Progress);
+                    }
                 }
             }
-            if let Some(text) = content["outputTranscription"]["text"].as_str() {
+            if let Some(text) = content["outputTranscription"]["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                self.fallback = None;
                 events.push(Event::Text(text.into()));
             }
         }
-        if let Some(ids) = value["toolCallCancellation"]["ids"].as_array() {
-            events.push(Event::Withdraw(
-                ids.iter()
-                    .map(|id| id.as_str().map(String::from).ok_or_else(invalid_response))
-                    .collect::<Result<_, _>>()?,
-            ));
-        }
         if content["turnComplete"] == true {
+            if let Some(text) = self.fallback.replace(String::new())
+                && eligible
+                && !text.is_empty()
+            {
+                events.push(Event::Text(text));
+            }
             events.push(Event::Done {
                 id: None,
                 usage: Value::Null,
@@ -323,10 +356,60 @@ mod tests {
     }
 
     #[test]
+    fn spoken_transcript_wins_across_packets_and_thought_media_is_private() {
+        let mut wire = GeminiLive {
+            model: "models/live".into(),
+            stable_prefix: false,
+            fallback: Some(String::new()),
+            generation_config: json!({}),
+        };
+        let mut text = String::new();
+        for content in [
+            json!({"modelTurn":{"parts":[{"thought":true,"text":"private","inlineData":pcm("audio/pcm", &[1,0])},{"text":"draft"}]}}),
+            json!({"modelTurn":{"parts":[{"text":"same"}]},"outputTranscription":{"text":"spoken"}}),
+            json!({"modelTurn":{"parts":[{"text":"duplicate"}]},"turnComplete":true}),
+        ] {
+            for event in wire
+                .decode(json!({"serverContent":content}), &|_| false)
+                .unwrap()
+            {
+                match event {
+                    Event::Text(delta) => text.push_str(&delta),
+                    Event::Audio { .. } => panic!("thought audio leaked"),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(text, "spoken");
+        let events = wire.decode(json!({"serverContent":{"modelTurn":{"parts":[{"text":"fallback"}]},"turnComplete":true}}), &|_| false).unwrap();
+        assert!(
+            matches!(&events[..], [Event::Text(text), Event::Done { .. }] if text == "fallback")
+        );
+    }
+
+    #[test]
+    fn withdrawal_precedes_new_calls_and_suppresses_the_same_id() {
+        let mut wire = GeminiLive {
+            model: "models/live".into(),
+            stable_prefix: false,
+            fallback: Some(String::new()),
+            generation_config: json!({}),
+        };
+        let events = wire.decode(json!({
+            "toolCallCancellation":{"ids":["old"]},
+            "toolCall":{"functionCalls":[{"id":"old","name":"click"},{"id":"new","name":"inspect"}]}
+        }), &|_| false).unwrap();
+        assert!(
+            matches!(&events[..], [Event::Withdraw(ids), Event::Calls(calls)] if ids == &["old"] && calls.len()==1 && calls[0].id=="new")
+        );
+    }
+
+    #[test]
     fn tool_free_brain_keeps_instructions_but_speech_never_receives_them() {
         let wire = GeminiLive {
             model: "models/live".into(),
             stable_prefix: false,
+            fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
         };
         let prefix = EpochSnapshot {
@@ -452,6 +535,7 @@ mod tests {
         let mut wire = GeminiLive {
             model: "models/gemini-4-live".into(),
             stable_prefix: false,
+            fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
         };
         let events = wire
@@ -483,6 +567,7 @@ mod tests {
         let wire = GeminiLive {
             model: "models/gemini-4-live".into(),
             stable_prefix: true,
+            fallback: Some(String::new()),
             generation_config: generation_config(media::Vision::default()).unwrap(),
         };
         let prefix = crate::models::exchange::interactive::tests::snapshot_with_memory();

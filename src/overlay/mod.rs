@@ -333,6 +333,8 @@ pub enum HudPhase {
     Scrolling,
     Typing,
     Checking,
+    Waiting,
+    BackgroundAction,
 }
 
 #[derive(Clone, Debug)]
@@ -445,6 +447,9 @@ trait Surfaces {
     }
     fn supports_confirmation(&self) -> bool {
         true
+    }
+    fn supports_text_entry(&self) -> bool {
+        self.supports_confirmation()
     }
     #[cfg(target_os = "linux")]
     fn set_visibility_hook(&mut self, _hook: crate::desktop::x11::HideHook) -> ResultOf<()> {

@@ -58,7 +58,10 @@ async fn legacy_and_uncertain_replies_never_replay() {
                 matches!(&sent[..], [IpcRequest::PromptWithReport { nonce, .. }] if *nonce == peer.nonce)
             );
         } else {
-            assert_eq!(result.unwrap(), (Some(CommandOutcome::Completed), None));
+            assert_eq!(
+                result.unwrap(),
+                (Some(CommandOutcome::Completed), None, None)
+            );
             assert!(matches!(&sent[..], [IpcRequest::Prompt { .. }]));
         }
     }
@@ -178,10 +181,14 @@ locale="en"
             ("text", r#"{"text":"once"}"#, "applied_unverified"),
             ("inspect", "{}", "Desktop unavailable: missing monitor"),
         ] {
-            let event = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
-                "index":0,"id":name,"type":"function",
-                "function":{"name":name,"arguments":arguments}
-            }]},"finish_reason":"tool_calls"}]});
+            let event = serde_json::json!({"choices":[{"delta":{
+                "reasoning_content":"PRIVATE_REASONING",
+                "content":"PRIVATE_TOOL_NARRATION",
+                "tool_calls":[{
+                    "index":0,"id":name,"type":"function",
+                    "function":{"name":name,"arguments":arguments}
+                }]
+            },"finish_reason":"tool_calls"}]});
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {event}\n\n").as_bytes()).await.unwrap();
             drop(socket);
             socket = request(listener, expected).await;
@@ -284,6 +291,7 @@ locale="en"
         socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"PRIVATE_BODY\",\"code\":\"PRIVATE_CODE\"}}").await.unwrap();
         drop(socket);
         let output = child.wait_with_output().await.unwrap();
+        assert!(output.stdout.is_empty());
         let errors = String::from_utf8(output.stderr).unwrap();
         assert_eq!(output.status.code(), Some(1), "{errors}");
         assert!(
@@ -302,17 +310,31 @@ locale="en"
         assert!(paused.error_pause && paused.pause_cause.is_none());
         other.resume().await.unwrap();
         assert!(!other.status().await.unwrap().error_pause);
-        let reply = async {
+        let reply = async || {
             let mut socket = request(&listener, "PRIVATE_FOLLOWUP").await;
-            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n").await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"PRIVATE_REASONING\",\"content\":\"<think>PRIVATE_THOUGHT</think>do\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ne\"},\"finish_reason\":\"stop\"}]}\n\n").await.unwrap();
         };
-        let (result, ()) = tokio::join!(other.prompt("PRIVATE_FOLLOWUP".into()), reply);
-        assert_eq!(result.unwrap(), (Some(CommandOutcome::Completed), None));
+        let (result, ()) = tokio::join!(other.prompt("PRIVATE_FOLLOWUP".into()), reply());
+        assert_eq!(
+            result.unwrap(),
+            (Some(CommandOutcome::Completed), None, Some("done".into()))
+        );
+        let child = cli("PRIVATE_FOLLOWUP");
+        reply().await;
+        let output = child.wait_with_output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"done\n");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("PRIVATE_"));
         let (result, ()) = tokio::join!(
             other.prompt("PRIVATE_ACTION".into()),
             http_error_after_failed_recovery(&listener, &io)
         );
-        let (outcome, failure) = result.unwrap();
+        let (outcome, failure, text) = result.unwrap();
+        assert_eq!(text, None);
         assert_eq!(outcome, Some(CommandOutcome::AppliedUnverified));
         let detail = failure.unwrap();
         assert_eq!(detail.stage, control::FailureStage::Brain);
@@ -322,7 +344,9 @@ locale="en"
         let child = cli("PRIVATE_ACTION");
         http_error_after_failed_recovery(&listener, &io).await;
         let output = child.wait_with_output().await.unwrap();
+        assert!(output.stdout.is_empty());
         let errors = String::from_utf8(output.stderr).unwrap();
+        assert!(!errors.contains("PRIVATE_"));
         assert_eq!(output.status.code(), Some(1), "{errors}");
         assert!(
             errors.contains("Applied without verification") && errors.contains("HTTP 400"),

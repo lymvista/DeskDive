@@ -925,7 +925,7 @@ async fn thousand_coordinates_project_into_the_roi_and_never_clamp() {
         json!({"space":"norm1000","bounds":{"x":250,"y":200,"width":500,"height":200}}),
         json!({"space":"norm1000","x":1001,"y":50}),
         json!({"space":"thousand","bounds":[-1,0,20,30]}),
-        json!({"bounds":[30,20,50,55]}),
+        json!({"space":"pixel","bounds":[30,20,50,55]}),
     ];
     let n = replies.len();
     let (url, requests) = fixture::http(replies).await;

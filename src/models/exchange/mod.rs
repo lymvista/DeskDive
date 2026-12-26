@@ -3,6 +3,9 @@ pub(super) mod bounded;
 pub(super) mod interactive;
 pub mod usage;
 
+#[cfg(test)]
+pub(crate) use bounded::tests::reply as http_reply;
+
 use super::{
     ConnectionId, ModelError,
     brain::{PromptEpoch, history::EpochId},
@@ -11,7 +14,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 pub use crate::context::{ContextHandover, HttpProjection, LiveContext};
@@ -95,6 +98,8 @@ pub struct ExchangeSnapshot {
     pub deadline: Option<Instant>,
     pub playback_precision: super::PlaybackPrecision,
     pub playback: Option<super::PlaybackKey>,
+    /// Monotonic counter bumped when an interrupted spoken turn replaces committed history.
+    pub heard_revision: u64,
     /// The latest settled tool only. Require both its command ID and origin.
     pub tool: Option<(String, StepRef)>,
 }
@@ -102,6 +107,8 @@ pub struct ExchangeSnapshot {
 #[derive(Clone)]
 pub struct ExchangeContext {
     state: watch::Receiver<ExchangeSnapshot>,
+    tool_delta: watch::Sender<u64>,
+    correction_reset: mpsc::Sender<oneshot::Sender<()>>,
     position: Arc<dyn Fn() -> Option<crate::audio::PlaybackPosition> + Send + Sync>,
 }
 
@@ -125,17 +132,54 @@ impl ExchangeContext {
         (self.position)()
     }
 
+    pub(in crate::models) fn notify_tool_delta(&self) {
+        self.tool_delta.send_modify(|n| *n = n.saturating_add(1));
+    }
+
+    async fn reset_for_correction(&self) -> Result<(), ModelError> {
+        // The producer runs inside events.next(). Repoll the event queue before
+        // making the reset ready, even if the whole batch arrived in one read.
+        tokio::task::yield_now().await;
+        let (ack, done) = oneshot::channel();
+        self.correction_reset
+            .send(ack)
+            .await
+            .map_err(|_| ModelError::Cancelled)?;
+        done.await.map_err(|_| ModelError::Cancelled)
+    }
+
+    #[cfg(test)]
     pub(crate) fn open<T>(
         initial: ExchangeSnapshot,
         position: impl Fn() -> Option<crate::audio::PlaybackPosition> + Send + Sync + 'static,
         open: impl FnOnce() -> T,
     ) -> (watch::Sender<ExchangeSnapshot>, T) {
+        let (tx, _, _, out) = Self::open_with_tool_delta(initial, position, open);
+        (tx, out)
+    }
+
+    pub(crate) fn open_with_tool_delta<T>(
+        initial: ExchangeSnapshot,
+        position: impl Fn() -> Option<crate::audio::PlaybackPosition> + Send + Sync + 'static,
+        open: impl FnOnce() -> T,
+    ) -> (
+        watch::Sender<ExchangeSnapshot>,
+        watch::Receiver<u64>,
+        mpsc::Receiver<oneshot::Sender<()>>,
+        T,
+    ) {
         let (tx, state) = watch::channel(initial);
+        let (tool_delta, tool_delta_rx) = watch::channel(0u64);
+        let (correction_reset, correction_rx) = mpsc::channel(1);
         (
             tx,
+            tool_delta_rx,
+            correction_rx,
             OPENING.sync_scope(
                 Self {
                     state,
+                    tool_delta,
+                    correction_reset,
                     position: Arc::new(position),
                 },
                 open,

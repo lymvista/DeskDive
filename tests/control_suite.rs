@@ -11059,6 +11059,55 @@ mod m1 {
     }
 
     #[tokio::test]
+    async fn semantic_proposal_waits_for_dispatch_policy_and_suppresses_protected_entry() {
+        let io = Arc::new(Harness::default());
+        let desktop = Arc::new(FakeDesktop::new());
+        desktop.set_windows(Some(vec![FocusCandidate {
+            id: "0x20".into(),
+            title: "Editor".into(),
+            app: None,
+            class: None,
+        }]));
+        let c = start(settings(), desktop, &io).await;
+        let result = submit(&c, semantic("focus_window", "Editor"))
+            .await
+            .unwrap();
+        assert!(matches!(result, ResultMsg::Verified(_)), "{result:?}");
+        let events = facts(&c).await;
+        let proposals: Vec<_> = events
+            .iter()
+            .filter_map(|f| match f {
+                Fact::ActionProposed { step, .. } => Some(step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(proposals.len(), 1);
+        assert!(events.iter().any(|f| matches!(f,
+            Fact::PolicyEvaluated { step, decision: PolicyDecision::Pass, .. } if step == proposals[0]
+        )));
+        c.stop().await.unwrap();
+
+        let io = Arc::new(Harness {
+            entry: Some(TextEntryEvidence::Protected),
+            ..Default::default()
+        });
+        let c = io.start_with_config(settings()).await;
+        assert_eq!(
+            submit(&c, semantic("clipboard_paste", "text"))
+                .await
+                .unwrap(),
+            ResultMsg::Failed("protected_entry".into())
+        );
+        assert!(
+            !facts(&c)
+                .await
+                .iter()
+                .any(|f| matches!(f, Fact::ActionProposed { .. }))
+        );
+        c.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn already_focused_and_real_click_have_distinct_dispatch_and_verification_refs() {
         let io = Arc::new(Harness::default());
         let c = io.start_with_config(settings()).await;

@@ -279,6 +279,7 @@ impl IpcHost {
         (
             Option<CommandOutcome>,
             Option<crate::control::FailureDetail>,
+            Option<String>,
         ),
         HostError,
     > {
@@ -292,13 +293,17 @@ impl IpcHost {
             ));
         }
         if !supported {
-            return Ok((self.command(IpcRequest::Prompt { text }).await?, None));
+            return Ok((self.command(IpcRequest::Prompt { text }).await?, None, None));
         }
         match self
             .ipc_request(IpcRequest::PromptWithReport { text, nonce })
             .await?
         {
-            IpcResponse::PromptReport { outcome, failure } => Ok((Some(outcome), failure)),
+            IpcResponse::PromptReport {
+                outcome,
+                failure,
+                text,
+            } => Ok((Some(outcome), failure, text)),
             _ => Err(HostError::ProtocolMismatch(
                 "Unexpected IPC prompt response".into(),
             )),

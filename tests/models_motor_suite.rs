@@ -91,6 +91,234 @@ async fn direct_drag_resolves_both_endpoints_in_one_observation() {
 }
 
 #[tokio::test]
+async fn grounding_uses_the_requested_unit_for_unlabelled_points_boxes_and_candidates() {
+    let (url, requests) = fixture::http(vec![
+        json!([1, 1]),
+        json!({"point":[500, 500]}),
+        json!({"x":500,"y":800}),
+        json!({"bbox":[400,700,600,900]}),
+        json!({"candidates":[{"label":"Save","point":[500,800]}]}),
+        json!({"candidates":[{"label":"Save","point":[1,1],"space":"pixel"}]}),
+        json!({"choices":[{"message":{"content":"considering the layout\n</think>\n{\"x\":500,\"y\":800}"}}]}),
+    ]).await;
+    let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
+    for (i, (x, y)) in [
+        (0.001, 0.001),
+        (0.5, 0.5),
+        (0.5, 0.8),
+        (0.5, 0.8),
+        (0.5, 0.8),
+        (0.01, 0.02),
+        (0.5, 0.8),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut result = motor.run(
+            ctx(),
+            locate(&format!("target {i}")),
+            stream::iter([observation(11)]).boxed(),
+        );
+        let Some(MotorEvent::Target { point, .. }) = result.try_next().await.unwrap() else {
+            panic!("expected target {i}");
+        };
+        assert_eq!(point, NormPoint { x, y });
+    }
+    for request in requests.await.unwrap() {
+        assert_eq!(
+            request.body["chat_template_kwargs"],
+            json!({"enable_thinking":false,"thinking":false})
+        );
+        assert_eq!(
+            request.body["response_format"],
+            json!({"type":"json_object"})
+        );
+        assert!(request.body.get("max_tokens").is_none());
+    }
+}
+
+#[tokio::test]
+async fn grounding_native_formats_use_the_motor_options_and_never_admit_an_action() {
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        models::routing::build_models_for_app,
+    };
+    for (format, content) in [
+        ("bare_pair", "[500,800]"),
+        ("answer_tag", "<answer>{\"coordinate\":[500,800]}</answer>"),
+        (
+            "tool_call",
+            r#"<tool_call>{"name":"computer_use","arguments":{"action":"left_click","coordinate":[500,800]}}</tool_call>"#,
+        ),
+    ] {
+        let (endpoint, requests) = fixture::http(vec![
+            json!({"choices":[{"message":{"content":content, "tool_calls":[]},"finish_reason":"stop"}]}),
+            json!({"choices":[{"message":{"content":format!("{content}{content}")}}]}),
+            json!({"choices":[{"message":{"content":r#"<tool_call>{"name":"text","arguments":{"text":"hidden","coordinate":[500,800]}}</tool_call>"#}}]}),
+        ]).await;
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version = 1
+            [control]
+            grounding_max_tokens = 96
+            vision_format = "jpeg"
+            grounding_format = "{format}"
+            grounding_refine = "off"
+            [routing]
+            motor = "local"
+            [providers.local]
+            kind = "openai-compat"
+            endpoint = "{endpoint}"
+            model = "ground"
+            vision_max_edge = 80
+        "#
+        ))
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let motor = build_models_for_app(&app, &EnvFileStore::new(temp.path().join("env")))
+            .unwrap()
+            .motor;
+        let locate_once =
+            |name| motor.run(ctx(), locate(name), stream::iter([observation(4)]).boxed());
+        let events = locate_once("save").try_collect::<Vec<_>>().await.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                MotorEvent::Target {
+                    observation_id: 4,
+                    point: NormPoint { x: 0.5, y: 0.8 },
+                    ..
+                },
+                MotorEvent::Finished {
+                    status: MotorStatus::Completed
+                }
+            ]
+        ));
+        for name in ["duplicate", "other tool"] {
+            assert!(matches!(
+                locate_once(name).next().await,
+                Some(Err(ModelError::Protocol(_)))
+            ));
+        }
+        for request in requests.await.unwrap() {
+            assert_eq!(request.body["max_tokens"], 96);
+            assert!(request.body.get("response_format").is_none());
+            assert!(request.body.get("tools").is_none());
+            let data = request.body["messages"][0]["content"][1]["image_url"]["url"]
+                .as_str()
+                .unwrap();
+            let jpeg = STANDARD
+                .decode(data.strip_prefix("data:image/jpeg;base64,").unwrap())
+                .unwrap();
+            let mut expected = Vec::new();
+            let rgb = image::RgbImage::from_pixel(80, 40, image::Rgb([32, 64, 96]));
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, 95)
+                .encode_image(&rgb)
+                .unwrap();
+            assert_eq!(jpeg, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refinement_crops_native_pixels_maps_back_once_and_only_caches_agreement() {
+    use deskdive::config::GroundingRefineMode;
+    let (endpoint, requests) = fixture::http(vec![
+        json!({"point":[500,500]}),
+        json!({"point":[1000,1000]}),
+        json!({"point":[500,500]}),
+        json!({"space":"pixel","point":[110,90]}),
+    ])
+    .await;
+    let mut config = profile("openai-grounding", Some(endpoint));
+    config.grounding_refine = Some(GroundingRefineMode::Auto);
+    config.vision_max_edge = Some(240);
+    let motor = motor::build(&config, None).unwrap();
+    let mut obs = observation(1);
+    obs.bounds = Rect {
+        x: -500,
+        y: 100,
+        width: 1201,
+        height: 801,
+    };
+    let mut image = image::RgbaImage::new(601, 401);
+    image.put_pixel(310, 190, image::Rgba([16, 32, 64, 255]));
+    obs.frame = Arc::new(image);
+    let locate_once = |obs| motor.run(ctx(), locate("save"), stream::iter([obs]).boxed());
+    let first = locate_once(obs.clone())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        [MotorEvent::Finished {
+            status: MotorStatus::TargetNotFound
+        }]
+    );
+    for id in [2, 3] {
+        obs.observation_id = id;
+        let Some(MotorEvent::Target {
+            observation_id,
+            point,
+            ..
+        }) = locate_once(obs.clone()).try_next().await.unwrap()
+        else {
+            panic!("expected refined target");
+        };
+        assert_eq!(observation_id, id);
+        assert_eq!(point.to_pixel(obs.bounds).unwrap(), (120, 480));
+    }
+    let requests = requests.await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(grounding_image(&requests[0]).dimensions(), (240, 160));
+    let crop = grounding_image(&requests[1]);
+    assert_eq!(crop.dimensions(), (201, 201));
+    assert_eq!(crop.get_pixel(110, 90).0, [16, 32, 64, 255]);
+}
+
+#[tokio::test]
+async fn right_edge_refinement_retains_the_label_and_rejects_a_sibling_control() {
+    use deskdive::config::GroundingRefineMode;
+    let (endpoint, requests) = fixture::http(vec![
+        json!({"point":[950,500]}),
+        json!({"point":[950,1000]}),
+    ])
+    .await;
+    let mut config = profile("openai-grounding", Some(endpoint));
+    config.grounding_refine = Some(GroundingRefineMode::Always);
+    let motor = motor::build(&config, None).unwrap();
+    let mut obs = observation(9);
+    obs.bounds = Rect {
+        x: -300,
+        y: 200,
+        width: 801,
+        height: 601,
+    };
+    let mut image = image::RgbaImage::new(801, 601);
+    image.put_pixel(0, 300, image::Rgba([64, 128, 255, 255]));
+    obs.frame = Arc::new(image);
+    let events = motor
+        .run(ctx(), locate("toggle"), stream::iter([obs]).boxed())
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        events,
+        [MotorEvent::Finished {
+            status: MotorStatus::TargetNotFound
+        }]
+    );
+    let requests = requests.await.unwrap();
+    let strip = grounding_image(&requests[1]);
+    assert_eq!(strip.width(), 801);
+    assert!(strip.height() < 601);
+    assert_eq!(
+        strip.get_pixel(0, strip.height() / 2).0,
+        [64, 128, 255, 255]
+    );
+}
+
+#[tokio::test]
 async fn grounding_accepts_one_leading_thought_block_and_still_requires_complete_json() {
     let answers = [
         "  <think>looking\n{ignored}</think>\n{\"point\":[0.5,0.25]}",
@@ -99,6 +327,9 @@ async fn grounding_accepts_one_leading_thought_block_and_still_requires_complete
         "comment <think>x</think>{\"point\":[0.5,0.25]}",
         "<think>x</think>{\"point\":[0.5,0.25]} trailing",
         "<think>x</think><think>y</think>{\"point\":[0.5,0.25]}",
+        "first</think>second</think>{\"point\":[500,500]}",
+        "thinking</think>{\"point\":[500,500]}{\"point\":[200,200]}",
+        "{\"point\":[500,500]}</think>{\"point\":[200,200]}",
     ];
     let replies = answers
         .iter()
@@ -341,7 +572,7 @@ async fn oversized_frame_is_reduced_and_missing_or_invalid_targets_do_not_move()
     let (url, requests) = fixture::http(vec![
         json!({"found":false}),
         json!({"point":[1.1,0.3],"space":"normalized"}),
-        json!({"bounds":[30,20,50,55]}),
+        json!({"space":"pixel","bounds":[30,20,50,55]}),
         json!({"choices":[]}),
     ])
     .await;
@@ -437,6 +668,55 @@ async fn cancellation_aborts_http_in_flight_and_deadlines_bound_waits_for_input(
         events.next().await,
         Some(Err(ModelError::DeadlineExceeded))
     ));
+}
+
+#[tokio::test]
+async fn bench_counts_validated_frame_acknowledgements_separately_from_offers() {
+    use deskdive::{bench, desktop::FakeDesktop, models::routing::build_models};
+    let desktop = FakeDesktop::with_monitors(vec![MonitorInfo {
+        id: "primary".into(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 101,
+            height: 51,
+        },
+        scale_factor: 1.,
+        primary: true,
+        work_area: None,
+    }])
+    .unwrap();
+    let (tcp, url) = ws::listener().await;
+    let server = tokio::spawn(async move {
+        let (mut socket, sid) = ws::begin(tcp).await;
+        ws::ack(&mut socket, &sid).await;
+        let next = ws::receive(&mut socket, "obs").await;
+        ws::send(
+            &mut socket,
+            json!({"type":"obs_ack","session_id":sid,
+            "frame_id":next.fields["frame_id"],"observation_id":999}),
+        )
+        .await;
+    });
+    let mut models = build_models(&Default::default()).unwrap();
+    models.motor = motor::build(&profile("vla-msgpack", Some(url)), None).unwrap();
+    models.capabilities.continuous_motor = true;
+    let report = tempfile::tempdir().unwrap();
+    bench::run_benchmarks(report.path(), &desktop, &models, None)
+        .await
+        .unwrap();
+    server.await.unwrap();
+    let lines = std::fs::read_to_string(report.path().join("samples.jsonl")).unwrap();
+    let cadence = lines
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|row| row["metric"] == "observation_cadence")
+        .unwrap();
+    assert_eq!(cadence["captured"], 20);
+    assert_eq!(cadence["delivered"], 1);
+    let offered = cadence["offered"].as_u64().unwrap();
+    assert!(offered > 1);
+    assert_eq!(cadence["skipped"], 20 - offered);
 }
 
 #[tokio::test]
@@ -1294,8 +1574,11 @@ fn grounding_cache_verifies_bytes_and_evicts_the_least_recent_hit() {
 
 #[tokio::test]
 async fn locate_reuses_same_frame_and_rebinds_cached_roi_until_pixels_change() {
-    let (url, requests) =
-        fixture::http(vec![json!({"point":[1.,0.]}), json!({"point":[0.,0.]})]).await;
+    let (url, requests) = fixture::http(vec![
+        json!({"space":"normalized","point":[1.,0.]}),
+        json!({"point":[0.,0.]}),
+    ])
+    .await;
     let motor = motor::build(&profile("openai-grounding", Some(url)), None).unwrap();
     for (id, x) in [(1, 0.75), (1, 0.75), (2, 0.75), (3, 0.25)] {
         let mut obs = observation(id);

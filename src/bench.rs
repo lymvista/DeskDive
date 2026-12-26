@@ -20,12 +20,12 @@ use tokio_util::sync::CancellationToken;
 
 use thiserror::Error;
 
-use crate::control::{Action, Envelope, GrantOwner, SessionState, Update};
+use crate::control::{Action, Envelope, GrantOwner, SessionState, StepRef, Update};
 use crate::desktop::{CaptureRequest, DesktopBackend, DesktopError, NormPoint, Observation, Rect};
 use crate::host::{Assessment, Host, HostError, IpcHost, LocalHost, SubmissionOutcome};
 use crate::models::{
     Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelError, Motor, MotorEvent,
-    MotorGoal, MotorStatus, OsPredicate, Target, Verdict, Verify,
+    MotorGoal, MotorStatus, OsPredicate, PlaybackPrecision, Target, Verdict, Verify,
     motor::{cancellable, telemetry},
     verify,
 };
@@ -56,6 +56,141 @@ enum Status {
     Skipped,
 }
 
+/// Measurements from a single control run, using one monotonic clock.
+pub struct ControlSample {
+    pub profile: String,
+    pub warm: bool,
+    pub measurement: ControlMeasurement,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ControlMeasurement {
+    ObservationCadence {
+        captured: u64,
+        offered: u64,
+        delivered: u64,
+        skipped: u64,
+        window_ms: f64,
+        max_gap_ms: f64,
+    },
+    ObservationFreshness {
+        #[serde(skip)]
+        observation_id: u64,
+        scene_revision: Option<u64>,
+        frame_age_ms: f64,
+    },
+    Ttfa {
+        utterance_end_us: u64,
+        first_render_us: Option<u64>,
+        playback_precision: PlaybackPrecision,
+    },
+    FrameToAction {
+        capture_us: u64,
+        first_effect_us: u64,
+        step_ref: StepRef,
+    },
+    MidActionRedirection {
+        redirect_us: u64,
+        old_effect_end_us: u64,
+        new_effect_us: u64,
+        stale_effect_count: u64,
+    },
+    Liveness {
+        max_progress_gap_ms: f64,
+        stall_count: u64,
+        recovery_ms: Option<f64>,
+    },
+}
+
+impl ControlMeasurement {
+    fn sample(&self) -> Sample {
+        let delta = |end: u64, start| end.checked_sub(start).map(|us| us as f64 / 1000.);
+        let mut observation_id = None;
+        let (metric, latency, failed) = match *self {
+            Self::ObservationCadence {
+                captured,
+                offered,
+                delivered,
+                skipped,
+                window_ms,
+                max_gap_ms,
+            } => (
+                "observation_cadence",
+                Some(max_gap_ms),
+                delivered > offered
+                    || offered > captured
+                    || skipped > captured
+                    || !window_ms.is_finite()
+                    || max_gap_ms > window_ms,
+            ),
+            Self::ObservationFreshness {
+                observation_id: id,
+                frame_age_ms,
+                ..
+            } => {
+                observation_id = Some(id);
+                ("observation_freshness", Some(frame_age_ms), false)
+            }
+            Self::Ttfa {
+                utterance_end_us,
+                first_render_us,
+                playback_precision,
+            } => {
+                let render =
+                    first_render_us.filter(|_| playback_precision != PlaybackPrecision::Unknown);
+                (
+                    "ttfa",
+                    render.and_then(|end| delta(end, utterance_end_us)),
+                    render.is_some_and(|end| end < utterance_end_us),
+                )
+            }
+            Self::FrameToAction {
+                capture_us,
+                first_effect_us,
+                ..
+            } => (
+                "frame_to_action",
+                delta(first_effect_us, capture_us),
+                first_effect_us < capture_us,
+            ),
+            Self::MidActionRedirection {
+                redirect_us,
+                new_effect_us,
+                stale_effect_count,
+                ..
+            } => (
+                "mid_action_redirection",
+                delta(new_effect_us, redirect_us),
+                new_effect_us < redirect_us || stale_effect_count != 0,
+            ),
+            Self::Liveness {
+                max_progress_gap_ms,
+                stall_count,
+                ..
+            } => ("liveness", Some(max_progress_gap_ms), stall_count != 0),
+        };
+        let latency_ms = latency.filter(|value| value.is_finite() && *value >= 0.);
+        let status = if failed || latency.is_some() && latency_ms.is_none() {
+            Status::Failed
+        } else if latency_ms.is_none() {
+            Status::Skipped
+        } else {
+            Status::Passed
+        };
+        Sample {
+            metric,
+            status,
+            latency_ms,
+            observation_id,
+            profile: String::new(),
+            error_px: None,
+            cache: None,
+            details: json!(self),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Sample {
     metric: &'static str,
@@ -74,6 +209,11 @@ fn ms(duration: Duration) -> f64 {
 }
 
 impl Sample {
+    fn phase(mut self, warm: bool) -> Self {
+        self.details["phase"] = json!(if warm { "warm" } else { "cold" });
+        self
+    }
+
     fn timed(metric: &'static str, elapsed: Duration) -> Self {
         Self {
             metric,
@@ -127,12 +267,14 @@ struct Summary<'a> {
     metric: &'a str,
     profile: &'a str,
     cache: Option<&'a str>,
+    phase: Option<&'a str>,
     count: usize,
     passed: usize,
     failed: usize,
     skipped: usize,
     p50_ms: Option<f64>,
     p95_ms: Option<f64>,
+    max_ms: Option<f64>,
     server_p50_ms: Option<f64>,
     server_p95_ms: Option<f64>,
     mean_error_px: Option<f64>,
@@ -156,15 +298,21 @@ fn summarize(samples: &[Sample]) -> Vec<Summary<'_>> {
     let mut groups = BTreeMap::new();
     for sample in samples {
         groups
-            .entry((sample.metric, sample.profile.as_str(), sample.cache))
+            .entry((
+                sample.metric,
+                sample.profile.as_str(),
+                sample.cache,
+                sample.details["phase"].as_str(),
+            ))
             .or_insert_with(Vec::new)
             .push(sample);
     }
     groups
         .into_iter()
-        .map(|((metric, profile, cache), group)| {
+        .map(|((metric, profile, cache, phase), group)| {
             let times: Vec<_> = group.iter().filter_map(|s| s.latency_ms).collect();
             let measured = times.len();
+            let max_ms = times.iter().copied().reduce(f64::max);
             let (p50_ms, p95_ms) = percentiles(times);
             let (server_p50_ms, server_p95_ms) = percentiles(
                 group
@@ -185,12 +333,14 @@ fn summarize(samples: &[Sample]) -> Vec<Summary<'_>> {
                 metric,
                 profile,
                 cache,
+                phase,
                 count: measured,
                 passed,
                 failed,
                 skipped: count(Status::Skipped),
                 p50_ms,
                 p95_ms,
+                max_ms,
                 server_p50_ms,
                 server_p95_ms,
                 mean_error_px: (!errors.is_empty())
@@ -287,26 +437,59 @@ async fn measure_verify(metric: &'static str, verifier: &dyn Verify, check: Chec
     sample
 }
 
-async fn brain_ttft(brain: &dyn Brain) -> Sample {
+async fn brain_ttft(brain: &dyn Brain) -> [Sample; 2] {
+    let mut last_progress = tokio::time::Instant::now();
+    let mut max_gap = Duration::ZERO;
+    let mut waiting = None;
+    let mut recovery = None;
     let (result, elapsed, _) = model_call(async |ctx| {
         let input = stream::iter([BrainInput::Text("Reply with the single word ready.".into())]);
         let mut output = brain.open(ctx, input.boxed());
         while let Some(event) = output.next().await {
-            match event? {
-                BrainEvent::TextDelta(text) if !text.is_empty() => return Ok(true),
+            let text = match event? {
+                BrainEvent::TextDelta(text) if !text.is_empty() => true,
+                BrainEvent::Audio(pcm) if !pcm.is_empty() => false,
+                BrainEvent::Update { .. } => false,
+                BrainEvent::WaitingOnModel { elapsed_ms } => {
+                    waiting.get_or_insert_with(tokio::time::Instant::now);
+                    max_gap = max_gap.max(Duration::from_millis(elapsed_ms));
+                    continue;
+                }
                 BrainEvent::Finished => break,
                 BrainEvent::Interrupted => return Err(ModelError::Cancelled),
-                _ => {}
+                _ => continue,
+            };
+            let now = tokio::time::Instant::now();
+            max_gap = max_gap.max(now.duration_since(last_progress));
+            last_progress = now;
+            if let Some(since) = waiting.take() {
+                recovery = Some(ms(now.duration_since(since)));
+            }
+            if text {
+                return Ok(true);
             }
         }
         Ok(false)
     })
     .await;
-    match result {
+    let stalled = matches!(result, Err(ModelError::NoProgress(_)));
+    let ttft = match result {
         Ok(true) => Sample::timed("brain_ttft", elapsed),
         Ok(false) => Sample::skipped("brain_ttft", "No text token"),
         Err(err) => Sample::error("brain_ttft", err, elapsed),
-    }
+    };
+    let liveness = if ttft.status == Status::Skipped && max_gap.is_zero() {
+        Sample::skipped("liveness", "No model progress observed")
+    } else {
+        ControlMeasurement::Liveness {
+            max_progress_gap_ms: ms(max_gap.max(last_progress.elapsed())),
+            stall_count: u64::from(stalled),
+            recovery_ms: recovery,
+        }
+        .sample()
+        .phase(false)
+    };
+    [ttft, liveness]
 }
 
 /// Ground truth for a known target on the captured desktop.
@@ -483,7 +666,11 @@ async fn measure_grounder(
     }
 }
 
-async fn measure_vla(samples: &mut Vec<Sample>, motor: &dyn Motor, frames: Input<Observation>) {
+async fn measure_vla(
+    samples: &mut Vec<Sample>,
+    motor: &dyn Motor,
+    frames: Input<Observation>,
+) -> u64 {
     let goal = MotorGoal::Move {
         query: Target::Query("Move to the middle of the screen".into()),
     };
@@ -580,6 +767,7 @@ async fn measure_vla(samples: &mut Vec<Sample>, motor: &dyn Motor, frames: Input
         json!(trace.vla_frame_age_ms.iter().copied().reduce(f64::max));
     session.details["mean_first_row_ready_lag_ms"] = json!(mean(&trace.vla_first_row_ready_lag_ms));
     samples.push(session);
+    trace.delivered_frames
 }
 
 // DeskDive's local OS-GUI-20 script. Exercise the full control path in five
@@ -646,7 +834,7 @@ async fn gui_task(
     session: &BenchSession<'_>,
     generation: u64,
     action: Action,
-) -> Result<(u64, bool, Duration), BenchError> {
+) -> Result<(u64, u64, bool, Duration), BenchError> {
     let request = match session {
         BenchSession::Attached(_, request) => request.clone(),
         _ => CaptureRequest::default(),
@@ -701,7 +889,12 @@ async fn gui_task(
         let after = host.status().await?;
         after.generation_id == generation && after.scene_revision > status.scene_revision
     };
-    Ok((before.observation_id, passed, command_elapsed))
+    Ok((
+        before.observation_id,
+        status.scene_revision,
+        passed,
+        command_elapsed,
+    ))
 }
 
 async fn measure_gui(
@@ -723,8 +916,9 @@ async fn measure_gui(
             let result = gui_task(host, session, id, action).await;
             let mut result_sample = Sample::timed("os_gui_20", start.elapsed());
             match result {
-                Ok((obs, passed, command_elapsed)) => {
+                Ok((obs, revision, passed, command_elapsed)) => {
                     result_sample.observation_id = Some(obs);
+                    result_sample.details["scene_revision"] = json!(revision);
                     result_sample.details["command_to_completion_ms"] = json!(ms(command_elapsed));
                     if !passed {
                         result_sample.status = Status::Failed;
@@ -747,6 +941,14 @@ async fn measure_gui(
     Ok(())
 }
 
+struct CaptureWindow {
+    references: Vec<Observation>,
+    captured: u64,
+    offered: u64,
+    elapsed: Duration,
+    max_gap: Duration,
+}
+
 // Start inference on the first observation. Keep only the four reference
 // frames used by the offline checks, even for large virtual desktops.
 async fn capture(
@@ -754,17 +956,46 @@ async fn capture(
     desktop: &dyn DesktopBackend,
     session: &BenchSession<'_>,
     tx: Option<mpsc::Sender<Observation>>,
-) -> Result<Vec<Observation>, BenchError> {
+) -> Result<CaptureWindow, BenchError> {
     let mut references = Vec::with_capacity(4);
     let mut previous = None;
-    for _ in 0..20 {
+    let started = tokio::time::Instant::now();
+    let mut max_gap = Duration::ZERO;
+    let mut offered = 0;
+    const CAPTURES: u64 = 20;
+    for index in 0..CAPTURES {
         let start = Instant::now();
         let frame = session.capture(desktop).await?;
         let mut sample = Sample::timed("capture", start.elapsed());
         sample.observation_id = Some(frame.observation_id);
-        sample.details = json!({"width":frame.frame.width(),"height":frame.frame.height()});
+        let frame_age_ms = ms(frame.captured_at.elapsed());
+        let scene_revision = match session {
+            BenchSession::Local(host) => host
+                .status()
+                .await
+                .ok()
+                .filter(|s| s.observation_id == Some(frame.observation_id))
+                .map(|s| s.scene_revision),
+            _ => None,
+        };
+        sample.details = json!({"width":frame.frame.width(),"height":frame.frame.height(),
+            "scene_revision":scene_revision,"frame_age_ms":frame_age_ms});
         samples.push(sample);
+        samples.push(
+            ControlMeasurement::ObservationFreshness {
+                observation_id: frame.observation_id,
+                scene_revision,
+                frame_age_ms,
+            }
+            .sample()
+            .phase(index != 0),
+        );
         if let Some(before) = previous.replace(frame.clone()) {
+            max_gap = max_gap.max(
+                frame
+                    .captured_at
+                    .saturating_duration_since(before.captured_at),
+            );
             samples.push(
                 measure_verify("verify_os", &verify::Os(None), focus_check(&before, &frame)).await,
             );
@@ -774,10 +1005,16 @@ async fn capture(
         }
         if let Some(tx) = &tx {
             // A worker may finish its goal before all capture samples are measured.
-            let _ = tx.send(frame).await;
+            offered += u64::from(tx.send(frame).await.is_ok());
         }
     }
-    Ok(references)
+    Ok(CaptureWindow {
+        references,
+        captured: CAPTURES,
+        offered,
+        elapsed: started.elapsed(),
+        max_gap,
+    })
 }
 
 /// A host opts into the OS-GUI-20 script, which moves the
@@ -798,28 +1035,52 @@ pub async fn run_benchmarks_with(
     session: Option<BenchSession<'_>>,
     options: BenchOptions<'_>,
 ) -> Result<(), BenchError> {
+    run_benchmarks_with_control(output, desktop, models, session, options, &[]).await
+}
+
+/// Include measured playback and actuation events without injecting extra input.
+pub async fn run_benchmarks_with_control(
+    output: &Path,
+    desktop: &dyn DesktopBackend,
+    models: &ModelBundle,
+    session: Option<BenchSession<'_>>,
+    options: BenchOptions<'_>,
+    control: &[ControlSample],
+) -> Result<(), BenchError> {
     options.validate()?;
     let session = session.unwrap_or_else(|| BenchSession::Observe(CaptureRequest::default()));
     fs::create_dir_all(output)?;
     let mut samples = Vec::new();
-    let frames = if models.capabilities.continuous_motor {
+    let (window, delivered) = if models.capabilities.continuous_motor {
         let (tx, mut rx) = mpsc::channel(1);
         let mut vla = Vec::new();
         let input = stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed();
-        let (frames, ()) = tokio::join!(
+        let (frames, delivered) = tokio::join!(
             capture(&mut samples, desktop, &session, Some(tx)),
             measure_vla(&mut vla, &*models.motor, input)
         );
         samples.extend(vla);
-        frames?
+        (frames?, delivered)
     } else {
         samples.push(Sample::skipped(
             "vla_handshake",
             "Continuous motor not selected",
         ));
         samples.push(Sample::skipped("vla_step", "Continuous motor not selected"));
-        capture(&mut samples, desktop, &session, None).await?
+        (capture(&mut samples, desktop, &session, None).await?, 0)
     };
+    samples.push(
+        ControlMeasurement::ObservationCadence {
+            captured: window.captured,
+            offered: window.offered,
+            delivered,
+            skipped: window.captured - window.offered,
+            window_ms: ms(window.elapsed),
+            max_gap_ms: ms(window.max_gap),
+        }
+        .sample(),
+    );
+    let frames = window.references;
     if models.capabilities.visual_verification {
         for pair in frames.windows(2).take(3) {
             let mut check = focus_check(&pair[0], &pair[1]);
@@ -850,8 +1111,22 @@ pub async fn run_benchmarks_with(
             measure_grounder(&mut samples, &frames[0], name, motor, options.targets).await;
         }
     }
-    samples.push(brain_ttft(&*models.brain).await);
+    samples.extend(brain_ttft(&*models.brain).await);
     measure_gui(&mut samples, &session).await?;
+    for timing in control {
+        let mut sample = timing.measurement.sample().phase(timing.warm);
+        sample.profile.clone_from(&timing.profile);
+        samples.push(sample);
+    }
+    for (metric, reason) in [
+        ("ttfa", "No playback measurement"),
+        ("frame_to_action", "No first effect measurement"),
+        ("mid_action_redirection", "No redirection measurement"),
+    ] {
+        if !samples.iter().any(|s| s.metric == metric) {
+            samples.push(Sample::skipped(metric, reason));
+        }
+    }
     write_reports(output, &samples)
 }
 
@@ -863,6 +1138,193 @@ mod live;
 mod tests {
     use super::*;
     use crate::models::{Output, TimedPointerState};
+
+    #[tokio::test(start_paused = true)]
+    async fn liveness_ignores_empty_output_and_wait_cues_until_progress_resumes() {
+        struct Delayed;
+        impl Brain for Delayed {
+            fn open(&self, _: Ctx, _: Input<BrainInput>) -> Output<BrainEvent> {
+                stream::iter([
+                    BrainEvent::TextDelta(String::new()),
+                    BrainEvent::WaitingOnModel { elapsed_ms: 2000 },
+                    BrainEvent::Audio(Vec::new()),
+                    BrainEvent::TextDelta("ready".into()),
+                ])
+                .then(|event| async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok(event)
+                })
+                .boxed()
+            }
+        }
+        let [_, sample] = brain_ttft(&Delayed).await;
+        assert_eq!(sample.details["max_progress_gap_ms"], 4000.);
+        assert_eq!(sample.details["stall_count"], 0);
+        assert_eq!(sample.details["recovery_ms"], 2000.);
+    }
+
+    #[test]
+    fn invalid_or_unobserved_audio_timing_never_becomes_zero_latency() {
+        for (first_render_us, playback_precision, failed) in [
+            (Some(900), PlaybackPrecision::Confirmed, true),
+            (Some(1100), PlaybackPrecision::Unknown, false),
+            (None, PlaybackPrecision::Estimated, false),
+        ] {
+            let sample = ControlMeasurement::Ttfa {
+                utterance_end_us: 1000,
+                first_render_us,
+                playback_precision,
+            }
+            .sample();
+            assert!(sample.latency_ms.is_none());
+            assert_eq!(sample.status == Status::Failed, failed);
+            assert_eq!(sample.status == Status::Skipped, !failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn control_reports_split_warm_and_cold_preserve_timing_sources_and_count_stale_effects() {
+        use crate::{
+            control::{ExecutionEpoch, ProposalOrigin, StepRef},
+            models::{PlaybackPrecision, routing::build_models},
+        };
+        let desktop = crate::desktop::FakeDesktop::new();
+        let models = build_models(&Default::default()).unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let step_ref = StepRef {
+            origin: ProposalOrigin {
+                session_id: "session".into(),
+                epoch: ExecutionEpoch(1),
+                generation_id: 2,
+                turn_id: 3,
+            },
+            proposal_id: 4,
+            step_index: 1,
+        };
+        let timing = |warm, measurement| ControlSample {
+            profile: "test".into(),
+            warm,
+            measurement,
+        };
+        let audio = |warm, render, precision| {
+            timing(
+                warm,
+                ControlMeasurement::Ttfa {
+                    utterance_end_us: 20_000,
+                    first_render_us: render,
+                    playback_precision: precision,
+                },
+            )
+        };
+        let samples = [
+            audio(false, Some(270_000), PlaybackPrecision::Confirmed),
+            audio(true, Some(30_000), PlaybackPrecision::Confirmed),
+            audio(true, Some(45_500), PlaybackPrecision::Estimated),
+            audio(true, None, PlaybackPrecision::Unknown),
+            timing(
+                true,
+                ControlMeasurement::FrameToAction {
+                    capture_us: 1_000,
+                    first_effect_us: 12_000,
+                    step_ref,
+                },
+            ),
+            timing(
+                true,
+                ControlMeasurement::MidActionRedirection {
+                    redirect_us: 21_000,
+                    old_effect_end_us: 22_000,
+                    new_effect_us: 27_000,
+                    stale_effect_count: 1,
+                },
+            ),
+            timing(
+                true,
+                ControlMeasurement::Liveness {
+                    max_progress_gap_ms: 8_100.,
+                    stall_count: 1,
+                    recovery_ms: Some(120.),
+                },
+            ),
+            timing(
+                true,
+                ControlMeasurement::ObservationFreshness {
+                    observation_id: 8,
+                    scene_revision: Some(123),
+                    frame_age_ms: 14.5,
+                },
+            ),
+            timing(
+                true,
+                ControlMeasurement::ObservationCadence {
+                    captured: 30,
+                    offered: 25,
+                    delivered: 20,
+                    skipped: 10,
+                    window_ms: 2_000.,
+                    max_gap_ms: 140.,
+                },
+            ),
+        ];
+        run_benchmarks_with_control(
+            output.path(),
+            &desktop,
+            &models,
+            None,
+            BenchOptions::default(),
+            &samples,
+        )
+        .await
+        .unwrap();
+        let summary: Vec<Value> =
+            serde_json::from_slice(&fs::read(output.path().join(SUMMARY_JSON)).unwrap()).unwrap();
+        let ttfa = |phase| {
+            summary
+                .iter()
+                .find(|s| s["metric"] == "ttfa" && s["phase"] == phase)
+                .unwrap()
+        };
+        assert_eq!(ttfa("cold")["max_ms"], 250.);
+        assert_eq!(ttfa("warm")["p50_ms"], 10.);
+        assert_eq!(ttfa("warm")["p95_ms"], 25.5);
+        assert_eq!(ttfa("warm")["max_ms"], 25.5);
+        assert_eq!(ttfa("warm")["count"], 2);
+        assert_eq!(ttfa("warm")["skipped"], 1);
+        let samples: Vec<Value> = fs::read_to_string(output.path().join("samples.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let row = |metric| {
+            samples
+                .iter()
+                .find(|s| s["profile"] == "test" && s["metric"] == metric)
+                .unwrap()
+        };
+        assert_eq!(row("frame_to_action")["latency_ms"], 11.);
+        assert_eq!(row("frame_to_action")["step_ref"]["step_index"], 1);
+        assert_eq!(row("mid_action_redirection")["latency_ms"], 6.);
+        assert_eq!(row("mid_action_redirection")["status"], "failed");
+        assert_eq!(row("liveness")["recovery_ms"], 120.);
+        assert_eq!(row("observation_freshness")["observation_id"], 8);
+        assert_eq!(row("observation_freshness")["scene_revision"], 123);
+        assert_eq!(row("observation_cadence")["delivered"], 20);
+        let local = samples
+            .iter()
+            .find(|s| s["metric"] == "observation_cadence" && s["profile"] != "test")
+            .unwrap();
+        assert_eq!(local["captured"], 20);
+        assert_eq!(local["offered"], 0);
+        assert_eq!(local["delivered"], 0);
+        assert!(local["window_ms"].is_number() && local["max_gap_ms"].is_number());
+        assert!(
+            samples
+                .iter()
+                .any(|s| s["metric"] == "observation_freshness"
+                    && s["profile"] != "test"
+                    && s["frame_age_ms"].is_number())
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn vla_preserves_signed_ready_lag_for_each_source_frame() {

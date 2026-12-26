@@ -11,9 +11,11 @@ use tokio::time::{timeout, timeout_at};
 use zbus::{Address, Connection, OwnedObjectPath, OwnedVariant, connection::Builder};
 
 use super::{
-    Arc, BoxFuture, DesktopError, EntryEvidence, EntryReason, EntrySource, EntryState, Instant,
-    Rect, STATELESS_TIMEOUT, SemanticNode, SemanticProvider, SemanticSnapshot, SnapshotBuilder,
+    Arc, BackgroundDiscovery, BackgroundPressOutcome, BackgroundTargetBinding, BoxFuture,
+    DesktopError, EntryEvidence, EntryReason, EntrySource, EntryState, Instant, PressFence, Rect,
+    STATELESS_TIMEOUT, SemanticNode, SemanticProvider, SemanticSnapshot, SnapshotBuilder,
     SnapshotLimits, SurfaceBindingRef, WindowIdentity,
+    buttons::{self, Buttons},
 };
 use crate::{
     control::EntryEvidenceRef,
@@ -22,11 +24,18 @@ use crate::{
 };
 
 const ACCESSIBLE: &str = "org.a11y.atspi.Accessible";
+const ACTION: &str = "org.a11y.atspi.Action";
 const REGISTRY: &str = "org.a11y.atspi.Registry";
 const ROOT: &str = "/org/a11y/atspi/accessible/root";
 
 // AtspiRole and the first word of AtspiStateType in atspi-constants.h.
 const PASSWORD_TEXT: u32 = 40;
+const PUSH_BUTTON: u32 = 43;
+const APPLICATION: u32 = 75;
+const HTML_CONTAINER: u32 = 25;
+const EMBEDDED: u32 = 78;
+const DOCUMENT_FRAME: u32 = 82;
+const DOCUMENT_WEB: u32 = 95;
 const TEXT: u32 = 61;
 const ENTRY: u32 = 79;
 const INVALID: u32 = 1;
@@ -79,6 +88,27 @@ struct Accessible {
     path: OwnedObjectPath,
 }
 
+struct NodeInfo {
+    role: u32,
+    protected: bool,
+    web: bool,
+}
+
+impl NodeInfo {
+    fn require_button(&self) -> Result<(), DesktopError> {
+        if self.protected {
+            return Err(buttons::protected());
+        }
+        if self.web {
+            return Err(super::web_content());
+        }
+        if self.role != PUSH_BUTTON {
+            return Err(super::stale_button());
+        }
+        Ok(())
+    }
+}
+
 impl Accessible {
     async fn call<T: DeserializeOwned + zbus::Type>(
         &self,
@@ -124,16 +154,21 @@ impl Accessible {
         let (destination, path): (String, OwnedObjectPath) =
             self.call(ACCESSIBLE, "GetChildAtIndex", &index).await?;
         // An embedded application is outside the checked application identity.
-        if destination.is_empty()
-            || (self.destination != REGISTRY && destination != self.destination)
-        {
+        if destination.is_empty() {
             return Err(zbus::Error::InvalidReply);
         }
-        Ok(Self {
+        let mut child = Self {
             bus: self.bus.clone(),
             destination,
             path,
-        })
+        };
+        if self.destination != REGISTRY && child.destination != self.destination {
+            if !self.destination.starts_with(':') || child.owner().await? != self.destination {
+                return Err(zbus::Error::InvalidReply);
+            }
+            child.destination.clone_from(&self.destination);
+        }
+        Ok(child)
     }
 
     async fn state(&self) -> zbus::Result<u32> {
@@ -144,33 +179,62 @@ impl Accessible {
         }
     }
 
-    async fn protection(&self) -> zbus::Result<(u32, bool)> {
+    async fn info(&self) -> zbus::Result<NodeInfo> {
         let role = self.call(ACCESSIBLE, "GetRole", &()).await?;
         if role == PASSWORD_TEXT {
-            return Ok((role, true));
+            return Ok(NodeInfo {
+                role,
+                protected: true,
+                web: false,
+            });
         }
         // AT-SPI has no PROTECTED state bit. Some bridges expose protection
         // as an object attribute. SENSITIVE just means interactive.
         let attrs: HashMap<String, String> = self.call(ACCESSIBLE, "GetAttributes", &()).await?;
-        if attrs
+        let protected = attrs
             .get("text-input-type")
             .is_some_and(|v| v.eq_ignore_ascii_case("password"))
-        {
-            return Ok((role, true));
-        }
-        match attrs.get("protected").map(String::as_str) {
-            None => Ok((role, false)),
-            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => Ok((role, true)),
-            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => Ok((role, false)),
-            _ => Err(zbus::Error::InvalidReply),
-        }
+            || match attrs.get("protected").map(String::as_str) {
+                None => false,
+                Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => true,
+                Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => false,
+                _ => return Err(zbus::Error::InvalidReply),
+            };
+        // Some bridges flatten the document away but retain HTML metadata.
+        let web = matches!(
+            role,
+            HTML_CONTAINER | EMBEDDED | DOCUMENT_FRAME | DOCUMENT_WEB
+        ) || attrs.contains_key("tag")
+            || attrs.contains_key("html-tag")
+            || attrs.get("toolkit").is_some_and(|toolkit| {
+                matches!(
+                    toolkit.to_ascii_lowercase().as_str(),
+                    "chromium" | "electron" | "blink" | "webkit" | "gecko"
+                )
+            });
+        Ok(NodeInfo {
+            role,
+            protected,
+            web,
+        })
     }
 
-    // The bus identifies the application process, not a particular top-level
-    // window. Require matching screen coordinates as well as the X11 PID.
-    async fn x11_window(&self, excluded: &[String]) -> zbus::Result<WindowIdentity> {
-        let pid: u32 = self
-            .bus
+    async fn owner(&self) -> zbus::Result<String> {
+        self.bus
+            .call_method(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetNameOwner",
+                &self.destination,
+            )
+            .await?
+            .body()
+            .deserialize()
+    }
+
+    async fn owner_pid(&self) -> zbus::Result<u32> {
+        self.bus
             .call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
@@ -180,7 +244,13 @@ impl Accessible {
             )
             .await?
             .body()
-            .deserialize()?;
+            .deserialize()
+    }
+
+    // The bus identifies the application process, not a particular top-level
+    // window. Require matching screen coordinates as well as the X11 PID.
+    async fn x11_window(&self, excluded: &[String]) -> zbus::Result<WindowIdentity> {
+        let pid = self.owner_pid().await?;
         let bounds = self.bounds().await.ok_or(zbus::Error::InvalidReply)?;
         let (window, native) = x11::foreground(excluded)
             .await
@@ -189,6 +259,38 @@ impl Accessible {
             return Err(zbus::Error::InvalidReply);
         }
         Ok(window)
+    }
+
+    // The AT-SPI Action interface has arbitrary provider-defined operations.
+    // Accept only an unambiguous primary press on a push button.
+    async fn press_index(&self) -> zbus::Result<Option<i32>> {
+        let count: OwnedVariant = self
+            .call(
+                "org.freedesktop.DBus.Properties",
+                "Get",
+                &(ACTION, "NActions"),
+            )
+            .await?;
+        let count = i32::try_from(count)?;
+        if !(1..=16).contains(&count) {
+            return Ok(None);
+        }
+        let mut primary = None;
+        for index in 0..count {
+            let name: String = self.call(ACTION, "GetName", &index).await?;
+            if ["click", "press", "activate"]
+                .iter()
+                .any(|action| name.eq_ignore_ascii_case(action))
+                && primary.replace(index).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(primary)
+    }
+
+    async fn do_action(&self, index: i32) -> zbus::Result<bool> {
+        self.call(ACTION, "DoAction", &index).await
     }
 
     async fn bounds(&self) -> Option<Rect> {
@@ -240,7 +342,10 @@ impl Walk {
         Ok(None)
     }
 
-    async fn next(&mut self) -> zbus::Result<Option<(Accessible, Option<u32>, u32)>> {
+    async fn next(
+        &mut self,
+        require_active: bool,
+    ) -> zbus::Result<Option<(Accessible, Option<u32>, u32)>> {
         // Hidden and repeated references consume the same traversal budget.
         while self.remaining > 0 {
             let Some((node, parent)) = self.next_ref().await? else {
@@ -255,10 +360,13 @@ impl Walk {
                 continue;
             }
             let flags = node.state().await?;
-            if parent.is_none() && flags & (ACTIVE | ON_SCREEN) != ACTIVE | ON_SCREEN {
+            if require_active
+                && parent.is_none()
+                && flags & (ACTIVE | ON_SCREEN) != ACTIVE | ON_SCREEN
+            {
                 return Err(zbus::Error::InvalidReply);
             }
-            if flags & ON_SCREEN == ON_SCREEN {
+            if !require_active || flags & ON_SCREEN == ON_SCREEN {
                 return Ok(Some((node, parent, flags)));
             }
         }
@@ -330,10 +438,10 @@ impl AtSpi {
         let mut walk = Walk::new(root, builder.limits.nodes);
         let mut id = 0;
         while builder.can_continue() {
-            let Some((node, parent, flags)) = walk.next().await? else {
+            let Some((node, parent, flags)) = walk.next(true).await? else {
                 break;
             };
-            let (_, protected) = node.protection().await?;
+            let protected = node.info().await?.protected;
             let role = node.call(ACCESSIBLE, "GetRoleName", &()).await?;
             let name = if protected || flags & EDITABLE != 0 {
                 None
@@ -365,8 +473,10 @@ impl AtSpi {
     async fn probe(&self) -> zbus::Result<Option<(Option<WindowIdentity>, EntryState)>> {
         let (root, window) = self.active_window(false).await?;
         let mut walk = Walk::new(root.clone(), 256);
-        while let Some((node, _, flags)) = walk.next().await? {
-            let (role, protected) = node.protection().await?;
+        while let Some((node, _, flags)) = walk.next(true).await? {
+            let NodeInfo {
+                role, protected, ..
+            } = node.info().await?;
             if flags & FOCUSED != 0 {
                 if protected {
                     // X11 already sampled the foreground. Waiting for another
@@ -399,7 +509,232 @@ impl AtSpi {
     }
 }
 
+fn unavailable(_: zbus::Error) -> DesktopError {
+    DesktopError::Unavailable("AT-SPI2 button lookup unavailable".into())
+}
+
+struct Button {
+    binding: BackgroundTargetBinding,
+    node: Accessible,
+    index: i32,
+}
+
+impl AtSpi {
+    async fn application(
+        &self,
+        name: &str,
+        excluded: &[String],
+    ) -> Result<Accessible, DesktopError> {
+        super::check_application(name, excluded)?;
+        let registry = Accessible {
+            bus: self.connect().await.map_err(unavailable)?,
+            destination: REGISTRY.into(),
+            path: ROOT.try_into().map_err(unavailable)?,
+        };
+        let mut found = None;
+        let apps = registry.children().await.map_err(unavailable)?;
+        if apps.len() > buttons::MAX_NODES {
+            return Err(buttons::incomplete());
+        }
+        for i in apps {
+            let mut app = registry.child(i).await.map_err(unavailable)?;
+            // Pin the unique connection before reading any application data.
+            app.destination = app.owner().await.map_err(unavailable)?;
+            let info = app.info().await.map_err(unavailable)?;
+            if info.role != APPLICATION
+                || info.protected
+                || app.property::<String>("Name").await.map_err(unavailable)? != name
+            {
+                continue;
+            }
+            if info.web {
+                return Err(super::web_content());
+            }
+            if found.replace(app).is_some() {
+                return Err(buttons::multiple());
+            }
+        }
+        found.ok_or_else(|| DesktopError::Unavailable("AT-SPI2 application unavailable".into()))
+    }
+
+    async fn buttons(
+        &self,
+        application: &str,
+        label: Option<&str>,
+        excluded: &[String],
+    ) -> Result<Buttons<Button>, DesktopError> {
+        let app = self.application(application, excluded).await?;
+        let pid = app.owner_pid().await.map_err(unavailable)?;
+        let mut result = Buttons::new(application, label);
+        let mut candidates = Vec::new();
+        let mut remaining = buttons::MAX_NODES;
+        let windows = app.children().await.map_err(unavailable)?;
+        if windows.len() > remaining {
+            return Err(buttons::incomplete());
+        }
+        let mut x11_bounds = Vec::new();
+        let unidentified = || DesktopError::Unavailable("AT-SPI2 window unavailable".into());
+        for index in windows {
+            let window = app.child(index).await.map_err(unavailable)?;
+            if self.x11 && !excluded.is_empty() {
+                x11_bounds.push(window.bounds().await.ok_or_else(unidentified)?);
+            }
+            let id = format!("{}{}", window.destination, window.path);
+            let mut walk = Walk::new(window, remaining);
+            while let Some((node, _, flags)) = walk.next(false).await.map_err(unavailable)? {
+                let info = node.info().await.map_err(unavailable)?;
+                if info.protected {
+                    return Err(buttons::protected());
+                }
+                if info.web {
+                    result.web = true;
+                    continue;
+                }
+                if flags & ON_SCREEN != ON_SCREEN {
+                    continue;
+                }
+                if info.role == PUSH_BUTTON && flags & (ENABLED | EDITABLE) == ENABLED {
+                    candidates.push((id.clone(), node.clone()));
+                }
+                walk.descend(node, 0).await.map_err(unavailable)?;
+            }
+            if walk.truncated {
+                return Err(buttons::incomplete());
+            }
+            remaining = walk.remaining;
+        }
+        // A registered AT-SPI name can differ from both WM_CLASS fields.
+        // Check all windows before requesting even the first button label.
+        if !x11_bounds.is_empty() {
+            x11::check_background_windows(pid, x11_bounds, excluded)
+                .await
+                .ok_or_else(unidentified)?;
+        }
+        for (id, node) in candidates {
+            let Some(index) = node.press_index().await.map_err(unavailable)? else {
+                continue;
+            };
+            node.info().await.map_err(unavailable)?.require_button()?;
+            let name: String = node.property("Name").await.map_err(unavailable)?;
+            let binding = BackgroundTargetBinding {
+                application: application.to_owned(),
+                pid,
+                label: name.clone(),
+                window_id: Some(id),
+                element_token: format!("{}{}#{index}", node.destination, node.path),
+                destructive_or_ambiguous: false,
+                webview_interior: false,
+            };
+            result.consider(
+                &name,
+                Button {
+                    binding,
+                    node,
+                    index,
+                },
+            )?;
+        }
+        Ok(result)
+    }
+
+    async fn checked_button(
+        &self,
+        binding: &BackgroundTargetBinding,
+        excluded: &[String],
+    ) -> Result<Button, DesktopError> {
+        let button = self
+            .buttons(&binding.application, Some(&binding.label), excluded)
+            .await?
+            .selected()?;
+        if button.binding != *binding
+            || button.node.owner_pid().await.map_err(unavailable)? != binding.pid
+        {
+            return Err(super::stale_button());
+        }
+        button
+            .node
+            .info()
+            .await
+            .map_err(unavailable)?
+            .require_button()?;
+        if button.node.state().await.map_err(unavailable)? & (ENABLED | ON_SCREEN | EDITABLE)
+            != ENABLED | ON_SCREEN
+            || button
+                .node
+                .property::<String>("Name")
+                .await
+                .map_err(unavailable)?
+                != binding.label
+            || button.node.press_index().await.map_err(unavailable)? != Some(button.index)
+        {
+            return Err(super::stale_button());
+        }
+        Ok(button)
+    }
+}
+
 impl SemanticProvider for AtSpi {
+    fn discover_buttons<'a>(
+        &'a self,
+        application: &'a str,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
+        Box::pin(async move { self.buttons(application, None, excluded).await?.discovery() })
+    }
+
+    fn resolve_press<'a>(
+        &'a self,
+        application: &'a str,
+        label: &'a str,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundTargetBinding, DesktopError>> {
+        Box::pin(async move {
+            Ok(self
+                .buttons(application, Some(label), excluded)
+                .await?
+                .selected()?
+                .binding)
+        })
+    }
+
+    fn recheck_press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DesktopError>> {
+        Box::pin(async move { self.checked_button(binding, excluded).await.map(drop) })
+    }
+
+    fn press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        self.press_fenced(
+            binding,
+            excluded,
+            PressFence::new(Default::default(), Instant::now() + super::BUTTON_TIMEOUT),
+        )
+    }
+
+    fn press_fenced<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+        fence: PressFence,
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        Box::pin(async move {
+            let button = self.checked_button(binding, excluded).await?;
+            if !fence.enter() {
+                return Ok(BackgroundPressOutcome::NotDispatched);
+            }
+            Ok(match button.node.do_action(button.index).await {
+                Ok(true) => BackgroundPressOutcome::AppliedUnverified,
+                _ => BackgroundPressOutcome::Uncertain,
+            })
+        })
+    }
+
     fn snapshot<'a>(
         &'a self,
         binding: SurfaceBindingRef,
@@ -527,6 +862,13 @@ mod tests {
 
         #[derive(Default)]
         struct State {
+            background: AtomicBool,
+            duplicate: AtomicBool,
+            protected: AtomicBool,
+            web: AtomicBool,
+            html_button: AtomicBool,
+            button_reads: AtomicUsize,
+            presses: AtomicUsize,
             focus: AtomicUsize,
             app_reads: AtomicUsize,
             window_reads: AtomicUsize,
@@ -545,6 +887,18 @@ mod tests {
                 match self.0 {
                     ROOT => &["/app"],
                     "/app" => &["/window"],
+                    "/window" if self.1.background.load(Relaxed) => {
+                        if self.1.duplicate.load(Relaxed) {
+                            &["/button", "/second"]
+                        } else if self.1.protected.load(Relaxed) {
+                            &["/button", "/password"]
+                        } else if self.1.web.load(Relaxed) {
+                            &["/web"]
+                        } else {
+                            &["/button"]
+                        }
+                    }
+                    "/web" => &["/button"],
                     "/window" if self.1.cyclic.load(Relaxed) => {
                         &["/window", "/hidden", "/offscreen", "/label", "/label"]
                     }
@@ -588,6 +942,10 @@ mod tests {
                         "中文"
                     }
                     "/label" => "Done",
+                    "/button" | "/second" => {
+                        self.1.button_reads.fetch_add(1, Relaxed);
+                        "Pause"
+                    }
                     _ => {
                         self.1.forbidden_reads.fetch_add(1, Relaxed);
                         "secret"
@@ -601,7 +959,9 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
                 let flags = match self.0 {
+                    "/window" if self.1.background.load(Relaxed) => 0,
                     "/window" => ACTIVE,
+                    "/button" | "/second" => ENABLED,
                     "/editable" => EDITABLE | ENABLED,
                     _ => 0,
                 };
@@ -616,6 +976,9 @@ mod tests {
 
             fn get_role(&self) -> u32 {
                 match self.0 {
+                    "/app" => 75,
+                    "/button" | "/second" => 43,
+                    "/web" => 95,
                     "/window" => 23,
                     "/password" => PASSWORD_TEXT,
                     "/label" => 29,
@@ -633,6 +996,9 @@ mod tests {
             }
 
             fn get_attributes(&self) -> HashMap<&str, &str> {
+                if self.0 == "/button" && self.1.html_button.load(Relaxed) {
+                    return HashMap::from([("tag", "button"), ("toolkit", "Chromium")]);
+                }
                 if self.0 == "/editable" && self.1.lose_focus.load(Relaxed) {
                     self.1.focus.store(0, Relaxed);
                 }
@@ -641,6 +1007,27 @@ mod tests {
                 } else {
                     HashMap::new()
                 }
+            }
+        }
+
+        struct Button(Arc<State>);
+
+        #[zbus::interface(name = "org.a11y.atspi.Action")]
+        impl Button {
+            #[zbus(property, name = "NActions")]
+            fn count(&self) -> i32 {
+                1
+            }
+
+            fn get_name(&self, index: i32) -> &str {
+                assert_eq!(index, 0);
+                "click"
+            }
+
+            fn do_action(&self, index: i32) -> bool {
+                assert_eq!(index, 0);
+                self.0.presses.fetch_add(1, Relaxed);
+                true
             }
         }
 
@@ -667,11 +1054,23 @@ mod tests {
             let mut service = Builder::address(address.trim())
                 .name(REGISTRY)
                 .name("org.example.App");
-            for path in [ROOT, "/app", "/window", "/hidden", "/offscreen"]
-                .into_iter()
-                .chain(CONTROLS)
+            for path in [
+                ROOT,
+                "/app",
+                "/window",
+                "/hidden",
+                "/offscreen",
+                "/button",
+                "/second",
+                "/web",
+            ]
+            .into_iter()
+            .chain(CONTROLS)
             {
                 service = service.serve_at(path, Item(path, state.clone()));
+            }
+            for path in ["/button", "/second"] {
+                service = service.serve_at(path, Button(state.clone()));
             }
             let bus = service.build().await.unwrap();
             let provider = AtSpi {
@@ -680,6 +1079,112 @@ mod tests {
                 x11: false,
             };
             Some((daemon, bus, state, provider))
+        }
+
+        #[tokio::test]
+        async fn background_button_uses_unique_bus_owner_without_an_active_window() {
+            let Some((_daemon, bus, state, provider)) = fixture().await else {
+                return;
+            };
+            state.background.store(true, Relaxed);
+            assert!(provider.active_window(false).await.is_err());
+            let coordinator = SemanticCoordinator::new(Arc::new(provider));
+            let labels = coordinator.discover_buttons("Editor", &[]).await.unwrap();
+            assert_eq!(labels.labels, ["Pause"]);
+            let pin = coordinator
+                .resolve_press("Editor", "Pause", &[])
+                .await
+                .unwrap();
+            assert_eq!(pin.pid, std::process::id());
+            assert!(
+                pin.element_token
+                    .contains(bus.unique_name().unwrap().as_str())
+            );
+            coordinator.recheck_press(&pin, &[]).await.unwrap();
+            assert_eq!(
+                coordinator.press(&pin, &[]).await.unwrap(),
+                crate::desktop::semantic::BackgroundPressOutcome::AppliedUnverified
+            );
+            assert_eq!(state.presses.load(Relaxed), 1);
+            assert_eq!(state.window_reads.load(Relaxed), 0);
+            assert_eq!(state.forbidden_reads.load(Relaxed), 0);
+            let mut stale = pin.clone();
+            stale.pid += 1;
+            assert!(coordinator.recheck_press(&stale, &[]).await.is_err());
+            assert!(coordinator.press(&stale, &[]).await.is_err());
+            state.duplicate.store(true, Relaxed);
+            assert!(
+                coordinator
+                    .resolve_press("Editor", "Pause", &[])
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Multiple")
+            );
+            assert!(coordinator.press(&pin, &[]).await.is_err());
+            assert_eq!(state.presses.load(Relaxed), 1);
+        }
+
+        #[tokio::test]
+        async fn background_x11_refuses_unidentified_windows_before_button_names() {
+            let Some((_daemon, _bus, state, mut provider)) = fixture().await else {
+                return;
+            };
+            state.background.store(true, Relaxed);
+            provider.x11 = true;
+            let excluded = ["Private".into()];
+            assert!(matches!(
+                provider.discover_buttons("Editor", &excluded).await,
+                Err(DesktopError::Unavailable(_))
+            ));
+            assert_eq!(state.button_reads.load(Relaxed), 0);
+        }
+
+        #[tokio::test]
+        async fn background_refuses_protected_apps_and_web_content_before_button_names() {
+            let Some((_daemon, _bus, state, provider)) = fixture().await else {
+                return;
+            };
+            state.background.store(true, Relaxed);
+            let coordinator = SemanticCoordinator::new(Arc::new(provider));
+            assert!(
+                coordinator
+                    .discover_buttons("Editor", &["EDITOR".into()])
+                    .await
+                    .is_err()
+            );
+            assert_eq!(state.app_reads.load(Relaxed), 0);
+            state.protected.store(true, Relaxed);
+            assert!(matches!(
+                coordinator.resolve_press("Editor", "Pause", &[]).await,
+                Err(DesktopError::Preflight(
+                    crate::control::RefusalCode::ProtectedEntry
+                ))
+            ));
+            assert!(coordinator.discover_buttons("Editor", &[]).await.is_err());
+            state.protected.store(false, Relaxed);
+            state.web.store(true, Relaxed);
+            assert!(
+                coordinator
+                    .resolve_press("Editor", "Pause", &[])
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("WebView")
+            );
+            state.web.store(false, Relaxed);
+            state.html_button.store(true, Relaxed);
+            assert!(
+                coordinator
+                    .discover_buttons("Editor", &[])
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("WebView")
+            );
+            assert_eq!(state.button_reads.load(Relaxed), 0);
+            assert_eq!(state.forbidden_reads.load(Relaxed), 0);
+            assert_eq!(state.presses.load(Relaxed), 0);
         }
 
         #[tokio::test]

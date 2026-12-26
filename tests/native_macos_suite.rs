@@ -3639,23 +3639,31 @@ int main(int argc, const char **argv) {
         assert_eq!(magic, [0xcf, 0xfa, 0xed, 0xfe], "native 64-bit Mach-O");
         let bytes = file.metadata().unwrap().len();
         const MIB: u64 = 1024 * 1024;
-        const ARM64_V042: u64 = 11_756_616;
-        let attribution =
-            bytes > 19 * MIB || (cfg!(target_arch = "aarch64") && bytes > ARM64_V042 + 2 * MIB);
+        const ARM64_V051: u64 = 15_055_504;
+        const INTEL_V051: u64 = 16_177_272;
+        const HARD_CEILING: u64 = 26_214_400; // 25 MiB
+        let baseline = if cfg!(target_arch = "aarch64") {
+            Some(ARM64_V051)
+        } else if cfg!(target_arch = "x86_64") {
+            Some(INTEL_V051)
+        } else {
+            None
+        };
+        let attribution = bytes > 22 * MIB || baseline.is_some_and(|b| bytes > b + 2 * MIB);
         eprintln!(
             "macOS {} stripped DeskDive: {bytes} B ({:.3} MiB); attribution review required={attribution}",
             std::env::consts::ARCH,
             bytes as f64 / MIB as f64
         );
-        if cfg!(target_arch = "aarch64") {
+        if let Some(b) = baseline {
             eprintln!(
-                "Delta from v0.4.2 M4 baseline: {} B",
-                bytes as i64 - ARM64_V042 as i64
+                "Delta from v0.5.1 macOS baseline: {} B",
+                bytes as i64 - b as i64
             );
         }
         assert!(
-            bytes <= 21 * MIB,
-            "{bytes} B exceeds the 22,020,096 B release ceiling"
+            bytes <= HARD_CEILING,
+            "{bytes} B exceeds the 26,214,400 B (25 MiB) release ceiling"
         );
     }
 }

@@ -1213,6 +1213,8 @@ impl Renderer {
                         Some(HudPhase::Scrolling) => PhaseScrolling,
                         Some(HudPhase::Typing) => PhaseTyping,
                         Some(HudPhase::Checking) => PhaseChecking,
+                        Some(HudPhase::Waiting) => PhaseWaiting,
+                        Some(HudPhase::BackgroundAction) => PhaseBackground,
                         None => StatusRunning,
                     }
                 }

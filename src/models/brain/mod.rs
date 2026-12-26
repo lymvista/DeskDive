@@ -69,6 +69,14 @@ pub struct InteractiveCapabilities {
     pub no_store: bool,
     pub resume: bool,
     pub usage: UsageScope,
+    pub combined_av_frames: bool,
+    pub audio_input_format: Option<super::AudioFormat>,
+    pub audio_output_format: Option<super::AudioFormat>,
+    pub single_slot_rotation: bool,
+    pub context_window_tokens: Option<u32>,
+    pub requires_capabilities_preflight: bool,
+    pub supports_playback_ack: bool,
+    pub no_response_create: bool,
 }
 
 impl InteractiveCapabilities {

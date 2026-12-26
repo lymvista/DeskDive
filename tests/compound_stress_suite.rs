@@ -1353,3 +1353,606 @@ mod compound {
         assert_eq!(rounds, 24);
     }
 }
+
+mod v052_compound {
+    use super::*;
+    use deskdive::{
+        audio::{AudioBackend, PlaybackPosition},
+        config::{AppConfig, BackgroundActionsConfig, BackgroundConfirmMode, EnvFileStore},
+        control::*,
+        desktop::{DesktopError, EntryEvidence, SemanticSnapshot, semantic::*},
+        mcp::serve_rw,
+        models::{
+            BrainEvent, BrainInput, Catalog, Ctx, ModelBundle, ModelError, NoopDecider, Pcm,
+            PlaybackKey, PlaybackPrecision, RoutePlan, SessionMeter,
+            voice_output::{self, VoiceOutput},
+        },
+        session_events::{SessionEventStream, SessionFact},
+    };
+    use futures::{SinkExt, StreamExt, future::BoxFuture};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf},
+        net::TcpListener,
+        sync::Notify,
+        time::timeout,
+    };
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    async fn send_rpc(writer: &mut WriteHalf<DuplexStream>, msg: Value) {
+        writer
+            .write_all(format!("{msg}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn recv_rpc(lines: &mut Lines<BufReader<ReadHalf<DuplexStream>>>) -> Value {
+        serde_json::from_str(
+            &timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[derive(Default)]
+    struct HangingButtons {
+        entered: Notify,
+        release: Notify,
+        presses: AtomicUsize,
+    }
+
+    impl SemanticProvider for HangingButtons {
+        fn snapshot<'a>(
+            &'a self,
+            _: SurfaceBindingRef,
+            _: u64,
+            _: &'a [String],
+            _: SnapshotLimits,
+        ) -> BoxFuture<'a, Result<SemanticSnapshot, DesktopError>> {
+            Box::pin(async { Err(DesktopError::Unavailable("unused".into())) })
+        }
+
+        fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
+            Box::pin(async { Err(DesktopError::Unavailable("unused".into())) })
+        }
+
+        fn discover_buttons<'a>(
+            &'a self,
+            app: &'a str,
+            _: &'a [String],
+        ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
+            let app = app.to_owned();
+            Box::pin(async move {
+                Ok(BackgroundDiscovery {
+                    application: app,
+                    labels: vec![],
+                    truncated: false,
+                })
+            })
+        }
+
+        fn resolve_press<'a>(
+            &'a self,
+            app: &'a str,
+            label: &'a str,
+            _: &'a [String],
+        ) -> BoxFuture<'a, Result<BackgroundTargetBinding, DesktopError>> {
+            let app = app.to_owned();
+            let label = label.to_owned();
+            Box::pin(async move {
+                Ok(BackgroundTargetBinding {
+                    application: app,
+                    pid: 7,
+                    label,
+                    window_id: Some("w-1".into()),
+                    element_token: "tok-1".into(),
+                    destructive_or_ambiguous: false,
+                    webview_interior: false,
+                })
+            })
+        }
+
+        fn recheck_press<'a>(
+            &'a self,
+            _: &'a BackgroundTargetBinding,
+            _: &'a [String],
+        ) -> BoxFuture<'a, Result<(), DesktopError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn press<'a>(
+            &'a self,
+            _: &'a BackgroundTargetBinding,
+            _: &'a [String],
+        ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+            self.presses.fetch_add(1, SeqCst);
+            Box::pin(async { Ok(BackgroundPressOutcome::AppliedUnverified) })
+        }
+
+        fn press_fenced<'a>(
+            &'a self,
+            pin: &'a BackgroundTargetBinding,
+            excluded: &'a [String],
+            fence: PressFence,
+        ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                if !fence.enter() {
+                    return Ok(BackgroundPressOutcome::NotDispatched);
+                }
+                self.press(pin, excluded).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn v052_hung_background_helper_during_takeover_keeps_under_100ms() {
+        let io = Arc::new(Harness::default());
+        let buttons = Arc::new(HangingButtons::default());
+        let mut cfg = support::config();
+        cfg.review_policy = ReviewPolicy::Unattended;
+        cfg.background_actions = BackgroundActionsConfig {
+            enabled: true,
+            allowed_apps: vec!["Player".into()],
+            confirm: BackgroundConfirmMode::Destructive,
+        };
+        cfg.session_events.enabled = true;
+        let owner = ControlHandle::start_with_background_provider(
+            cfg,
+            io.clone(),
+            io.clone(),
+            None,
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                speech: io.clone(),
+                brain: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+            buttons.clone(),
+        )
+        .await
+        .unwrap();
+        let events = owner.session_events().await.unwrap();
+        let env = support::envelope(&owner.status().await.unwrap());
+        let submitter = owner.clone();
+        let job = tokio::spawn(async move {
+            submitter
+                .submit(
+                    env,
+                    Update::SemanticAction {
+                        intent: "press_button".into(),
+                        target: "Player/Pause".into(),
+                        expected_effect: "Pause playback".into(),
+                    },
+                )
+                .await
+        });
+        timeout(Duration::from_secs(2), buttons.entered.notified())
+            .await
+            .unwrap();
+        let t0 = Instant::now();
+        io.input.push(InputEvent {
+            at: t0,
+            server_time_ms: None,
+            source: InputSource::Physical,
+            kind: InputKind::Key {
+                key: "Escape".into(),
+                pressed: true,
+            },
+        });
+        let paused = loop {
+            let status = owner.status().await.unwrap();
+            if status.state == SessionState::Paused {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        };
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed <= Duration::from_millis(100),
+            "takeover {elapsed:?}"
+        );
+        assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+        assert!(io.trace.lock().unwrap().contains(&"release"));
+        buttons.release.notify_one();
+        let outcome = timeout(Duration::from_secs(2), job).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Ok(ResultMsg::AppliedUnverified { .. } | ResultMsg::Failed(_)) | Err(_)
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(buttons.presses.load(SeqCst), 0);
+        let has_dispatched = events.read_after(0).iter().any(|e| {
+            matches!(
+                e.fact,
+                SessionFact::ActuationSettled {
+                    dispatch: DispatchDisposition::Dispatched,
+                    ..
+                }
+            )
+        });
+        assert!(!has_dispatched);
+        owner.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v052_mcp_2026_pooled_handles_cancel_and_owner_pause() {
+        let io = Arc::new(Harness::default());
+        let owner = io.start().await;
+        let (client, server) = tokio::io::duplex(65536);
+        let (reader, writer) = tokio::io::split(server);
+        let task = tokio::spawn(serve_rw(owner.clone(), BufReader::new(reader), writer));
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+        let call = |id: Value, name: &str, mut args: Value, handle: Option<&Value>| {
+            if let Some(h) = handle {
+                args["state_handle"] = h.clone();
+            }
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": args,
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            })
+        };
+        send_rpc(
+            &mut writer,
+            call(json!(1), "desktop_observe", json!({}), None),
+        )
+        .await;
+        let first = recv_rpc(&mut lines).await;
+        let h1 = first["result"]["_meta"]["state_handle"].clone();
+        assert!(h1.is_string(), "{first}");
+        send_rpc(
+            &mut writer,
+            call(json!(2), "desktop_observe", json!({}), None),
+        )
+        .await;
+        let second = recv_rpc(&mut lines).await;
+        let h2 = second["result"]["_meta"]["state_handle"].clone();
+        assert!(h2.is_string() && h2 != h1, "{second}");
+
+        send_rpc(
+            &mut writer,
+            call(json!(3), "session_status", json!({}), Some(&h1)),
+        )
+        .await;
+        let s1 = recv_rpc(&mut lines).await;
+        assert_eq!(s1["result"]["isError"], false, "{s1}");
+
+        // Cross-handle cancel must not disrupt h1 or leak into h2.
+        let wrong_cancel = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": {
+                "requestId": 3,
+                "state_handle": h2,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        send_rpc(
+            &mut writer,
+            call(
+                json!(20),
+                "desktop_act",
+                json!({"request_id":"1","action":{"begin_turn":{}}}),
+                Some(&h1),
+            ),
+        )
+        .await;
+        let turn = recv_rpc(&mut lines).await;
+        assert_eq!(turn["result"]["isError"], false, "{turn}");
+        send_rpc(&mut writer, wrong_cancel).await;
+        let t0 = Instant::now();
+        io.input.push(InputEvent {
+            at: t0,
+            server_time_ms: None,
+            source: InputSource::Physical,
+            kind: InputKind::Key {
+                key: "Escape".into(),
+                pressed: true,
+            },
+        });
+        let paused = timeout(Duration::from_secs(5), async {
+            loop {
+                let status = owner.status().await.unwrap();
+                if status.state == SessionState::Paused {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(paused.pause_cause, Some(PauseCause::PhysicalTakeover));
+        assert!(t0.elapsed() <= Duration::from_millis(100));
+        send_rpc(
+            &mut writer,
+            call(json!(4), "session_status", json!({}), Some(&h2)),
+        )
+        .await;
+        let s2 = recv_rpc(&mut lines).await;
+        assert_eq!(s2["result"]["structuredContent"]["state"], "paused", "{s2}");
+        assert_eq!(
+            s2["result"]["structuredContent"]["pause_cause"], "physical_takeover",
+            "{s2}"
+        );
+        writer.shutdown().await.unwrap();
+        task.await.unwrap().unwrap();
+        owner.stop().await.unwrap();
+    }
+
+    struct BurstVoice {
+        started: Notify,
+        calls: AtomicUsize,
+    }
+
+    impl VoiceOutput for BurstVoice {
+        fn stream_sentences(&self) -> bool {
+            true
+        }
+        fn synthesize<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Pcm, ModelError>> {
+            Box::pin(async { Ok(vec![10; 480]) })
+        }
+        fn play_stream<'a>(
+            &'a self,
+            _: &'a str,
+            audio: &'a dyn AudioBackend,
+            key: PlaybackKey,
+        ) -> BoxFuture<'a, Result<usize, ModelError>> {
+            self.calls.fetch_add(1, SeqCst);
+            Box::pin(async move {
+                audio
+                    .play_keyed_24k(key, vec![10; 480])
+                    .await
+                    .map_err(|_| ModelError::Unavailable("audio".into()))?;
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn v052_streaming_tts_late_tool_delta_closes_speech_and_flushes() {
+        struct UnknownAudio {
+            flushes: AtomicUsize,
+        }
+        impl AudioBackend for UnknownAudio {
+            fn playback_precision(&self) -> PlaybackPrecision {
+                PlaybackPrecision::Unknown
+            }
+            fn playback_position(&self) -> Option<PlaybackPosition> {
+                None
+            }
+            fn is_playing(&self) -> bool {
+                false
+            }
+            fn play_24k<'a>(
+                &'a self,
+                _: Pcm,
+            ) -> BoxFuture<'a, Result<(), deskdive::audio::AudioError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn play_keyed_24k<'a>(
+                &'a self,
+                _: PlaybackKey,
+                _: Pcm,
+            ) -> BoxFuture<'a, Result<(), deskdive::audio::AudioError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn interrupted(&self, _: PlaybackPosition) {}
+            fn flush_playback<'a>(
+                &'a self,
+            ) -> BoxFuture<'a, Result<(), deskdive::audio::AudioError>> {
+                self.flushes.fetch_add(1, SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn capture_16k(
+                &self,
+            ) -> futures::stream::BoxStream<'static, Result<Pcm, deskdive::audio::AudioError>>
+            {
+                Box::pin(futures::stream::empty())
+            }
+        }
+        let voice = Arc::new(BurstVoice {
+            started: Notify::new(),
+            calls: AtomicUsize::new(0),
+        });
+        let audio = Arc::new(UnknownAudio {
+            flushes: AtomicUsize::new(0),
+        });
+        let mut speech = voice_output::stream_sentences(
+            Some(voice.clone()),
+            false,
+            audio.clone(),
+            PlaybackKey {
+                epoch: deskdive::models::brain::history::EpochId(1),
+                output_id: deskdive::models::OutputId(9),
+            },
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        speech.on_visible_text("First sentence. ");
+        timeout(Duration::from_secs(2), voice.started.notified())
+            .await
+            .unwrap();
+        let heard = speech.on_late_tool_delta().await.unwrap();
+        assert_eq!(heard.position.precision, PlaybackPrecision::Unknown);
+        assert!(heard.text.is_empty());
+        assert_eq!(audio.flushes.load(SeqCst), 1);
+        speech.on_visible_text("Second sentence must never speak. ");
+        tokio::task::yield_now().await;
+        assert_eq!(voice.calls.load(SeqCst), 1);
+        // strict_confirmed_playback must be rejected on Linux Unknown precision.
+        assert!(
+            voice_output::stream_sentences(
+                Some(voice),
+                false,
+                audio,
+                PlaybackKey {
+                    epoch: deskdive::models::brain::history::EpochId(1),
+                    output_id: deskdive::models::OutputId(10),
+                },
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    async fn advance_clock(ms: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(ms)).await;
+        tokio::time::resume();
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn v052_silent_loopback_stall_emits_wait_then_retires_without_replay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ready = Arc::new(Notify::new());
+        let created = ready.clone();
+        let done = Arc::new(Notify::new());
+        let finish = done.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"type":"session.created"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let update: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            assert_eq!(update["type"], "session.update");
+            ws.send(Message::Text(
+                json!({"type":"session.updated","session":update["session"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let mut creates = 0usize;
+            while let Some(Ok(frame)) = ws.next().await {
+                let Message::Text(text) = frame else { continue };
+                let msg: Value = serde_json::from_str(&text).unwrap();
+                if msg["type"] == "response.create" {
+                    creates += 1;
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({"type":"rate_limits.updated","usage":{"input_tokens":1}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    let _ = ws.send(Message::Ping(vec![1].into())).await;
+                    created.notify_one();
+                    break;
+                }
+            }
+            finish.notified().await;
+            creates
+        });
+        let app = AppConfig::from_toml_str(&format!(
+            r#"
+            version=1
+            [routing]
+            brain="peer"
+            [providers.peer]
+            kind="vllm-omni"
+            protocol="openai-realtime"
+            endpoint="ws://{addr}/v1"
+            model="vision"
+            vision_max_edge=16
+            timeout_secs=1
+        "#
+        ))
+        .unwrap();
+        let plan = RoutePlan::resolve(&app, &Catalog::builtin()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = EnvFileStore::new(home.path().join("env"));
+        let models = plan
+            .bind(&app, &store, Some(SessionMeter::new(None)))
+            .unwrap();
+        let (input, source) = futures::channel::mpsc::unbounded();
+        let (tx, mut events) = futures::channel::mpsc::unbounded();
+        let mut raw_events = models.brain.open(
+            Ctx {
+                budget: None,
+                memory: Default::default(),
+                execution_mode: ExecutionMode::Standard,
+                command_origin: None,
+                session_id: "compound-stall".into(),
+                generation_id: 1,
+                deadline: Instant::now() + Duration::from_secs(20),
+                cancellation_token: Default::default(),
+            },
+            source.boxed(),
+        );
+        tokio::spawn(async move {
+            while let Some(event) = raw_events.next().await {
+                if tx.unbounded_send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        assert!(matches!(
+            timeout(Duration::from_secs(2), events.next())
+                .await
+                .unwrap(),
+            Some(Ok(BrainEvent::EpochStarted { .. }))
+        ));
+        input
+            .unbounded_send(BrainInput::Text("status".into()))
+            .unwrap();
+        timeout(Duration::from_secs(2), ready.notified())
+            .await
+            .unwrap();
+        advance_clock(2_100).await;
+        let wait_event = timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            wait_event,
+            BrainEvent::WaitingOnModel { elapsed_ms } if (2000..3000).contains(&elapsed_ms)
+        ));
+        advance_clock(6_100).await;
+        let err = timeout(Duration::from_secs(2), events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(err, ModelError::NoProgress(ref r) if r == "model_stalled"),
+            "{err:?}"
+        );
+        assert!(events.next().await.is_none());
+        done.notify_one();
+        let creates = server.await.unwrap();
+        assert_eq!(creates, 1);
+    }
+}

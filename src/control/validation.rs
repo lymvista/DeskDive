@@ -10,6 +10,31 @@ use crate::{
 pub struct ControlValidation;
 
 impl ControlValidation {
+    /// A bare application, a trailing slash and the explicit question mark
+    /// all request discovery. Slashes inside a button name remain literal.
+    pub(super) fn background_target(update: &Update) -> Option<(&str, &str)> {
+        let Update::SemanticAction { intent, target, .. } = update else {
+            return None;
+        };
+        if !intent.eq_ignore_ascii_case("press_button") {
+            return None;
+        }
+        let (app, label) = target.split_once('/').unwrap_or((target, ""));
+        Some((app, if label == "?" { "" } else { label }))
+    }
+
+    pub(super) fn background_intent(
+        update: &Update,
+    ) -> Option<crate::desktop::semantic::BackgroundActionIntent> {
+        let (application, label) = Self::background_target(update)?;
+        Some(
+            crate::desktop::semantic::BackgroundActionIntent::PressButton {
+                application: application.to_owned(),
+                label: label.to_owned(),
+            },
+        )
+    }
+
     pub fn model_timeout_secs(value: Option<u64>) -> Result<(), ControlError> {
         if let Some(seconds) = value {
             Self::model_timeout(std::time::Duration::from_secs(seconds))?;
@@ -68,6 +93,14 @@ impl ControlValidation {
                     !intent.trim().is_empty(),
                     "intent must be a nonblank string",
                 )?;
+                if let Some((app, label)) = Self::background_target(update) {
+                    require(
+                        crate::desktop::semantic::check_application(app, &[]).is_ok()
+                            && (label.is_empty()
+                                || crate::desktop::semantic::valid_button_label(label)),
+                        "Expected an exact application/button label or application/?",
+                    )?;
+                }
                 if !intent.eq_ignore_ascii_case("clipboard_paste") {
                     require(
                         !target.trim().is_empty(),

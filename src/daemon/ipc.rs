@@ -262,6 +262,8 @@ pub enum IpcResponse {
     PromptReport {
         outcome: crate::control::CommandOutcome,
         failure: Option<crate::control::FailureDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
     Submitted(crate::host::SubmissionOutcome),
     SubmitCapabilities {
@@ -774,4 +776,53 @@ async fn serve(
         server.cancellation_token().cancel();
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{CommandOutcome, FailureDetail};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyResponse {
+        PromptReport {
+            outcome: CommandOutcome,
+            failure: Option<FailureDetail>,
+        },
+    }
+
+    #[test]
+    fn named_v2_prompt_reports_omit_absent_text_and_default_to_none() {
+        let legacy = LegacyResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+        };
+        let bytes = rmp_serde::to_vec_named(&legacy).unwrap();
+        let reply = rmp_serde::from_slice::<IpcResponse>(&bytes).unwrap();
+        assert!(matches!(
+            reply,
+            IpcResponse::PromptReport { text: None, .. }
+        ));
+        assert_eq!(rmp_serde::to_vec_named(&reply).unwrap(), bytes);
+    }
+
+    #[test]
+    fn named_v2_prompt_reports_preserve_text_for_new_readers() {
+        let reply = IpcResponse::PromptReport {
+            outcome: CommandOutcome::Completed,
+            failure: None,
+            text: Some("done".into()),
+        };
+        let bytes = rmp_serde::to_vec_named(&reply).unwrap();
+        assert_eq!(rmp_serde::from_slice::<IpcResponse>(&bytes).unwrap(), reply);
+        assert_eq!(
+            rmp_serde::from_slice::<LegacyResponse>(&bytes).unwrap(),
+            LegacyResponse::PromptReport {
+                outcome: CommandOutcome::Completed,
+                failure: None,
+            }
+        );
+        assert!(!format!("{reply:?}").contains("done"));
+    }
 }

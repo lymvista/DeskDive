@@ -10,10 +10,7 @@ use super::{
     Ctx, Input, ModelError, Motor, MotorEvent, MotorGoal, MotorStatus, Output, ProfileConfig,
     Target, exchange::usage::Billing,
 };
-use crate::{
-    config::GroundingSpace,
-    desktop::{NormPoint, Observation, Rect},
-};
+use crate::desktop::{NormPoint, Observation, Rect};
 
 mod dexter;
 pub mod grounding;
@@ -23,20 +20,22 @@ pub(super) mod vision;
 /// A query can also specify absolute desktop pixels as `{"bounds": Rect}`,
 /// or restrict an image request with `{"query": "...", "roi": Rect}`.
 pub fn build(profile: &ProfileConfig, api_key: Option<&str>) -> Result<Arc<dyn Motor>, ModelError> {
-    bind(profile, api_key, Billing::default(), None)
+    bind(profile, api_key, Billing::default())
 }
 
 pub(super) fn bind(
     profile: &ProfileConfig,
     api_key: Option<&str>,
     billing: Billing,
-    grounding_space: Option<GroundingSpace>,
 ) -> Result<Arc<dyn Motor>, ModelError> {
     match profile.adapter.as_str() {
         "direct" => Ok(Arc::new(Grounder(None))),
         "openai-grounding" => Ok(Arc::new(Grounder(Some(Arc::new(grounding::Client {
             http: vision::Http::chat(profile, api_key)?.with_billing(billing),
-            space: grounding_space,
+            configured_space: profile.grounding_space,
+            image_format: profile.vision_format.unwrap_or_default(),
+            reply_format: profile.grounding_format.unwrap_or_default(),
+            refine: profile.grounding_refine.unwrap_or_default(),
             cache: Default::default(),
         }))))),
         "vla-msgpack" => Ok(Arc::new(dexter::Dexter::new(profile, api_key, billing)?)),

@@ -29,6 +29,7 @@ struct Ax(Instant);
 // a Tokio blocking-pool thread or a succession of abandoned replacement workers.
 static SNAPSHOT: Mutex<()> = Mutex::const_new(());
 static ENTRY: Mutex<()> = Mutex::const_new(());
+static ACTION: Mutex<()> = Mutex::const_new(());
 
 fn checked_entry() -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     let result = accessibility::entry();
@@ -123,6 +124,69 @@ fn evidence(
 }
 
 impl SemanticProvider for Ax {
+    fn discover_buttons<'a>(
+        &'a self,
+        application: &'a str,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
+        let app = application.to_owned();
+        let excluded = excluded.to_vec();
+        Box::pin(native(&ACTION, HelperKind::SemanticSnapshot, move || {
+            press::discover(&app, &excluded)
+        }))
+    }
+
+    fn resolve_press<'a>(
+        &'a self,
+        application: &'a str,
+        label: &'a str,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundTargetBinding, DesktopError>> {
+        let app = application.to_owned();
+        let label = label.to_owned();
+        let excluded = excluded.to_vec();
+        Box::pin(native(&ACTION, HelperKind::SemanticSnapshot, move || {
+            press::resolve(&app, &label, &excluded)
+        }))
+    }
+
+    fn recheck_press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DesktopError>> {
+        let binding = binding.clone();
+        let excluded = excluded.to_vec();
+        Box::pin(native(&ACTION, HelperKind::SemanticSnapshot, move || {
+            press::check(&binding, &excluded, None).map(drop)
+        }))
+    }
+
+    fn press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        self.press_fenced(
+            binding,
+            excluded,
+            PressFence::new(Default::default(), Instant::now() + BUTTON_TIMEOUT),
+        )
+    }
+
+    fn press_fenced<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+        fence: PressFence,
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        let binding = binding.clone();
+        let excluded = excluded.to_vec();
+        Box::pin(native(&ACTION, HelperKind::SemanticSnapshot, move || {
+            press::check(&binding, &excluded, Some(fence))
+        }))
+    }
+
     fn focused_entry(&self) -> BoxFuture<'_, Result<EntryEvidence, DesktopError>> {
         let origin = self.0;
         Box::pin(native(&ENTRY, HelperKind::SemanticEntry, move || {
@@ -172,6 +236,443 @@ impl SemanticProvider for Ax {
                 Ok(Ok(snapshot))
             })
         }))
+    }
+}
+
+// All AX objects and autoreleased values live and die on the action thread.
+// Neither resolving nor pressing consults or changes the focused application.
+mod press {
+    use super::*;
+    use crate::desktop::macos::objc::{Id, Pool, class, msg};
+    use core_graphics::{
+        display::{CFArrayGetCount, CFArrayGetValueAtIndex, CGRect},
+        window,
+    };
+    use std::ffi::{CString, c_char, c_void};
+
+    type Ref = *const c_void;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> Ref;
+        fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
+        fn AXUIElementGetTypeID() -> usize;
+        fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
+        fn AXUIElementCopyAttributeValue(element: Ref, key: Ref, value: *mut Ref) -> i32;
+        fn AXUIElementCopyAttributeValues(
+            element: Ref,
+            key: Ref,
+            index: isize,
+            count: isize,
+            values: *mut Ref,
+        ) -> i32;
+        fn AXUIElementCopyActionNames(element: Ref, names: *mut Ref) -> i32;
+        fn AXUIElementPerformAction(element: Ref, action: Ref) -> i32;
+        fn AXValueGetTypeID() -> usize;
+        fn AXValueGetValue(value: Ref, kind: u32, out: *mut c_void) -> u8;
+        fn CGRectMakeWithDictionaryRepresentation(value: Ref, rect: *mut CGRect) -> bool;
+        fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFGetTypeID(value: Ref) -> usize;
+        fn CFArrayGetTypeID() -> usize;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFBooleanGetValue(value: Ref) -> u8;
+        fn CFStringGetTypeID() -> usize;
+        fn CFRetain(value: Ref) -> Ref;
+        fn CFRelease(value: Ref);
+        fn CFEqual(a: Ref, b: Ref) -> u8;
+        fn CFHash(value: Ref) -> usize;
+        fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Id;
+    }
+
+    struct Owned(Ref);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            unsafe { CFRelease(self.0) };
+        }
+    }
+
+    fn trust() -> Result<(), DesktopError> {
+        accessibility::check_trust().map_err(|reason| match reason {
+            ProtectedEntryReason::SecureInput => buttons::protected(),
+            _ => DesktopError::Unavailable("AX permission unavailable".into()),
+        })
+    }
+
+    fn string(value: Ref) -> Result<String, DesktopError> {
+        unsafe {
+            if value.is_null() || CFGetTypeID(value) != CFStringGetTypeID() {
+                return Err(buttons::incomplete());
+            }
+            let bytes = msg!(value.cast_mut(), c"lengthOfBytesUsingEncoding:", usize, usize => 4);
+            let text = msg!(value.cast_mut(), c"UTF8String", *const c_char);
+            if text.is_null() || bytes > MAX_DISCOVERY_BYTES {
+                return Err(buttons::incomplete());
+            }
+            let text = CStr::from_ptr(text)
+                .to_str()
+                .map_err(|_| buttons::incomplete())?;
+            if text.len() != bytes {
+                return Err(buttons::incomplete());
+            }
+            Ok(text.to_owned())
+        }
+    }
+
+    fn key(name: &CStr) -> Result<Ref, DesktopError> {
+        let value = unsafe {
+            msg!(class(c"NSString"), c"stringWithUTF8String:", Id, *const c_char => name.as_ptr())
+        };
+        if value.is_null() {
+            return Err(buttons::incomplete());
+        }
+        Ok(value)
+    }
+
+    fn application(bundle: &str) -> Result<(i32, u64), DesktopError> {
+        let requested = CString::new(bundle).map_err(|_| stale_button())?;
+        unsafe {
+            let apps = msg!(class(c"NSRunningApplication"), c"runningApplicationsWithBundleIdentifier:", Id, Ref => key(&requested)?);
+            match msg!(apps, c"count", usize) {
+                0 => {
+                    return Err(DesktopError::Unavailable(
+                        "AX application unavailable".into(),
+                    ));
+                }
+                1 => {}
+                _ => return Err(buttons::multiple()),
+            }
+            let app = msg!(apps, c"firstObject", Id);
+            let pid = msg!(app, c"processIdentifier", i32);
+            if pid <= 0 || string(msg!(app, c"bundleIdentifier", Id))? != bundle {
+                return Err(stale_button());
+            }
+            let date = msg!(app, c"launchDate", Id);
+            let time = msg!(date, c"timeIntervalSinceReferenceDate", f64);
+            Ok((pid, time.to_bits()))
+        }
+    }
+
+    impl Owned {
+        fn from_copy(status: i32, value: Ref) -> Result<Option<Self>, DesktopError> {
+            match protected::ax_attribute(status, (!value.is_null()).then(|| Self(value))) {
+                Ok(value) => Ok(value),
+                Err(ProtectedEntryReason::Unsupported) => Ok(None),
+                Err(_) => Err(buttons::incomplete()),
+            }
+        }
+
+        fn element(self, expected: i32) -> Result<Self, DesktopError> {
+            let mut pid = 0;
+            unsafe {
+                if CFGetTypeID(self.0) != AXUIElementGetTypeID()
+                    || AXUIElementGetPid(self.0, &mut pid) != 0
+                    || pid != expected
+                    || AXUIElementSetMessagingTimeout(self.0, 0.15) != 0
+                {
+                    return Err(stale_button());
+                }
+            }
+            Ok(self)
+        }
+
+        fn attribute(&self, name: &CStr) -> Result<Option<Self>, DesktopError> {
+            let mut value = std::ptr::null();
+            let status = unsafe { AXUIElementCopyAttributeValue(self.0, key(name)?, &mut value) };
+            Self::from_copy(status, value)
+        }
+
+        fn text(&self, name: &CStr) -> Result<Option<String>, DesktopError> {
+            self.attribute(name)?
+                .map(|value| string(value.0))
+                .transpose()
+        }
+
+        fn role(&self) -> Result<String, DesktopError> {
+            let role = self.text(c"AXRole")?.ok_or_else(buttons::incomplete)?;
+            let subrole = self.text(c"AXSubrole")?;
+            protected::check_roles(Some(&role), Ok(subrole.as_deref())).map_err(|reason| {
+                if reason == ProtectedEntryReason::SecureField {
+                    buttons::protected()
+                } else {
+                    buttons::incomplete()
+                }
+            })?;
+            Ok(role)
+        }
+
+        fn values(&self, limit: usize) -> Result<Vec<Self>, DesktopError> {
+            unsafe {
+                if CFGetTypeID(self.0) != CFArrayGetTypeID() {
+                    return Err(buttons::incomplete());
+                }
+                let count = CFArrayGetCount(self.0.cast());
+                if count < 0 || count as usize > limit {
+                    return Err(buttons::incomplete());
+                }
+                (0..count)
+                    .map(|i| {
+                        let value = CFArrayGetValueAtIndex(self.0.cast(), i);
+                        if value.is_null() {
+                            return Err(buttons::incomplete());
+                        }
+                        Ok(Self(CFRetain(value)))
+                    })
+                    .collect()
+            }
+        }
+
+        fn children(&self, name: &CStr, limit: usize, pid: i32) -> Result<Vec<Self>, DesktopError> {
+            let mut value = std::ptr::null();
+            let status = unsafe {
+                AXUIElementCopyAttributeValues(
+                    self.0,
+                    key(name)?,
+                    0,
+                    (limit + 1) as isize,
+                    &mut value,
+                )
+            };
+            let Some(items) = Self::from_copy(status, value)? else {
+                return Ok(Vec::new());
+            };
+            items
+                .values(limit)?
+                .into_iter()
+                .map(|item| item.element(pid))
+                .collect()
+        }
+
+        fn enabled_button(&self) -> Result<bool, DesktopError> {
+            let enabled = self
+                .attribute(c"AXEnabled")?
+                .ok_or_else(buttons::incomplete)?;
+            unsafe {
+                if CFGetTypeID(enabled.0) != CFBooleanGetTypeID()
+                    || CFBooleanGetValue(enabled.0) == 0
+                {
+                    return Ok(false);
+                }
+                let mut names = std::ptr::null();
+                let status = AXUIElementCopyActionNames(self.0, &mut names);
+                let Some(names) = Self::from_copy(status, names)? else {
+                    return Ok(false);
+                };
+                let press = key(c"AXPress")?;
+                Ok(names
+                    .values(64)?
+                    .iter()
+                    .any(|name| CFEqual(name.0, press) != 0))
+            }
+        }
+
+        // Match one Quartz window in global points. A same-sized sibling
+        // at the same position cannot be disambiguated by a title.
+        fn window_id(&self, pid: i32) -> Result<u32, DesktopError> {
+            let position = self.attribute(c"AXPosition")?.ok_or_else(stale_button)?;
+            let size = self.attribute(c"AXSize")?.ok_or_else(stale_button)?;
+            let mut frame = CGRect::default();
+            unsafe {
+                if CFGetTypeID(position.0) != AXValueGetTypeID()
+                    || CFGetTypeID(size.0) != AXValueGetTypeID()
+                    || AXValueGetValue(position.0, 1, (&raw mut frame.origin).cast()) == 0
+                    || AXValueGetValue(size.0, 2, (&raw mut frame.size).cast()) == 0
+                    || frame.is_empty()
+                {
+                    return Err(stale_button());
+                }
+            }
+            let list = window::copy_window_info(window::kCGWindowListExcludeDesktopElements, 0)
+                .ok_or_else(buttons::incomplete)?;
+            let mut found = None;
+            for dict in &list {
+                unsafe {
+                    let owner = CFDictionaryGetValue(*dict, window::kCGWindowOwnerPID.cast());
+                    if msg!(owner, c"intValue", i32) != pid {
+                        continue;
+                    }
+                    let bounds = CFDictionaryGetValue(*dict, window::kCGWindowBounds.cast());
+                    let mut rect = CGRect::default();
+                    if bounds.is_null()
+                        || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
+                        || !CGRectEqualToRect(frame, rect)
+                    {
+                        continue;
+                    }
+                    let number = CFDictionaryGetValue(*dict, window::kCGWindowNumber.cast());
+                    let id = msg!(number, c"unsignedIntValue", u32);
+                    if id == 0 || found.replace(id).is_some() {
+                        return Err(buttons::multiple());
+                    }
+                }
+            }
+            found.ok_or_else(stale_button)
+        }
+    }
+
+    struct Candidate {
+        element: Owned,
+        window: std::rc::Rc<Owned>,
+        path: Vec<usize>,
+    }
+
+    impl Candidate {
+        fn label(&self) -> Result<String, DesktopError> {
+            if self.element.role()? != "AXButton" {
+                return Err(stale_button());
+            }
+            match self.element.text(c"AXTitle")? {
+                Some(title) if !title.is_empty() => Ok(title),
+                _ => Ok(self.element.text(c"AXDescription")?.unwrap_or_default()),
+            }
+        }
+
+        fn binding(
+            &self,
+            app: &str,
+            pid: i32,
+            started: u64,
+        ) -> Result<BackgroundTargetBinding, DesktopError> {
+            let window = self
+                .element
+                .attribute(c"AXWindow")?
+                .ok_or_else(stale_button)?
+                .element(pid)?;
+            if unsafe { CFEqual(window.0, self.window.0) } == 0 || !self.element.enabled_button()? {
+                return Err(stale_button());
+            }
+            let label = self.label()?;
+            let identifier = self.element.text(c"AXIdentifier")?.unwrap_or_default();
+            let hash = unsafe { CFHash(self.element.0) };
+            Ok(BackgroundTargetBinding {
+                application: app.to_owned(),
+                pid: pid as u32,
+                label,
+                window_id: Some(window.window_id(pid)?.to_string()),
+                element_token: format!("{started}:{hash}:{:?}:{identifier}", self.path),
+                destructive_or_ambiguous: false,
+                webview_interior: false,
+            })
+        }
+    }
+
+    fn search(
+        app: &str,
+        label: Option<&str>,
+        excluded: &[String],
+    ) -> Result<(buttons::Buttons<Candidate>, i32, u64), DesktopError> {
+        check_application(app, excluded)?;
+        trust()?;
+        let (pid, started) = application(app)?;
+        let raw = unsafe { AXUIElementCreateApplication(pid) };
+        if raw.is_null() {
+            return Err(stale_button());
+        }
+        let root = Owned(raw).element(pid)?;
+        if root.role()? != "AXApplication" {
+            return Err(stale_button());
+        }
+        let mut buttons = buttons::Buttons::new(app, label);
+        let mut remaining = buttons::MAX_NODES;
+        let mut candidates = Vec::new();
+        for window in root.children(c"AXWindows", remaining, pid)? {
+            if window.role()? != "AXWindow" {
+                return Err(buttons::incomplete());
+            }
+            let window = std::rc::Rc::new(window);
+            let mut queue = VecDeque::new();
+            let mut descend = |parent: &Owned, path: &[usize], queue: &mut VecDeque<Candidate>| {
+                let children = parent.children(c"AXChildren", remaining, pid)?;
+                remaining -= children.len();
+                for (i, element) in children.into_iter().enumerate() {
+                    let mut path = path.to_vec();
+                    path.push(i);
+                    queue.push_back(Candidate {
+                        element,
+                        window: window.clone(),
+                        path,
+                    });
+                }
+                Ok::<_, DesktopError>(())
+            };
+            descend(&window, &[], &mut queue)?;
+            while let Some(candidate) = queue.pop_front() {
+                let role = candidate.element.role()?;
+                if matches!(
+                    role.as_str(),
+                    "AXWebArea" | "AXWebView" | "AXHTMLContent" | "AXDocument"
+                ) {
+                    buttons.web = true;
+                    continue;
+                }
+                descend(&candidate.element, &candidate.path, &mut queue)?;
+                if role == "AXButton" && candidate.element.enabled_button()? {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        trust()?;
+        for candidate in candidates {
+            // Only the selected control needs a Quartz window lookup.
+            buttons.consider(&candidate.label()?, candidate)?;
+        }
+        if application(app)? != (pid, started) {
+            return Err(stale_button());
+        }
+        trust()?;
+        Ok((buttons, pid, started))
+    }
+
+    pub(super) fn discover(
+        app: &str,
+        excluded: &[String],
+    ) -> Result<BackgroundDiscovery, DesktopError> {
+        let _pool = Pool::new();
+        search(app, None, excluded)?.0.discovery()
+    }
+
+    pub(super) fn resolve(
+        app: &str,
+        label: &str,
+        excluded: &[String],
+    ) -> Result<BackgroundTargetBinding, DesktopError> {
+        let _pool = Pool::new();
+        let (buttons, pid, started) = search(app, Some(label), excluded)?;
+        buttons.selected()?.binding(app, pid, started)
+    }
+
+    pub(super) fn check(
+        expected: &BackgroundTargetBinding,
+        excluded: &[String],
+        fence: Option<PressFence>,
+    ) -> Result<BackgroundPressOutcome, DesktopError> {
+        let _pool = Pool::new();
+        expected.check(excluded)?;
+        let (buttons, pid, started) =
+            search(&expected.application, Some(&expected.label), excluded)?;
+        let target = buttons.selected()?;
+        if target.binding(&expected.application, pid, started)? != *expected {
+            return Err(stale_button());
+        }
+        let Some(fence) = fence else {
+            return Ok(BackgroundPressOutcome::NotDispatched);
+        };
+        let action = key(c"AXPress")?;
+        trust()?;
+        if !fence.enter() {
+            return Ok(BackgroundPressOutcome::NotDispatched);
+        }
+        Ok(
+            if unsafe { AXUIElementPerformAction(target.element.0, action) } == 0 {
+                BackgroundPressOutcome::AppliedUnverified
+            } else {
+                BackgroundPressOutcome::Uncertain
+            },
+        )
     }
 }
 

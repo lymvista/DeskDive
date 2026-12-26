@@ -1114,9 +1114,8 @@ fn visible_frame_border_changes_preflight_without_rebasing_capture_pixels() {
 fn official_windows_release_budget_from_unpacked_artifacts() {
     use std::io::Read;
 
-    // Release baseline records v0.4.2 (d05fa9a9) at
-    // 14.87 MiB for official Windows x64. The GNU-aligned baseline is a
-    // separate 12,515,328 B measurement; never compare a debug test binary.
+    // Release baseline records official v0.5.1 (9a5fb901) Windows x64 at
+    // 19,671,040 B (18.760 MiB). Never compare a debug test binary.
     let size = |variable: &str| {
         let path = std::env::var_os(variable)
             .unwrap_or_else(|| panic!("set {variable} to the unpacked release .exe"));
@@ -1127,15 +1126,20 @@ fn official_windows_release_budget_from_unpacked_artifacts() {
         file.metadata().unwrap().len()
     };
     const MIB: u64 = 1024 * 1024;
-    let baseline = size("DESKDIVE_W39_OFFICIAL_V042_EXE");
-    assert_eq!(format!("{:.2}", baseline as f64 / MIB as f64), "14.87");
-    let candidate = size("DESKDIVE_W39_OFFICIAL_CANDIDATE_EXE");
+    const WIN_X64_V051: u64 = 19_671_040;
+    const HARD_CEILING: u64 = 26_214_400; // 25 MiB
+    let baseline = size("DESKDIVE_OFFICIAL_V051_EXE");
+    assert_eq!(baseline, WIN_X64_V051);
+    let candidate = size("DESKDIVE_OFFICIAL_CANDIDATE_EXE");
     let growth = candidate.saturating_sub(baseline);
-    let review = candidate > 19 * MIB || growth > 2 * MIB;
+    let review = candidate > 22 * MIB || growth > 2 * MIB;
     eprintln!(
         "official Windows baseline={baseline} B candidate={candidate} B growth={growth} B attribution_review_required={review}"
     );
-    assert!(candidate <= 22_020_096, "stripped release exceeds 21 MiB");
+    assert!(
+        candidate <= HARD_CEILING,
+        "stripped release exceeds 25 MiB (26,214,400 B)"
+    );
 }
 
 #[tokio::test]

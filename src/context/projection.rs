@@ -18,12 +18,33 @@ pub struct TaskOutcome {
     pub refusal: Option<RefusalCode>,
 }
 
+impl From<&super::TaskRecord> for TaskOutcome {
+    fn from(task: &super::TaskRecord) -> Self {
+        Self {
+            effect: task.effect,
+            dispatch: task.dispatch,
+            verification: task.verification,
+            refusal: task.refusal,
+        }
+    }
+}
+
+/// Bounded replaceable current-screen fact appended to the mutable tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenTruthFact {
+    pub scene_revision: u64,
+    pub app_id: Option<String>,
+    pub fresh: bool,
+    pub latest_outcome: Option<TaskOutcome>,
+}
+
 /// Refresh independently of the immutable prefix for a warm exchange.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct LiveContext {
     pub objective: Option<String>,
     pub pins: PinnedAnchors,
     pub tasks: Vec<TaskOutcome>,
+    pub screen_truth: Option<ScreenTruthFact>,
 }
 
 #[derive(Clone)]
@@ -141,15 +162,8 @@ impl SessionContext {
                 .as_ref()
                 .map(|o| o.text.chars().take(SessionMemory::MAX_CHARS).collect()),
             pins,
-            tasks: tasks
-                .iter()
-                .map(|task| TaskOutcome {
-                    effect: task.effect,
-                    dispatch: task.dispatch,
-                    verification: task.verification,
-                    refusal: task.refusal,
-                })
-                .collect(),
+            tasks: tasks.iter().map(TaskOutcome::from).collect(),
+            screen_truth: self.screen_truth.as_ref().map(|(_, fact)| fact.clone()),
         }
     }
 
@@ -345,7 +359,9 @@ mod tests {
             objective,
             pins,
             tasks,
+            screen_truth,
         } = live;
+        assert!(screen_truth.is_none());
         assert_eq!(objective.as_deref(), Some("current objective"));
         assert_eq!(pins.entries(), &[(AnchorKind::Fact, "explicit pin".into())]);
         assert_eq!(

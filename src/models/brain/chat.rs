@@ -45,6 +45,10 @@ pub(in crate::models) struct Call {
 }
 
 impl Call {
+    pub fn tool_bytes(&self) -> usize {
+        self.id.len() + self.name.len() + self.arguments.len()
+    }
+
     pub fn args(&self) -> Result<Value, ModelError> {
         trace::json("arguments", Some(self), self.arguments.len(), || {
             serde_json::from_str(&self.arguments)
@@ -242,6 +246,20 @@ impl Codec for Protocol {
     fn text(reply: &Reply) -> &str {
         &reply.text
     }
+    fn tool_bytes(reply: &Reply) -> usize {
+        reply.calls.values().map(Call::tool_bytes).sum()
+    }
+    fn reasoning_bytes(reply: &Reply) -> usize {
+        reply.reasoning.as_deref().map_or(0, str::len)
+            + reply
+                .blocks
+                .values()
+                .map(|block| match block {
+                    anthropic::Block::Thinking { thinking, .. } => thinking.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
     fn finish(&self, reply: Reply, completed: bool, done: bool) -> Result<Assistant, ModelError> {
         if reply.truncated {
             return Err(ModelError::Protocol("Incomplete chat completion".into()));
@@ -267,5 +285,28 @@ impl Codec for Protocol {
             calls: reply.calls.into_values().collect(),
             items: vec![assistant],
         })
+    }
+}
+
+#[test]
+fn ollama_and_anthropic_thinking_advance_only_private_progress() {
+    let mut local = Reply::default();
+    let mut signed = Reply::default();
+    for (chunk, bytes) in [("a", 1), ("", 1), ("β", 3)] {
+        ollama::absorb(
+            &mut local,
+            &json!({"message":{"thinking":chunk},"done":false}),
+        )
+        .unwrap();
+        anthropic::absorb(
+            &mut signed,
+            &json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"thinking_delta","thinking":chunk}}),
+        )
+        .unwrap();
+        for reply in [&local, &signed] {
+            assert_eq!(Protocol::reasoning_bytes(reply), bytes);
+            assert!(Protocol::text(reply).is_empty());
+        }
     }
 }

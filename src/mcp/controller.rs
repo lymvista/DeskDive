@@ -124,39 +124,48 @@ pub(super) async fn serve(
     })
     .await
     .map_err(|_| McpError::Unavailable)??;
-    let dispatcher = Dispatcher::attached(&host, status.session.session_id, caps);
-    let (revoke, isolation) = watch::channel(false);
-    let responses = Arc::new(RwLock::new(()));
-    let gate = OutputGate {
-        isolation,
-        responses: responses.clone(),
-    };
-    let mut serving = std::pin::pin!(serve_client(&dispatcher, reader, writer, None, Some(gate)));
-    tokio::select! {
-        biased;
-        signal = read_message(&mut stream) => {
-            if !matches!(signal?, ControllerSignal::Revoke) {
-                return Err(McpError::Unavailable);
+    let dispatcher =
+        Dispatcher::attached(&host, status.session.session_id, caps, callback.is_some());
+    let result = async {
+        let (revoke, isolation) = watch::channel(false);
+        let responses = Arc::new(RwLock::new(()));
+        let gate = OutputGate {
+            isolation,
+            responses: responses.clone(),
+        };
+        let mut serving =
+            std::pin::pin!(serve_client(&dispatcher, reader, writer, None, Some(gate)));
+        tokio::select! {
+            biased;
+            signal = read_message(&mut stream) => {
+                if !matches!(signal?, ControllerSignal::Revoke) {
+                    return Err(McpError::Unavailable);
+                }
+            }
+            result = &mut serving => {
+                result?;
+                write_message(&mut stream, &ControllerRequest::Closed).await?;
+                return Ok(());
             }
         }
-        result = &mut serving => {
-            result?;
-            write_message(&mut stream, &ControllerRequest::Closed).await?;
-            return Ok(());
+        revoke.send_replace(true);
+        // Drive the writer and encoder while waiting for all image deliveries.
+        // A blocked text receipt must not delay the retirement acknowledgement.
+        let completed = tokio::select! {
+            _ = responses.write() => None,
+            result = &mut serving => Some(result),
+        };
+        write_message(&mut stream, &ControllerRequest::Retired).await?;
+        match completed {
+            Some(result) => result,
+            None => serving.await,
         }
     }
-    revoke.send_replace(true);
-    // Drive the writer and encoder while waiting for all image deliveries.
-    // A blocked text receipt must not delay the retirement acknowledgement.
-    let completed = tokio::select! {
-        _ = responses.write() => None,
-        result = &mut serving => Some(result),
-    };
-    write_message(&mut stream, &ControllerRequest::Retired).await?;
-    match completed {
-        Some(result) => result,
-        None => serving.await,
-    }
+    .await;
+    // The controller channel retires its own registration. Additional pooled
+    // clients use ordinary Owner registrations and need explicit retirement.
+    dispatcher.retire_handles().await;
+    result
 }
 
 #[cfg(test)]
@@ -226,7 +235,7 @@ mod tests {
         else {
             panic!();
         };
-        let dispatcher = Dispatcher::attached(&host, id, caps);
+        let dispatcher = Dispatcher::attached(&host, id, caps, false);
         let status = || {
             dispatcher.dispatch(json!({
                 "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"session_status"}
@@ -240,6 +249,51 @@ mod tests {
         assert_eq!(status().await.unwrap()["error"]["code"], -32000);
         host.reset_session().await.unwrap();
         assert_eq!(status().await.unwrap()["error"]["code"], -32000);
+        host.control().stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stateless_shell_callback_can_only_use_its_bound_registration() {
+        let (host, _) = test_host().await;
+        let id = host.status().await.unwrap().session_id;
+        let ExternalReply::Registered(caps) =
+            host.request(ExternalRequest::RegisterClient).await.unwrap()
+        else {
+            panic!();
+        };
+        let client = json!(caps.client_scope);
+        let dispatcher = Dispatcher::attached(&host, id, caps, true);
+        let observe = || {
+            json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":"desktop_observe","_meta":{
+                    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":{}
+                }}
+            })
+        };
+        let mut failed = observe();
+        failed["params"]["arguments"] = json!({"monitor_id":"missing"});
+        assert!(dispatcher.dispatch(failed).await.unwrap()["error"].is_object());
+        let reply = dispatcher.dispatch(observe()).await.unwrap();
+        assert_eq!(reply["result"]["_meta"]["state_handle"], client, "{reply}");
+        let second = dispatcher.dispatch(observe()).await.unwrap();
+        assert_eq!(second["error"]["code"], -32602);
+        let mut follow = observe();
+        follow["params"]["arguments"]["state_handle"] = client.clone();
+        let reply = dispatcher.dispatch(follow).await.unwrap();
+        assert_eq!(reply["result"]["_meta"]["state_handle"], client);
+        dispatcher
+            .dispatch(json!({"jsonrpc":"2.0","id":2,"method":"initialize"}))
+            .await;
+        let legacy = dispatcher
+            .dispatch(json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session_status"}
+            }))
+            .await
+            .unwrap();
+        assert_eq!(legacy["error"]["code"], -32602);
+        dispatcher.retire().await;
         host.control().stop().await.unwrap();
     }
 }

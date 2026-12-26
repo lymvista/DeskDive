@@ -23,7 +23,10 @@ use windows::{
     },
     core::{Interface, PWSTR},
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::{
+    Shell::{ASSOCF_IS_PROTOCOL, ASSOCF_NOTRUNCATE, ASSOCSTR_EXECUTABLE, AssocQueryStringW},
+    WindowsAndMessaging::SW_SHOWNORMAL,
+};
 
 use super::{
     DesktopError,
@@ -32,7 +35,10 @@ use super::{
         start_path, web_url,
     },
 };
-use crate::control::DispatchDisposition;
+use crate::{
+    control::{ControlError, DispatchDisposition, Evidence, ResultMsg},
+    desktop::Receipt,
+};
 
 pub(crate) struct Launcher {
     search: Vec<PathBuf>,
@@ -85,7 +91,57 @@ pub(super) async fn dispatch_url(
     .await
 }
 
+// Query the scheme association, never the page title, URL or shared window
+// class. A shell handoff to a running browser need not return a process.
+fn protocol_handler(scheme: &str) -> Option<String> {
+    let _apartment = Apartment::enter().ok()?;
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    let status = unsafe {
+        AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL | ASSOCF_NOTRUNCATE,
+            ASSOCSTR_EXECUTABLE,
+            wide(scheme).as_ptr(),
+            null(),
+            path.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let path = path.get(..len as usize)?.strip_suffix(&[0])?;
+    String::from_utf16(path).ok()
+}
+
 impl Launcher {
+    /// Called only after the single URL dispatch. The owner's existing
+    /// foreground check pins a unique HWND, requests activation at most
+    /// once and verifies the same ID on a fresh, clean observation.
+    pub(crate) async fn reconcile_open_url<F>(
+        url: &str,
+        receipt: Receipt,
+        cancel: CancellationToken,
+        foreground: impl FnOnce(String) -> F,
+    ) -> ResultMsg
+    where
+        F: Future<Output = Result<Evidence, ControlError>>,
+    {
+        let handler = async {
+            let url = url::Url::parse(&web_url(url).ok()?).ok()?;
+            let scheme = url.scheme().to_owned();
+            tokio::task::spawn_blocking(move || protocol_handler(&scheme))
+                .await
+                .ok()?
+        };
+        let handler = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = tokio::time::timeout(Duration::from_secs(1), handler) => result.ok().flatten(),
+        };
+        super::win32_plan::reconcile_url_handler(handler, receipt, foreground).await
+    }
+
     pub(super) fn discover() -> Self {
         let search = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
         Self {
@@ -141,10 +197,10 @@ impl Launcher {
     }
 }
 
-struct Apartment;
+pub(crate) struct Apartment;
 
 impl Apartment {
-    fn enter() -> windows::core::Result<Self> {
+    pub(crate) fn enter() -> windows::core::Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
         Ok(Self)
     }
@@ -360,6 +416,26 @@ unsafe extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelled_url_reconciliation_preserves_the_dispatch_receipt() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let now = tokio::time::Instant::now();
+        let receipt = Receipt {
+            observation_id: 1,
+            started_at: now,
+            completed_at: now,
+        };
+        let result =
+            Launcher::reconcile_open_url("https://example.org/", receipt, cancel, |_| async {
+                panic!("cancelled foreground check")
+            })
+            .await;
+        assert!(
+            matches!(result, ResultMsg::AppliedUnverified { receipt: original, .. } if original == receipt)
+        );
+    }
 
     #[tokio::test]
     async fn resolution_pins_executable_or_registered_id_before_dispatch() {

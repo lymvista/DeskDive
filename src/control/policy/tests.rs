@@ -886,6 +886,7 @@ async fn review_first_required_at_dispatch_refuses_unreviewed_input() {
         location: None,
         overlay: Arc::new(FakeOverlay::new()),
         capture_request: Default::default(),
+        capture_failed: Default::default(),
         client_frame: false,
         last: Some(frame.clone()),
     };

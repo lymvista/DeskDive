@@ -48,7 +48,7 @@ fn base_instructions_come_first_and_speech_gets_none() {
     assert!(instruction_parts(&prefix, true, None).is_empty());
 }
 
-fn ctx() -> Ctx {
+pub(in crate::models) fn ctx() -> Ctx {
     Ctx {
         session_id: "test".into(),
         generation_id: 1,
@@ -61,7 +61,7 @@ fn ctx() -> Ctx {
     }
 }
 
-fn snapshot() -> ExchangeSnapshot {
+pub(in crate::models) fn snapshot() -> ExchangeSnapshot {
     let origin = ProposalOrigin {
         session_id: "test".into(),
         epoch: ExecutionEpoch(2),
@@ -88,6 +88,7 @@ fn snapshot() -> ExchangeSnapshot {
         deadline: Some(ctx().deadline),
         playback: None,
         playback_precision: PlaybackPrecision::Unknown,
+        heard_revision: 0,
         tool: Some((
             "c".into(),
             StepRef {
@@ -99,7 +100,7 @@ fn snapshot() -> ExchangeSnapshot {
     }
 }
 
-fn observation(observation_id: u64, shade: u8) -> Observation {
+pub(in crate::models) fn observation(observation_id: u64, shade: u8) -> Observation {
     Observation {
         observation_id,
         captured_at: Instant::now(),
@@ -280,7 +281,8 @@ async fn clean_cache_promotes_only_after_flush_and_delivery_ack() {
             )
             .await
             .unwrap();
-        let encoded = session.encoding.next().await.unwrap();
+        session.delivery.encode(false).await;
+        let encoded = session.delivery.take_ready(false).unwrap();
         assert!(session.baseline.is_none());
         if expire {
             context.deadline = Instant::now() - Duration::from_secs(1);
@@ -662,12 +664,12 @@ fn playback_needs_the_real_key_and_position_and_respects_strict_precision() {
 const WAIT: Duration = Duration::from_secs(3);
 type Peer = WebSocketStream<TcpStream>;
 
-async fn read(ws: &mut Peer) -> Value {
+pub(in crate::models) async fn read(ws: &mut Peer) -> Value {
     let packet = timeout(WAIT, ws.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_slice(&packet.into_data()).unwrap()
 }
 
-async fn write(ws: &mut Peer, packet: Value) {
+pub(in crate::models) async fn write(ws: &mut Peer, packet: Value) {
     ws.send(Message::text(packet.to_string())).await.unwrap();
 }
 
@@ -691,6 +693,67 @@ fn client(listener: &TcpListener, dialect: &str) -> Live {
         _ => OpenAiRealtime::client(&profile, None, MotorMode::Direct, false),
     }
     .unwrap()
+}
+
+#[tokio::test]
+async fn spoken_draft_guidance_is_scoped_to_acting_realtime_brains() {
+    for (dialect, brain, tools, mode, expected) in [
+        ("gemini-live", true, true, ExecutionMode::Standard, true),
+        (
+            "openai-realtime",
+            true,
+            true,
+            ExecutionMode::StepConfirm,
+            true,
+        ),
+        (
+            "qwen-omni-realtime",
+            true,
+            true,
+            ExecutionMode::Standard,
+            true,
+        ),
+        ("gemini-live", true, true, ExecutionMode::Guide, false),
+        ("openai-realtime", true, true, ExecutionMode::DryRun, false),
+        ("gemini-live", true, false, ExecutionMode::Standard, false),
+        ("gemini-live", false, false, ExecutionMode::Standard, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut live = client(&listener, dialect);
+        live.tools = Some(tools);
+        let mut prefix = snapshot_with_memory();
+        prefix.execution_mode = mode;
+        let (connected, instructions) = tokio::join!(live.connect(brain, &prefix, false), async {
+            let mut ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            if dialect == "gemini-live" {
+                let setup = read(&mut ws).await;
+                write(&mut ws, json!({"setupComplete":{}})).await;
+                setup["setup"]["systemInstruction"]["parts"][0]["text"].clone()
+            } else {
+                write(&mut ws, json!({"type":"session.created"})).await;
+                let setup = read(&mut ws).await;
+                write(
+                    &mut ws,
+                    json!({"type":"session.updated","session":setup["session"]}),
+                )
+                .await;
+                setup["session"]["instructions"].clone()
+            }
+        });
+        connected.unwrap();
+        let text = instructions.as_str().unwrap_or_default();
+        for rule in [
+            "a clue",
+            "self-corrections",
+            "never submit",
+            "answer separately",
+        ] {
+            assert_eq!(text.contains(rule), expected, "{dialect} {mode:?}: {text}");
+        }
+        assert_eq!(text.contains("remember this"), brain);
+    }
 }
 
 impl Client {
@@ -872,6 +935,64 @@ async fn timeout_preserves_execution_and_does_not_retry() {
 }
 
 #[tokio::test]
+async fn consecutive_requests_can_each_be_interrupted_before_created() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (input, mut events) = stream_client(&client(&listener, "openai-realtime"));
+    let (mut ws, session) = accept_session(&listener).await;
+    write(&mut ws, json!({"type":"session.updated","session":session})).await;
+    let mut next = async || {
+        timeout(WAIT, events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(next().await, BrainEvent::EpochStarted { .. }));
+
+    let request = async |ws: &mut Peer, prompt: &str| {
+        input
+            .unbounded_send(BrainInput::Text(prompt.into()))
+            .unwrap();
+        assert_eq!(read(ws).await["item"]["content"][0]["text"], prompt);
+        assert_eq!(read(ws).await["type"], "response.create");
+    };
+    request(&mut ws, "A").await;
+    write(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    assert_eq!(next().await, BrainEvent::Interrupted);
+    write(
+        &mut ws,
+        json!({"type":"response.done","response":{"status":"cancelled"}}),
+    )
+    .await;
+
+    request(&mut ws, "B").await;
+    write(&mut ws, json!({"type":"input_audio_buffer.speech_started"})).await;
+    write(
+        &mut ws,
+        json!({"type":"response.created","response":{"id":"b"}}),
+    )
+    .await;
+    write(
+        &mut ws,
+        json!({"type":"response.done","response":{"id":"b","status":"completed","output":[
+            {"type":"function_call","call_id":"late","name":"inspect","arguments":"{}"}
+        ]}}),
+    )
+    .await;
+    assert_eq!(next().await, BrainEvent::Interrupted);
+
+    request(&mut ws, "C").await;
+    for (id, delta) in [("b", "late"), ("c", "fresh")] {
+        write(
+            &mut ws,
+            json!({"type":"response.output_text.delta","response_id":id,"delta":delta}),
+        )
+        .await;
+    }
+    assert_eq!(next().await, BrainEvent::TextDelta("fresh".into()));
+}
+
+#[tokio::test]
 async fn barge_in_discards_the_pending_trigger_even_after_speech_stop() {
     let mut client = Client::open("openai-realtime").await;
     client.click(false).await;
@@ -964,4 +1085,518 @@ async fn physical_f8_replaces_hint_then_releases_to_the_clean_source() {
             .await
             .is_err()
     );
+}
+
+pub(in crate::models) fn stream_client(
+    live: &dyn Brain,
+) -> (
+    mpsc::UnboundedSender<BrainInput>,
+    mpsc::UnboundedReceiver<Result<BrainEvent, ModelError>>,
+) {
+    let (input, rx) = mpsc::unbounded();
+    let (tx, events) = mpsc::unbounded();
+    let mut stream = Brain::open(live, ctx(), rx.boxed());
+    tokio::spawn(async move {
+        while let Some(event) = stream.next().await {
+            if tx.unbounded_send(event).is_err() {
+                break;
+            }
+        }
+    });
+    (input, events)
+}
+
+pub(in crate::models) async fn accept_session(listener: &TcpListener) -> (Peer, Value) {
+    let mut ws = accept_async(timeout(WAIT, listener.accept()).await.unwrap().unwrap().0)
+        .await
+        .unwrap();
+    write(&mut ws, json!({"type":"session.created"})).await;
+    let update = read(&mut ws).await;
+    assert_eq!(update["type"], "session.update");
+    (ws, update["session"].clone())
+}
+
+#[tokio::test]
+async fn setup_preserves_opening_audio_and_rejects_overflow_before_actions() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    for overflow in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live = client(&listener, "openai-realtime");
+        let (input, mut events) = stream_client(&live);
+        let (mut ws, config) = accept_session(&listener).await;
+        let mut pcm = vec![0i16; 128_000];
+        pcm[0] = -500;
+        pcm[127_999] = 500;
+        input.unbounded_send(BrainInput::Audio(pcm)).unwrap();
+        if overflow {
+            input.unbounded_send(BrainInput::Audio(vec![1])).unwrap();
+            assert!(
+                matches!(timeout(WAIT, events.next()).await.unwrap(), Some(Err(ModelError::Unavailable(message))) if message.contains("repeat"))
+            );
+            assert!(events.next().await.is_none());
+            assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+            continue;
+        }
+        assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+        write(&mut ws, json!({"type":"session.updated","session":config})).await;
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(BrainEvent::EpochStarted { .. }))
+        ));
+        let mut bytes = Vec::new();
+        while bytes.len() < 384_000 {
+            let packet = read(&mut ws).await;
+            assert_eq!(packet["type"], "input_audio_buffer.append");
+            bytes.extend(STANDARD.decode(packet["audio"].as_str().unwrap()).unwrap());
+        }
+        assert_eq!(bytes.len(), 384_000);
+        assert_eq!(&bytes[..2], &(-500i16).to_le_bytes());
+        assert_eq!(&bytes[bytes.len() - 2..], &500i16.to_le_bytes());
+    }
+}
+
+#[tokio::test]
+async fn single_slot_rotation_drains_closes_and_verifies_before_advancing() {
+    for (window, rotate, fail) in [
+        (8192, 6144, false),
+        (16384, 12288, false),
+        (8192, 6144, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut live = client(&listener, "openai-realtime");
+        live.context_window = Some(window);
+        let (input, mut events) = stream_client(&live);
+        let (mut old, mut setup) = accept_session(&listener).await;
+        setup["capabilities"] = json!({"usage":"live"});
+        write(&mut old, json!({"type":"session.updated","session":setup})).await;
+        let Some(Ok(BrainEvent::EpochStarted {
+            connection_id,
+            prompt_epoch,
+        })) = events.next().await
+        else {
+            panic!()
+        };
+        let terminal = |id: &str, n| json!({"type":"response.done","response":{"status":"completed","id":id,"usage":{"input_tokens":n}}});
+        write(&mut old, terminal("a", rotate - 1)).await;
+        assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+        if fail {
+            write(
+                &mut old,
+                json!({"type":"response.done","response":{
+                    "id":"change","status":"completed","output":[{
+                        "type":"function_call","call_id":"one-time-call","name":"text",
+                        "arguments":r#"{"text":"submit once"}"#
+                    }]
+                }}),
+            )
+            .await;
+            let Some(Ok(BrainEvent::Update { envelope, .. })) = events.next().await else {
+                panic!()
+            };
+            input
+                .unbounded_send(BrainInput::ToolResult {
+                    command_id: envelope.command_id,
+                    result: ResultMsg::Verified(Evidence {
+                        observation_id: 2,
+                        verdict: Verdict::Confirmed {
+                            reason: "changed".into(),
+                        },
+                        elapsed: Duration::ZERO,
+                    }),
+                })
+                .unwrap();
+            input
+                .unbounded_send(BrainInput::Observation {
+                    observation: observation(2, 70),
+                    scene_revision: 2,
+                })
+                .unwrap();
+            assert_eq!(read(&mut old).await["item"]["call_id"], "one-time-call");
+            assert_eq!(
+                read(&mut old).await["item"]["content"][0]["type"],
+                "input_image"
+            );
+            assert_eq!(read(&mut old).await["type"], "response.create");
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(BrainEvent::FrameDelivery { .. }))
+            ));
+        }
+        write(&mut old, terminal("b", rotate)).await;
+        assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+        let Some(Ok(BrainEvent::BarrierReady(rotation))) =
+            timeout(WAIT, events.next()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rotation.reason, EpochRotationReason::ContextBudget);
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        input
+            .unbounded_send(BrainInput::RotateEpoch(rotation))
+            .unwrap();
+        assert!(matches!(
+            timeout(WAIT, old.next()).await.unwrap(),
+            Some(Ok(Message::Close(_)))
+        ));
+        let (mut next, update) = accept_session(&listener).await;
+        assert!(events.try_recv().is_err());
+        if fail {
+            assert!(!update.to_string().contains("one-time-call"));
+            assert!(!update.to_string().contains("submit once"));
+            write(&mut next, json!({"type":"error"})).await;
+            assert!(matches!(
+                events.next().await,
+                Some(Err(ModelError::Protocol(_)))
+            ));
+            assert_eq!(live.usage.snapshot().rotations, 0);
+            assert!(events.next().await.is_none());
+            assert!(!matches!(next.next().await, Some(Ok(Message::Text(_)))));
+        } else {
+            write(
+                &mut next,
+                json!({"type":"session.updated","session":update}),
+            )
+            .await;
+            assert!(
+                matches!(events.next().await,Some(Ok(BrainEvent::EpochStarted{connection_id:new,prompt_epoch:epoch})) if new!=connection_id && epoch.0==prompt_epoch.0+1)
+            );
+            assert_eq!(live.usage.snapshot().rotations, 1);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn authorized_capture_demand_tracks_the_current_exchange_and_adaptive_limit() {
+    let state = snapshot();
+    let exchange = state.response.exchange;
+    let (tx, owner) = ExchangeContext::open(state, || None, || ExchangeContext::current().unwrap());
+    let mut session = Session {
+        owner: Some(owner),
+        surface: Some(snapshot().surface),
+        active: Some(snapshot().response),
+        capabilities: InteractiveCapabilities {
+            vision: true,
+            image_prerequisite: Some(crate::models::ImagePrerequisite::None),
+            max_fps: Some(30),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut previous = None;
+    for _ in 0..16 {
+        let request = ExchangeContext::with_frame_demand(true, async {
+            let due = session.demand_at().unwrap();
+            tokio::time::sleep_until(due).await;
+            session.request_frame();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert_eq!(request, Err(exchange));
+        if let Some(last) = previous {
+            assert!(Instant::now() - last >= Duration::from_nanos(66_666_667));
+        }
+        previous = Some(Instant::now());
+    }
+    assert_eq!(
+        ExchangeContext::with_frame_demand(false, async { session.demand_at() }).await,
+        Ok(None)
+    );
+    tx.send_modify(|state| state.response.exchange.exchange_id += 1);
+    assert_eq!(
+        ExchangeContext::with_frame_demand(true, async { session.demand_at() }).await,
+        Ok(None)
+    );
+}
+
+#[tokio::test]
+async fn same_wire_id_after_rotation_cannot_consume_a_receipt_from_the_old_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "openai-realtime");
+    let (input, mut events) = stream_client(&live);
+    let (mut ws, mut setup) = accept_session(&listener).await;
+    setup["capabilities"] = json!({"usage":"live"});
+    write(&mut ws, json!({"type":"session.updated","session":setup})).await;
+    let action = json!({"type":"response.done","response":{"id":"a","status":"completed","output":[
+        {"type":"function_call","name":"inspect","call_id":"check","arguments":"{}"}
+    ]}});
+    let mut previous = None;
+    for i in 0..2 {
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(BrainEvent::EpochStarted { .. }))
+        ));
+        write(&mut ws, action.clone()).await;
+        let Some(Ok(BrainEvent::Update { envelope, .. })) = events.next().await else {
+            panic!()
+        };
+        if let Some(old) = previous.take() {
+            assert_ne!(envelope.command_id, old);
+            input
+                .unbounded_send(BrainInput::ToolResult {
+                    command_id: old,
+                    result: ResultMsg::Failed("expired".into()),
+                })
+                .unwrap();
+            assert!(timeout(Duration::from_millis(80), ws.next()).await.is_err());
+        }
+        previous = Some(envelope.command_id.clone());
+        input
+            .unbounded_send(BrainInput::ToolResult {
+                command_id: envelope.command_id,
+                result: ResultMsg::Planned {
+                    observation_id: 1,
+                    preview: None,
+                },
+            })
+            .unwrap();
+        assert_eq!(read(&mut ws).await["item"]["call_id"], "check");
+        assert_eq!(read(&mut ws).await["type"], "response.create");
+        if i == 0 {
+            write(&mut ws,json!({"type":"response.done","response":{"id":"end","status":"completed","usage":{"input_tokens":96000}}})).await;
+            assert_eq!(events.next().await.unwrap().unwrap(), BrainEvent::Finished);
+            let Some(Ok(BrainEvent::BarrierReady(rotate))) = events.next().await else {
+                panic!()
+            };
+            input
+                .unbounded_send(BrainInput::RotateEpoch(rotate))
+                .unwrap();
+            let (mut replacement, config) = accept_session(&listener).await;
+            assert!(!config["instructions"].as_str().unwrap().contains("expired"));
+            write(
+                &mut replacement,
+                json!({"type":"session.updated","session":config}),
+            )
+            .await;
+            assert!(matches!(
+                timeout(WAIT, ws.next()).await.unwrap(),
+                Some(Ok(Message::Close(_)))
+            ));
+            ws = replacement;
+        }
+    }
+}
+
+#[tokio::test]
+async fn active_stream_requests_new_observations_until_authority_expires() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "openai-realtime");
+    let (input, rx) = mpsc::unbounded();
+    let (owner, mut stream) = ExchangeContext::open(
+        snapshot(),
+        || None,
+        || Brain::open(&live, ctx(), rx.boxed()),
+    );
+    let setup = async {
+        let (mut ws, mut config) = accept_session(&listener).await;
+        config["capabilities"] = json!({"max_fps":30});
+        write(&mut ws, json!({"type":"session.updated","session":config})).await;
+        ws
+    };
+    let (epoch, mut ws) = tokio::join!(stream.next(), setup);
+    let Some(Ok(BrainEvent::EpochStarted { connection_id, .. })) = epoch else {
+        panic!()
+    };
+    owner.send_modify(|s| s.response.exchange.connection_id = connection_id);
+    let mut requests = Vec::new();
+    for id in 1..=4 {
+        let exchange = timeout(
+            WAIT,
+            ExchangeContext::with_frame_demand(true, stream.next()),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(exchange.connection_id, connection_id);
+        requests.push(Instant::now());
+        input
+            .unbounded_send(BrainInput::Observation {
+                observation: observation(id, id as u8 * 30),
+                scene_revision: 3,
+            })
+            .unwrap();
+        let receipt = timeout(
+            WAIT,
+            ExchangeContext::with_frame_demand(true, stream.next()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(receipt,Some(Ok(BrainEvent::FrameReceipt{delivery,..})) if delivery.source.observation_id.get()==id)
+        );
+        assert_eq!(
+            read(&mut ws).await["item"]["content"][0]["type"],
+            "input_image"
+        );
+    }
+    assert!(
+        requests
+            .windows(2)
+            .all(|w| w[1] - w[0] >= Duration::from_nanos(66_666_667))
+    );
+    owner.send_modify(|s| s.deadline = None);
+    assert!(
+        timeout(
+            Duration::from_millis(120),
+            ExchangeContext::with_frame_demand(true, stream.next())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(live.usage.snapshot().images_sent, 4);
+}
+
+#[tokio::test]
+async fn tool_less_route_rejects_terminal_and_direct_calls_before_admission() {
+    for dialect in ["openai-realtime", "gemini-live", "qwen-omni-realtime"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut live = client(&listener, dialect);
+        live.tools = Some(false);
+        live.routed = true;
+        let (input, mut events) = stream_client(&live);
+        let mut ws;
+        if dialect == "gemini-live" {
+            ws = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let setup = read(&mut ws).await;
+            assert!(setup["setup"].get("tools").is_none());
+            assert!(!setup.to_string().contains("Use the provided tools"));
+            write(
+                &mut ws,
+                json!({"setupComplete":{"capabilities":{"tools":true}}}),
+            )
+            .await;
+        } else {
+            let (mut socket, config) = accept_session(&listener).await;
+            assert!(config.get("tools").is_none());
+            assert!(!config.to_string().contains("Use the provided tools"));
+            write(
+                &mut socket,
+                json!({"type":"session.updated","session":config}),
+            )
+            .await;
+            ws = socket;
+        }
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(BrainEvent::EpochStarted { .. }))
+        ));
+        let packet = match dialect {
+            "gemini-live" => {
+                json!({"toolCall":{"functionCalls":[{"id":"denied","name":"inspect","args":{}}]}})
+            }
+            "qwen-omni-realtime" => {
+                json!({"type":"response.function_call_arguments.done","call_id":"denied","name":"inspect","arguments":"{}"})
+            }
+            _ => {
+                json!({"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","name":"inspect","call_id":"denied","arguments":"{}"}]}})
+            }
+        };
+        write(&mut ws, packet).await;
+        assert!(matches!(
+            events.next().await,
+            Some(Err(ModelError::Protocol(_)))
+        ));
+        drop(input);
+    }
+}
+
+#[tokio::test]
+async fn cold_setup_cannot_hold_sparse_speech_beyond_eight_seconds() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "openai-realtime");
+    let (input, mut events) = stream_client(&live);
+    let (mut ws, _) = accept_session(&listener).await;
+    input
+        .unbounded_send(BrainInput::Audio(vec![-10; 320]))
+        .unwrap();
+    assert!(timeout(Duration::from_millis(50), ws.next()).await.is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(8050)).await;
+    tokio::time::resume();
+    assert!(
+        matches!(timeout(WAIT,events.next()).await.unwrap(),Some(Err(ModelError::Unavailable(message))) if message.contains("repeat"))
+    );
+    assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
+}
+
+#[tokio::test]
+async fn routing_config_enforces_implicit_no_tools_without_a_billing_route() {
+    use crate::models::{RoutingConfig, StructuredTools, routing::build_models};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = RoutingConfig::default();
+    config.routing.brain = "local".into();
+    config.profiles.insert(
+        "local".into(),
+        ProfileConfig {
+            adapter: "vllm-omni-realtime".into(),
+            endpoint: Some(format!("ws://{}/v1", listener.local_addr().unwrap())),
+            model: Some("native".into()),
+            ..Default::default()
+        },
+    );
+    let bundle = build_models(&config).unwrap();
+    assert_eq!(
+        bundle.capabilities.declared.structured_tools,
+        StructuredTools::None
+    );
+    let (_input, mut events) = stream_client(bundle.brain.as_ref());
+    let (mut ws, session) = accept_session(&listener).await;
+    assert!(session.get("tools").is_none());
+    assert_eq!(
+        session["instructions"],
+        brain::base_instructions(MotorMode::Direct, ExecutionMode::Standard, false)
+    );
+    write(
+        &mut ws,
+        json!({"type":"session.updated","session":{"tools":true}}),
+    )
+    .await;
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(BrainEvent::EpochStarted { .. }))
+    ));
+    write(&mut ws,json!({"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","name":"inspect","call_id":"unchecked","arguments":"{}"}]}})).await;
+    assert!(matches!(
+        events.next().await,
+        Some(Err(ModelError::Protocol(_)))
+    ));
+}
+
+#[tokio::test]
+async fn initial_structured_tools_denial_survives_a_permissive_update() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "openai-realtime");
+    let (_input, mut events) = stream_client(&live);
+    let mut ws = accept_async(listener.accept().await.unwrap().0)
+        .await
+        .unwrap();
+    write(
+        &mut ws,
+        json!({"type":"session.created","session":{"capabilities":{"structured_tools":"none"}}}),
+    )
+    .await;
+    let update = read(&mut ws).await;
+    let session = &update["session"];
+    assert!(session.get("tools").is_none());
+    assert_eq!(
+        session["instructions"],
+        brain::base_instructions(MotorMode::Direct, ExecutionMode::Standard, false)
+    );
+    write(&mut ws,json!({"type":"session.updated","session":{"capabilities":{"tools":true,"structured_tools":"declared"}}})).await;
+    assert!(matches!(
+        events.next().await,
+        Some(Ok(BrainEvent::EpochStarted { .. }))
+    ));
+    write(&mut ws,json!({"type":"response.done","response":{"status":"completed","output":[{"type":"function_call","name":"inspect","call_id":"unchecked","arguments":"{}"}]}})).await;
+    assert!(matches!(
+        events.next().await,
+        Some(Err(ModelError::Protocol(_)))
+    ));
 }

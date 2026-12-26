@@ -87,11 +87,20 @@ impl Display {
             });
             added = true;
         }
-        self.state.outputs_changed = false;
         if added {
             self.sync(TIMEOUT)?;
         }
         let outputs = &self.state.outputs;
+        // The first sync also delivers geometry and scale. This snapshot
+        // consumes those events. Keep a new registry change pending if an
+        // output was added or removed during the round trip.
+        self.state.outputs_changed = self
+            .state
+            .globals
+            .iter()
+            .filter(|g| g.interface == "wl_output")
+            .map(|g| g.name)
+            .ne(outputs.iter().map(|output| output.global));
         let facts = outputs
             .iter()
             .map(Output::facts)

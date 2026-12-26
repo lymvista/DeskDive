@@ -1,4 +1,4 @@
-//! Portal input uses the authorizing connection. The capture mutex is never
+//! Input uses its authorizing connection. The capture mutex is never
 //! acquired by admission, input delivery, takeover or compensation.
 use super::*;
 use crate::control::{HeldInput, HeldInputState, HeldInputs, RefusalCode};
@@ -6,6 +6,21 @@ use tokio::sync::{mpsc as queue, oneshot, watch};
 
 type Outcome = Result<(), DesktopError>;
 const CALL_LIMIT: Duration = Duration::from_millis(100);
+
+// Both transports use the same evdev stream, priority release queue and
+// per-edge timeout. Monitor loss revokes the proof before any further down.
+pub(super) fn device_evidence(pointer: bool, keyboard: bool) -> WaylandEvidence {
+    WaylandEvidence {
+        live_takeover: Some(InterventionCapability {
+            source: InterventionSource::Evdev,
+            relinquishment_bound: CALL_LIMIT,
+        }),
+        pointer_verified: pointer,
+        keyboard_verified: keyboard,
+        release_verified: pointer || keyboard,
+        ..Default::default()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RemoteHeld {
@@ -22,29 +37,110 @@ pub(super) enum Notify {
     Wheel(i32),
 }
 
+impl Notify {
+    fn keyboard(self) -> bool {
+        matches!(
+            self,
+            Self::Down(RemoteHeld::Keycode(_) | RemoteHeld::Keysym(_))
+                | Self::Up(RemoteHeld::Keycode(_) | RemoteHeld::Keysym(_))
+        )
+    }
+}
+
 pub(super) fn uncertain() -> DesktopError {
     DesktopError::Backend("Wayland input delivery uncertain".into())
 }
 
-struct RemoteState {
+enum Geometry {
+    Stream(MonitorInfo),
+    Outputs(Vec<WaylandMonitor>),
+}
+
+impl Geometry {
+    fn motion(&self, x: i32, y: i32) -> Result<Notify, DesktopError> {
+        match self {
+            Self::Stream(monitor) => {
+                let point = NormPoint::from_pixel(monitor.bounds, x, y)?;
+                let logical =
+                    CoordinateMapper::new(vec![monitor.clone()])?.to_logical(None, point)?;
+                Ok(Notify::Motion(logical.x, logical.y))
+            }
+            Self::Outputs(outputs) => {
+                let desktop = logical_union(outputs)?;
+                let output = outputs
+                    .iter()
+                    .find(|o| o.info.bounds.contains(x, y))
+                    .ok_or_else(unavailable)?;
+                let src = output.info.bounds;
+                let dst = output.logical;
+                // Virtual pointers address the entire logical layout. Map pixel
+                // centers on the hit output before normalizing against the union.
+                let axis = |pixel: i32, origin, size, offset, logical, extent| {
+                    (f64::from(offset)
+                        + (f64::from(pixel.abs_diff(origin)) + 0.5) * f64::from(logical)
+                            / f64::from(size))
+                        / f64::from(extent)
+                };
+                Ok(Notify::Motion(
+                    axis(
+                        x,
+                        src.x,
+                        src.width,
+                        dst.x.abs_diff(desktop.x),
+                        dst.width,
+                        desktop.width,
+                    ),
+                    axis(
+                        y,
+                        src.y,
+                        src.height,
+                        dst.y.abs_diff(desktop.y),
+                        dst.height,
+                        desktop.height,
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+pub(super) struct RemoteState {
     health: watch::Receiver<MonitorHealth>,
-    evidence: WaylandEvidence,
-    geometry: Mutex<Option<MonitorInfo>>,
+    evidence: Mutex<WaylandEvidence>,
+    geometry: Mutex<Option<Geometry>>,
+    reset: tokio::sync::Notify,
     held: Mutex<Vec<RemoteHeld>>,
     stop: CancellationToken,
 }
 
 impl RemoteState {
-    fn caps(&self) -> Capabilities {
+    pub fn update(&self, proof: WaylandEvidence) {
+        *self.evidence.lock().unwrap() = proof;
+        if !proof.release_verified && !self.held.lock().unwrap().is_empty() {
+            self.reset.notify_one();
+        }
+    }
+
+    pub fn stop(&self) {
+        self.stop.cancel();
+    }
+
+    fn proof(&self) -> WaylandEvidence {
         let live = *self.health.borrow() == MonitorHealth::Live;
-        let mut proof = self.evidence;
+        let mut proof = *self.evidence.lock().unwrap();
         proof.live_takeover = proof
             .live_takeover
             .filter(|p| live && p.relinquishment_bound <= CALL_LIMIT);
-        proof.compositor_authorized &=
-            !self.stop.is_cancelled() && self.geometry.lock().unwrap().is_some();
-        let mut caps = proof.capabilities(true);
-        caps.physical_input_monitoring = live;
+        let ready = !self.stop.is_cancelled() && self.geometry.lock().unwrap().is_some();
+        proof.compositor_authorized &= ready;
+        proof.virtual_pointer_verified &= ready && live;
+        proof.virtual_keyboard_verified &= ready && live;
+        proof
+    }
+
+    fn caps(&self) -> Capabilities {
+        let mut caps = self.proof().capabilities(true);
+        caps.physical_input_monitoring = *self.health.borrow() == MonitorHealth::Live;
         caps
     }
 
@@ -79,20 +175,25 @@ pub(super) struct Remote {
 }
 
 pub(super) struct Worker {
-    state: Arc<RemoteState>,
+    pub state: Arc<RemoteState>,
     ordinary: queue::Receiver<Request>,
     priority: queue::UnboundedReceiver<oneshot::Sender<Outcome>>,
 }
 
 impl Remote {
+    pub fn evidence(&self) -> WaylandEvidence {
+        self.state.proof()
+    }
+
     pub fn new(
         health: watch::Receiver<MonitorHealth>,
         evidence: WaylandEvidence,
     ) -> (Self, Worker) {
         let state = Arc::new(RemoteState {
             health,
-            evidence,
+            evidence: Mutex::new(evidence),
             geometry: Mutex::default(),
+            reset: tokio::sync::Notify::new(),
             held: Mutex::default(),
             stop: CancellationToken::new(),
         });
@@ -113,11 +214,16 @@ impl Remote {
     }
 
     pub fn set_monitor(&self, monitor: Option<MonitorInfo>) {
-        *self.state.geometry.lock().unwrap() = monitor;
+        *self.state.geometry.lock().unwrap() = monitor.map(Geometry::Stream);
+    }
+
+    pub fn set_outputs(&self, outputs: &[WaylandMonitor]) {
+        *self.state.geometry.lock().unwrap() =
+            (!outputs.is_empty()).then(|| Geometry::Outputs(outputs.to_vec()));
     }
 
     pub fn stop(&self) {
-        self.state.stop.cancel();
+        self.state.stop();
     }
 
     pub fn held_inputs(&self) -> HeldInputs {
@@ -145,10 +251,20 @@ impl Remote {
     // Driver's button/key/motion methods are synchronous. The portal has its
     // own runtime, so waiting for one reply never needs the caller's reactor.
     fn send(&self, event: Notify) -> Outcome {
-        if let Notify::Up(input) = event
-            && !self.state.held.lock().unwrap().contains(&input)
-        {
-            return Ok(());
+        if let Notify::Up(input) = event {
+            if !self.state.held.lock().unwrap().contains(&input) {
+                return Ok(());
+            }
+        } else {
+            let proof = self.evidence();
+            let allowed = if event.keyboard() {
+                proof.supports_keyboard(true)
+            } else {
+                proof.supports_pointer(true)
+            };
+            if !allowed {
+                return Err(unavailable());
+            }
         }
         let (tx, rx) = mpsc::sync_channel(1);
         self.submit(event, move |answer| {
@@ -183,8 +299,8 @@ impl Remote {
     }
 
     async fn type_text<D: Driver>(&self, text: &str, edge: &Action<'_, D>) -> Outcome {
-        // A cancelled future can disappear at either D-Bus await. Keep an
-        // unconditional release armed until both edges have been acknowledged.
+        // Cancellation can also arrive between scalars. Keep cleanup armed
+        // across the complete sequence, including any held modifiers.
         struct Pending<'a>(Option<&'a Remote>);
         impl Drop for Pending<'_> {
             fn drop(&mut self) {
@@ -193,6 +309,7 @@ impl Remote {
                 }
             }
         }
+        let mut pending = Pending(Some(self));
         for ch in text.chars() {
             edge.preflight().await?;
             let input = keysym(ch)?;
@@ -203,14 +320,14 @@ impl Remote {
             self.submit(Notify::Down(input), move |result| {
                 let _ = tx.send(result);
             })?;
-            let mut pending = Pending(Some(self));
             // Cancellation after submission cannot establish non-delivery.
             edge.dispatched();
             rx.await.unwrap_or_else(|_| Err(uncertain()))?;
             self.dispatch(Notify::Up(input)).await?;
-            pending.0 = None;
             tokio::task::yield_now().await;
         }
+        edge.check()?;
+        pending.0 = None;
         Ok(())
     }
 }
@@ -225,10 +342,11 @@ impl Worker {
         health.borrow_and_update();
         loop {
             // Dropping the ordinary future can leave a down in flight. Its
-            // reservation survives and is lifted on this same bus connection.
+            // reservation survives and is lifted on the same connection.
             let ack = tokio::select! {
                 biased;
                 _ = self.state.stop.cancelled() => break,
+                _ = self.state.reset.notified() => None,
                 change = health.changed() => {
                     if change.is_err() { break; }
                     None
@@ -263,9 +381,7 @@ impl Worker {
             }
             let result = match event {
                 Notify::Up(input) => Self::lift(state, input, notify).await,
-                _ => tokio::time::timeout(CALL_LIMIT, notify(event))
-                    .await
-                    .unwrap_or_else(|_| Err(uncertain())),
+                _ => Self::deliver(state, event, notify).await,
             };
             if result.is_err()
                 && let Notify::Down(input) = event
@@ -276,6 +392,29 @@ impl Worker {
         }
     }
 
+    async fn deliver<F, Fut>(state: &RemoteState, event: Notify, notify: &F) -> Outcome
+    where
+        F: Fn(Notify) -> Fut,
+        Fut: Future<Output = Outcome>,
+    {
+        let result = tokio::time::timeout(CALL_LIMIT, notify(event))
+            .await
+            .unwrap_or_else(|_| Err(uncertain()));
+        // A timeout or transport rejection invalidates that device's proof.
+        // Releases still go through, including a retry after a failed up.
+        if matches!(result, Err(DesktopError::Backend(_))) {
+            let mut proof = state.evidence.lock().unwrap();
+            if event.keyboard() {
+                proof.keyboard_verified = false;
+                proof.virtual_keyboard_verified = false;
+            } else {
+                proof.pointer_verified = false;
+                proof.virtual_pointer_verified = false;
+            }
+        }
+        result
+    }
+
     async fn lift<F, Fut>(state: &RemoteState, input: RemoteHeld, notify: &F) -> Outcome
     where
         F: Fn(Notify) -> Fut,
@@ -284,9 +423,7 @@ impl Worker {
         if !state.held.lock().unwrap().contains(&input) {
             return Ok(());
         }
-        tokio::time::timeout(CALL_LIMIT, notify(Notify::Up(input)))
-            .await
-            .map_err(|_| uncertain())??;
+        Self::deliver(state, Notify::Up(input), notify).await?;
         state.held.lock().unwrap().retain(|v| *v != input);
         Ok(())
     }
@@ -374,15 +511,13 @@ impl Driver for InputDriver {
         self.remote.state.caps()
     }
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
-        Ok(vec![
-            self.remote
-                .state
-                .geometry
-                .lock()
-                .unwrap()
-                .clone()
-                .ok_or_else(unavailable)?,
-        ])
+        match self.remote.state.geometry.lock().unwrap().as_ref() {
+            Some(Geometry::Stream(monitor)) => Ok(vec![monitor.clone()]),
+            Some(Geometry::Outputs(outputs)) => {
+                Ok(outputs.iter().map(|output| output.info.clone()).collect())
+            }
+            None => Err(unavailable()),
+        }
     }
     fn capture(&self, _: Rect) -> Result<RgbaImage, DesktopError> {
         Err(unavailable())
@@ -398,10 +533,16 @@ impl Driver for InputDriver {
         Ok(None)
     }
     fn move_to(&self, x: i32, y: i32) -> Outcome {
-        let monitor = self.monitors()?.remove(0);
-        let point = NormPoint::from_pixel(monitor.bounds, x, y)?;
-        let logical = CoordinateMapper::new(vec![monitor])?.to_logical(None, point)?;
-        self.remote.send(Notify::Motion(logical.x, logical.y))
+        let motion = self
+            .remote
+            .state
+            .geometry
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .motion(x, y)?;
+        self.remote.send(motion)
     }
     fn button(&self, button: MouseButton, pressed: bool) -> Outcome {
         let held = RemoteHeld::Button(button);
@@ -434,6 +575,9 @@ impl Driver for InputDriver {
         self.remote.send(Notify::Wheel(-delta.signum()))
     }
     async fn type_text(&self, text: &str, edge: &Action<'_, Self>) -> Outcome {
+        if !self.remote.evidence().supports_keyboard(true) {
+            return Err(unavailable());
+        }
         edge.text_window()?;
         self.remote.type_text(text, edge).await
     }
@@ -443,5 +587,106 @@ impl Driver for InputDriver {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/fixtures/wayland_remote/remote.rs"]
-mod tests;
+mod tests {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/wayland_remote/remote.rs"
+    ));
+
+    #[tokio::test]
+    async fn rejected_keyboard_delivery_withdraws_only_keyboard_evidence() {
+        let (_health, rx) = watch::channel(MonitorHealth::Live);
+        let (remote, worker) = Remote::new(
+            rx,
+            WaylandEvidence {
+                compositor_authorized: true,
+                ..device_evidence(true, true)
+            },
+        );
+        remote.set_monitor(Some(monitor()));
+        let task = tokio::spawn(worker.run(|event| {
+            std::future::ready(if matches!(event, Notify::Down(RemoteHeld::Keycode(_))) {
+                Err(uncertain())
+            } else {
+                Ok(())
+            })
+        }));
+        assert!(remote.evidence().supports_keyboard(true));
+        assert!(
+            remote
+                .dispatch(Notify::Down(RemoteHeld::Keycode(29)))
+                .await
+                .is_err()
+        );
+        assert!(!remote.evidence().supports_keyboard(true));
+        assert!(remote.evidence().supports_pointer(true));
+        assert!(remote.held_inputs().clear());
+        remote.stop();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn virtual_text_cancellation_lifts_the_current_key_and_modifier_before_the_next_scalar() {
+        let (_health, rx) = watch::channel(MonitorHealth::Live);
+        let (remote, worker) = Remote::new(
+            rx,
+            WaylandEvidence {
+                virtual_keyboard_verified: true,
+                ..device_evidence(false, true)
+            },
+        );
+        remote.set_monitor(Some(monitor()));
+        let driver = Surface {
+            desktop: FakeDesktop::new(),
+            remote,
+            checks: Arc::default(),
+            drift_at: 0,
+        };
+        let frame = driver
+            .desktop
+            .observe(CaptureRequest::default())
+            .await
+            .unwrap();
+        let ctrl = RemoteHeld::Keycode(29);
+        let first = RemoteHeld::Keysym(0x61);
+        let second = RemoteHeld::Keysym(0x0100_754c);
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let (wire, mut events) = queue::unbounded_channel();
+        let task = tokio::spawn(worker.run(move |event| {
+            wire.send(event).unwrap();
+            if event == Notify::Down(second) {
+                token.cancel();
+            }
+            std::future::ready(Ok(()))
+        }));
+        driver.remote.dispatch(Notify::Down(ctrl)).await.unwrap();
+        let result = driver
+            .apply(
+                frame.observation_id,
+                Primitive::Text("a界🦀".into()),
+                cancel,
+            )
+            .await;
+        assert!(matches!(result, Err(DesktopError::Cancelled)));
+        for expected in [
+            Notify::Down(ctrl),
+            Notify::Down(first),
+            Notify::Up(first),
+            Notify::Down(second),
+            Notify::Up(second),
+            Notify::Up(ctrl),
+        ] {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), events.recv())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        assert!(events.try_recv().is_err());
+        assert!(driver.remote.held_inputs().clear());
+        driver.remote.stop();
+        task.await.unwrap();
+    }
+}

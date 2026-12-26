@@ -35,6 +35,10 @@ impl ActionClass {
 pub enum PolicyAction {
     ReadOnly,
     Native(ResolvedStep),
+    PressButton {
+        binding: crate::desktop::semantic::BackgroundTargetBinding,
+        require_review: bool,
+    },
     Hold(HoldSpec),
     External(SurfaceGesture),
     Stop,
@@ -59,6 +63,7 @@ impl PolicyAction {
 
     pub(super) fn targets_point(&self) -> bool {
         match self {
+            Self::PressButton { .. } => false,
             Self::Hold(hold) | Self::External(SurfaceGesture::Hold(hold)) => {
                 matches!(hold.inputs, HeldGroup::Button { .. })
             }
@@ -119,7 +124,9 @@ impl PolicyAction {
             Self::ReadOnly | Self::Native(Step::Wait(_)) => (Effect::ReadOnly, Class::ReadOnly),
             Self::Native(Step::StillExport) => (Effect::StillExport, Class::StillExport),
             Self::Native(Step::Move(_)) => (Effect::DesktopInput, Class::Move),
-            Self::Native(Step::Click { .. }) => (Effect::DesktopInput, Class::Click),
+            Self::Native(Step::Click { .. }) | Self::PressButton { .. } => {
+                (Effect::DesktopInput, Class::Click)
+            }
             Self::Native(Step::Drag { .. }) => (Effect::DesktopInput, Class::Drag),
             Self::Native(Step::Scroll { .. }) => (Effect::DesktopInput, Class::Scroll),
             Self::Native(Step::Key { .. }) => (Effect::DesktopInput, Class::Key),

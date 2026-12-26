@@ -1,25 +1,141 @@
 //! OpenAI Realtime and the event vocabulary shared with compatible WS peers.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use url::Url;
 
 use crate::{
     config::EpochSnapshot,
     models::{
-        ContinuationTrigger, ImagePrerequisite, InteractiveCapabilities, ModelError,
-        NegotiatedSession, Pcm, ProfileConfig, UsageScope,
+        AudioEncoding, AudioFormat, ContinuationTrigger, ImagePrerequisite,
+        InteractiveCapabilities, ModelError, NegotiatedSession, Pcm, ProfileConfig, UsageScope,
         brain::{
             MotorMode, media,
             transport::{self, Socket, Transport, invalid_response, receive_live, send},
         },
         exchange::interactive::{
             AudioPolicy, Completion, Event, Frames, InteractiveWire, Live, Outbound, ToolCall,
-            instruction_parts, negotiate,
+            instruction_parts, negotiate, tools_permitted,
         },
     },
 };
 
-fn endpoint(profile: &ProfileConfig) -> Result<Url, ModelError> {
+// The device backend builds this module only on native audio platforms.
+// Wire conversion also needs its fractional sample clock on Linux.
+mod rate {
+    include!("../../audio/rate.rs");
+}
+
+#[derive(Clone)]
+pub(super) struct AudioCodec {
+    pub input: AudioFormat,
+    pub output: AudioFormat,
+    capture: rate::Converter,
+    playback: rate::Converter,
+}
+
+impl AudioCodec {
+    pub fn new(input: AudioFormat, output: AudioFormat) -> Self {
+        Self {
+            input,
+            output,
+            capture: rate::Converter::new(16_000, input.sample_rate_hz),
+            playback: rate::Converter::new(output.sample_rate_hz, 24_000),
+        }
+    }
+
+    pub fn encode(&mut self, pcm: Pcm) -> String {
+        if self.input == AudioFormat::PCM16_16K_MONO {
+            return pcm16(pcm);
+        }
+        let mut bytes = Vec::with_capacity(pcm.len() * 3);
+        for sample in pcm {
+            self.capture
+                .push(f32::from(sample), |s| match self.input.encoding {
+                    AudioEncoding::Pcm16Le => bytes.extend((s as i16).to_le_bytes()),
+                    AudioEncoding::PcmF32Le => bytes.extend((s / 32768.0).to_le_bytes()),
+                });
+        }
+        STANDARD.encode(bytes)
+    }
+
+    pub fn decode(&mut self, value: &Value) -> Result<Event, ModelError> {
+        if value
+            .get("sample_rate_hz")
+            .is_some_and(|rate| rate != self.output.sample_rate_hz)
+        {
+            return Err(invalid_response());
+        }
+        let data = value["delta"].as_str().ok_or_else(invalid_response)?;
+        let item = value["item_id"]
+            .as_str()
+            .map(|id| (id.to_owned(), value["content_index"].as_u64().unwrap_or(0)));
+        if self.output == AudioFormat::PCM16_24K_MONO {
+            return Ok(Event::Audio {
+                pcm: media::pcm(data)?,
+                item,
+            });
+        }
+        let mut pcm = Vec::new();
+        let mut sample = |s| self.playback.push(s, |out| pcm.push(out as i16));
+        match self.output.encoding {
+            AudioEncoding::Pcm16Le => {
+                for s in media::pcm(data)? {
+                    sample(f32::from(s));
+                }
+            }
+            AudioEncoding::PcmF32Le => {
+                let bytes = STANDARD.decode(data).map_err(|_| invalid_response())?;
+                let (chunks, remainder) = bytes.as_chunks::<4>();
+                if !remainder.is_empty() {
+                    return Err(invalid_response());
+                }
+                for chunk in chunks {
+                    let s = f32::from_le_bytes(*chunk);
+                    if !s.is_finite() {
+                        return Err(invalid_response());
+                    }
+                    sample(s * 32768.0);
+                }
+            }
+        }
+        Ok(Event::Audio { pcm, item })
+    }
+}
+
+fn pcm16(pcm: Pcm) -> String {
+    let bytes: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+    STANDARD.encode(bytes)
+}
+
+pub(super) fn pcm_format(value: &Value) -> Result<AudioFormat, ModelError> {
+    let encoding = match value["type"]
+        .as_str()
+        .or_else(|| value["encoding"].as_str())
+    {
+        Some("audio/pcm" | "pcm16" | "pcm16_le" | "pcm_s16le") => AudioEncoding::Pcm16Le,
+        Some("pcm_f32le" | "pcm_f32_le" | "f32") => AudioEncoding::PcmF32Le,
+        _ => return Err(invalid_response()),
+    };
+    let rate = value
+        .get("rate")
+        .or_else(|| value.get("sample_rate_hz"))
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid_response)?;
+    if !matches!(rate, 16_000 | 22_050 | 24_000) || value.get("channels").is_some_and(|n| n != 1) {
+        return Err(ModelError::Protocol(
+            "Unsupported realtime audio format".into(),
+        ));
+    }
+    Ok(AudioFormat {
+        encoding,
+        sample_rate_hz: rate as u32,
+        channels: 1,
+        packet_ms: None,
+    })
+}
+
+pub(super) fn endpoint(profile: &ProfileConfig) -> Result<Url, ModelError> {
     let mut url = transport::parse_endpoint(profile.endpoint_url()?)?;
     let scheme = match url.scheme() {
         "https" | "wss" => "wss",
@@ -58,8 +174,8 @@ pub(in crate::models) async fn update_session(
         return Err(ModelError::Protocol("Expected session.created".into()));
     }
     let initial = &mut created["session"];
-    if initial["capabilities"]["tools"] == false || initial["tools"] == false {
-        session.as_object_mut().unwrap().remove("tools");
+    if !tools_permitted(initial) {
+        remove_tools(&mut session);
     }
     send(socket, json!({"type":"session.update","session":session})).await?;
     let mut ack = receive_live(socket).await?.ok_or_else(invalid_response)?;
@@ -67,7 +183,12 @@ pub(in crate::models) async fn update_session(
         return Err(ModelError::Protocol("Expected session.updated".into()));
     }
     let mut updated = ack["session"].take();
-    if !updated.is_object() || updated.get("capabilities").is_some_and(|v| !v.is_object()) {
+    if !updated.is_object()
+        || updated.get("capabilities").is_some_and(|v| !v.is_object())
+        || (initial["id"].is_string()
+            && updated["id"].is_string()
+            && initial["id"] != updated["id"])
+    {
         return Err(invalid_response());
     }
     if let Some(declarations) = initial["capabilities"].as_object() {
@@ -80,22 +201,47 @@ pub(in crate::models) async fn update_session(
     if updated["id"].is_null() && initial["id"].is_string() {
         updated["id"] = initial["id"].take();
     }
-    if initial["tools"] == false || initial["capabilities"]["tools"] == false {
+    if !tools_permitted(initial) {
         updated["tools"] = json!(false);
     }
     Ok(updated)
+}
+
+pub(super) fn remove_tools(session: &mut Value) {
+    if session
+        .as_object_mut()
+        .and_then(|map| map.remove("tools"))
+        .is_some()
+    {
+        let mut base = crate::models::brain::base_instructions(
+            MotorMode::Unspecified,
+            crate::control::ExecutionMode::Standard,
+            false,
+        );
+        if let Some((_, context)) = session["instructions"]
+            .as_str()
+            .and_then(|s| s.split_once('\n'))
+        {
+            base.push('\n');
+            base.push_str(context);
+        }
+        session["instructions"] = json!(base);
+    }
 }
 
 pub(in crate::models) async fn configure(
     socket: &mut Socket,
     session: Value,
 ) -> Result<(), ModelError> {
-    setup_session(socket, session).await.map(|_| ())
+    setup_session(socket, session, UsageScope::PerRequest)
+        .await
+        .map(|_| ())
 }
 
-async fn setup_session(
+pub(super) async fn setup_session(
     socket: &mut Socket,
     mut session: Value,
+    usage: UsageScope,
 ) -> Result<NegotiatedSession, ModelError> {
     let format = json!({"type":"audio/pcm","rate":24000});
     session["type"] = json!("realtime");
@@ -108,6 +254,13 @@ async fn setup_session(
     });
     let tools = session.get("tools").is_some();
     let ack = update_session(socket, session).await?;
+    for direction in ["input", "output"] {
+        if let Some(format) = ack["audio"][direction].get("format")
+            && pcm_format(format)? != AudioFormat::PCM16_24K_MONO
+        {
+            return Err(ModelError::Protocol("Expected mono 24 kHz PCM16".into()));
+        }
+    }
     let detection = &ack["audio"]["input"]["turn_detection"];
     if detection["create_response"] == true || detection["interrupt_response"] == true {
         return Err(ModelError::Protocol(
@@ -125,7 +278,9 @@ async fn setup_session(
             continuation: Some(ContinuationTrigger::ResponseCreate),
             cancellation: true,
             truncate: true,
-            usage: UsageScope::PerRequest,
+            usage,
+            audio_input_format: Some(AudioFormat::PCM16_24K_MONO),
+            audio_output_format: Some(AudioFormat::PCM16_24K_MONO),
             ..Default::default()
         },
     )
@@ -135,7 +290,7 @@ async fn setup_session(
 pub(in crate::models) struct OpenAiRealtime {
     transcription: Option<String>,
     previous_sample: Option<i16>,
-    pending_calls: Vec<Value>,
+    calls: ResponseCalls,
 }
 
 impl OpenAiRealtime {
@@ -145,6 +300,13 @@ impl OpenAiRealtime {
         motor: MotorMode,
         speech: bool,
     ) -> Result<Live, ModelError> {
+        if !speech {
+            match profile.adapter.as_str() {
+                "vllm-omni-realtime" => return super::vllm_omni::client(profile, key, motor),
+                "sglang-omni-realtime" => return super::sglang_omni::client(profile, key, motor),
+                _ => {}
+            }
+        }
         let mut wire = Self::default();
         let url = if speech {
             let mut url = endpoint(profile)?;
@@ -183,7 +345,7 @@ impl OpenAiRealtime {
 
 impl InteractiveWire for OpenAiRealtime {
     fn setup<'a>(
-        &'a self,
+        &'a mut self,
         socket: &'a mut Socket,
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
@@ -215,8 +377,12 @@ impl InteractiveWire for OpenAiRealtime {
                 );
             }
             let session = instructions(tools.unwrap_or_default(), prefix, false, base);
-            setup_session(socket, session).await
+            setup_session(socket, session, UsageScope::PerRequest).await
         })
+    }
+
+    fn interrupted(&mut self) {
+        self.calls = Default::default();
     }
 
     fn audio_policy(&self) -> AudioPolicy {
@@ -225,11 +391,11 @@ impl InteractiveWire for OpenAiRealtime {
 
     fn encode(&mut self, message: Outbound<'_>) -> Frames {
         match message {
-            Outbound::Audio(pcm) => encode(Outbound::Audio(self.audio(pcm)), true),
+            Outbound::Audio(pcm) => encode(Outbound::Audio(self.audio(pcm))),
             Outbound::Commit if self.transcription.is_some() => {
                 json!({"type":"input_audio_buffer.commit"}).into()
             }
-            other => encode(other, true),
+            other => encode(other),
         }
     }
 
@@ -239,59 +405,258 @@ impl InteractiveWire for OpenAiRealtime {
 
     fn decode(
         &mut self,
+        value: Value,
+        stale: &dyn Fn(Option<&str>) -> bool,
+    ) -> Result<Vec<Event>, ModelError> {
+        if value["type"] == "conversation.item.input_audio_transcription.delta"
+            && self.transcription.is_some()
+        {
+            return Ok(vec![Event::Transcript(
+                value["delta"].as_str().ok_or_else(invalid_response)?.into(),
+            )]);
+        }
+        self.calls.decode(value, stale, false)
+    }
+}
+
+/// One response can describe the same call in an output item, argument
+/// fragments and the terminal output. None of those fragments is a receipt.
+#[derive(Clone, Default)]
+pub(in crate::models) struct ResponseCalls {
+    response: Option<String>,
+    items: Vec<CallItem>,
+    withdrawn: HashSet<String>,
+    withdrawn_items: HashSet<String>,
+}
+
+#[derive(Clone, Default)]
+struct CallItem {
+    item_id: Option<String>,
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+    complete: bool,
+    admitted: bool,
+}
+
+impl CallItem {
+    fn tool(&self) -> Result<ToolCall, ModelError> {
+        if !self.complete {
+            return Err(invalid_response());
+        }
+        Ok(ToolCall {
+            id: self.call_id.clone().ok_or_else(invalid_response)?,
+            name: self.name.clone().ok_or_else(invalid_response)?,
+            args: serde_json::from_str(&self.arguments)
+                .map_err(|_| ModelError::Protocol("Expected valid JSON function arguments".into())),
+        })
+    }
+
+    fn merge(&mut self, value: &Value, done: bool) -> Result<bool, ModelError> {
+        let mut changed = false;
+        for (slot, key) in [
+            (&mut self.item_id, "id"),
+            (&mut self.call_id, "call_id"),
+            (&mut self.name, "name"),
+        ] {
+            if let Some(field) = value.get(key) {
+                if key == "name" && (field.is_null() || field == "") {
+                    continue;
+                }
+                let field = field
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(invalid_response)?;
+                match slot {
+                    Some(previous) if previous != field => return Err(invalid_response()),
+                    Some(_) => {}
+                    None => {
+                        *slot = Some(field.to_owned());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(delta) = value.get("delta") {
+            let delta = delta.as_str().ok_or_else(invalid_response)?;
+            if !self.complete && !delta.is_empty() {
+                self.arguments.push_str(delta);
+                changed = true;
+            }
+        }
+        if let Some(arguments) = value.get("arguments") {
+            let arguments = arguments.as_str().ok_or_else(invalid_response)?;
+            if self.complete && done && self.arguments != arguments {
+                return Err(invalid_response());
+            }
+            if !self.complete && (done || !arguments.is_empty()) {
+                self.arguments = arguments.to_owned();
+                self.complete = done;
+                changed = true;
+            }
+        } else if done && !self.arguments.is_empty() && !self.complete {
+            self.complete = true;
+            changed = true;
+        }
+        Ok(changed)
+    }
+}
+
+impl ResponseCalls {
+    pub(super) fn withdraw(&mut self, id: &str) {
+        self.withdrawn_items.extend(
+            self.items
+                .iter()
+                .filter(|item| item.call_id.as_deref() == Some(id))
+                .filter_map(|item| item.item_id.clone()),
+        );
+        self.items
+            .retain(|item| item.call_id.as_deref() != Some(id));
+        self.withdrawn.insert(id.to_owned());
+    }
+
+    fn withdrawn(&self, item: &Value) -> bool {
+        item["call_id"]
+            .as_str()
+            .is_some_and(|id| self.withdrawn.contains(id))
+            || item["id"]
+                .as_str()
+                .or_else(|| item["item_id"].as_str())
+                .is_some_and(|id| self.withdrawn_items.contains(id))
+    }
+
+    fn item(&mut self, value: &Value) -> Result<&mut CallItem, ModelError> {
+        let item_id = value["id"].as_str();
+        let call_id = value["call_id"].as_str();
+        if item_id.is_none() && call_id.is_none() {
+            return Err(invalid_response());
+        }
+        let index = self.items.iter().position(|item| {
+            item_id.is_some_and(|id| item.item_id.as_deref() == Some(id))
+                || call_id.is_some_and(|id| item.call_id.as_deref() == Some(id))
+        });
+        if let Some(index) = index {
+            return Ok(&mut self.items[index]);
+        }
+        self.items.push(CallItem::default());
+        Ok(self.items.last_mut().unwrap())
+    }
+
+    pub(in crate::models) fn decode(
+        &mut self,
         mut value: Value,
         stale: &dyn Fn(Option<&str>) -> bool,
+        early_inspect: bool,
     ) -> Result<Vec<Event>, ModelError> {
         let id = value["response"]["id"]
             .as_str()
             .or_else(|| value["response_id"].as_str());
-        match value["type"].as_str() {
-            Some("conversation.item.input_audio_transcription.delta")
-                if self.transcription.is_some() =>
+        let kind = value["type"].as_str().ok_or_else(invalid_response)?;
+        if stale(id) {
+            return decode(value, stale);
+        }
+        match kind {
+            "response.created" => {
+                if self.response.as_deref() != id {
+                    self.items.clear();
+                }
+                self.response = id.map(str::to_owned);
+            }
+            "response.output_item.added" | "response.output_item.done"
+                if value["item"]["type"] == "function_call" =>
             {
-                return Ok(vec![Event::Transcript(
-                    value["delta"].as_str().ok_or_else(invalid_response)?.into(),
-                )]);
+                let done = kind.ends_with(".done");
+                let response = id.map(str::to_owned);
+                if self.response.is_none() {
+                    self.response.clone_from(&response);
+                }
+                let item = &value["item"];
+                if self.withdrawn(item) {
+                    return Ok(Vec::new());
+                }
+                if item["status"] == "incomplete" || item["status"] == "cancelled" {
+                    return Err(invalid_response());
+                }
+                let changed = self.item(item)?.merge(item, done)?;
+                return Ok(changed
+                    .then_some(Event::CallProgress(response))
+                    .into_iter()
+                    .collect());
             }
-            Some("response.created") if !stale(id) => self.pending_calls.clear(),
-            Some("input_audio_buffer.speech_started") => self.pending_calls.clear(),
-            // An argument event may also accompany a cancelled or incomplete
-            // response. Only its successful terminal packet authorizes a batch.
-            Some("response.function_call_arguments.done") if !stale(id) => {
-                self.pending_calls.push(value);
-                return Ok(Vec::new());
+            "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
+                let done = kind.ends_with(".done");
+                let response = id.map(str::to_owned);
+                if self.response.is_none() {
+                    self.response.clone_from(&response);
+                }
+                if self.withdrawn(&value) {
+                    return Ok(Vec::new());
+                }
+                // An event id is not an output item id.
+                let mut fields = json!({});
+                for key in ["name", "call_id", "arguments", "delta"] {
+                    if value.get(key).is_some() {
+                        fields[key] = value[key].take();
+                    }
+                }
+                if value.get("item_id").is_some() {
+                    fields["id"] = value["item_id"].take();
+                }
+                let item = self.item(&fields)?;
+                let mut events = Vec::new();
+                if item.merge(&fields, done)? {
+                    events.push(Event::CallProgress(response));
+                }
+                if done
+                    && early_inspect
+                    && !item.admitted
+                    && matches!(item.name.as_deref(), Some("inspect" | "observe"))
+                {
+                    let mut call = item.tool()?;
+                    call.args = Ok(call.args?);
+                    item.admitted = true;
+                    events.push(Event::Calls(vec![call]));
+                }
+                return Ok(events);
             }
-            Some("response.done") if !stale(id) => {
-                let mut pending = std::mem::take(&mut self.pending_calls);
-                // Peers can omit response.created. A successful completion
-                // still cannot adopt arguments tagged for another response.
-                pending.retain(|call| {
-                    call["response_id"]
-                        .as_str()
-                        .is_none_or(|tag| Some(tag) == id)
-                });
-                let response = &mut value["response"];
-                if response["status"] == "completed" {
-                    if let Some(output) = response["output"]
-                        .as_array_mut()
-                        .filter(|items| !items.is_empty())
+            "response.done" => {
+                let mut batch = std::mem::take(self);
+                if id.is_some() && batch.response.is_some() && id != batch.response.as_deref() {
+                    batch.items.clear();
+                }
+                if value["response"]["status"] == "completed" {
+                    let mut calls = Vec::new();
+                    let mut listed = false;
+                    for output in value["response"]["output"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| item["type"] == "function_call")
                     {
-                        // Some compatible peers only repeat the call ID at completion.
-                        // Match by ID so an incomplete sibling cannot escape validation.
-                        for item in output.iter_mut().filter(|item| {
-                            item["type"] == "function_call" && item.get("arguments").is_none()
-                        }) {
-                            let call = pending
-                                .iter()
-                                .find(|p| p["call_id"] == item["call_id"])
-                                .ok_or_else(invalid_response)?;
-                            if item.get("name").is_some_and(|name| name != &call["name"]) {
-                                return Err(invalid_response());
-                            }
-                            *item = call.clone();
+                        listed = true;
+                        if batch.withdrawn(output) {
+                            continue;
                         }
-                    } else if !pending.is_empty() {
-                        response["output"] = Value::Array(pending);
+                        if output["status"].as_str().is_some_and(|s| s != "completed") {
+                            return Err(invalid_response());
+                        }
+                        let item = batch.item(output)?;
+                        item.merge(output, true)?;
+                        if !item.admitted {
+                            calls.push(item.tool()?);
+                        }
+                    }
+                    if !listed {
+                        for item in batch.items.iter().filter(|item| !item.admitted) {
+                            calls.push(item.tool()?);
+                        }
+                    }
+                    if !calls.is_empty() || batch.items.iter().any(|item| item.admitted) {
+                        return Ok(vec![Event::Done {
+                            id: id.map(str::to_owned),
+                            usage: value["response"]["usage"].take(),
+                            status: Completion::Tools(calls),
+                        }]);
                     }
                 }
             }
@@ -317,19 +682,16 @@ pub(in crate::models) fn instructions(
     session
 }
 
-fn item(data: Value) -> Value {
+pub(super) fn item(data: Value) -> Value {
     json!({"type":"conversation.item.create","item":data})
 }
 
-pub(in crate::models) fn encode(message: Outbound<'_>, wait_for_screen: bool) -> Frames {
-    let wait_for_screen =
-        wait_for_screen && matches!(message, Outbound::Text(_) | Outbound::Answers { .. });
+pub(in crate::models) fn encode(message: Outbound<'_>) -> Frames {
     let mut frames = Frames::default();
     match message {
+        Outbound::AudioVideo { .. } | Outbound::PlaybackAck { .. } => return Frames::default(),
         Outbound::Audio(pcm) => {
-            let data: Vec<_> = pcm.into_iter().flat_map(i16::to_le_bytes).collect();
-            return json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(data)})
-                .into();
+            return json!({"type":"input_audio_buffer.append","audio":pcm16(pcm)}).into();
         }
         Outbound::Image(data) => {
             return item(json!({"type":"message","role":"user",
@@ -362,25 +724,8 @@ pub(in crate::models) fn encode(message: Outbound<'_>, wait_for_screen: bool) ->
                 .into();
         }
     }
-    let trigger = json!({"type":"response.create"});
-    if wait_for_screen {
-        frames.after_screen = Some(trigger);
-    } else {
-        frames.now.push(trigger);
-    }
+    frames.after_screen = Some(json!({"type":"response.create"}));
     frames
-}
-
-fn call(value: &Value) -> Result<ToolCall, ModelError> {
-    Ok(ToolCall {
-        id: value["call_id"]
-            .as_str()
-            .ok_or_else(invalid_response)?
-            .into(),
-        name: value["name"].as_str().ok_or_else(invalid_response)?.into(),
-        args: serde_json::from_str(value["arguments"].as_str().ok_or_else(invalid_response)?)
-            .map_err(|_| ModelError::Protocol("Expected valid JSON function arguments".into())),
-    })
 }
 
 pub(in crate::models) fn decode(
@@ -393,6 +738,7 @@ pub(in crate::models) fn decode(
     let delta = || value["delta"].as_str().ok_or_else(invalid_response);
     let event = match value["type"].as_str().ok_or_else(invalid_response)? {
         "response.created" => Event::Started(id.map(String::from)),
+        "input_audio_buffer.committed" => Event::Committed,
         "input_audio_buffer.speech_stopped" => Event::SpeechStopped,
         "input_audio_buffer.speech_started" => Event::SpeechStarted,
         "conversation.item.input_audio_transcription.completed" => {
@@ -413,27 +759,7 @@ pub(in crate::models) fn decode(
             let status = match response["status"].as_str() {
                 Some("cancelled") => Completion::Cancelled,
                 _ if stale(id) => Completion::Completed,
-                Some("completed") => {
-                    let mut calls = Vec::new();
-                    let mut tools = false;
-                    for output in response["output"].as_array().into_iter().flatten() {
-                        if matches!(
-                            output["type"].as_str(),
-                            Some("function_call" | "response.function_call_arguments.done")
-                        ) {
-                            tools = true;
-                            // Some peers echo only call_id after an arguments event.
-                            if output.get("name").is_some() || output.get("arguments").is_some() {
-                                calls.push(call(output)?);
-                            }
-                        }
-                    }
-                    if tools {
-                        Completion::Tools(calls)
-                    } else {
-                        Completion::Completed
-                    }
-                }
+                Some("completed") => Completion::Completed,
                 _ => Completion::Failed,
             };
             Event::Done {
@@ -444,11 +770,6 @@ pub(in crate::models) fn decode(
         }
         // Filter superseded payloads before decoding PCM or parsing arguments.
         _ if stale(id) => return Ok(Vec::new()),
-        "response.function_call_arguments.done" => {
-            let mut call = call(&value)?;
-            call.args = Ok(call.args?);
-            Event::Calls(vec![call])
-        }
         "engine.turn" => Event::EngineTurn(
             value["turn_id"]
                 .as_str()
@@ -544,7 +865,7 @@ mod tests {
                 json!({"type":"playback.ack","turn_id":"t","played_samples":528}),
             ),
         ] {
-            let frames = encode(report, true);
+            let frames = encode(report);
             assert_eq!(frames.now, [expected]);
             assert_eq!(frames.after_screen, None);
         }

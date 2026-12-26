@@ -33,6 +33,18 @@ pub(in crate::models) fn think(profile: &ProfileConfig) -> Result<Option<Value>,
     Ok((profile.thinking == Some(true)).then_some(json!(true)))
 }
 
+fn tool_arguments(name: &str, raw: &Value) -> Result<String, ModelError> {
+    match raw {
+        Value::Object(_) => Ok(raw.to_string()),
+        Value::Null if name != "save_screenshot" => Ok("{}".into()),
+        Value::String(text) => match serde_json::from_str::<Value>(text) {
+            Ok(args @ Value::Object(_)) => Ok(args.to_string()),
+            _ => Err(invalid_response()),
+        },
+        _ => Err(invalid_response()),
+    }
+}
+
 pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelError> {
     let message = &record["message"];
     if let Some(text) = message["content"].as_str() {
@@ -46,13 +58,15 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
             let function = &call["function"];
             let id = call["id"]
                 .as_str()
+                .filter(|id| !id.is_empty())
                 .map(str::to_owned)
                 .unwrap_or_else(|| Uuid::new_v4().to_string());
             let name = function["name"]
                 .as_str()
+                .filter(|name| !name.is_empty())
                 .ok_or_else(invalid_response)?
                 .to_owned();
-            let arguments = function["arguments"].to_string();
+            let arguments = tool_arguments(&name, &function["arguments"])?;
             let index = reply.calls.len() as u64;
             reply.calls.insert(
                 index,
@@ -102,4 +116,69 @@ async fn replay_keeps_thinking_and_attaches_images_only_to_the_tail() {
     assert!(messages[0].get("images").is_none());
     assert_eq!(messages[1]["thinking"], "reason");
     assert_eq!(messages[2]["images"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absorb_normalizes_missing_null_and_stringified_tool_arguments_and_empty_ids() {
+        let mut reply = Reply::default();
+        let done = absorb(
+            &mut reply,
+            &json!({
+                "message": {
+                    "tool_calls": [
+                        {"id": "", "function": {"name": "inspect"}},
+                        {"function": {"name": "clear", "arguments": null}},
+                        {"id": "call-3", "function": {"name": "clear", "arguments": "{\"finish_on_success\":true}"}}
+                    ]
+                },
+                "done": true
+            }),
+        )
+        .unwrap();
+        assert!(done);
+        assert_eq!(reply.calls.len(), 3);
+        assert!(!reply.calls[&0].id.is_empty());
+        assert_eq!(reply.calls[&0].args().unwrap(), json!({}));
+        assert!(!reply.calls[&1].id.is_empty());
+        assert_eq!(reply.calls[&1].args().unwrap(), json!({}));
+        assert_eq!(reply.calls[&2].id, "call-3");
+        assert_eq!(
+            reply.calls[&2].args().unwrap(),
+            json!({"finish_on_success": true})
+        );
+
+        let replayed = assistant(&reply).unwrap();
+        assert_eq!(
+            replayed["tool_calls"][0]["function"]["arguments"],
+            json!({})
+        );
+        assert_eq!(
+            replayed["tool_calls"][1]["function"]["arguments"],
+            json!({})
+        );
+        assert_eq!(
+            replayed["tool_calls"][2]["function"]["arguments"],
+            json!({"finish_on_success": true})
+        );
+    }
+
+    #[test]
+    fn absorb_rejects_non_object_arguments_and_null_save_screenshot() {
+        for bad in [
+            json!({"message":{"tool_calls":[{"function":{"name":"save_screenshot"}}]},"done":true}),
+            json!({"message":{"tool_calls":[{"function":{"name":"save_screenshot","arguments":null}}]},"done":true}),
+            json!({"message":{"tool_calls":[{"function":{"name":"inspect","arguments":123}}]},"done":true}),
+            json!({"message":{"tool_calls":[{"function":{"name":"inspect","arguments":[1,2]}}]},"done":true}),
+            json!({"message":{"tool_calls":[{"function":{"name":"inspect","arguments":"[1,2]"}}]},"done":true}),
+            json!({"message":{"tool_calls":[{"function":{"name":"inspect","arguments":"not json"}}]},"done":true}),
+            json!({"message":{"tool_calls":[{"function":{"name":"","arguments":{}}}]},"done":true}),
+        ] {
+            let mut reply = Reply::default();
+            assert!(absorb(&mut reply, &bad).is_err(), "{bad}");
+        }
+    }
 }

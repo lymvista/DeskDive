@@ -132,6 +132,10 @@ impl Client {
     }
 
     async fn standard(listener: &TcpListener) -> (Self, Socket) {
+        Self::with_context(listener, context(ExecutionMode::Standard)).await
+    }
+
+    async fn with_context(listener: &TcpListener, ctx: Ctx) -> (Self, Socket) {
         let models = models(
             listener,
             "vllm-omni",
@@ -141,7 +145,7 @@ impl Client {
             r#"brain="peer""#,
             &SessionMeter::new(None),
         );
-        let mut client = Self::open(models, context(ExecutionMode::Standard));
+        let mut client = Self::open(models, ctx);
         let mut socket = accept(listener, "/v1/realtime?model=vision", None).await;
         configure(&mut socket).await;
         assert!(matches!(
@@ -1406,6 +1410,178 @@ async fn stop_after_barge_in(inspect: bool) {
     .await
     .expect("fresh Stop was discarded");
     assert!(io.applied.lock().unwrap().is_empty());
+}
+
+async fn advance_clock(ms: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(ms)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn silent_local_response_ignores_traffic_and_expires_without_replay() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (mut client, mut ws) = Client::standard(&listener).await;
+    client
+        .input
+        .unbounded_send(BrainInput::Text("status".into()))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["item"]["role"], "user");
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    advance_clock(1_500).await;
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![42; 320]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    for packet in [
+        json!({"type":"response.output_text.delta","delta":""}),
+        json!({"type":"response.output_audio.delta","delta":""}),
+        json!({"type":"rate_limits.updated","usage":{"input_tokens":2}}),
+    ] {
+        send(&mut ws, packet).await;
+    }
+    ws.send(Message::Ping(vec![1].into())).await.unwrap();
+    assert!(matches!(
+        timeout(WAIT, ws.next()).await.unwrap(),
+        Some(Ok(Message::Pong(_)))
+    ));
+    advance_clock(520).await;
+    assert!(
+        matches!(client.next().await, BrainEvent::WaitingOnModel{elapsed_ms} if (2000..3000).contains(&elapsed_ms))
+    );
+    advance_clock(4_000).await;
+    assert!(client.events.try_recv().is_err());
+    advance_clock(2_010).await;
+    assert!(
+        matches!(timeout(WAIT, client.events.next()).await.unwrap(), Some(Err(ModelError::NoProgress(reason))) if reason == "model_stalled")
+    );
+    assert!(client.events.next().await.is_none());
+    assert!(!matches!(
+        timeout(WAIT, ws.next()).await.unwrap(),
+        Some(Ok(Message::Text(_)))
+    ));
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn owner_releases_inputs_on_local_model_stall_without_replaying_the_turn() {
+    use deskdive::control::{PauseCause, SessionState, start_control};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bundle = models(
+        &listener,
+        "vllm-omni",
+        "openai-realtime",
+        "/v1",
+        "model='vision'",
+        r#"brain="peer""#,
+        &SessionMeter::new(None),
+    );
+    let io = Arc::new(support::Harness::default());
+    let owner = start_control(support::config(), io.clone(), io.clone(), None, bundle)
+        .await
+        .unwrap();
+    owner.command("describe the screen".into()).await.unwrap();
+    let mut ws = accept(&listener, "/v1/realtime?model=vision", None).await;
+    configure(&mut ws).await;
+    while read(&mut ws).await["type"] != "response.create" {}
+    let releases = || {
+        io.trace
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| **event == "release")
+            .count()
+    };
+    let before = releases();
+    advance_clock(2_100).await;
+    assert_eq!(owner.status().await.unwrap().state, SessionState::Running);
+    advance_clock(6_100).await;
+    timeout(WAIT, async {
+        loop {
+            let status = owner.status().await.unwrap();
+            if status.state == SessionState::Paused {
+                assert_eq!(status.pause_cause, Some(PauseCause::NoProgress));
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(releases() > before);
+    assert!(io.applied.lock().unwrap().is_empty());
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    owner.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn progress_rearms_wait_but_passive_audio_and_pending_review_stay_quiet() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut ctx = context(ExecutionMode::Standard);
+    ctx.deadline = Instant::now() + Duration::from_secs(60);
+    let (mut client, mut ws) = Client::with_context(&listener, ctx).await;
+    client
+        .input
+        .unbounded_send(BrainInput::Audio(vec![42; 320]))
+        .unwrap();
+    assert_eq!(read(&mut ws).await["type"], "input_audio_buffer.append");
+    advance_clock(2_100).await;
+    assert!(client.events.try_recv().is_err());
+    send(&mut ws, json!({"type":"input_audio_buffer.speech_stopped"})).await;
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    advance_clock(1_500).await;
+    send(
+        &mut ws,
+        json!({"type":"response.output_text.delta","delta":"working"}),
+    )
+    .await;
+    assert_eq!(client.next().await, BrainEvent::TextDelta("working".into()));
+    advance_clock(1_000).await;
+    assert!(client.events.try_recv().is_err());
+    send(
+        &mut ws,
+        json!({"type":"response.done","response":{"id":"one","status":"completed","output":[
+            {"type":"function_call","name":"inspect","call_id":"i","arguments":"{}"}
+        ]}}),
+    )
+    .await;
+    assert!(matches!(client.next().await, BrainEvent::Update { .. }));
+    advance_clock(8_100).await;
+    assert!(client.events.try_recv().is_err());
+    client
+        .input
+        .unbounded_send(BrainInput::ToolResult {
+            command_id: "i".into(),
+            result: ResultMsg::Planned {
+                observation_id: 1,
+                preview: None,
+            },
+        })
+        .unwrap();
+    assert_eq!(read(&mut ws).await["item"]["call_id"], "i");
+    assert_eq!(read(&mut ws).await["type"], "response.create");
+    advance_clock(2_010).await;
+    assert!(matches!(
+        client.next().await,
+        BrainEvent::WaitingOnModel { .. }
+    ));
+    send(
+        &mut ws,
+        json!({"type":"response.done","response":{"id":"two","status":"completed"}}),
+    )
+    .await;
+    assert_eq!(client.next().await, BrainEvent::Finished);
 }
 
 #[tokio::test]

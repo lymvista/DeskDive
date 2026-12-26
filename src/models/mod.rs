@@ -365,6 +365,10 @@ pub enum BrainEvent {
         command_id: String,
         turn_id: u64,
     },
+    /// Emitted once after 2 s without advancing model progress on a response awaiting output.
+    WaitingOnModel {
+        elapsed_ms: u64,
+    },
     Interrupted,
     Finished,
 }
@@ -381,6 +385,7 @@ impl std::fmt::Debug for BrainEvent {
             Self::Audio { .. } => "BrainEvent::Audio",
             Self::Update { .. } => "BrainEvent::Update",
             Self::ToolWithdrawn { .. } => "BrainEvent::ToolWithdrawn",
+            Self::WaitingOnModel { .. } => "BrainEvent::WaitingOnModel",
             Self::Interrupted { .. } => "BrainEvent::Interrupted",
             Self::Finished { .. } => "BrainEvent::Finished",
         })
@@ -571,11 +576,103 @@ pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<crate::models::LifecycleCapabilities>,
     pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget: Option<i32>,
     pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplex: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision_max_edge: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_space: Option<crate::config::GroundingSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_format: Option<crate::config::VisionImageFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_format: Option<crate::config::GroundingReplyFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grounding_refine: Option<crate::config::GroundingRefineMode>,
+}
+
+/// Five-axis capability declaration established by configuration, adapter support, and negotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionInput {
+    #[default]
+    None,
+    Still,
+    Streaming,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioEncoding {
+    Pcm16Le,
+    PcmF32Le,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioFormat {
+    pub encoding: AudioEncoding,
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet_ms: Option<u16>,
+}
+
+impl AudioFormat {
+    pub const PCM16_16K_MONO: Self = Self {
+        encoding: AudioEncoding::Pcm16Le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+        packet_ms: None,
+    };
+
+    pub const PCM16_24K_MONO: Self = Self {
+        encoding: AudioEncoding::Pcm16Le,
+        sample_rate_hz: 24_000,
+        channels: 1,
+        packet_ms: None,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnDiscipline {
+    #[default]
+    Bounded,
+    ClientTriggered,
+    ServerTurn,
+    FullDuplex,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredTools {
+    #[default]
+    None,
+    Declared,
+    NamedSubset,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityDeclaration {
+    pub vision_input: VisionInput,
+    pub audio_input: Option<AudioFormat>,
+    pub audio_output: Option<AudioFormat>,
+    pub turn_discipline: TurnDiscipline,
+    pub structured_tools: StructuredTools,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -586,6 +683,7 @@ pub struct ModelCapabilities {
     pub brain_video: bool,
     pub continuous_motor: bool,
     pub visual_verification: bool,
+    pub declared: CapabilityDeclaration,
 }
 
 #[derive(Clone)]

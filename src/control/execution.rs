@@ -74,6 +74,7 @@ impl ResultMsg {
 
 pub(super) struct Policy {
     pub gate: PolicyGate,
+    pub background: Option<native::BackgroundActions>,
     state: Mutex<PolicyState>,
     source: EntrySource,
     started: Instant,
@@ -89,6 +90,7 @@ impl Policy {
             _ => EntrySource::AtSpi,
         };
         Self {
+            background: native::BackgroundActions::new(config, desktop),
             gate: PolicyGate {
                 settings: config.policy.clone(),
                 revision: 1,
@@ -134,6 +136,10 @@ impl Policy {
 
     fn has_app_rules(&self) -> bool {
         self.gate.has_app_rules(&self.state.lock().unwrap())
+    }
+
+    pub fn permits_app(&self, app: &str) -> bool {
+        self.gate.permits_app(&self.state.lock().unwrap(), app)
     }
 
     pub fn win32(&self) -> bool {
@@ -207,6 +213,13 @@ pub(super) struct Attempt {
 }
 
 impl Attempt {
+    pub fn button(&self) -> Option<&crate::desktop::semantic::BackgroundTargetBinding> {
+        match &self.bound.get()?.request().action {
+            PolicyAction::PressButton { binding, .. } => Some(binding),
+            _ => None,
+        }
+    }
+
     pub fn new(step: StepRef, effect: Effect, evidence: EvidenceRefs, deadline: Instant) -> Self {
         Self {
             step,
@@ -445,7 +458,13 @@ impl Work {
         anchor: Option<(i32, i32)>,
         action: &PolicyAction,
     ) -> Result<(TargetBinding, Option<WindowIdentity>), ControlError> {
-        let target = self.target(frame, anchor).await?;
+        let mut target = self.target(frame, anchor).await?;
+        if matches!(action, PolicyAction::PressButton { .. }) {
+            // A button binding names the destination. The foreground is
+            // unrelated to this action and must never become its policy app.
+            target.evidence.foreground = None;
+            target.evidence.geometry = None;
+        }
         let destination = if let PolicyAction::Native(ResolvedStep::FocusWindow(query)) = action
             && (self.policy.has_app_rules() || self.policy.gate.settings.external.is_some())
             && let Some(windows) = self.wait(self.desktop.list_windows()).await?
@@ -500,6 +519,16 @@ impl Work {
         } else {
             PolicyAction::Native(pin.step.clone())
         };
+        self.evaluate_action(frame, action, anchor).await
+    }
+
+    pub(super) async fn evaluate_action(
+        &self,
+        frame: &Observation,
+        action: PolicyAction,
+        anchor: Option<(i32, i32)>,
+    ) -> Result<PolicyDecision, ControlError> {
+        let a = self.attempt.as_ref().expect("admitted step");
         let (target, destination) = self.policy_target(frame, anchor, &action).await?;
         let entry = self
             .entry
@@ -811,7 +840,12 @@ impl Work {
         // Both endpoints share the observed foreground and layout. Only the
         // physical anchor and the client hit there differ.
         let drop_target = live.drag_destination(&target);
-        if a.effect.requires_target_preflight() && self.binding.kind == SurfaceKind::Native {
+        // Button providers recheck their own pin immediately before dispatch.
+        // A pointer/foreground probe here would bind an unrelated application.
+        if a.effect.requires_target_preflight()
+            && self.binding.kind == SurfaceKind::Native
+            && !matches!(live.action, PolicyAction::PressButton { .. })
+        {
             self.wait(async {
                 self.check_pins(&target, drop_target.as_ref())
                     .await

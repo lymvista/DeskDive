@@ -23,6 +23,13 @@ pub(in crate::desktop) fn check_trust() -> Result<(), ProtectedEntryReason> {
     protected::check_trust(unsafe { IsSecureEventInputEnabled() != 0 }, trusted())
 }
 
+pub(super) fn focused_pid() -> Option<i32> {
+    let _pool = objc::Pool::new();
+    check_trust().ok()?;
+    let app = OwnedCF::system().ok()?.focused_application().ok()?;
+    app.pid().ok()
+}
+
 pub(in crate::desktop) fn entry()
 -> Result<(TextEntryEvidence, WindowIdentity), ProtectedEntryReason> {
     check_trust()?;

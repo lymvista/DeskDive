@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Control nativo del escritorio en Rust para cualquier modelo de IA o agente de código en Linux, macOS y Windows. Binario único bajo 21 MiB con pausa física, Confirm local y MCP stdio.
+description: Control nativo del escritorio en Rust para cualquier modelo de IA o agente de código en Linux, macOS y Windows. Binario único bajo 25 MiB con pausa física, Confirm local y MCP stdio.
 ---
 
 <div align="center">
@@ -11,7 +11,7 @@ description: Control nativo del escritorio en Rust para cualquier modelo de IA o
   <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-<p><strong>Dale a cualquier modelo de IA o agente de código control nativo del escritorio en un solo binario Rust bajo 21 MiB.</strong></p>
+<p><strong>Dale a cualquier modelo de IA o agente de código control nativo del escritorio en un solo binario Rust bajo 25 MiB.</strong></p>
 
 <p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <strong>Español</strong> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
@@ -30,7 +30,7 @@ description: Control nativo del escritorio en Rust para cualquier modelo de IA o
 </div>
 
 - **Tú mantienes el control.** Mover el ratón o pulsar una tecla pausa la ejecución y libera teclas retenidas. Las acciones de riesgo esperan un clic local en `Confirm`, inaccesible desde MCP.
-- **Velocidad nativa sin navegador.** Un único binario Rust bajo `21 MiB` habla directo con tu sistema operativo, sin Electron y sin GPU obligatoria.
+- **Velocidad nativa sin navegador.** Un único binario Rust bajo `25 MiB` habla directo con tu sistema operativo, sin Electron y sin GPU obligatoria.
 - **Se integra con tu flujo actual.** Conéctalo a 6 agentes por stdio MCP, lanza CLIs locales o úsalo sin conexión con `Ollama`.
 
 ---
@@ -57,7 +57,7 @@ Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SK
 ```sh
 # Linux o macOS (los binarios de Linux incluyen soporte Wayland)
 curl -fsSL https://deskdive.dev/install.sh | sh
-# Desde el código (v0.5.1, Rust 1.89+; añade --features wayland en Linux)
+# Desde el código (v0.5.2, Rust 1.89+; añade --features wayland en Linux)
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>Descargas directas v0.5.1, verificación SHA256SUMS y notas por sistema</summary>
+<summary>Descargas directas v0.5.2, verificación SHA256SUMS y notas por sistema</summary>
 
 | Plataforma | Archivo (`SHA256SUMS` junto) | Target triple |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: Mientras concluye la firma de producción, los binarios salen de GitHub Actions con verificación [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**: Mientras concluye la firma de producción, los binarios salen de GitHub Actions con verificación [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**: Sin firma ni notarización aún. Ejecuta `xattr -d com.apple.quarantine "$(command -v deskdive)"` tras comprobar el hash y concede Grabación de pantalla y Accesibilidad. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: Incluye `--features wayland` sobre `GLIBC 2.39` (Ubuntu 24.04). En KDE Plasma ejecuta `deskdive register` una vez. [docs/wayland.md](../../docs/wayland.md)
 - Las descargas oficiales solo están en GitHub Releases y `deskdive.dev`. Estado de firma: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![Tamaños oficiales de DeskDive y tiempos medidos por plataforma](../../assets/deskdive-benchmarks.png)
 
-Los binarios oficiales pesan entre **`14.4-18.8 MiB`**, todos por debajo del límite de `21 MiB`.
+Los binarios oficiales pesan entre **`14.8-19.5 MiB`**, todos por debajo del límite de `25 MiB`.
 
 | Plataforma | Tamaño | Mediciones destacadas | Alcance actual |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` captura 1080p, `10.74 ms` Stop | Captura, entrada, HUD y Confirm local |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway escala `1.0-1.5x` | Solo captura; entrada nativa pendiente de hardware |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` liberación, OCR Vision `60.7 ms` | Captura nativa y escalado; USB HID pendiente |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` liberación Escape, `69.1 ms` foco UIA | Captura y entrada nativas; detalles en docs |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` captura 1080p, `10.74 ms` Stop | Captura, entrada, HUD y Confirm local |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway escala `1.0-1.5x` | Solo captura; entrada nativa pendiente de hardware |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` liberación, OCR Vision `60.7 ms` | Captura nativa y escalado; USB HID pendiente |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` liberación Escape, `69.1 ms` foco UIA | Captura y entrada nativas; detalles en docs |
 
 Tabla completa de compilaciones, pruebas y límites de hardware: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 
@@ -158,7 +158,7 @@ Sin analítica ni envío de fallos. Detalles: [SECURITY.md](../../SECURITY.md) �
 | Modelos | Cualquier modelo local o en la nube en 5 roles | Solo modelos OpenAI |
 | Plataformas | Linux (X11 y Wayland), macOS, Windows | App ChatGPT macOS/Windows (sin Linux) |
 | Interfaces | TUI (8 idiomas), 18/19 CLI (`--json`), MCP, `agent_shell` | UI de escritorio |
-| Distribución | Binario único (`<= 21 MiB`), claves propias o local | Suscripción (ver páginas fechadas) |
+| Distribución | Binario único (`<= 25 MiB`), claves propias o local | Suscripción (ver páginas fechadas) |
 
 Precios fechados y disponibilidad: [comparativa](https://deskdive.dev/openai-skydive-alternative/) · [coste](https://deskdive.dev/skydive-cost-math/) · [EEA/UK/CH](https://deskdive.dev/openai-skydive-alternative-eu-uk/).
 

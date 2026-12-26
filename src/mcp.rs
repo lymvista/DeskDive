@@ -7,7 +7,7 @@ use std::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{
     StreamExt,
-    future::{AbortHandle, BoxFuture, abortable},
+    future::{Abortable, BoxFuture},
     stream::FuturesUnordered,
 };
 use image::{ImageFormat, ImageReader};
@@ -39,7 +39,9 @@ use crate::{
 };
 
 mod controller;
+mod protocol;
 pub use controller::serve_attach_only;
+use protocol::{Active, InFlight, Protocol, Scope};
 
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -65,18 +67,21 @@ pub async fn serve_stdio_over_ipc(host: &IpcHost) -> Result<(), McpError> {
 }
 
 enum Packet {
-    Request(Value),
-    Response(Value),
+    Request(Value, Scope, Option<InFlight>),
+    Response(Outbound),
+    Conflict(Value),
 }
 
 impl Packet {
     fn hold(&self) -> bool {
         self.calls("desktop_act")
-            && matches!(self, Self::Request(r) if r["params"]["arguments"]["action"].get("hold").is_some())
+            && matches!(self, Self::Request(r, ..) if r["params"]["arguments"]["action"].get("hold").is_some())
     }
 
     fn release(&self) -> bool {
-        let Self::Request(r) = self else { return false };
+        let Self::Request(r, ..) = self else {
+            return false;
+        };
         let action = &r["params"]["arguments"]["action"];
         self.calls("desktop_act")
             && (action.get("release").is_some() || action.get("release_all").is_some())
@@ -84,52 +89,26 @@ impl Packet {
 
     fn lookup(&self) -> bool {
         self.calls("session_status")
-            && matches!(self, Self::Request(r) if is_lookup(&r["params"]["arguments"]))
+            && matches!(self, Self::Request(r, ..) if is_lookup(&r["params"]["arguments"]))
     }
 
-    fn cancellation(&self) -> Option<&Value> {
-        let Self::Request(r) = self else { return None };
-        (r["jsonrpc"] == "2.0" && r["method"] == "notifications/cancelled" && r.get("id").is_none())
-            .then(|| &r["params"]["requestId"])
-    }
-
-    fn waiter(&self) -> Option<&Value> {
-        let Self::Request(r) = self else { return None };
-        (self.lookup()
-            && r["jsonrpc"] == "2.0"
-            && valid_id(&r["id"])
-            && r["params"]["arguments"]["wait_ms"].as_u64()? > 0)
-            .then(|| &r["id"])
+    fn waiter(&self) -> bool {
+        matches!(self, Self::Request(_, _, Some(rpc)) if rpc.wait.is_some())
     }
 
     fn busy(self) -> Option<Outbound> {
-        self.busy_response().map(Outbound::from)
-    }
-
-    fn busy_response(self) -> Option<Value> {
-        let r = match self {
+        let (request, scope, rpc) = match self {
             Self::Response(reply) => return Some(reply),
-            Self::Request(r) => r,
+            Self::Conflict(error) => return Some(error.into()),
+            Self::Request(request, scope, rpc) => (request, scope, rpc),
         };
-        let id = r.get("id")?;
-        if let Some(reply) = review_argument_error(&r) {
-            return Some(reply);
-        }
-        // Capacity limits must not turn malformed lookups into retryable requests.
-        if r["params"]["name"] == "session_status"
-            && is_lookup(&r["params"]["arguments"])
-            && let Err(error) = lookup_params(r["params"]["arguments"].clone())
-        {
-            return Some(json!({"jsonrpc":"2.0","id":id,"error":error}));
-        }
-        Some(json!({"jsonrpc":"2.0","id":id,"error":{
-            "code":-32002,"message":"Connection busy. Retry after a pending request finishes.",
-            "data":{"state":"busy"}
-        }}))
+        let mut reply = Outbound::from(scope.failure(&request["id"], busy()));
+        reply.rpc = rpc;
+        Some(reply)
     }
 
     fn calls(&self, tool: &str) -> bool {
-        matches!(self, Packet::Request(value)
+        matches!(self, Packet::Request(value, ..)
             if value["method"] == "tools/call" && value["params"]["name"] == tool)
     }
 }
@@ -274,6 +253,8 @@ async fn complete<F: Future + Unpin>(slot: &mut Option<F>) -> F::Output {
 
 struct Outbound {
     value: Value,
+    // Retain the reservation through the final write, even under backpressure.
+    rpc: Option<InFlight>,
     image: Option<ImageReply>,
 }
 
@@ -292,7 +273,11 @@ enum ImageReply {
 
 impl From<Value> for Outbound {
     fn from(value: Value) -> Self {
-        Self { value, image: None }
+        Self {
+            value,
+            rpc: None,
+            image: None,
+        }
     }
 }
 
@@ -337,11 +322,11 @@ impl Outbound {
 
     fn retire_image(&mut self) {
         const MESSAGE: &str = "Observation unavailable during handoff";
+        let scope = self.rpc.as_ref().map_or(Scope::Legacy, InFlight::scope);
         match self.image.take() {
             None => {}
             Some(ImageReply::Observation { .. }) => {
-                self.value =
-                    json!({"jsonrpc":"2.0","id":self.value["id"],"error":error(-32000, MESSAGE)});
+                self.value = scope.failure(&self.value["id"], error(-32000, MESSAGE));
             }
             Some(ImageReply::Mutation {
                 mut data, failed, ..
@@ -349,6 +334,9 @@ impl Outbound {
                 data["observation_error"] = json!(MESSAGE);
                 data["retryable"] = json!(false);
                 self.value["result"] = tool_result(data, failed).value;
+                if let Scope::Stateless(handle) = scope {
+                    protocol::complete(&mut self.value["result"], "tools/call", handle);
+                }
             }
         }
     }
@@ -371,8 +359,6 @@ async fn serve_client(
     let mut queued = VecDeque::<Packet>::new();
     let mut holding = false;
     let mut waits = FuturesUnordered::new();
-    // A JSON number and a JSON string are distinct keys, even for the same digits.
-    let mut cancel = HashMap::<Value, AbortHandle>::new();
     let mut immediate_lookup: Option<PacketFuture<'_>> = None;
     let mut release: Option<PacketFuture<'_>> = None;
     let mut releases = VecDeque::new();
@@ -448,7 +434,7 @@ async fn serve_client(
                 holding = packet.hold();
                 producing_image = packet.calls("desktop_observe")
                     || (packet.calls("desktop_act")
-                        && matches!(&packet, Packet::Request(r) if r["params"]["arguments"]["return_observation"] == true
+                        && matches!(&packet, Packet::Request(r, ..) if r["params"]["arguments"]["return_observation"] == true
                             || r["params"]["arguments"]["workflow"]["checkpoints"].is_array()));
                 if producing_image
                     && delivery.is_none()
@@ -480,7 +466,7 @@ async fn serve_client(
                 if let Some(reply) = reply {
                     // Reserve one acknowledgement even if both reply windows filled.
                     if queued.len() < MAX_QUEUED || queued.len() == MAX_QUEUED && reply.value.get("result").is_some() {
-                        queued.insert(before_stop, Packet::Response(reply.value));
+                        queued.insert(before_stop, Packet::Response(reply));
                     } else {
                         queue_reply(&mut outbound, Some(reply), MAX_CONTROL_REPLIES, &mut overflow);
                     }
@@ -501,10 +487,7 @@ async fn serve_client(
                 writing_image = false;
             }
             reply = complete(&mut immediate_lookup), if immediate_lookup.is_some() => outbound.extend(reply),
-            Some((id, reply)) = waits.next(), if !waits.is_empty() => {
-                cancel.remove(&id);
-                outbound.extend(reply);
-            }
+            Some(reply) = waits.next(), if !waits.is_empty() => outbound.extend(reply),
             reply = complete(&mut ordinary), if ordinary.is_some() && (!holding || release.is_none()) => {
                 holding = false;
                 producing_image = false;
@@ -528,11 +511,11 @@ async fn serve_client(
                     Err(e) => { read_error = Some(e); eof = true; continue; }
                     Ok(_) => {}
                 }
-                let packet = decode(&mut line);
-                if let Some(id) = packet.cancellation() {
-                    if let Some(handle) = cancel.get(id) {
-                        handle.abort();
-                    }
+                let Some(packet) = dispatcher.decode(&mut line) else { continue };
+                if let Packet::Conflict(error) = packet {
+                    // A conflicting request cannot wait behind the operation
+                    // it tried to replace, which may itself need a Release.
+                    queue_reply(&mut outbound, Some(error.into()), MAX_BUSY_REPLIES, &mut overflow);
                 } else if packet.release() || packet.calls("session_stop") {
                     let controls = if packet.release() { &mut releases } else { &mut stops };
                     if controls.len() < MAX_QUEUED {
@@ -542,14 +525,11 @@ async fn serve_client(
                     }
                 } else if !room || overflow {
                     queue_reply(&mut outbound, packet.busy(), MAX_BUSY_REPLIES, &mut overflow);
-                } else if let Some(id) = packet.waiter() {
-                    if waits.len() == MAX_WAITS || cancel.contains_key(id) {
+                } else if packet.waiter() {
+                    if waits.len() >= MAX_QUEUED {
                         outbound.extend(packet.busy());
                     } else {
-                        let id = id.clone();
-                        let (wait, handle) = abortable(dispatcher.packet(packet));
-                        cancel.insert(id.clone(), handle);
-                        waits.push(async move { (id, wait.await.ok().flatten()) });
+                        waits.push(dispatcher.packet(packet));
                     }
                 } else if packet.lookup() && immediate_lookup.is_none()
                     && (holding || queued.len() >= MAX_QUEUED || queued.is_empty())
@@ -615,15 +595,9 @@ fn valid_id(id: &Value) -> bool {
     id.is_string() || id.is_i64() || id.is_u64()
 }
 
-fn decode(line: &mut Vec<u8>) -> Packet {
-    let request = match serde_json::from_slice(line) {
-        Ok(value) => Packet::Request(value),
-        Err(_) => {
-            Packet::Response(json!({"jsonrpc":"2.0","id":null,"error":error(-32700,"Parse error")}))
-        }
-    };
-    line.clear();
-    request
+fn busy() -> Value {
+    json!({"code":-32002,"message":"Connection busy. Retry after a pending request finishes.",
+        "data":{"state":"busy"}})
 }
 
 fn error(code: i32, message: impl Into<String>) -> Value {
@@ -655,19 +629,29 @@ fn review_argument_error(request: &Value) -> Option<Value> {
     if request["method"] != "tools/call" || !contains_override(&request["params"]["arguments"]) {
         return None;
     }
-    Some(json!({
-        "jsonrpc":"2.0", "id":request["id"],
-        "error":error(-32602, "Review policy is read-only")
-    }))
+    Some(error(-32602, "Review policy is read-only"))
 }
 
-/// One client, independent of JSON-RPC framing. Only the Owner can issue its
-/// registration. Priority calls never borrow a pending action's view state.
+/// One transport with a legacy client and bounded, Owner-issued state handles.
+/// All clients share the output budget and the same desktop.
 pub struct Dispatcher<'a> {
+    protocol: Mutex<Protocol>,
+    active: Active,
     host: &'a dyn Host,
     session: Mutex<Option<Arc<ClientSession<'a>>>>,
-    persistent: bool,
+    handles: Mutex<HashMap<ClientId, Arc<ClientSession<'a>>>>,
+    binding: Binding,
     image_budget: Arc<Semaphore>,
+}
+
+enum Binding {
+    Unbound,
+    Controller,
+    // A shell invocation is bound to exactly one client by the Owner. Its
+    // first tool call selects which wire format may use that registration.
+    Shell {
+        stateless: std::sync::OnceLock<bool>,
+    },
 }
 
 // Keep in-flight replies attached to their original Session, even if another
@@ -686,36 +670,67 @@ impl<'a> Dispatcher<'a> {
     pub fn new(host: &'a dyn Host) -> Self {
         Self {
             host,
+            protocol: Mutex::default(),
+            active: Active::default(),
             session: Mutex::default(),
-            persistent: false,
+            handles: Mutex::default(),
+            binding: Binding::Unbound,
             image_budget: Arc::new(Semaphore::new(MAX_QUEUED_BASE64)),
         }
     }
 
-    fn attached(host: &'a dyn Host, id: String, caps: HostCapabilities) -> Self {
+    fn attached(host: &'a dyn Host, id: String, caps: HostCapabilities, shell: bool) -> Self {
         let mut dispatcher = Self::new(host);
         let mut session = ClientSession::new(host, id, dispatcher.image_budget.clone());
         session.registration = tokio::sync::OnceCell::new_with(Some(Some(caps)));
         dispatcher.session = Mutex::new(Some(Arc::new(session)));
-        dispatcher.persistent = true;
+        dispatcher.binding = if shell {
+            Binding::Shell {
+                stateless: Default::default(),
+            }
+        } else {
+            Binding::Controller
+        };
         dispatcher
     }
 
     async fn read(
         &self,
+        scope: Scope,
         renew_idle: bool,
     ) -> Result<(ControlStatus, Arc<ClientSession<'a>>), Value> {
         let status = self.host.status().await.map_err(host_error)?;
+        if let Scope::Stateless(handle) = scope {
+            let mut handles = self.handles.lock().unwrap();
+            handles.retain(|_, client| client.id == status.session_id && !client.expired());
+            if let Some(id) = handle {
+                let client = handles.get(&id).cloned().ok_or_else(invalid_handle)?;
+                return Ok((status, client));
+            }
+            if !matches!(self.binding, Binding::Shell { .. }) {
+                if handles.len() >= MAX_STATE_HANDLES {
+                    return Err(error(-32002, "Too many active state handles"));
+                }
+                let client = ClientSession::new(
+                    self.host,
+                    status.session_id.clone(),
+                    self.image_budget.clone(),
+                );
+                return Ok((status, Arc::new(client)));
+            }
+            // Only the pinned registration can participate in this shell turn.
+            if !handles.is_empty() {
+                return Err(invalid_handle());
+            }
+        }
         let mut session = self.session.lock().unwrap();
         // Only a fresh read may replace an idle registration and its views.
         // Mutations and result lookups stay attached to the original scope.
         if session.as_ref().is_none_or(|s| {
             s.id != status.session_id
-                || (renew_idle
-                    && matches!(s.registration.get(), Some(Some(_)))
-                    && s.last_activity.lock().unwrap().elapsed() >= control::REGISTRATION_TIMEOUT)
+                || (renew_idle && matches!(s.registration.get(), Some(Some(_))) && s.expired())
         }) {
-            if self.persistent {
+            if !matches!(self.binding, Binding::Unbound) {
                 return Err(error(-32000, "Controller registration expired"));
             }
             *session = Some(Arc::new(ClientSession::new(
@@ -727,15 +742,42 @@ impl<'a> Dispatcher<'a> {
         Ok((status, session.as_ref().unwrap().clone()))
     }
 
+    fn requires_owned_view(&self, scope: Scope) -> bool {
+        matches!(scope, Scope::Stateless(_)) || !self.handles.lock().unwrap().is_empty()
+    }
+
+    fn state_handle(&self, handle: ClientId) -> Option<Arc<ClientSession<'a>>> {
+        self.handles
+            .lock()
+            .unwrap()
+            .get(&handle)
+            .filter(|session| !session.expired())
+            .cloned()
+    }
+
     // A priority Release must not wait on another status round trip. Never
     // re-register and retry a mutation when its original client has expired.
-    async fn current(&self) -> Result<Arc<ClientSession<'a>>, Value> {
+    async fn current(&self, scope: Scope) -> Result<Arc<ClientSession<'a>>, Value> {
+        if let Scope::Stateless(handle) = scope {
+            return handle
+                .and_then(|id| self.state_handle(id))
+                .ok_or_else(invalid_handle);
+        }
         let client = self.session.lock().unwrap().clone();
         match client {
             Some(client) => Ok(client),
-            None => Ok(self.read(false).await?.1),
+            None => Ok(self.read(scope, false).await?.1),
         }
     }
+}
+
+const MAX_STATE_HANDLES: usize = 128;
+
+fn invalid_handle() -> Value {
+    error(
+        -32602,
+        "Missing or expired state_handle. Start with desktop_observe.",
+    )
 }
 
 impl<'a> ClientSession<'a> {
@@ -748,6 +790,22 @@ impl<'a> ClientSession<'a> {
             read_caps: Default::default(),
             last_activity: Mutex::new(Instant::now()),
             views: Default::default(),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.last_activity.lock().unwrap().elapsed() >= control::REGISTRATION_TIMEOUT
+    }
+
+    async fn retire(&self) {
+        if let Some(Some(registration)) = self.registration.get()
+            && let Some(host) = self.host.external()
+        {
+            let _ = host
+                .request(ExternalRequest::RetireClient {
+                    client: registration.client_scope,
+                })
+                .await;
         }
     }
 
@@ -835,15 +893,19 @@ impl<'a> ClientSession<'a> {
 
 impl Dispatcher<'_> {
     pub async fn retire(self) {
-        if let Some(session) = self.session.into_inner().unwrap()
-            && let Some(Some(registration)) = session.registration.get()
-            && let Some(host) = self.host.external()
-        {
-            let _ = host
-                .request(ExternalRequest::RetireClient {
-                    client: registration.client_scope,
-                })
-                .await;
+        self.retire_handles().await;
+        if let Some(session) = self.session.into_inner().unwrap() {
+            session.retire().await;
+        }
+    }
+
+    async fn retire_handles(&self) {
+        if matches!(self.binding, Binding::Shell { .. }) {
+            return;
+        }
+        let clients = std::mem::take(&mut *self.handles.lock().unwrap());
+        for session in clients.into_values() {
+            session.retire().await;
         }
     }
 
@@ -851,49 +913,146 @@ impl Dispatcher<'_> {
         if let Some(session) = self.session.lock().unwrap().as_ref() {
             session.views.lock().unwrap().last = None;
         }
+        for session in self.handles.lock().unwrap().values() {
+            *session.views.lock().unwrap() = ClientViews::default();
+        }
     }
 
-    async fn packet(&self, packet: Packet) -> Option<Outbound> {
-        match packet {
-            Packet::Request(request) => self.response(request).await,
-            Packet::Response(response) => Some(Outbound::from(response)),
+    fn decode(&self, line: &mut Vec<u8>) -> Option<Packet> {
+        let request = serde_json::from_slice(line);
+        line.clear();
+        match request {
+            Ok(request) => self.prepare(request),
+            Err(_) => Some(Packet::Response(
+                json!({
+                    "jsonrpc":"2.0","id":null,"error":error(-32700,"Parse error")
+                })
+                .into(),
+            )),
+        }
+    }
+
+    fn prepare(&self, mut request: Value) -> Option<Packet> {
+        let id = request.get("id");
+        if request["jsonrpc"] != "2.0"
+            || !request["method"].is_string()
+            || id.is_some_and(|id| !valid_id(id))
+        {
+            return Some(Packet::Response(
+                json!({"jsonrpc":"2.0","id":null,"error":error(-32600,"Invalid Request")}).into(),
+            ));
+        }
+        let cancel = request["method"] == "notifications/cancelled";
+        // Never run a fire-and-forget mutation or initialize from a notification.
+        if id.is_none() && !cancel {
+            return None;
+        }
+        let scope = match self.protocol.lock().unwrap().select(&mut request) {
+            Ok(scope) => scope,
+            Err(error) => {
+                return Some(Packet::Response(
+                    json!({
+                        "jsonrpc":"2.0","id":request.get("id")?,"error":error
+                    })
+                    .into(),
+                ));
+            }
+        };
+        if scope
+            .handle()
+            .is_some_and(|id| self.state_handle(id).is_none())
+        {
+            return Some(Packet::Response(
+                scope.failure(request.get("id")?, invalid_handle()).into(),
+            ));
+        }
+        if cancel && request.get("id").is_none() {
+            // A rejected notification stays silent. Only abort a matching wait,
+            // never an admitted action or a different client's request.
+            self.active.cancel(scope, &request["params"]["requestId"]);
+            return None;
+        }
+        let id = &request["id"];
+        let failed = |error| Some(Packet::Response(scope.failure(id, error).into()));
+        if cancel {
+            return failed(error(-32602, "Expected a cancellation notification"));
+        }
+        if let Some(error) = review_argument_error(&request) {
+            return failed(error);
+        }
+        let args = &request["params"]["arguments"];
+        let lookup = request["method"] == "tools/call"
+            && request["params"]["name"] == "session_status"
+            && is_lookup(args);
+        // Capacity limits must not turn malformed lookups into retryable requests.
+        if lookup && let Err(error) = lookup_params(args.clone()) {
+            return failed(error);
+        }
+        let waiting = lookup && args["wait_ms"].as_u64().is_some_and(|ms| ms > 0);
+        match self.active.reserve(scope, &request, waiting) {
+            Ok(rpc) => Some(Packet::Request(request, scope, rpc)),
+            Err(error) => Some(Packet::Conflict(scope.failure(id, error))),
         }
     }
 
     pub async fn dispatch(&self, request: Value) -> Option<Value> {
-        let mut reply = self.response(request).await?;
+        let mut reply = self.packet(self.prepare(request)?).await?;
         reply.delivered();
         Some(reply.value)
     }
 
-    async fn response(&self, request: Value) -> Option<Outbound> {
+    async fn packet(&self, packet: Packet) -> Option<Outbound> {
+        let release = packet.release();
+        let (request, scope, mut rpc) = match packet {
+            Packet::Request(request, scope, rpc) => (request, scope, rpc),
+            Packet::Response(response) => return Some(response),
+            Packet::Conflict(error) => return Some(error.into()),
+        };
         let _req = crate::logging::next_req();
-        let id = request.get("id");
-        let method = request.get("method").and_then(Value::as_str);
-        if request["jsonrpc"] != "2.0" || method.is_none() || id.is_some_and(|id| !valid_id(id)) {
-            return Some(Outbound::from(
-                json!({"jsonrpc":"2.0","id":null,"error":error(-32600,"Invalid Request")}),
-            ));
-        }
-        // Notifications carry no id. In particular, never run a fire-and-forget mutation.
-        let id = id?;
-        if let Some(reply) = review_argument_error(&request) {
-            return Some(Outbound::from(reply));
-        }
+        let id = &request["id"];
+        let method = request["method"].as_str()?;
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-        let response = match self.method(method?, params).await {
+        let call = async {
+            // The attached controller has a separate idle deadline. Refresh
+            // only its revocation channel, never borrow its views or requests.
+            if matches!(self.binding, Binding::Controller)
+                && matches!(scope, Scope::Stateless(_))
+                && method == "tools/call"
+                && !release
+            {
+                let controller = self
+                    .session
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(invalid_handle)?;
+                controller.status_capabilities().await.map_err(host_error)?;
+            }
+            self.method(method, params, scope).await
+        };
+        let result = match rpc.as_mut().and_then(|rpc| rpc.wait.take()) {
+            Some(registration) => Abortable::new(call, registration).await.ok()?,
+            None => call.await,
+        };
+        let mut response = match result {
             Ok(mut result) => {
+                if let Scope::Stateless(handle) = scope {
+                    protocol::complete(&mut result.value, method, handle);
+                }
                 let mut response = json!({"jsonrpc":"2.0", "id":id});
                 response["result"] = result.value;
                 result.value = response;
                 result
             }
-            Err(error) => Outbound::from(json!({"jsonrpc":"2.0", "id":id, "error":error})),
+            Err(error) => Outbound::from(scope.failure(id, error)),
         };
+        if scope.handle().is_some() {
+            response.rpc = rpc;
+        }
         Some(response)
     }
 
-    async fn method(&self, method: &str, params: Value) -> Result<Outbound, Value> {
+    async fn method(&self, method: &str, params: Value, scope: Scope) -> Result<Outbound, Value> {
         if !params.is_object() {
             return Err(error(-32602, "Invalid params"));
         }
@@ -902,16 +1061,23 @@ impl Dispatcher<'_> {
                 let version = params["protocolVersion"]
                     .as_str()
                     .filter(|v| matches!(*v, "2024-11-05" | "2025-03-26" | "2025-06-18"))
-                    .unwrap_or("2025-11-25");
+                    .unwrap_or(protocol::LEGACY);
                 Ok(Outbound::from(json!({
                     "protocolVersion":version,
                     "capabilities":{"tools":{"listChanged":false}},
-                    "serverInfo":{"name":"deskdive","version":env!("CARGO_PKG_VERSION")}
+                    "serverInfo":protocol::server_info()
                 })))
             }
+            "server/discover" => Ok(Outbound::from(protocol::discovery())),
             "ping" => Ok(Outbound::from(json!({}))),
-            "tools/call" => self.call(params).await,
-            "tools/list" => Ok(Outbound::from(json!({"tools":tools()}))),
+            "tools/call" => self.call(params, scope).await,
+            "tools/list" => {
+                let mut list = json!({"tools":tools()});
+                if matches!(scope, Scope::Stateless(_)) {
+                    protocol::declare_handle(&mut list["tools"]);
+                }
+                Ok(Outbound::from(list))
+            }
             _ => Err(error(-32601, "Method not found")),
         }
     }
@@ -1199,6 +1365,19 @@ struct Observe {
     since_observation_id: Option<u64>,
 }
 
+impl Observe {
+    fn operation(&self, client: ClientId) -> ExternalRequest {
+        ExternalRequest::Observe {
+            client,
+            include_image: self.include_image.unwrap_or(true),
+            monitor_id: self.monitor_id.clone(),
+            roi: self.roi,
+            max_size: self.max_size,
+            since_observation_id: self.since_observation_id,
+        }
+    }
+}
+
 fn capture_params(args: Value) -> Result<Observe, Value> {
     // An explicit null selector must never silently widen a capture.
     if args
@@ -1292,7 +1471,7 @@ fn envelope(status: &ControlStatus) -> Envelope {
 }
 
 impl Dispatcher<'_> {
-    async fn call(&self, request: Value) -> Result<Outbound, Value> {
+    async fn call(&self, request: Value, scope: Scope) -> Result<Outbound, Value> {
         let name = request["name"]
             .as_str()
             .ok_or_else(|| error(-32602, "Expected a tool name"))?;
@@ -1303,8 +1482,20 @@ impl Dispatcher<'_> {
         if !args.is_object() {
             return Err(error(-32602, "Expected an arguments object"));
         }
+        if matches!(scope, Scope::Stateless(None)) && name != "desktop_observe" {
+            return Err(invalid_handle());
+        }
+        if let Binding::Shell { stateless } = &self.binding {
+            let modern = matches!(scope, Scope::Stateless(_));
+            if *stateless.get_or_init(|| modern) != modern {
+                return Err(error(
+                    -32602,
+                    "Shell callback is already bound to another client",
+                ));
+            }
+        }
         match name {
-            "session_status" if is_lookup(&args) => self.lookup(lookup_params(args)?).await,
+            "session_status" if is_lookup(&args) => self.lookup(lookup_params(args)?, scope).await,
             "session_status" if args.get("take_command").is_some() => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -1319,13 +1510,14 @@ impl Dispatcher<'_> {
                 if !take_command {
                     return Err(error(-32602, "Expected take_command=true"));
                 }
-                let session = self.current().await?;
+                let session = self.current(scope).await?;
                 let client = session.client().await?;
                 session
                     .result(
                         ExternalRequest::TakeCommand { client, request_id },
                         request_id,
                         false,
+                        self.requires_owned_view(scope),
                     )
                     .await
             }
@@ -1334,9 +1526,20 @@ impl Dispatcher<'_> {
                     return Err(error(-32602, "This tool takes no arguments"));
                 }
                 if name == "session_stop" {
+                    if let Scope::Stateless(_) = scope {
+                        let (_, session) = self.read(scope, false).await?;
+                        session.status_capabilities().await.map_err(host_error)?;
+                    }
                     self.host.stop().await.map_err(host_error)?;
                 }
-                let (status, session) = self.read(name == "session_status").await?;
+                let (mut status, session) = self.read(scope, name == "session_status").await?;
+                if self.requires_owned_view(scope) {
+                    let views = session.views.lock().unwrap();
+                    status.observation_id = status
+                        .observation_id
+                        .filter(|id| views.last.as_ref().is_some_and(|view| view.id == *id));
+                    status.review_id = status.review_id.filter(|id| Some(*id) == views.review_id);
+                }
                 // A remote read never clears a physical pause.
                 if name == "session_resume" && control::blocked(status.state) {
                     return Err(blocked(status.state));
@@ -1366,19 +1569,23 @@ impl Dispatcher<'_> {
                 }
                 Ok(tool_result(data, false))
             }
-            "desktop_observe" => self.observe(capture_params(args)?).await,
-            "desktop_act" => self.act(act_params(args)?).await,
-            "overlay_annotate" => self.annotate(params(args)?).await,
+            "desktop_observe" => self.observe(capture_params(args)?, scope).await,
+            "desktop_act" => self.act(act_params(args)?, scope).await,
+            "overlay_annotate" => self.annotate(params(args)?, scope).await,
             _ => Err(error(-32602, "Unknown tool")),
         }
     }
 
-    async fn lookup(&self, lookup: Lookup) -> Result<Outbound, Value> {
+    async fn lookup(&self, lookup: Lookup, scope: Scope) -> Result<Outbound, Value> {
         let request_id = lookup.get_result;
         let mut last = None;
         let poll = async {
-            // Retain this registration even if a concurrent read opens another session.
-            let session = self.current().await?;
+            // A missing result is ambiguous after reset. Check the Session once,
+            // then pin every poll to its original registration.
+            let session = match scope {
+                Scope::Legacy => self.current(scope).await?,
+                Scope::Stateless(_) => self.read(scope, false).await?.1,
+            };
             let client = session.client().await?;
             let mut delay = 25;
             loop {
@@ -1386,7 +1593,9 @@ impl Dispatcher<'_> {
                     .request_state(ExternalRequest::GetResult { client, request_id })
                     .await?;
                 if lookup.wait_ms == 0 || !state.is_pending() {
-                    return session.result_reply(state, request_id, false).await;
+                    return session
+                        .result_reply(state, request_id, false, self.requires_owned_view(scope))
+                        .await;
                 }
                 last = Some(state);
                 sleep(Duration::from_millis(delay)).await;
@@ -1469,30 +1678,22 @@ impl ClientSession<'_> {
 }
 
 impl Dispatcher<'_> {
-    async fn status(&self) -> Result<(ControlStatus, Arc<ClientSession<'_>>), Value> {
-        let (status, session) = self.read(false).await?;
+    async fn status(&self, scope: Scope) -> Result<(ControlStatus, Arc<ClientSession<'_>>), Value> {
+        let (status, session) = self.read(scope, false).await?;
         if control::blocked(status.state) {
             return Err(blocked(status.state));
         }
         Ok((status, session))
     }
 
-    async fn observe(&self, request: Observe) -> Result<Outbound, Value> {
-        let include_image = request.include_image.unwrap_or(true);
-        let observe = |client| ExternalRequest::Observe {
-            client,
-            include_image,
-            monitor_id: request.monitor_id.clone(),
-            roi: request.roi,
-            max_size: request.max_size,
-            since_observation_id: request.since_observation_id,
-        };
-        // Selectors are independent of registration. Reject before any host I/O.
-        observe(ClientId(uuid::Uuid::nil()))
+    async fn observe(&self, request: Observe, scope: Scope) -> Result<Outbound, Value> {
+        // Reject invalid selectors before any host I/O or registration.
+        request
+            .operation(ClientId(uuid::Uuid::nil()))
             .validate_selectors()
             .map_err(host_error)?;
-        // A legacy daemon cannot negotiate external operations in any Session.
-        if !include_image
+        if matches!(scope, Scope::Legacy)
+            && request.include_image == Some(false)
             && self
                 .session
                 .lock()
@@ -1504,21 +1705,81 @@ impl Dispatcher<'_> {
                 "semantic_only unavailable".into(),
             )));
         }
-        let (status, session) = self.read(true).await?;
+        let initial = matches!(scope, Scope::Stateless(None));
+        if initial && (request.source.is_some() || request.since_observation_id.is_some()) {
+            return Err(invalid_handle());
+        }
+        let (status, session) = self.read(scope, true).await?;
         if control::blocked(status.state) {
             return Err(blocked(status.state));
+        }
+        if let Scope::Stateless(Some(_)) = scope {
+            let views = session.views.lock().unwrap();
+            if request
+                .source
+                .is_some_and(|source| views.last.as_ref().and_then(|v| v.source) != Some(source))
+                || request
+                    .since_observation_id
+                    .is_some_and(|id| views.last.as_ref().map(|v| v.id) != Some(id))
+            {
+                return Err(error(-32602, "stale_context"));
+            }
         }
         let caps = session
             .read_capabilities(status.execution_epoch)
             .await
             .map_err(host_error)?;
-        if !include_image {
+        let handle = match scope {
+            Scope::Legacy => None,
+            Scope::Stateless(_) => Some(
+                caps.ok_or_else(|| error(-32000, "State handles require client registration"))?
+                    .0,
+            ),
+        };
+        let result = self
+            .observe_for(request, &session, status, caps, handle)
+            .await;
+        let (true, Some(client)) = (initial, handle) else {
+            return result;
+        };
+        // Publish only successful first observations. Failed attempts must not
+        // leave unreachable registrations in the Owner.
+        let published = result.and_then(|mut reply| {
+            let mut handles = self.handles.lock().unwrap();
+            if handles.len() >= MAX_STATE_HANDLES {
+                return Err(error(-32002, "Too many active state handles"));
+            }
+            handles.insert(client, session.clone());
+            reply.value["_meta"]["state_handle"] = json!(client);
+            Ok(reply)
+        });
+        if published.is_err() && !matches!(self.binding, Binding::Shell { .. }) {
+            session.retire().await;
+        }
+        published
+    }
+
+    async fn observe_for(
+        &self,
+        request: Observe,
+        session: &ClientSession<'_>,
+        status: ControlStatus,
+        caps: Option<(ClientId, HostOperations)>,
+        handle: Option<ClientId>,
+    ) -> Result<Outbound, Value> {
+        let add_handle = |data: &mut Value| {
+            if let Some(client) = handle {
+                data["state_handle"] = json!(client);
+            }
+        };
+        if request.include_image == Some(false) {
             let (client, _) = caps.filter(|(_, ops)| ops.semantic_only).ok_or_else(|| {
                 host_error(HostError::Unavailable("semantic_only unavailable".into()))
             })?;
-            return match session.external(observe(client)).await? {
+            return match session.external(request.operation(client)).await? {
                 ExternalReply::Semantic(snapshot) => {
                     let mut data = json!({"semantic":snapshot});
+                    add_handle(&mut data);
                     // A semantic traversal can span a scene change. Only check
                     // status again when there is a candidate link to publish.
                     if let Some(hint) = session.view_hint(client, &status, &snapshot)
@@ -1545,7 +1806,7 @@ impl Dispatcher<'_> {
                     max_size: request.max_size,
                 }
             } else {
-                observe(client)
+                request.operation(client)
             };
             let ExternalReply::Image { result, viewport } = session.external(operation).await?
             else {
@@ -1617,6 +1878,7 @@ impl Dispatcher<'_> {
                     .or(request.monitor_id);
                 let (mut meta, image, bytes) =
                     encode_observation(obs, &session.image_budget).await?;
+                add_handle(&mut meta);
                 header.observation_id = Some(id);
                 meta["monitor_id"] = json!(monitor_id);
                 meta["max_size"] = json!(request.max_size);
@@ -1637,6 +1899,7 @@ impl Dispatcher<'_> {
                     correlation,
                 });
                 Ok(Outbound {
+                    rpc: None,
                     value: image_result(&meta, image),
                     image: Some(ImageReply::Observation { _bytes: bytes }),
                 })
@@ -1652,6 +1915,7 @@ impl Dispatcher<'_> {
                 header.observation_id = Some(observation_id);
                 let mut meta =
                     json!({"status":"unchanged","observation_id":observation_id,"envelope":header});
+                add_handle(&mut meta);
                 if let Some(viewport) = viewport {
                     meta["viewport"] = json!(viewport);
                     view.source = Some(viewport.source);
@@ -1692,12 +1956,25 @@ impl ClientSession<'_> {
             .then_some(link.hint)
     }
 
-    fn implicit(&self, status: &ControlStatus) -> Envelope {
-        let mut header = envelope(status);
-        if let Some(view) = self.views.lock().unwrap().last.as_ref() {
-            header.observation_id = Some(view.id);
+    fn submission_header(
+        &self,
+        require_owned_view: bool,
+        supplied: Option<Envelope>,
+        status: &ControlStatus,
+    ) -> Result<Envelope, Value> {
+        let view = self.views.lock().unwrap().last.as_ref().map(|view| view.id);
+        if require_owned_view
+            && (view.is_none()
+                || view != status.observation_id
+                || supplied.as_ref().is_some_and(|h| h.observation_id != view))
+        {
+            return Err(error(-32602, "stale_context"));
         }
-        header
+        Ok(supplied.unwrap_or_else(|| {
+            let mut header = envelope(status);
+            header.observation_id = view.or(header.observation_id);
+            header
+        }))
     }
 
     fn source(
@@ -1740,7 +2017,7 @@ impl ClientSession<'_> {
 }
 
 impl Dispatcher<'_> {
-    async fn act(&self, act: Act) -> Result<Outbound, Value> {
+    async fn act(&self, act: Act, scope: Scope) -> Result<Outbound, Value> {
         let options = SubmitOptions {
             post_action: act.post_action,
             return_observation: act.return_observation,
@@ -1782,7 +2059,7 @@ impl Dispatcher<'_> {
                         let request_id = act
                             .request_id
                             .ok_or_else(|| error(-32602, "Missing request_id"))?;
-                        let session = self.current().await?;
+                        let session = self.current(scope).await?;
                         let client = session.client().await?;
                         let request = match command {
                             ScopedAction::BeginTurn {} => {
@@ -1800,7 +2077,9 @@ impl Dispatcher<'_> {
                             },
                             ScopedAction::Hold(_) => unreachable!(),
                         };
-                        return session.result(request, request_id, false).await;
+                        return session
+                            .result(request, request_id, false, self.requires_owned_view(scope))
+                            .await;
                     }
                 }
                 _ => return Err(error(-32602, "Provide one action, update or workflow")),
@@ -1812,7 +2091,7 @@ impl Dispatcher<'_> {
                 .validate(Some(GrantOwner::Mcp), update)
                 .map_err(host_error)?;
         }
-        let (status, session) = self.status().await?;
+        let (status, session) = self.status(scope).await?;
         let workflow = matches!(action, ExternalAction::Workflow(_));
         if (act.return_observation || workflow)
             && session
@@ -1867,6 +2146,7 @@ impl Dispatcher<'_> {
                     },
                     request_id,
                     options.return_observation,
+                    self.requires_owned_view(scope),
                 )
                 .await;
         }
@@ -1876,12 +2156,15 @@ impl Dispatcher<'_> {
         if act.coordinates != CoordinateSpace::SourceNormalized {
             return Err(error(-32602, "View coordinates require request_id"));
         }
-        let header = act.envelope.unwrap_or_else(|| session.implicit(&status));
-        session.legacy_submit(header, update, options).await
+        let require_owned_view = self.requires_owned_view(scope);
+        let header = session.submission_header(require_owned_view, act.envelope, &status)?;
+        session
+            .legacy_submit(header, update, options, require_owned_view)
+            .await
     }
 
-    async fn annotate(&self, annotation: Annotate) -> Result<Outbound, Value> {
-        let (status, session) = self.status().await?;
+    async fn annotate(&self, annotation: Annotate, scope: Scope) -> Result<Outbound, Value> {
+        let (status, session) = self.status(scope).await?;
         let base_revision = annotation.base_revision.unwrap_or_else(|| {
             annotation
                 .envelope
@@ -1939,16 +2222,16 @@ impl Dispatcher<'_> {
                     },
                     request_id,
                     false,
+                    self.requires_owned_view(scope),
                 )
                 .await;
         }
         // Legacy scene deltas retain Session ownership across MCP connections.
         // Owner treats them as read-only and never acquires an execution grant.
-        let header = annotation
-            .envelope
-            .unwrap_or_else(|| session.implicit(&status));
+        let require_owned_view = self.requires_owned_view(scope);
+        let header = session.submission_header(require_owned_view, annotation.envelope, &status)?;
         session
-            .legacy_submit(header, update, SubmitOptions::default())
+            .legacy_submit(header, update, SubmitOptions::default(), require_owned_view)
             .await
     }
 }
@@ -1959,6 +2242,7 @@ impl ClientSession<'_> {
         envelope: Envelope,
         update: Update,
         options: SubmitOptions,
+        require_owned_view: bool,
     ) -> Result<Outbound, Value> {
         let reply = if let Some(caps) = self.register().await.map_err(host_error)?.0 {
             // Only Owner allocates the internal ordinal. No public request ID
@@ -1986,7 +2270,14 @@ impl ClientSession<'_> {
                 .await
                 .map_err(host_error)?
         };
-        submission_result(reply, options.return_observation, self, Vec::new()).await
+        submission_result(
+            reply,
+            options.return_observation,
+            self,
+            require_owned_view,
+            Vec::new(),
+        )
+        .await
     }
 
     async fn request_state(&self, request: ExternalRequest) -> Result<RequestState, Value> {
@@ -2001,14 +2292,18 @@ impl ClientSession<'_> {
         request: ExternalRequest,
         request_id: RequestId,
         inline: bool,
+        require_owned_view: bool,
     ) -> Result<Outbound, Value> {
         let mut response = self.external(request).await?;
         response.check_workflow_images();
         match response {
             ExternalReply::Workflow { reply, checkpoints } => {
-                submission_result(*reply, inline, self, checkpoints).await
+                submission_result(*reply, inline, self, require_owned_view, checkpoints).await
             }
-            ExternalReply::Result(state) => self.result_reply(state, request_id, inline).await,
+            ExternalReply::Result(state) => {
+                self.result_reply(state, request_id, inline, require_owned_view)
+                    .await
+            }
             _ => Err(error(-32000, "Expected a request result")),
         }
     }
@@ -2018,10 +2313,11 @@ impl ClientSession<'_> {
         state: RequestState,
         request_id: RequestId,
         inline: bool,
+        require_owned_view: bool,
     ) -> Result<Outbound, Value> {
         match state {
             RequestState::Submitted(reply) => {
-                submission_result(*reply, inline, self, Vec::new()).await
+                submission_result(*reply, inline, self, require_owned_view, Vec::new()).await
             }
             RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
                 let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
@@ -2054,6 +2350,7 @@ async fn submission_result(
     reply: SubmitReply,
     return_observation: bool,
     session: &ClientSession<'_>,
+    require_owned_view: bool,
     checkpoints: Vec<(u8, HostObservation)>,
 ) -> Result<Outbound, Value> {
     let data = match reply.outcome {
@@ -2070,7 +2367,12 @@ async fn submission_result(
                     json!({"status":"applied_unverified","reason":reason,"retryable":false})
                 }
             };
-            data["observation_id"] = json!(receipt.observation_id);
+            if !require_owned_view
+                || session.views.lock().unwrap().last.as_ref().map(|v| v.id)
+                    == Some(receipt.observation_id)
+            {
+                data["observation_id"] = json!(receipt.observation_id);
+            }
             data["timings"] = json!({
                 "queued_ms":receipt.queued_ms,
                 "grounding_ms":receipt.grounding_ms,
@@ -2123,7 +2425,10 @@ async fn submission_result(
             }
             return Ok(tool_result(data, aborted));
         }
-        SubmissionOutcome::Reviewing(id) => reviewing(id, reply.review_progress),
+        SubmissionOutcome::Reviewing(id) => {
+            session.views.lock().unwrap().review_id = Some(id.0);
+            reviewing(id, reply.review_progress)
+        }
         SubmissionOutcome::Rejected(rejection) => {
             return match rejection {
                 Rejection::Busy(owner) => Err(host_error(HostError::Busy(owner))),
@@ -2190,6 +2495,9 @@ impl ClientSession<'_> {
                     id,
                 });
                 data["observation"] = meta;
+                if let Some(window) = data["observation"].get("active_window").cloned() {
+                    data["active_window"] = window;
+                }
                 images.push(image);
                 permits.push(bytes);
             }
@@ -2205,6 +2513,7 @@ impl ClientSession<'_> {
             return tool_result(data, failed);
         }
         Outbound {
+            rpc: None,
             value: image_content(&data, images, failed),
             image: Some(ImageReply::Mutation {
                 data: receipt,
@@ -2221,6 +2530,7 @@ impl ClientSession<'_> {
 #[derive(Default)]
 struct ClientViews {
     last: Option<SentView>,
+    review_id: Option<u64>,
     sources: VecDeque<(RequestId, ObservationRef)>,
 }
 
@@ -2607,6 +2917,7 @@ async fn retiring_an_aborted_image_keeps_the_error_and_receipt() {
     let budget = Arc::new(Semaphore::new(10));
     let data = json!({"status":"block","outcome":{"status":"aborted","completed_steps":1,"planned_steps":2}});
     let mut output = Outbound {
+        rpc: None,
         value: json!({"id":4,"jsonrpc":"2.0","result":image_content(&data, ["jpeg".to_owned()], true)}),
         image: Some(ImageReply::Mutation {
             data: data.clone(),

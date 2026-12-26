@@ -29,6 +29,15 @@ pub(crate) use launcher::ResolvedLaunch;
 pub(crate) use screen::Screen;
 pub(crate) use screen::{capture_capabilities, screens};
 
+/// Mirror only the encoded terminal observation. Checkpoints and the
+/// image-free receipt must never supply a window for the next action.
+#[allow(dead_code)]
+pub(crate) fn mirror_active_window(data: &mut serde_json::Value) {
+    if let Some(window) = data.pointer("/observation/active_window").cloned() {
+        data["active_window"] = window;
+    }
+}
+
 /// Aliases carry a bundle identifier. Never resolve them by display name or path.
 pub(crate) async fn resolve_alias_app_id(id: &str) -> Result<ResolvedLaunch, DesktopError> {
     launcher::resolve_launch_target(id, true).await
@@ -230,6 +239,33 @@ pub struct MacDesktop {
 }
 
 impl MacDesktop {
+    /// Passive TCC preflights for capture, accessibility, posting, listening
+    /// and audio input. An undecided microphone permission is not a denial.
+    pub fn consent_status() -> [Option<bool>; 5] {
+        use objc::{Pool, class, msg};
+        #[link(name = "AVFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static AVMediaTypeAudio: objc::Id;
+        }
+        let _pool = Pool::new();
+        let microphone = unsafe {
+            let device = class(c"AVCaptureDevice");
+            match msg!(device, c"authorizationStatusForMediaType:", isize, objc::Id => AVMediaTypeAudio)
+            {
+                3 => Some(true),      // AVAuthorizationStatusAuthorized
+                1 | 2 => Some(false), // Restricted or denied
+                _ => None,
+            }
+        };
+        [
+            Some(ScreenCaptureAccess.preflight()),
+            Some(accessibility::trusted()),
+            Some(unsafe { CGPreflightPostEventAccess() }),
+            Some(unsafe { CGPreflightListenEventAccess() }),
+            microphone,
+        ]
+    }
+
     fn initial_capabilities() -> Capabilities {
         let (capture, capture_exclusion) = capture_capabilities();
         let monitoring = unsafe { CGPreflightListenEventAccess() };
@@ -432,12 +468,15 @@ impl OwnedCF {
         Ok(Some(control))
     }
 
-    fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
-        let app = self
-            .copy_attribute(c"AXFocusedApplication")
+    fn focused_application(&self) -> Result<Self, ProtectedEntryReason> {
+        self.copy_attribute(c"AXFocusedApplication")
             .and_then(|(status, value)| protected::ax_focused_application(status, value))
             .and_then(Self::element)
-            .inspect_err(ax_failure("focused_application"))?;
+            .inspect_err(ax_failure("focused_application"))
+    }
+
+    fn foreground(&self) -> Result<(Self, Foreground<Self>), ProtectedEntryReason> {
+        let app = self.focused_application()?;
         let pid = app.pid().inspect_err(ax_failure("application_pid"))?;
         let window = app
             .required_element(c"AXFocusedWindow")
@@ -484,59 +523,7 @@ impl OwnedCF {
     // Match the same frontmost layer-zero window as screen::active_window.
     // AX and Quartz both report global points, including on mixed-DPI desktops.
     fn quartz_identity(&self, pid: i32) -> Result<(String, u32), ProtectedEntryReason> {
-        use core_graphics::window;
-        use objc::{Pool, msg};
-        unsafe extern "C" {
-            fn CGRectMakeWithDictionaryRepresentation(value: CFRef, rect: *mut CGRect) -> bool;
-            fn CGRectEqualToRect(a: CGRect, b: CGRect) -> bool;
-        }
-        let frame = self.frame(|| true)?;
-        let _pool = Pool::new();
-        unsafe {
-            let list = window::copy_window_info(
-                window::kCGWindowListOptionOnScreenOnly
-                    | window::kCGWindowListExcludeDesktopElements,
-                0,
-            )
-            .ok_or(QueryFailed)?;
-            for dict in &list {
-                let value = |key| CFDictionaryGetValue(*dict, key);
-                if msg!(value(window::kCGWindowOwnerPID.cast()), c"intValue", i32) != pid
-                    || msg!(value(window::kCGWindowLayer.cast()), c"intValue", i32) != 0
-                {
-                    continue;
-                }
-                let bounds = value(window::kCGWindowBounds.cast());
-                let mut rect = CGRect::default();
-                if bounds.is_null()
-                    || !CGRectMakeWithDictionaryRepresentation(bounds, &mut rect)
-                    || !CGRectEqualToRect(frame, rect)
-                {
-                    return Err(QueryFailed);
-                }
-                let id = msg!(
-                    value(window::kCGWindowNumber.cast()),
-                    c"unsignedIntValue",
-                    u32
-                );
-                let name = msg!(
-                    value(window::kCGWindowOwnerName.cast()),
-                    c"UTF8String",
-                    *const c_char
-                );
-                if name.is_null() || id == 0 {
-                    return Err(QueryFailed);
-                }
-                return Ok((
-                    CStr::from_ptr(name)
-                        .to_str()
-                        .map_err(|_| QueryFailed)?
-                        .to_owned(),
-                    id,
-                ));
-            }
-        }
-        Err(QueryFailed)
+        screen::quartz_identity(pid, self.frame(|| true)?).ok_or(QueryFailed)
     }
 }
 
@@ -776,9 +763,17 @@ impl Driver for MacDesktop {
         let driver = self.clone();
         let target = target.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || screen::preflight(&driver, &target))
-                .await
-                .unwrap_or(CheckResult::Unavailable)
+            match tokio::task::spawn_blocking(move || screen::preflight(&driver, &target)).await {
+                Ok((CheckResult::Matched, Some(pid))) => {
+                    if ax_worker::confirm_frontmost(pid, accessibility::focused_pid).await {
+                        CheckResult::Matched
+                    } else {
+                        CheckResult::Unavailable
+                    }
+                }
+                Ok((result, _)) => result,
+                Err(_) => CheckResult::Unavailable,
+            }
         })
     }
 
@@ -1046,6 +1041,24 @@ mod tests {
             })
             .unwrap();
         assert!(!input.keys.held("shift"));
+    }
+
+    #[test]
+    fn terminal_window_mirror_preserves_null_and_ignores_checkpoints() {
+        use serde_json::json;
+
+        let mut data = json!({"checkpoints": [{"active_window": {"id": "10"}}]});
+        mirror_active_window(&mut data);
+        assert!(data.get("active_window").is_none());
+        for active in [
+            json!({"id": "20", "app": "com.example.Editor"}),
+            json!(null),
+        ] {
+            data["observation"] = json!({"active_window": active});
+            mirror_active_window(&mut data);
+            assert_eq!(data.get("active_window"), Some(&active));
+            assert_eq!(data["observation"]["active_window"], active);
+        }
     }
 
     #[test]

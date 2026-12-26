@@ -24,6 +24,7 @@ fn os_tags_and_catalog_cover_all_locales() {
         ("pt_BR", Locale::PtBr, "Pronto"),
         ("ru_RU", Locale::Ru, "Готово"),
         ("de_DE", Locale::De, "Bereit"),
+        ("tr_TR", Locale::Tr, "Hazır"),
     ] {
         let catalog = I18nCatalog::from_tag(tag);
         assert_eq!(catalog.locale, locale);
@@ -122,7 +123,7 @@ kind='whisper'
 
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("# hint"));
-    for tag in ["de", "en", "xx-Future"] {
+    for tag in ["de", "tr", "en", "xx-Future"] {
         let reply = json!({"status": {
             "session": {"state":"paused", "session_id":"test", "generation_id":1,
                         "scene_revision":0, "next_seq":1},
@@ -133,12 +134,16 @@ kind='whisper'
         app.receive(&IpcRequest::StatusCurrent, Ok(response));
         assert_eq!(
             app.settings.locale,
-            if tag == "de" { Locale::De } else { Locale::En }
+            match tag {
+                "de" => Locale::De,
+                "tr" => Locale::Tr,
+                _ => Locale::En,
+            }
         );
         assert_eq!(app.status.as_ref().unwrap().session.pause_cause, None);
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     }
-    assert_eq!(open().settings.locale, Locale::De);
+    assert_eq!(open().settings.locale, Locale::Tr);
 }
 
 #[test]
@@ -215,6 +220,7 @@ fn shaped_prompts_resize_and_wrap_without_losing_text() {
             Locale::PtBr,
             Locale::Ru,
             Locale::De,
+            Locale::Tr,
         ] {
             let label = I18nCatalog::new(locale).text(MsgKey::ModeGuide);
             assert!(

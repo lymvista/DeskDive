@@ -1539,7 +1539,7 @@ impl<S: Surfaces> Hud<S> {
                 options.clone(),
                 &self.context.presentation,
                 &mut self.renderer.fonts,
-                self.windows.supports_confirmation(),
+                self.windows.supports_text_entry(),
                 notice,
             )
         };
@@ -1960,6 +1960,15 @@ impl<S: Surfaces> Hud<S> {
                 },
                 radius_px: p.radius_px,
             });
+            #[cfg(windows)]
+            super::win32::stage_annotations(
+                scene,
+                self.workspace,
+                handoff
+                    || self.retired
+                    || self.replay_visible
+                    || self.canvas_presentation != HudPresentation::None,
+            );
             if let Err(error) = self.windows.draw_with_annotations(
                 DrawUpdate {
                     canvas: upload,
@@ -2335,6 +2344,11 @@ impl<S: Surfaces> Hud<S> {
                         match layout.hit_test(&state, x, y, now, InputSource::Synthetic) {
                             Some(OverlayEvent::StopClicked) => {
                                 self.emit(OverlayEvent::StopClicked)?
+                            }
+                            Some(OverlayEvent::BeginEdit)
+                                if active && self.windows.supports_text_entry() =>
+                            {
+                                self.emit(OverlayEvent::BeginEdit)?
                             }
                             Some(event @ OverlayEvent::ResumeClicked { .. }) if active => {
                                 self.emit(event)?

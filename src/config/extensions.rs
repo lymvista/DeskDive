@@ -83,6 +83,69 @@ pub struct VoiceOutputSettings {
     pub model: Option<String>,
     pub voice: Option<String>,
     pub sample_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "crate::control::is_false")]
+    pub stream_sentences: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_name: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundConfirmMode {
+    #[default]
+    Destructive,
+    Always,
+}
+
+impl BackgroundConfirmMode {
+    pub fn is_default(&self) -> bool {
+        *self == Self::Destructive
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackgroundActionsConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<String>,
+    #[serde(default, skip_serializing_if = "BackgroundConfirmMode::is_default")]
+    pub confirm: BackgroundConfirmMode,
+}
+
+impl BackgroundActionsConfig {
+    pub fn is_default(&self) -> bool {
+        !self.enabled && self.allowed_apps.is_empty() && self.confirm.is_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionImageFormat {
+    #[default]
+    Png,
+    Jpeg,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundingReplyFormat {
+    #[default]
+    Json,
+    BarePair,
+    AnswerTag,
+    ToolCall,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundingRefineMode {
+    #[default]
+    Off,
+    Auto,
+    Always,
 }
 
 #[cfg(test)]

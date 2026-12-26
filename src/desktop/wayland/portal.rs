@@ -15,7 +15,9 @@ const SERVICE: &str = "org.freedesktop.portal.Desktop";
 const ROOT: &str = "/org/freedesktop/portal/desktop";
 const CAST: &str = "org.freedesktop.portal.ScreenCast";
 const REMOTE: &str = "org.freedesktop.portal.RemoteDesktop";
-const KEYBOARD_POINTER: u32 = 1 | 2;
+const KEYBOARD: u32 = 1;
+const POINTER: u32 = 2;
+const KEYBOARD_POINTER: u32 = KEYBOARD | POINTER;
 const SESSION: &str = "org.freedesktop.portal.Session";
 const FRAME_WAIT: Duration = Duration::from_secs(5);
 const FRAME_LIMIT: usize = 128 * 1024 * 1024;
@@ -27,6 +29,7 @@ pub(super) enum PortalPurpose {
     RemoteDesktop,
 }
 
+#[derive(Clone)]
 pub(super) struct Init {
     pub purpose: PortalPurpose,
     pub stop: CancellationToken,
@@ -235,6 +238,7 @@ struct Grant {
     closed: MessageStream,
     source: Source,
     remote: OwnedFd,
+    devices: u32,
 }
 
 async fn authorize(
@@ -320,15 +324,16 @@ async fn authorize(
         &(&path, "", options),
     )
     .await?;
-    if purpose == PortalPurpose::RemoteDesktop {
-        let devices = result
+    // A shared monitor remains useful when the user grants only some devices.
+    let devices = if purpose == PortalPurpose::RemoteDesktop {
+        result
             .remove("devices")
             .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        if devices & KEYBOARD_POINTER != KEYBOARD_POINTER {
-            return Err(failed("keyboard and pointer consent required"));
-        }
-    }
+            .unwrap_or(0)
+            & KEYBOARD_POINTER
+    } else {
+        0
+    };
     let replacement = result
         .remove("restore_token")
         .and_then(|value| String::try_from(value).ok());
@@ -343,7 +348,22 @@ async fn authorize(
         closed,
         source,
         remote,
+        devices,
     })
+}
+
+async fn available_devices(bus: &Connection) -> Option<u32> {
+    let reply = bus
+        .call_method(
+            Some(SERVICE),
+            ROOT,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(REMOTE, "AvailableDeviceTypes"),
+        )
+        .await
+        .ok()?;
+    u32::try_from(reply.body().deserialize::<OwnedVariant>().ok()?).ok()
 }
 
 async fn open_remote(bus: &Connection, path: &OwnedObjectPath) -> Result<OwnedFd, DesktopError> {
@@ -705,21 +725,33 @@ async fn produce(
         mut closed,
         source,
         remote,
+        devices,
     } = grant;
+    let devices = if devices != 0 && *init.health.borrow() == MonitorHealth::Live {
+        tokio::select! {
+            biased;
+            _ = init.stop.cancelled() => return Err(DesktopError::Cancelled),
+            result = tokio::time::timeout(Duration::from_millis(250), available_devices(bus)) =>
+                devices & result.ok().flatten().unwrap_or(0),
+        }
+    } else {
+        0
+    };
     let target = source.target.clone();
     let mut consumer = if raw {
         Consumer::Raw(raw::Client::start(&target, remote).await?)
     } else {
         Consumer::png(&target, remote)?
     };
-    let control = (init.purpose == PortalPurpose::RemoteDesktop).then(|| {
-        // Consent is one fact. This protocol supplies neither a pointer read
-        // nor hardware measurements of release and physical takeover.
+    // Absolute motion requires the selected stream's logical extent.
+    let pointer = devices & POINTER != 0 && source.size.is_some_and(|(w, h)| w > 0 && h > 0);
+    let keyboard = devices & KEYBOARD != 0;
+    let control = (pointer || keyboard).then(|| {
         let (input, worker) = Remote::new(
             init.health.clone(),
             WaylandEvidence {
                 compositor_authorized: true,
-                ..Default::default()
+                ..remote::device_evidence(pointer, keyboard)
             },
         );
         let (bus, path, node) = (bus.clone(), path.clone(), source.node);
@@ -1038,6 +1070,11 @@ esac"#,
                 "raw",
                 "caps",
                 "error",
+                "kde-pointer",
+                "kde-keyboard",
+                "kde-no-devices",
+                "kde-unverified",
+                "kde-denied",
             ] {
                 let status = std::process::Command::new("dbus-run-session")
                     .arg(format!("--config-file={}", config.display()))
@@ -1053,7 +1090,14 @@ esac"#,
                     .env("DESKDIVE_TEST_DECODER", &helper)
                     .env("HOME", dir.path().join(scenario))
                     .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-                    .env("XDG_CURRENT_DESKTOP", "GNOME")
+                    .env(
+                        "XDG_CURRENT_DESKTOP",
+                        if scenario.starts_with("kde-") {
+                            "KDE"
+                        } else {
+                            "GNOME"
+                        },
+                    )
                     .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
                     .env_remove("SWAYSOCK")
                     .status();
@@ -1063,7 +1107,7 @@ esac"#,
                 {
                     return;
                 }
-                assert!(status.unwrap().success());
+                assert!(status.unwrap().success(), "{scenario}");
             }
             return;
         }
@@ -1081,8 +1125,9 @@ esac"#,
                 .set(std::env::var_os("DESKDIVE_TEST_DECODER").unwrap().into())
                 .unwrap();
         }
-        let enabled = scenario != "ephemeral";
-        let reject = scenario == "reject";
+        let kde = scenario.starts_with("kde-");
+        let enabled = !kde && scenario != "ephemeral";
+        let reject = matches!(scenario.as_str(), "reject" | "kde-denied");
         let dir = crate::config::default_config_dir()
             .unwrap()
             .join("screencast");
@@ -1104,6 +1149,8 @@ esac"#,
         let client = tokio::task::spawn_blocking(move || {
             WaylandDesktop::with_settings(&crate::config::ControlSettings {
                 wayland_restore_token: enabled,
+                wayland_input: kde,
+                wayland_monitor: kde,
                 ..Default::default()
             })
         });
@@ -1111,14 +1158,24 @@ esac"#,
         let server = async {
             for method in [
                 "CreateSession",
+                "SelectDevices",
                 "SelectSources",
                 "Start",
                 "OpenPipeWireRemote",
+                "Get",
                 "Close",
             ] {
+                if (method == "SelectDevices" && !kde)
+                    || (method == "Get" && (!kde || scenario == "kde-no-devices"))
+                {
+                    continue;
+                }
                 let request = next_call(&mut messages).await;
                 let header = request.header();
                 assert_eq!(header.member().unwrap().as_str(), method);
+                if kde && matches!(method, "CreateSession" | "SelectDevices" | "Start") {
+                    assert_eq!(header.interface().unwrap().as_str(), REMOTE);
+                }
                 let mut response = HashMap::new();
                 match method {
                     "CreateSession" => {
@@ -1126,6 +1183,11 @@ esac"#,
                         let options: Properties = request.body().deserialize().unwrap();
                         assert!(options.contains_key("session_handle_token"));
                         response.insert("session_handle", Variant::from(session));
+                    }
+                    "SelectDevices" => {
+                        let (_, options): (OwnedObjectPath, Properties) =
+                            request.body().deserialize().unwrap();
+                        assert_eq!(u32::try_from(&options["types"]).unwrap(), 3);
                     }
                     "SelectSources" => {
                         let (path, options): (OwnedObjectPath, Properties) =
@@ -1153,6 +1215,37 @@ esac"#,
                         ]);
                         response.insert("streams", Variant::from(vec![(42u32, properties)]));
                         response.insert("restore_token", Variant::from("replacement"));
+                        if kde && scenario != "kde-no-devices" {
+                            let devices = if scenario == "kde-keyboard" {
+                                1u32
+                            } else {
+                                3u32
+                            };
+                            response.insert("devices", Variant::from(devices));
+                        }
+                    }
+                    "Get" => {
+                        let (interface, key): (String, String) =
+                            request.body().deserialize().unwrap();
+                        assert_eq!(interface, REMOTE);
+                        assert_eq!(key, "AvailableDeviceTypes");
+                        if scenario == "kde-unverified" {
+                            bus.reply_error(
+                                &header,
+                                "org.freedesktop.DBus.Error.UnknownProperty",
+                                &(),
+                            )
+                            .await
+                            .unwrap();
+                        } else {
+                            let available = if scenario == "kde-pointer" {
+                                2u32
+                            } else {
+                                3u32
+                            };
+                            bus.reply(&header, &Variant::from(available)).await.unwrap();
+                        }
+                        continue;
                     }
                     "OpenPipeWireRemote" => {
                         let (_, _): (OwnedObjectPath, Properties) =
@@ -1223,10 +1316,13 @@ esac"#,
                 desktop.capabilities(),
                 WaylandEvidence::default().capabilities(false)
             );
+            if kde {
+                desktop.monitor.send_replace(MonitorHealth::Live);
+            }
             requested.store(true, Ordering::SeqCst);
             let first = desktop.observe(CaptureRequest::default()).await;
             if reject {
-                assert!(first.is_err());
+                assert!(matches!(first, Err(DesktopError::Backend(_))));
                 assert!(store.load().unwrap().is_none());
                 return;
             }
@@ -1235,6 +1331,15 @@ esac"#,
                 return;
             }
             let first = first.unwrap();
+            if kde {
+                let proof = desktop.wayland_evidence().unwrap();
+                assert_eq!(proof.supports_pointer(true), scenario == "kde-pointer");
+                assert_eq!(proof.supports_keyboard(true), scenario == "kde-keyboard");
+                assert!(!proof.supports_capture_exclusion());
+                assert!(!desktop.supports_hold() && !desktop.capabilities().keyboard_confirmation);
+                desktop.monitor.send_replace(MonitorHealth::Lost);
+                assert!(!desktop.capabilities().input_injection);
+            }
             if enabled {
                 let mut options = HashMap::new();
                 assert!(store.select_sources(&mut options).unwrap());

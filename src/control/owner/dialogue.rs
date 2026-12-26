@@ -39,6 +39,7 @@ pub(super) struct Destination {
     pub caller: Option<Reply<Submission>>,
     pub options: SubmitOptions,
     pub still: bool,
+    pub discovery: bool,
     pub post_frame: Option<Box<Observation>>,
     pub inline: Option<Box<crate::host::HostObservation>>,
     pub tool: Option<String>,
@@ -56,6 +57,7 @@ impl Destination {
             caller: None,
             options: SubmitOptions::default(),
             still: false,
+            discovery: false,
             post_frame: None,
             inline: None,
             tool: None,
@@ -183,6 +185,8 @@ pub(super) struct StreamOrigin {
 
 pub(super) enum BrainStep {
     Cancelled,
+    ToolDelta,
+    CorrectionReset(oneshot::Sender<()>),
     Event(BrainEvent, StreamOrigin),
     // Reserve the rejected call's place in the ordered response stream.
     Reject(Envelope, StreamOrigin, bool),
@@ -206,6 +210,8 @@ struct Playing {
 
 pub(super) struct Dialogue {
     pub(super) projection: tokio::sync::watch::Sender<ExchangeSnapshot>,
+    tool_delta: Option<tokio::sync::watch::Receiver<u64>>,
+    correction_reset: mpsc::Receiver<oneshot::Sender<()>>,
     playing: Option<Playing>,
     pub(super) frames: TransmittedObservations,
     baseline: Option<crate::models::FrameDelivery>,
@@ -221,7 +227,7 @@ pub(super) struct Dialogue {
     eof: bool,
     stream_generation: u64,
     committed: ProposalOrigin,
-    exchange: ExchangeRef,
+    pub(super) exchange: ExchangeRef,
     pub deadline: Option<Instant>,
     pub dormant: bool,
     pub still_enabled: bool,
@@ -236,6 +242,7 @@ impl Dialogue {
         &self,
         context: &crate::context::SessionContext,
         mode: ExecutionMode,
+        heard_revision: u64,
     ) {
         if self.projection.receiver_count() == 0 {
             return;
@@ -247,7 +254,12 @@ impl Dialogue {
                 state.response.exchange != self.exchange || state.response.origin != self.committed;
             let project = state.handover.context_revision != context.context_revision
                 || state.handover.snapshot.execution_mode != mode;
-            if !changed && !project && state.playback == playback && state.deadline == deadline {
+            if !changed
+                && !project
+                && state.playback == playback
+                && state.deadline == deadline
+                && state.heard_revision == heard_revision
+            {
                 return false;
             }
             if changed {
@@ -258,6 +270,7 @@ impl Dialogue {
             if project {
                 state.handover = Arc::new(context.handover(CapabilityRole::Brain, mode));
             }
+            state.heard_revision = heard_revision;
             state.deadline = deadline;
             state.playback = playback;
             true
@@ -419,7 +432,20 @@ impl Dialogue {
             // queued action. A withdrawal may be waiting behind a cooperative yield.
             let incoming = tokio::select! {
                 biased;
+                changed = async { self.tool_delta.as_mut().unwrap().changed().await },
+                    if !self.eof && self.tool_delta.is_some() =>
+                {
+                    if changed.is_ok() {
+                        return Ok(BrainStep::ToolDelta);
+                    }
+                    self.tool_delta = None;
+                    continue;
+                }
                 event = self.events.next(), if !self.eof => event,
+                // Drain the rejected attempt's text before reopening speech.
+                Some(ack) = self.correction_reset.recv(), if !self.eof && self.deferred.is_empty() => {
+                    return Ok(BrainStep::CorrectionReset(ack));
+                }
                 _ = tokio::task::yield_now(), if can_drain => {
                     if !tokio::task::coop::has_budget_remaining() {
                         continue;
@@ -492,6 +518,7 @@ impl Dialogue {
                         | BrainEvent::BarrierReady(_)
                         | BrainEvent::FrameDelivery { .. }
                         | BrainEvent::FrameReceipt { .. }
+                        | BrainEvent::WaitingOnModel { .. }
                         | BrainEvent::Interrupted
                         | BrainEvent::ToolWithdrawn { .. } => false,
                     };

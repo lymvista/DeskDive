@@ -1,11 +1,46 @@
 //! Local acoustic stop cue: three short, loud claps separated by quiet.
 //! Verbal commands still use the recognizer. This detector can only signal stop.
 use super::{Input, ModelError, Output, Pcm, SpeechEvent, VoiceGateHint, VoiceGateState};
+use crate::models::brain::echo::EchoGate;
 use futures::{StreamExt, stream};
+use std::{
+    cell::OnceCell,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
 };
+
+/// The playback device supplies levels and timing, never recorded samples.
+#[derive(Clone, Default)]
+pub(crate) struct PlaybackEcho(Arc<Mutex<EchoGate>>);
+
+tokio::task_local! {
+    static CAPTURE_ECHO: OnceCell<PlaybackEcho>;
+}
+
+impl PlaybackEcho {
+    /// Bind the reference when this microphone stream is first polled by
+    /// its monitor. Diagnostic capture and other sessions remain independent.
+    pub(crate) fn capture<T: Send + 'static>(&self, input: Input<T>) -> Input<T> {
+        let echo = self.clone();
+        stream::once(async move {
+            let _ = CAPTURE_ECHO.try_with(|slot| slot.set(echo));
+            input
+        })
+        .flatten()
+        .boxed()
+    }
+
+    pub(crate) fn speaker(&self, pcm: &[i16]) {
+        self.0.lock().unwrap().speaker(pcm);
+    }
+
+    pub(crate) fn interrupted(&self) {
+        self.0.lock().unwrap().interrupted();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Gate {
@@ -91,7 +126,7 @@ impl Detector {
 pub(super) fn monitor(
     mut pcm: Input<Pcm>,
     gate: Option<watch::Receiver<Gate>>,
-    echo: Option<std::sync::Arc<dyn crate::audio::AudioBackend>>,
+    filter_echo: bool,
     open: impl FnOnce(Input<Pcm>) -> Output<SpeechEvent>,
 ) -> Output<SpeechEvent> {
     let (audio, mut frames) = mpsc::channel::<(u64, Pcm)>(1);
@@ -108,7 +143,7 @@ pub(super) fn monitor(
             })
             .boxed(),
     );
-    tokio::spawn(async move {
+    tokio::spawn(CAPTURE_ECHO.scope(OnceCell::new(), async move {
         let mut detector = Detector::default();
         let mut pending = Vec::new();
         let mut epoch = 0;
@@ -127,8 +162,9 @@ pub(super) fn monitor(
                     if detector.push(&frame) {
                         let _ = stop.try_send(Ok(SpeechEvent::EmergencyStop));
                     }
-                    if echo.as_ref().is_some_and(|device| device.is_playing()) {
-                        pending.clear();
+                    if filter_echo && CAPTURE_ECHO.with(|slot| {
+                        slot.get().is_some_and(|echo| !echo.0.lock().unwrap().microphone(&frame))
+                    }) {
                         tokio::task::consume_budget().await;
                         continue;
                     }
@@ -155,7 +191,7 @@ pub(super) fn monitor(
                 }
             }
         }
-    });
+    }));
     stream::poll_fn(move |cx| {
         if let std::task::Poll::Ready(Some(cue)) = cues.poll_recv(cx) {
             return std::task::Poll::Ready(Some(cue));

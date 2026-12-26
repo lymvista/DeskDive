@@ -18,11 +18,14 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    control::EntryEvidenceRef,
+    control::{EntryEvidenceRef, RefusalCode},
     desktop::{
         DesktopError, EntryEvidence, EntryReason, EntrySource, EntryState, Rect, SemanticSnapshot,
         WindowIdentity,
-        semantic::{SemanticNode, SemanticProvider, SnapshotBuilder, SnapshotLimits},
+        semantic::{
+            BackgroundDiscovery, BackgroundPressOutcome, BackgroundTargetBinding, SemanticNode,
+            SemanticProvider, SnapshotBuilder, SnapshotLimits,
+        },
     },
     subprocess::{
         HelperConfig, HelperError, HelperKind, OsSupervisor, STATELESS_TIMEOUT, Supervisor,
@@ -33,10 +36,105 @@ use crate::{
 const HELPER_ARG: &str = "--deskdive-uia-helper";
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+// Includes starting the supervised process and enumerating its raw view.
+pub(super) const BUTTON_TIMEOUT: Duration = Duration::from_millis(1500);
 
 // A host embedding the library might not dispatch the private helper switch.
 // Only advertise UIA when the executable installed the pre-CLI handler.
 static HELPER_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+/// The parent and helper compete for one kernel permit. Revocation never
+/// waits on the COM apartment, even if Invoke has stopped responding.
+#[cfg(windows)]
+pub(super) struct InvokePermit {
+    handle: std::os::windows::io::OwnedHandle,
+    revoked: OnceLock<bool>,
+}
+
+#[cfg(windows)]
+impl std::task::Wake for InvokePermit {
+    fn wake(self: Arc<Self>) {
+        // Runs inside cancel(), without acquiring the fence or token lock.
+        self.revoke();
+    }
+}
+
+#[cfg(windows)]
+impl InvokePermit {
+    fn name(id: uuid::Uuid) -> Vec<u16> {
+        format!("Local\\DeskDive.Press.{id}\0")
+            .encode_utf16()
+            .collect()
+    }
+
+    fn delegate(fence: &super::PressFence) -> Result<Option<(uuid::Uuid, u64)>, DesktopError> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+            System::{SystemInformation::GetTickCount64, Threading::CreateSemaphoreW},
+        };
+        let id = uuid::Uuid::new_v4();
+        let name = Self::name(id);
+        let handle = unsafe { CreateSemaphoreW(std::ptr::null(), 1, 1, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(transport_error(HelperError::Io));
+        }
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if existed {
+            return Err(transport_error(HelperError::Io));
+        }
+        let mut state = fence.state.lock().unwrap();
+        let remaining = fence.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || state.entered || state.permit.is_some() {
+            return Ok(None);
+        }
+        // Register before sending the helper its id. Keep the waiter alive
+        // until close(), even if the parent task never gets polled again.
+        let permit = Arc::new(Self {
+            handle,
+            revoked: OnceLock::new(),
+        });
+        let waker = std::task::Waker::from(permit.clone());
+        let mut cancelled = Box::pin(fence.cancel.clone().cancelled_owned());
+        if cancelled
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker))
+            .is_ready()
+        {
+            return Ok(None);
+        }
+        state.permit = Some((permit, cancelled));
+        Ok(Some((
+            id,
+            unsafe { GetTickCount64() } + remaining.as_millis() as u64,
+        )))
+    }
+
+    fn claim(&self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    pub(super) fn revoke(&self) -> bool {
+        // Cancellation and close must report the same winner of the semaphore.
+        *self.revoked.get_or_init(|| self.claim())
+    }
+
+    fn open(id: uuid::Uuid) -> Option<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{OpenSemaphoreW, SYNCHRONIZATION_SYNCHRONIZE};
+        let name = Self::name(id);
+        let handle = unsafe { OpenSemaphoreW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+        (!handle.is_null()).then(|| Self {
+            handle: unsafe { OwnedHandle::from_raw_handle(handle) },
+            revoked: OnceLock::new(),
+        })
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "SnapshotLimits")]
@@ -50,6 +148,10 @@ struct Limits {
 #[derive(Serialize, Deserialize)]
 enum Query {
     FocusedEntry,
+    Button {
+        request: ButtonRequest,
+        excluded_apps: Vec<String>,
+    },
     #[cfg(windows)]
     Editor {
         classify: bool,
@@ -64,6 +166,22 @@ enum Query {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum ButtonRequest {
+    Discover(String),
+    Resolve {
+        application: String,
+        label: String,
+    },
+    Recheck(BackgroundTargetBinding),
+    Press {
+        binding: BackgroundTargetBinding,
+        permit: uuid::Uuid,
+        deadline_ms: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
 enum Reply {
     Entry {
         window: WindowIdentity,
@@ -72,6 +190,12 @@ enum Reply {
         element: Option<Element>,
     },
     Snapshot(SemanticSnapshot),
+    Choices(BackgroundDiscovery),
+    Resolved(BackgroundTargetBinding),
+    Rechecked,
+    Pressed(BackgroundPressOutcome),
+    Refused(RefusalCode),
+    ButtonUnavailable(String),
     Unavailable(EntryReason),
 }
 
@@ -127,10 +251,33 @@ fn transport_error(error: HelperError) -> DesktopError {
 }
 
 impl Client {
+    #[cfg(windows)]
+    async fn button(
+        &self,
+        request: ButtonRequest,
+        excluded_apps: &[String],
+    ) -> Result<Reply, DesktopError> {
+        let (_, reply) = self
+            .query(Query::Button {
+                request,
+                excluded_apps: excluded_apps.to_vec(),
+            })
+            .await?;
+        match reply {
+            Reply::Refused(code) => Err(DesktopError::Preflight(code)),
+            Reply::ButtonUnavailable(message) => Err(DesktopError::Unavailable(message)),
+            Reply::Unavailable(_) => {
+                Err(DesktopError::Unavailable("UIA button unavailable".into()))
+            }
+            reply => Ok(reply),
+        }
+    }
+
     async fn query(&self, mut query: Query) -> Result<(u64, Reply), DesktopError> {
         let started = Instant::now();
         let (kind, timeout) = match &query {
             Query::FocusedEntry => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
+            Query::Button { .. } => (HelperKind::SemanticSnapshot, BUTTON_TIMEOUT),
             #[cfg(windows)]
             Query::Editor { .. } => (HelperKind::SemanticEntry, STATELESS_TIMEOUT),
             Query::Snapshot { limits, .. } => (HelperKind::SemanticSnapshot, limits.timeout),
@@ -209,6 +356,95 @@ fn aria_bool(properties: &str, key: &str) -> Option<bool> {
 }
 
 impl SemanticProvider for Client {
+    #[cfg(windows)]
+    fn discover_buttons<'a>(
+        &'a self,
+        application: &'a str,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundDiscovery, DesktopError>> {
+        Box::pin(async move {
+            match self
+                .button(ButtonRequest::Discover(application.into()), excluded)
+                .await?
+            {
+                Reply::Choices(labels) => Ok(labels),
+                _ => Err(transport_error(HelperError::Io)),
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn resolve_press<'a>(
+        &'a self,
+        application: &'a str,
+        label: &'a str,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundTargetBinding, DesktopError>> {
+        Box::pin(async move {
+            let request = ButtonRequest::Resolve {
+                application: application.into(),
+                label: label.into(),
+            };
+            match self.button(request, excluded).await? {
+                Reply::Resolved(binding) => Ok(binding),
+                _ => Err(transport_error(HelperError::Io)),
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn recheck_press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<(), DesktopError>> {
+        Box::pin(async move {
+            match self
+                .button(ButtonRequest::Recheck(binding.clone()), excluded)
+                .await?
+            {
+                Reply::Rechecked => Ok(()),
+                _ => Err(transport_error(HelperError::Io)),
+            }
+        })
+    }
+
+    #[cfg(windows)]
+    fn press<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        self.press_fenced(
+            binding,
+            excluded,
+            super::PressFence::new(Default::default(), Instant::now() + BUTTON_TIMEOUT),
+        )
+    }
+
+    #[cfg(windows)]
+    fn press_fenced<'a>(
+        &'a self,
+        binding: &'a BackgroundTargetBinding,
+        excluded: &'a [String],
+        fence: super::PressFence,
+    ) -> BoxFuture<'a, Result<BackgroundPressOutcome, DesktopError>> {
+        Box::pin(async move {
+            let Some((permit, deadline_ms)) = InvokePermit::delegate(&fence)? else {
+                return Ok(BackgroundPressOutcome::NotDispatched);
+            };
+            let request = ButtonRequest::Press {
+                binding: binding.clone(),
+                permit,
+                deadline_ms,
+            };
+            match self.button(request, excluded).await? {
+                Reply::Pressed(outcome) => Ok(outcome),
+                _ => Err(transport_error(HelperError::Io)),
+            }
+        })
+    }
+
     fn snapshot<'a>(
         &'a self,
         binding: SurfaceBindingRef,
@@ -310,7 +546,17 @@ fn push_node(
 #[cfg(windows)]
 mod native {
     use super::*;
-    use crate::desktop::win32;
+    use crate::desktop::{
+        CheckResult,
+        focus::executable_basename,
+        preflight::check_integrity,
+        semantic::{
+            self,
+            buttons::{self, Buttons},
+        },
+        win32,
+    };
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::Win32::{
         Foundation::{E_ACCESSDENIED, HWND},
         System::{
@@ -321,11 +567,27 @@ mod native {
             Variant::{VARIANT, VT_BOOL},
         },
         UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTreeWalker,
-            UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED,
-            UIA_EditControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_IsPasswordPropertyId,
-            UIA_PROPERTY_ID,
+            CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+            IUIAutomationTreeWalker, UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId,
+            UIA_DocumentControlTypeId, UIA_E_NOTSUPPORTED, UIA_EditControlTypeId,
+            UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId,
+            UIA_IsInvokePatternAvailablePropertyId, UIA_IsPasswordPropertyId, UIA_PROPERTY_ID,
         },
+    };
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, HANDLE, LPARAM},
+        Security::{
+            GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+            SECURITY_MAX_SID_SIZE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+        },
+        System::{
+            SystemInformation::GetTickCount64,
+            Threading::{
+                GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        },
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible},
     };
 
     fn reason(error: windows::core::Error) -> EntryReason {
@@ -334,6 +596,398 @@ mod native {
             code if code.0 as u32 == UIA_E_NOTSUPPORTED => EntryReason::Unsupported,
             _ => EntryReason::QueryFailed,
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct WindowPin {
+        hwnd: HWND,
+        pid: u32,
+        start: u64,
+        integrity: u32,
+    }
+
+    fn integrity(process: HANDLE) -> Option<u32> {
+        #[repr(C)]
+        struct Label {
+            header: TOKEN_MANDATORY_LABEL,
+            sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+        }
+        let mut label = Label {
+            header: Default::default(),
+            sid: [0; SECURITY_MAX_SID_SIZE as usize],
+        };
+        let mut token = std::ptr::null_mut();
+        unsafe {
+            if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            let token = OwnedHandle::from_raw_handle(token);
+            if GetTokenInformation(
+                token.as_raw_handle(),
+                TokenIntegrityLevel,
+                (&raw mut label).cast(),
+                size_of::<Label>() as u32,
+                &mut 0,
+            ) == 0
+            {
+                return None;
+            }
+            let sid = label.header.Label.Sid;
+            if sid.is_null() || IsValidSid(sid) == 0 {
+                return None;
+            }
+            let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+            Some(*GetSidSubAuthority(sid, u32::from(last)))
+        }
+    }
+
+    fn pid(hwnd: HWND) -> Option<u32> {
+        let mut id = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd.0, &mut id) };
+        (thread != 0 && id != 0).then_some(id)
+    }
+
+    impl WindowPin {
+        fn read(
+            hwnd: HWND,
+            application: &str,
+            excluded: &[String],
+        ) -> Result<Option<Self>, DesktopError> {
+            let Some(id) = pid(hwnd) else { return Ok(None) };
+            let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+            if process.is_null() {
+                return Ok(None);
+            }
+            let process = unsafe { OwnedHandle::from_raw_handle(process) };
+            let handle = process.as_raw_handle();
+            let mut path = vec![0u16; 32768];
+            let mut len = path.len() as u32;
+            if unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) } == 0 {
+                return Ok(None);
+            }
+            let Some(name) = String::from_utf16(&path[..len as usize])
+                .ok()
+                .and_then(|s| executable_basename(&s))
+                .filter(|s| s.eq_ignore_ascii_case(application))
+            else {
+                return Ok(None);
+            };
+            if semantic::app_excluded(excluded, || Some(&name))
+                || win32::excluded_class(hwnd.0, excluded)
+            {
+                return Err(DesktopError::Unavailable("Application excluded".into()));
+            }
+            let mut created = FILETIME::default();
+            if unsafe {
+                GetProcessTimes(
+                    handle,
+                    &mut created,
+                    &mut FILETIME::default(),
+                    &mut FILETIME::default(),
+                    &mut FILETIME::default(),
+                )
+            } == 0
+                || pid(hwnd) != Some(id)
+            {
+                return Err(semantic::stale_button());
+            }
+            let start =
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            let level = integrity(handle);
+            if check_integrity(integrity(unsafe { GetCurrentProcess() }), level)
+                != CheckResult::Matched
+            {
+                return Err(DesktopError::Preflight(RefusalCode::InputUnavailable));
+            }
+            Ok(Some(Self {
+                hwnd,
+                pid: id,
+                start,
+                integrity: level.ok_or_else(buttons::incomplete)?,
+            }))
+        }
+
+        fn binding(
+            self,
+            application: &str,
+            label: &str,
+            runtime: &[i32],
+        ) -> BackgroundTargetBinding {
+            BackgroundTargetBinding {
+                application: application.to_owned(),
+                pid: self.pid,
+                label: label.to_owned(),
+                window_id: Some(format!("{:p}", self.hwnd.0)),
+                element_token: format!("{}:{}:{runtime:?}", self.start, self.integrity),
+                destructive_or_ambiguous: false,
+                webview_interior: false,
+            }
+        }
+    }
+
+    fn windows() -> Result<Vec<HWND>, DesktopError> {
+        unsafe extern "system" fn collect(raw: HANDLE, param: LPARAM) -> i32 {
+            let out = unsafe { &mut *(param as *mut Vec<HWND>) };
+            if unsafe { IsWindowVisible(raw) } != 0 {
+                if out.len() >= buttons::MAX_NODES {
+                    return 0;
+                }
+                out.push(HWND(raw));
+            }
+            1
+        }
+        let mut out = Vec::<HWND>::new();
+        if unsafe { EnumWindows(Some(collect), std::ptr::from_mut(&mut out) as LPARAM) } == 0 {
+            return Err(buttons::incomplete());
+        }
+        Ok(out)
+    }
+
+    fn unreadable<T>(_: T) -> DesktopError {
+        buttons::incomplete()
+    }
+
+    fn check_password(
+        uia: &IUIAutomation,
+        element: &IUIAutomationElement,
+    ) -> Result<(), DesktopError> {
+        match boolean(uia, element, UIA_IsPasswordPropertyId, || true) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(buttons::protected()),
+            Err(_) => Err(buttons::incomplete()),
+        }
+    }
+
+    fn web_view(element: &IUIAutomationElement) -> Result<bool, DesktopError> {
+        let framework = unsafe { element.CurrentFrameworkId() }.map_err(unreadable)?;
+        let class = unsafe { element.CurrentClassName() }.map_err(unreadable)?;
+        if framework.len() > 256 || class.len() > 256 {
+            return Err(buttons::incomplete());
+        }
+        let class = class.to_string().to_ascii_lowercase();
+        Ok(matches!(
+            framework.to_string().to_ascii_lowercase().as_str(),
+            "chrome" | "chromium" | "edge" | "webview2" | "electron" | "webkit" | "gecko"
+        ) || class.contains("webview")
+            || class.starts_with("chrome_renderwidgethost"))
+    }
+
+    fn adjacent(
+        result: windows::core::Result<IUIAutomationElement>,
+    ) -> Result<Option<IUIAutomationElement>, DesktopError> {
+        match result {
+            Ok(item) => Ok(Some(item)),
+            Err(error) if error.code().is_ok() => Ok(None),
+            Err(_) => Err(buttons::incomplete()),
+        }
+    }
+
+    struct Candidate {
+        window: WindowPin,
+        element: IUIAutomationElement,
+    }
+
+    impl Candidate {
+        // Runtime IDs are scoped to a provider. Recheck the raw ancestors as
+        // well, since a live control can have moved to another HWND.
+        fn check_window(&self, uia: &IUIAutomation) -> Result<(), DesktopError> {
+            let root = unsafe { uia.ElementFromHandle(self.window.hwnd) }.map_err(unreadable)?;
+            let walker = unsafe { uia.RawViewWalker() }.map_err(unreadable)?;
+            let mut item = self.element.clone();
+            for _ in 0..buttons::MAX_NODES {
+                check_password(uia, &item)?;
+                if unsafe { item.CurrentControlType() }.map_err(unreadable)?
+                    == UIA_DocumentControlTypeId
+                    || web_view(&item)?
+                {
+                    return Err(semantic::web_content());
+                }
+                if unsafe { item.CurrentProcessId() }.map_err(unreadable)? as u32 != self.window.pid
+                {
+                    return Err(semantic::stale_button());
+                }
+                if unsafe { uia.CompareElements(&root, &item) }
+                    .map_err(unreadable)?
+                    .as_bool()
+                {
+                    return Ok(());
+                }
+                item = unsafe { walker.GetParentElement(&item) }.map_err(unreadable)?;
+            }
+            Err(buttons::incomplete())
+        }
+
+        fn identity(
+            &self,
+            uia: &IUIAutomation,
+            application: &str,
+        ) -> Result<BackgroundTargetBinding, DesktopError> {
+            let element = &self.element;
+            let runtime = runtime_id(element).ok_or_else(semantic::stale_button)?;
+            if unsafe { element.CurrentProcessId() }.map_err(unreadable)? as u32 != self.window.pid
+                || unsafe { element.CurrentControlType() }.map_err(unreadable)?
+                    != UIA_ButtonControlTypeId
+                || !unsafe { element.CurrentIsEnabled() }
+                    .map_err(unreadable)?
+                    .as_bool()
+                || web_view(element)?
+            {
+                return Err(semantic::stale_button());
+            }
+            check_password(uia, element)?;
+            let name = unsafe { element.CurrentName() }.map_err(unreadable)?;
+            if name.len() > semantic::MAX_DISCOVERY_BYTES {
+                return Err(buttons::incomplete());
+            }
+            let name = String::from_utf16(&name).map_err(unreadable)?;
+            Ok(self.window.binding(application, &name, &runtime))
+        }
+    }
+
+    fn buttons(
+        uia: &IUIAutomation,
+        application: &str,
+        label: Option<&str>,
+        excluded: &[String],
+    ) -> Result<Buttons<(BackgroundTargetBinding, Candidate)>, DesktopError> {
+        semantic::check_application(application, excluded)?;
+        let walker = unsafe { uia.RawViewWalker() }.map_err(unreadable)?;
+        let mut buttons = Buttons::new(application, label);
+        let mut candidates = Vec::new();
+        let mut remaining = buttons::MAX_NODES;
+        let mut process = None;
+        for hwnd in windows()? {
+            let Some(window) = WindowPin::read(hwnd, application, excluded)? else {
+                continue;
+            };
+            if process
+                .replace(window.pid)
+                .is_some_and(|id| id != window.pid)
+            {
+                return Err(buttons::multiple());
+            }
+            let mut element = unsafe { uia.ElementFromHandle(hwnd) }.map_err(unreadable)?;
+            if unsafe { element.CurrentNativeWindowHandle() }.map_err(unreadable)? != hwnd {
+                return Err(semantic::stale_button());
+            }
+            let mut parents = Vec::new();
+            // Use the raw ancestry. A filtered view can bypass a protected
+            // container or expose page content as native buttons.
+            'tree: loop {
+                if remaining == 0 {
+                    return Err(buttons::incomplete());
+                }
+                remaining -= 1;
+                let kind = unsafe { element.CurrentControlType() }.map_err(unreadable)?;
+                if kind == UIA_DocumentControlTypeId || web_view(&element)? {
+                    buttons.web = true;
+                } else {
+                    if unsafe { element.CurrentProcessId() }.map_err(unreadable)? as u32
+                        != window.pid
+                    {
+                        return Err(semantic::stale_button());
+                    }
+                    check_password(uia, &element)?;
+                    if kind == UIA_ButtonControlTypeId
+                        && unsafe { element.CurrentIsEnabled() }
+                            .map_err(unreadable)?
+                            .as_bool()
+                        && boolean(
+                            uia,
+                            &element,
+                            UIA_IsInvokePatternAvailablePropertyId,
+                            || true,
+                        )
+                        .map_err(unreadable)?
+                    {
+                        candidates.push(Candidate {
+                            window,
+                            element: element.clone(),
+                        });
+                    }
+                    if let Some(child) = adjacent(unsafe { walker.GetFirstChildElement(&element) })?
+                    {
+                        parents.push(element);
+                        element = child;
+                        continue;
+                    }
+                }
+                while !parents.is_empty() {
+                    if let Some(next) = adjacent(unsafe { walker.GetNextSiblingElement(&element) })?
+                    {
+                        element = next;
+                        continue 'tree;
+                    }
+                    element = parents.pop().unwrap();
+                }
+                break;
+            }
+        }
+        if process.is_none() {
+            return Err(DesktopError::Unavailable(
+                "UIA application unavailable".into(),
+            ));
+        }
+        for candidate in candidates {
+            let pin = candidate.identity(uia, application)?;
+            let label = pin.label.clone();
+            buttons.consider(&label, (pin, candidate))?;
+        }
+        Ok(buttons)
+    }
+
+    fn button_request(
+        uia: &IUIAutomation,
+        request: ButtonRequest,
+        excluded: &[String],
+    ) -> Result<Reply, DesktopError> {
+        let (expected, dispatch) = match request {
+            ButtonRequest::Discover(application) => {
+                return buttons(uia, &application, None, excluded)?
+                    .discovery()
+                    .map(Reply::Choices);
+            }
+            ButtonRequest::Resolve { application, label } => {
+                let (pin, _) = buttons(uia, &application, Some(&label), excluded)?.selected()?;
+                return Ok(Reply::Resolved(pin));
+            }
+            ButtonRequest::Recheck(pin) => (pin, None),
+            ButtonRequest::Press {
+                binding,
+                permit,
+                deadline_ms,
+            } => (binding, Some((permit, deadline_ms))),
+        };
+        expected.check(excluded)?;
+        let (pin, candidate) =
+            buttons(uia, &expected.application, Some(&expected.label), excluded)?.selected()?;
+        if pin != expected {
+            return Err(semantic::stale_button());
+        }
+        let pattern: IUIAutomationInvokePattern =
+            unsafe { candidate.element.GetCurrentPatternAs(UIA_InvokePatternId) }
+                .map_err(unreadable)?;
+        candidate.check_window(uia)?;
+        if candidate.identity(uia, &expected.application)? != expected
+            || WindowPin::read(candidate.window.hwnd, &expected.application, excluded)?
+                != Some(candidate.window)
+        {
+            return Err(semantic::stale_button());
+        }
+        let Some((id, deadline)) = dispatch else {
+            return Ok(Reply::Rechecked);
+        };
+        let Some(permit) = InvokePermit::open(id) else {
+            return Ok(Reply::Pressed(BackgroundPressOutcome::NotDispatched));
+        };
+        if unsafe { GetTickCount64() } >= deadline || !permit.claim() {
+            return Ok(Reply::Pressed(BackgroundPressOutcome::NotDispatched));
+        }
+        let outcome = match unsafe { pattern.Invoke() } {
+            Ok(()) => BackgroundPressOutcome::AppliedUnverified,
+            Err(_) => BackgroundPressOutcome::Uncertain,
+        };
+        Ok(Reply::Pressed(outcome))
     }
 
     struct Apartment;
@@ -357,6 +1011,15 @@ mod native {
             };
         let sampled = started.elapsed().as_micros() as u64;
         let reply = match request {
+            Query::Button {
+                request,
+                excluded_apps,
+            } => Ok(match button_request(&uia, request, &excluded_apps) {
+                Ok(reply) => reply,
+                Err(DesktopError::Preflight(code)) => Reply::Refused(code),
+                Err(DesktopError::Unavailable(message)) => Reply::ButtonUnavailable(message),
+                Err(_) => Reply::Unavailable(EntryReason::QueryFailed),
+            }),
             Query::FocusedEntry => focused_entry(&uia, None),
             Query::Editor { classify } => focused_entry(&uia, Some(classify)),
             Query::Snapshot {
@@ -676,6 +1339,34 @@ mod native {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn only_one_side_can_claim_the_helper_entry_permit() {
+        use crate::desktop::semantic::PressFence;
+        for (invoked, cancel_first) in [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let owner = CancellationToken::new();
+            let fence =
+                PressFence::new(owner.child_token(), Instant::now() + Duration::from_secs(1));
+            let (id, _) = InvokePermit::delegate(&fence).unwrap().unwrap();
+            let helper = InvokePermit::open(id).unwrap();
+            if invoked {
+                assert!(helper.claim());
+            }
+            if cancel_first {
+                owner.cancel();
+                // The parent has not polled press_cancellable or closed the fence.
+                assert!(!helper.claim());
+            }
+            if invoked {
+                assert_eq!(fence.close(), BackgroundPressOutcome::Uncertain);
+            } else {
+                assert_eq!(fence.close(), BackgroundPressOutcome::NotDispatched);
+            }
+            assert!(!helper.claim());
+        }
+    }
+
     #[test]
     fn aria_multiline_requires_one_complete_bounded_property() {
         let parse = |s: &str| aria_bool(s, "multiline");
@@ -734,6 +1425,46 @@ mod tests {
             assert_eq!(entry.sample.sampled_mono_us, 27);
             assert_eq!(entry.sample.source, EntrySource::Uia);
         }
+    }
+
+    #[test]
+    fn button_helper_wire_preserves_identity_and_exposes_no_arbitrary_method() {
+        let pin = BackgroundTargetBinding {
+            application: "Player.exe".into(),
+            pid: 42,
+            window_id: Some("0x123".into()),
+            label: "Pause".into(),
+            element_token: "123456:8192:[42, 7]".into(),
+            destructive_or_ambiguous: false,
+            webview_interior: false,
+        };
+        let mut input = serde_json::to_vec(&Query::Button {
+            request: ButtonRequest::Recheck(pin.clone()),
+            excluded_apps: vec!["Private.exe".into()],
+        })
+        .unwrap();
+        input.push(b'\n');
+        let mut output = Vec::new();
+        serve(input.as_slice(), &mut output, |query| {
+            let Query::Button {
+                request: ButtonRequest::Recheck(received),
+                excluded_apps,
+            } = query
+            else {
+                panic!("wrong operation")
+            };
+            assert_eq!(received, pin);
+            assert_eq!(excluded_apps, ["Private.exe"]);
+            (0, Reply::Rechecked)
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<(u64, Reply)>(&output),
+            Ok((0, Reply::Rechecked))
+        ));
+        assert!(
+            serde_json::from_str::<ButtonRequest>(r#"{"Invoke":{"method":"SetFocus"}}"#).is_err()
+        );
     }
 
     #[test]

@@ -195,6 +195,7 @@ impl PolicyRequest {
     fn app(&self) -> Option<&str> {
         let evidence = &self.target.evidence;
         let window = match &self.action {
+            PolicyAction::PressButton { binding, .. } => return identity(&binding.application),
             PolicyAction::Native(ResolvedStep::LaunchApp(app)) => return identity(app),
             PolicyAction::Native(ResolvedStep::OpenUrl(_)) => return None,
             PolicyAction::Native(ResolvedStep::FocusWindow(_)) => self.destination.as_ref(),
@@ -240,6 +241,16 @@ impl BoundDecision {
 }
 
 impl PolicyGate {
+    pub(super) fn permits_app(&self, state: &PolicyState, app: &str) -> bool {
+        identity(app) == Some(app)
+            && matches!(
+                self.denies_app(state, ActionClass::ReadOnly, app),
+                Ok(false)
+            )
+            && (self.settings.allowed_apps.is_empty()
+                || self.settings.allowed_apps.iter().any(|rule| rule == app))
+    }
+
     pub(super) fn has_app_rules(&self, state: &PolicyState) -> bool {
         !self.settings.allowed_apps.is_empty()
             || !self.settings.denied_apps.is_empty()
@@ -436,7 +447,15 @@ impl PolicyGate {
         {
             return Err(PolicyReason::UrlHostNotAllowed);
         }
-        if self.settings.review_actions.contains(&class) || config.review_actions.contains(&class) {
+        if matches!(
+            request.action,
+            PolicyAction::PressButton {
+                require_review: true,
+                ..
+            }
+        ) || self.settings.review_actions.contains(&class)
+            || config.review_actions.contains(&class)
+        {
             return Ok(PolicyDecision::RequireReview {
                 source: ReviewSource::LocalPolicy,
                 reason: ReviewReason::ActionRestricted,

@@ -15,7 +15,9 @@ pub struct ProvisionalOrigin {
 pub(super) struct Turn {
     pub(super) still_requested: bool,
     pub(super) origin: ProposalOrigin,
+    pub(super) heard: String,
     pub(super) answer: String,
+    pub(super) speech_interrupted: bool,
     pub(super) deadline: Instant,
     started: Instant,
     generation_id: u64,
@@ -117,7 +119,11 @@ impl Owner {
         if self.draining_audio() {
             return true;
         }
+        // Keep the final sentence available for finish_command when retiring
+        // the model stream clears its playback state.
+        let speech = self.stream_speech.take();
         self.retire_dialogue();
+        self.stream_speech = speech.filter(|_| self.report.outcome.is_success());
         let was_running = self.status.state == Running;
         if was_running {
             if self.speech.is_some() {
@@ -272,6 +278,7 @@ impl Owner {
 
     pub(super) fn isolate_handoff(&mut self) {
         self.clear_voice();
+        self.context.clear_screen();
         self.protected_input = true;
         self.stream.set_protected_input(true);
         self.remote.policy_reason = Some(PolicyRestriction::Deny(PolicyReason::ProtectedEntry));
@@ -383,6 +390,9 @@ impl Owner {
     pub(super) fn clear_playback(&mut self) {
         self.playback = None;
         self.playing_turn = None;
+        if let Some(speech) = &mut self.stream_speech {
+            speech.abort_now();
+        }
     }
 
     pub(super) fn cancel_work(&mut self) {
@@ -568,6 +578,25 @@ impl Owner {
         }
         let leaving_running = self.status.state == Running && state == Listening;
         self.overlay.invalidate_feedback(self.status.generation_id);
+        if let Some(mut speech) = self.stream_speech.take() {
+            let heard = speech.abort_and_settle();
+            if !self.protected_input && !self.shell.running() {
+                self.heard_revision = self.heard_revision.saturating_add(1);
+                if let Some(turn) = &mut self.turn
+                    && !heard.text.is_empty()
+                {
+                    let remaining = crate::models::brain::history::SessionMemory::MAX_CHARS
+                        .saturating_sub(turn.heard.chars().count());
+                    let separator = if turn.heard.is_empty() { "" } else { " " };
+                    turn.heard
+                        .extend(separator.chars().chain(heard.text.chars()).take(remaining));
+                }
+            }
+        }
+        if let Some(turn) = &mut self.turn {
+            turn.speech_interrupted = true;
+            turn.answer.clear();
+        }
         self.retire_generation();
         if let Some(summary) = self.replacement_summary.take() {
             self.context.finish_flush(&summary);
@@ -576,6 +605,7 @@ impl Owner {
             self.progress = progress;
         }
         self.status.scene_revision += 1;
+        self.context.clear_screen();
         self.status.state = state;
         if state != Paused {
             self.status.pause_cause = None;
@@ -759,6 +789,7 @@ impl Owner {
                 Completion::Observed(reply, _) => {
                     let _ = reply.send(Err(interrupted));
                 }
+                Completion::FrameDemanded(..) => {}
             }
         }
         if let Err(error) = &released {
@@ -823,7 +854,9 @@ impl Owner {
             self.turn = Some(Turn {
                 deadline,
                 origin,
+                heard: String::new(),
                 answer: String::new(),
+                speech_interrupted: false,
                 still_requested: false,
                 started: Instant::now(),
                 generation_id: self.status.generation_id,
@@ -832,6 +865,10 @@ impl Owner {
             self.dry_run_steps.clear();
             self.active_step = None;
             self.report = CommandReport::default();
+            if let Some(mut speech) = self.stream_speech.take() {
+                speech.abort_now();
+            }
+            self.stream_speech_closed = false;
         }
     }
 
@@ -903,7 +940,7 @@ impl Owner {
     pub(super) fn finish_command(&mut self) {
         self.release_voice_grant();
         let shell = self.finish_shell();
-        let turn = self.turn.take();
+        let mut turn = self.turn.take();
         self.motion.clear();
         self.authority.retire();
         if self.report.outcome == CommandOutcome::Failed
@@ -920,23 +957,59 @@ impl Owner {
         } else {
             self.report.failure = None;
         }
-        if let Some(t) = &turn {
-            if !shell
-                && !self.protected_input
-                && !matches!(
+        if let Some(t) = &mut turn {
+            let cancelled = t.speech_interrupted
+                || matches!(
                     self.report.outcome,
                     CommandOutcome::Cancelled | CommandOutcome::Stopped
-                )
-            {
+                );
+            if !shell && !self.protected_input && (!cancelled || !t.heard.is_empty()) {
                 let user = self
                     .context
                     .objective
                     .as_ref()
                     .map(|o| o.text.clone())
                     .unwrap_or_default();
-                self.context.commit_turn(self.turn_id, &user, &t.answer);
-                if self.report.outcome.is_success() && !blocked(self.status.state) {
-                    self.speak_final(&t.answer);
+                // A turn is committed once, even when tools interrupted earlier responses.
+                let history = if t.heard.is_empty() {
+                    &t.answer
+                } else {
+                    if !cancelled && !t.answer.is_empty() {
+                        t.heard.push(' ');
+                        t.heard.push_str(&t.answer);
+                    }
+                    &t.heard
+                };
+                self.context.commit_turn(self.turn_id, &user, history);
+                if !cancelled && self.report.outcome.is_success() && !blocked(self.status.state) {
+                    if let Some(mut speech) = self.stream_speech.take() {
+                        if !self.stream_speech_closed {
+                            if let Some(fut) = speech.finish_future(&t.answer) {
+                                self.playback = Some(Box::pin(async move {
+                                    if let Err(_error) = fut.await {
+                                        tracing::warn!(
+                                            target: "deskdive::control::owner::dialogue",
+                                            "voice_output_unavailable"
+                                        );
+                                    }
+                                    Ok(())
+                                }));
+                            }
+                            self.stream_speech = Some(speech);
+                        } else {
+                            speech.abort_now();
+                        }
+                    } else if !self.stream_speech_closed {
+                        self.speak_final(&t.answer);
+                    }
+                }
+                if !cancelled
+                    && self.report.outcome == CommandOutcome::Completed
+                    && self.report.failure.is_none()
+                {
+                    let visible = crate::models::voice_output::visible_answer(&t.answer);
+                    let trimmed = visible.trim();
+                    self.report.text = (!trimmed.is_empty()).then(|| trimmed.to_owned());
                 }
             }
             self.context.retire_objective(self.turn_id);
@@ -1018,8 +1091,11 @@ impl Owner {
         if self.resume_gate == ResumeGate::HandoffPending {
             return;
         }
-        if let Some(frame) = &work.last {
-            self.publish_observation(frame);
+        if work.ctx.cancellation_token.is_cancelled() || work.capture_failed.load(Ordering::Relaxed)
+        {
+            self.context.clear_screen();
+        } else if let Some(frame) = &work.last {
+            self.publish_observation(frame, work.client_frame);
         }
         // Still exports bypass Completion::Admitted. Keep the ID the Brain
         // can use to cancel before review replaces the last observation.
@@ -1101,7 +1177,9 @@ impl Step {
                 "open_url" | "launch_app" => A::Launch,
                 "focus_window" => A::Focus,
                 "clipboard_paste" => A::Text,
-                name if name == "click" || gate::destructive(name) => A::Click,
+                name if matches!(name, "click" | "press_button") || gate::destructive(name) => {
+                    A::Click
+                }
                 _ => return None,
             },
             _ => return None,

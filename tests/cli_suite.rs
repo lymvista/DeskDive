@@ -3356,10 +3356,16 @@ mod terminal_contracts {
                 assert_eq!(d["command"].as_str(), Some(program));
             } else if host == HostKind::OpenCode {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
-                assert_eq!(
-                    cfg["mcp"]["servers"]["deskdive"],
-                    serde_json::json!({"type":"local","command":[program,"mcp"]})
-                );
+                let mut expected =
+                    serde_json::json!({"type":"local","command":[program,"mcp"],"pool":true});
+                if let Some(parent) = std::path::Path::new(program)
+                    .parent()
+                    .filter(|dir| dir.is_absolute() && !dir.as_os_str().is_empty())
+                    .and_then(|dir| dir.to_str())
+                {
+                    expected["cwd"] = serde_json::json!(parent);
+                }
+                assert_eq!(cfg["mcp"]["servers"]["deskdive"], expected);
                 assert_eq!(cfg["env"]["ANTHROPIC_BASE_URL"], "private");
             } else if host == HostKind::GithubCopilot {
                 let cfg: serde_json::Value = serde_json::from_str(&registered).unwrap();
@@ -3541,7 +3547,7 @@ mod terminal_contracts {
                 (
                     json!({"mcp":{"servers":{"other":{"type":"local","command":["custom"]}},"enabled":true}}),
                     "/mcp/servers",
-                    json!({"type":"local","command":[exe,"mcp"]}),
+                    json!({"type":"local","command":[exe,"mcp"],"pool":true,"cwd":exe.parent().unwrap()}),
                     json!({"type":"local","command":[wrapper,"mcp"]}),
                 )
             } else {

@@ -20,8 +20,11 @@ use super::kwin::{self, LogicalOutput};
 use super::{driver::Action, *};
 
 mod hyprland;
+mod niri;
 mod physical;
 mod remote;
+mod virtual_input;
+pub(crate) mod xkb;
 use physical::MonitorHealth;
 use portal::PortalPurpose;
 use tokio_util::task::TaskTracker;
@@ -98,6 +101,9 @@ impl CaptureTool {
     /// ScreenShot2 D-Bus interface directly, then the portal or Spectacle.
     /// GNOME and COSMIC use the portal. wlroots compositors use grim.
     pub fn detect() -> Self {
+        if crate::session::niri(&crate::session::System) {
+            return Self::Grim;
+        }
         Self::detect_from(
             std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
             std::env::var("DESKTOP_SESSION").ok().as_deref(),
@@ -1482,20 +1488,31 @@ impl WaylandDesktop {
     pub fn with_settings(settings: &crate::config::ControlSettings) -> Result<Self, DesktopError> {
         let tool = CaptureTool::detect();
         let core = Arc::new(DesktopCore::default());
+        let monitor = tokio::sync::watch::channel(if settings.wayland_monitor {
+            MonitorHealth::Starting
+        } else {
+            MonitorHealth::Disabled
+        })
+        .0;
         let driver = if matches!(tool, CaptureTool::KWin | CaptureTool::Portal) {
             None
         } else {
-            Some(CaptureDriver::new(core.clone(), CaptureDriver::new_grim()?))
+            let mut driver = CaptureDriver::new(core.clone(), CaptureDriver::new_grim()?);
+            if settings.wayland_input && settings.wayland_monitor {
+                driver.input =
+                    virtual_input::launch(monitor.subscribe()).map(|remote| remote::InputDriver {
+                        core: core.clone(),
+                        remote,
+                    });
+            }
+            Some(driver)
         };
         Ok(Self {
-            monitor: tokio::sync::watch::channel(if settings.wayland_monitor {
-                MonitorHealth::Starting
-            } else {
-                MonitorHealth::Disabled
-            })
-            .0,
-            // KWin's fallback remains observation-only.
-            purpose: if settings.wayland_input && tool == CaptureTool::Portal {
+            monitor,
+            purpose: if settings.wayland_input
+                && (tool == CaptureTool::Portal
+                    || (tool == CaptureTool::KWin && settings.wayland_monitor))
+            {
                 PortalPurpose::RemoteDesktop
             } else {
                 PortalPurpose::CaptureOnly {
@@ -1578,7 +1595,7 @@ impl WaylandDesktop {
 }
 
 impl DesktopBackend for WaylandDesktop {
-    // Hyprland identifies only the focused window. Keep the default
+    // Local compositor metadata identifies only the focused window. Keep the default
     // configure_exclusions refusal for nonempty lists before portal startup.
     fn app_coverage(&self, _source: Rect, excluded_apps: &[String]) -> AppCoverage {
         if excluded_apps.is_empty() {
@@ -1625,13 +1642,24 @@ impl DesktopBackend for WaylandDesktop {
             .driver
             .get()
             .and_then(Driver::capture_backend)
-            .or(Some(self.tool.name()))
+            .or(Some(match self.purpose {
+                PortalPurpose::RemoteDesktop => CaptureTool::Portal.name(),
+                PortalPurpose::CaptureOnly { .. } => self.tool.name(),
+            }))
     }
 
-    // Hyprland activewindow is observation metadata only. No per-step
+    // Focused window metadata is for observations only. No per-step
     // compositor query can attest foreground lifetime and pointer hit.
     fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
         Box::pin(std::future::ready(CheckResult::Unavailable))
+    }
+
+    fn wayland_evidence(&self) -> Option<WaylandEvidence> {
+        Some(
+            self.input_driver()
+                .map(|input| input.remote.evidence())
+                .unwrap_or_default(),
+        )
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1663,7 +1691,14 @@ impl DesktopBackend for WaylandDesktop {
     ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
         Box::pin(async move {
             let input = self.input_driver().ok_or_else(unavailable)?;
-            if !input.caps().input_injection {
+            let proof = input.remote.evidence();
+            let allowed = match primitive {
+                Primitive::Key { .. } | Primitive::Text(_) => proof.supports_keyboard(true),
+                // Compensation must still run after an authorization or monitor loss.
+                Primitive::Release { .. } => true,
+                _ => proof.supports_pointer(true),
+            };
+            if !allowed {
                 return Err(unavailable());
             }
             // The shared driver checks Click again after hover. Raw presses
@@ -1731,6 +1766,23 @@ impl CaptureDriver {
         init.check()?;
         let retirement = (init.stop.clone(), init.workers.clone());
         let session = match tool {
+            CaptureTool::KWin if init.purpose == PortalPurpose::RemoteDesktop => {
+                match portal::Session::open(init.clone()) {
+                    Ok(session) => CaptureSession::Portal(session),
+                    // Only a missing service or capture prerequisite permits
+                    // observation via KWin. Never bypass a denied selection.
+                    Err(DesktopError::Unavailable(_)) => {
+                        init.check()?;
+                        Self::new_kwin(portal::Init {
+                            purpose: PortalPurpose::CaptureOnly {
+                                restore_token: false,
+                            },
+                            ..init
+                        })?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
             CaptureTool::KWin => Self::new_kwin(init)?,
             CaptureTool::Portal => CaptureSession::Portal(portal::Session::open(init)?),
             _ => Self::new_grim()?,
@@ -1756,7 +1808,8 @@ impl CaptureDriver {
                 source: OutputCapture::Grim,
             })));
         }
-        if hyprland::detected()
+        if !crate::session::niri(&crate::session::System)
+            && hyprland::detected()
             && let Some(monitors) = hyprland::monitors()
         {
             return Ok(CaptureSession::Hyprland(monitors));
@@ -1869,26 +1922,38 @@ impl Driver for CaptureDriver {
     }
 
     fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
-        match &mut *self.capture.lock().unwrap() {
-            CaptureSession::Single { bounds, .. } => Ok(vec![MonitorInfo {
-                id: "wayland".into(),
-                bounds: *bounds,
-                scale_factor: 1.0,
-                primary: true,
-                work_area: None,
-            }]),
-            CaptureSession::Portal(session) => Ok(vec![session.monitor()?]),
+        let mut capture = self.capture.lock().unwrap();
+        let single;
+        let outputs: &[WaylandMonitor] = match &mut *capture {
+            CaptureSession::Single { bounds, .. } => {
+                single = WaylandMonitor {
+                    info: MonitorInfo {
+                        id: "wayland".into(),
+                        bounds: *bounds,
+                        scale_factor: 1.0,
+                        primary: true,
+                        work_area: None,
+                    },
+                    logical: *bounds,
+                };
+                std::slice::from_ref(&single)
+            }
+            CaptureSession::Portal(session) => return Ok(vec![session.monitor()?]),
             CaptureSession::Hyprland(monitors) => {
                 *monitors = hyprland::monitors().ok_or_else(|| {
                     DesktopError::Unavailable("Hyprland output geometry unavailable".into())
                 })?;
-                Ok(monitors.iter().map(|m| m.info.clone()).collect())
+                monitors
             }
             CaptureSession::Plasma(session) => {
                 session.refresh()?;
-                Ok(session.monitors.iter().map(|m| m.info.clone()).collect())
+                &session.monitors
             }
+        };
+        if let Some(input) = &self.input {
+            input.remote.set_outputs(outputs);
         }
+        Ok(outputs.iter().map(|m| m.info.clone()).collect())
     }
 
     fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
@@ -1918,6 +1983,12 @@ impl Driver for CaptureDriver {
         &self,
         _: &[String],
     ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+        if crate::session::niri(&crate::session::System) {
+            return Ok(niri::active_window().map(|window| {
+                let identity = WindowIdentity::from(&window);
+                (window, identity)
+            }));
+        }
         if !hyprland::detected() {
             return Ok(None);
         }

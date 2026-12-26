@@ -814,6 +814,58 @@ model_timeout_secs=42
 }
 
 #[test]
+fn legacy_motor_grounding_survives_normalization() {
+    let app = AppConfig::from_toml_str(
+        r#"
+[routing]
+speech = "disabled"
+brain = "disabled"
+motor = "g"
+verify = "os"
+[profiles.g]
+adapter = "sglang-omni"
+model = "local"
+grounding_space = "normalized"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        app.control.grounding_space,
+        Some(deskdive::config::GroundingSpace::Normalized)
+    );
+}
+
+#[test]
+fn shared_motor_grounding_survives_verify_projection() {
+    let app = AppConfig::from_toml_str(
+        r#"version = 1
+[providers.shared]
+kind = "sglang-omni"
+model = "local"
+[routing]
+motor = "shared"
+verify = "shared"
+[control]
+grounding_space = "normalized"
+grounding_max_tokens = 96
+vision_format = "jpeg"
+grounding_format = "bare_pair"
+grounding_refine = "auto"
+"#,
+    )
+    .unwrap();
+    let config = to_routing_config(&app, None).unwrap();
+    assert_eq!(config.routing.motor, "shared.motor");
+    assert_eq!(config.routing.verify, "shared");
+    let motor = &config.profiles[&config.routing.motor];
+    assert_eq!(motor.grounding_space, app.control.grounding_space);
+    assert_eq!(motor.grounding_max_tokens, app.control.grounding_max_tokens);
+    assert_eq!(motor.vision_format, app.control.vision_format);
+    assert_eq!(motor.grounding_format, app.control.grounding_format);
+    assert_eq!(motor.grounding_refine, app.control.grounding_refine);
+}
+
+#[test]
 fn legacy_file_round_trips_without_an_edit() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("legacy.toml");

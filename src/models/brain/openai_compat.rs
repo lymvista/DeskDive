@@ -148,6 +148,25 @@ pub(in crate::models) fn cache(body: &mut Value, config: &crate::config::Provide
     }
 }
 
+#[test]
+fn http_watchdog_tool_progress_counts_new_identity_and_arguments_once() {
+    use super::chat::Protocol;
+    use crate::models::exchange::bounded::Codec;
+
+    let mut reply = Reply::default();
+    let mut progress = |id: &str, name: &str, args: &str| {
+        let call = json!({"index":0,"id":id,"function":{"name":name,"arguments":args}});
+        let record = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+        assert!(!absorb(&mut reply, &record).unwrap());
+        Protocol::tool_bytes(&reply)
+    };
+    assert_eq!(progress("", "", ""), 0);
+    assert_eq!(progress("id", "look", ""), 6);
+    assert_eq!(progress("id", "look", ""), 6);
+    assert_eq!(progress("", "", "{"), 7);
+    assert_eq!(progress("", "", "}"), 8);
+}
+
 #[tokio::test]
 async fn explicit_cache_opt_out_survives_live_frame_replacement() {
     let body = crate::models::exchange::bounded::tests::two_frames(

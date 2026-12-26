@@ -396,6 +396,7 @@ impl FailureDetail {
 pub(crate) struct CommandReport {
     pub outcome: CommandOutcome,
     pub failure: Option<FailureDetail>,
+    pub text: Option<String>,
 }
 
 impl Default for CommandReport {
@@ -403,6 +404,7 @@ impl Default for CommandReport {
         Self {
             outcome: CommandOutcome::Completed,
             failure: None,
+            text: None,
         }
     }
 }
@@ -1018,6 +1020,7 @@ pub struct ControlConfig {
     pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
+    pub background_actions: crate::config::BackgroundActionsConfig,
 }
 
 const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(350);
@@ -1092,6 +1095,7 @@ impl From<&crate::config::ControlSettings> for ControlConfig {
                 monitor_id: settings.monitor_id.clone(),
                 ..Default::default()
             },
+            background_actions: settings.background_actions.clone(),
         }
     }
 }

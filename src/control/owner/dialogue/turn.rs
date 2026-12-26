@@ -434,19 +434,23 @@ impl Owner {
                 .map(|a| a.playback_precision())
                 .unwrap_or_default(),
             playback: None,
+            heard_revision: self.heard_revision,
             tool: None,
         };
-        let (projection, events) = ExchangeContext::open(
-            snapshot,
-            move || audio.as_ref()?.playback_position(),
-            || {
-                brain::STILL_EXPORT.sync_scope(still_enabled, || {
-                    self.models.brain.open(ctx, inputs.boxed())
-                })
-            },
-        );
+        let (projection, tool_delta, correction_reset, events) =
+            ExchangeContext::open_with_tool_delta(
+                snapshot,
+                move || audio.as_ref()?.playback_position(),
+                || {
+                    brain::STILL_EXPORT.sync_scope(still_enabled, || {
+                        self.models.brain.open(ctx, inputs.boxed())
+                    })
+                },
+            );
         Dialogue {
             projection,
+            tool_delta: Some(tool_delta),
+            correction_reset,
             still_enabled,
             playing: None,
             epoch: None,
@@ -496,8 +500,40 @@ impl Owner {
         }
     }
 
+    async fn cancel_stream_speech(&mut self) {
+        let Some(mut speech) = self.stream_speech.take() else {
+            return;
+        };
+        if let Some(turn) = &mut self.turn {
+            turn.speech_interrupted = true;
+            turn.answer.clear();
+        }
+        if self.playback.is_some() {
+            self.clear_playback();
+        }
+        match speech.interrupt().await {
+            Ok(heard) => {
+                if self.protected_input || self.shell.running() {
+                    return;
+                }
+                self.heard_revision = self.heard_revision.saturating_add(1);
+                if let Some(turn) = &mut self.turn
+                    && !heard.text.is_empty()
+                {
+                    let remaining =
+                        SessionMemory::MAX_CHARS.saturating_sub(turn.heard.chars().count());
+                    let separator = if turn.heard.is_empty() { "" } else { " " };
+                    turn.heard
+                        .extend(separator.chars().chain(heard.text.chars()).take(remaining));
+                }
+            }
+            Err(error) => self.report_error(error),
+        }
+    }
+
     async fn barge_in(&mut self) {
         self.record_heard_prefix();
+        self.cancel_stream_speech().await;
         if let Some(pending) = &mut self.pending {
             if pending.withdraw(None) {
                 self.record_outcome(CommandOutcome::Cancelled);
@@ -543,6 +579,7 @@ impl Owner {
 
     async fn interrupt_speech(&mut self) {
         self.record_heard_prefix();
+        self.cancel_stream_speech().await;
         // Local STT owns the start of the next utterance, even after closing
         // the previous HTTP brain.
         let microphone = self.speech.take();
@@ -596,7 +633,7 @@ impl Owner {
                 Ok(ResultMsg::Planned { .. } | ResultMsg::Block(BlockOutcome::Planned { .. })) => {
                     self.record_outcome(CommandOutcome::Planned)
                 }
-                Ok(ResultMsg::Nack { .. }) if self.pending.is_some() => {}
+                Ok(ResultMsg::Nack { .. }) if self.pending.is_some() || reply.discovery => {}
                 Ok(
                     ResultMsg::Verified(Evidence {
                         verdict: Verdict::Confirmed { .. },
@@ -625,15 +662,17 @@ impl Owner {
                 Ok(msg) => msg.clone(),
                 Err(error) => ResultMsg::Failed(error.to_string()),
             };
-            let frame = self
-                .last
-                .as_ref()
-                .filter(|_| !reply.still && !matches!(result, ResultMsg::StillExported { .. }));
+            let frame = self.last.as_ref().filter(|_| {
+                !reply.still
+                    && !reply.discovery
+                    && !matches!(result, ResultMsg::StillExported { .. })
+            });
             brain.enqueue(
                 BrainInput::ToolResult { command_id, result },
                 frame,
                 self.status.scene_revision,
             );
+            self.reset_response();
         }
         if let Some(caller) = reply.caller {
             let _ =
@@ -646,7 +685,7 @@ impl Owner {
                 | ResultMsg::Block(BlockOutcome::Aborted { reason, .. }) => {
                     Err(ControlError::InvalidRequest(reason))
                 }
-                ResultMsg::Nack { reason, .. } if self.pending.is_none() => {
+                ResultMsg::Nack { reason, .. } if self.pending.is_none() && !reply.discovery => {
                     Err(ControlError::InvalidRequest(reason))
                 }
                 _ => Ok(()),
@@ -680,6 +719,18 @@ impl Owner {
         }
     }
 
+    // A tool result or a correction starts a fresh response in the same turn.
+    fn reset_response(&mut self) {
+        if let Some(mut speech) = self.stream_speech.take() {
+            speech.abort_now();
+        }
+        self.stream_speech_closed = false;
+        if let Some(turn) = &mut self.turn {
+            turn.speech_interrupted = false;
+            turn.answer.clear();
+        }
+    }
+
     pub(in crate::control::owner) async fn brain_event(
         &mut self,
         step: Result<BrainStep, DialogueError>,
@@ -696,6 +747,19 @@ impl Owner {
                         .interrupt_with(Paused, ModelError::Cancelled.into())
                         .await;
                 }
+                return;
+            }
+            Ok(BrainStep::ToolDelta) => {
+                self.stream_speech_closed = true;
+                self.cancel_stream_speech().await;
+                if let Some(turn) = &mut self.turn {
+                    turn.answer.clear();
+                }
+                return;
+            }
+            Ok(BrainStep::CorrectionReset(ack)) => {
+                self.reset_response();
+                let _ = ack.send(());
                 return;
             }
             Ok(BrainStep::Event(event, origin)) => (event, origin),
@@ -760,6 +824,10 @@ impl Owner {
         };
         match event {
             BrainEvent::FrameReceipt { .. } => unreachable!(),
+            BrainEvent::WaitingOnModel { elapsed_ms } => {
+                tracing::warn!(target: "deskdive::control", elapsed_ms, "waiting_on_model");
+                self.feedback().send(HudCueKind::Phase(HudPhase::Waiting));
+            }
             BrainEvent::InputTranscript(text) => {
                 if let Some(emit) = &self.runtime.transcript {
                     emit(TranscriptEntry::Final(&text));
@@ -853,6 +921,17 @@ impl Owner {
                 }
             }
             BrainEvent::Update { envelope, update } => {
+                if !matches!(update, Update::Cancelled(_))
+                    && (self.stream_speech.is_some() || !self.stream_speech_closed)
+                    && self
+                        .runtime
+                        .voice_output
+                        .as_ref()
+                        .is_some_and(|v| v.stream_sentences())
+                {
+                    self.stream_speech_closed = true;
+                    self.cancel_stream_speech().await;
+                }
                 if matches!(update, Update::Cancelled(_))
                     && self
                         .dialogue
@@ -990,10 +1069,44 @@ impl Owner {
                 }
             }
             BrainEvent::TextDelta(text) => {
-                if let Some(turn) = self.turn.as_mut().filter(|turn| turn.origin == origin) {
-                    turn.answer.extend(text.chars().take(
-                        SessionMemory::MAX_CHARS.saturating_sub(turn.answer.chars().count()),
-                    ));
+                let stream_slice =
+                    if let Some(turn) = self.turn.as_mut().filter(|turn| turn.origin == origin) {
+                        turn.answer.extend(text.chars().take(
+                            SessionMemory::MAX_CHARS.saturating_sub(turn.answer.chars().count()),
+                        ));
+                        (!self.stream_speech_closed
+                            && !blocked(self.status.state)
+                            && !self.protected_input
+                            && !self.shell.running()
+                            && !self.models.capabilities.brain_audio_output
+                            && self.audio.is_some()
+                            && self
+                                .runtime
+                                .voice_output
+                                .as_ref()
+                                .is_some_and(|v| v.stream_sentences()))
+                        .then(|| turn.answer.clone())
+                    } else {
+                        None
+                    };
+                if let Some(slice) = stream_slice
+                    && let Some(audio) = self.audio.clone()
+                {
+                    if self.stream_speech.is_none() {
+                        let key = self.playback_key();
+                        if let Ok(Some(speech)) = crate::models::voice_output::stream_sentences(
+                            self.runtime.voice_output.clone(),
+                            false,
+                            audio,
+                            key,
+                            false,
+                        ) {
+                            self.stream_speech = Some(speech);
+                        }
+                    }
+                    if let Some(speech) = &mut self.stream_speech {
+                        speech.on_visible_text(&slice);
+                    }
                 }
                 let _ = self.events.send(SessionEvent::Text(text));
             }
@@ -1517,9 +1630,11 @@ impl Owner {
             Some(Ok(SpeechEvent::SpeechStarted)) => {
                 self.clear_voice();
                 self.speech.as_mut().unwrap().clear_check("superseded");
-                let interrupted = self.status.state == Running
-                    && !self.shell.running()
-                    && !self.config.wake_enabled;
+                let audio_playing = self.audio.as_ref().is_some_and(|audio| audio.is_playing());
+                let interrupted =
+                    (self.status.state == Running || self.playback.is_some() || audio_playing)
+                        && !self.shell.running()
+                        && !self.config.wake_enabled;
                 if interrupted {
                     self.interrupt_speech().await;
                 }
@@ -1556,5 +1671,325 @@ impl Owner {
         self.command_origin = None;
         self.status.state = Running;
         self.prepare_brain(prompt, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        audio::{MockAudio, PlaybackPosition},
+        models::{
+            Brain, Input, PlaybackPrecision, VoiceOutput,
+            routing::{RoutingConfig, build_models},
+        },
+    };
+
+    struct Replies;
+
+    impl Brain for Replies {
+        fn open(&self, _: Ctx, input: Input<BrainInput>) -> Output<BrainEvent> {
+            input
+                .map(|item| {
+                    Ok(BrainEvent::TextDelta(match item {
+                        BrainInput::Text(text) => text,
+                        BrainInput::ToolResult { .. } => "Done".into(),
+                        _ => panic!("unexpected input"),
+                    }))
+                })
+                .boxed()
+        }
+    }
+
+    #[derive(Default)]
+    struct Voice {
+        stream_sentences: bool,
+        spoken: Mutex<Vec<String>>,
+    }
+
+    impl VoiceOutput for Voice {
+        fn stream_sentences(&self) -> bool {
+            self.stream_sentences
+        }
+
+        fn synthesize<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<Pcm, ModelError>> {
+            self.spoken.lock().unwrap().push(text.to_owned());
+            Box::pin(async { Ok(vec![1; 480]) })
+        }
+
+        fn play_stream<'a>(
+            &'a self,
+            text: &'a str,
+            audio: &'a dyn AudioBackend,
+            key: PlaybackKey,
+        ) -> BoxFuture<'a, Result<usize, ModelError>> {
+            Box::pin(async move {
+                let pcm = self.synthesize(text).await?;
+                let samples = pcm.len();
+                audio.play_keyed_24k(key, pcm).await.unwrap();
+                if !self.stream_sentences {
+                    // Hold the final response open after the first packet.
+                    return std::future::pending().await;
+                }
+                Ok(samples)
+            })
+        }
+    }
+
+    fn speaking_owner(text: &str, stream_sentences: bool) -> (Owner, Arc<MockAudio>) {
+        speaking_owner_with(
+            text,
+            Arc::new(Replies),
+            Arc::new(Voice {
+                stream_sentences,
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn speaking_owner_with(
+        text: &str,
+        brain: Arc<dyn Brain>,
+        voice: Arc<Voice>,
+    ) -> (Owner, Arc<MockAudio>) {
+        let audio = Arc::new(MockAudio::new());
+        let mut models = build_models(&RoutingConfig::default()).unwrap();
+        models.brain = brain;
+        models.capabilities.speech_input = true;
+        let mut owner = Owner::new(
+            ControlConfig::default(),
+            Arc::new(crate::desktop::FakeDesktop::new()),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            Some(audio.clone()),
+            models,
+            ControlRuntime {
+                voice_output: Some(voice),
+                ..Default::default()
+            },
+        );
+        owner.status.state = Running;
+        owner.begin_turn();
+        owner.start_turn(BrainInput::Text(text.into()));
+        (owner, audio)
+    }
+
+    async fn next_reply(owner: &mut Owner) {
+        let reply = owner
+            .dialogue
+            .as_mut()
+            .unwrap()
+            .next_event(false, false, false, &owner.status)
+            .now_or_never()
+            .unwrap();
+        owner.brain_event(reply).await;
+    }
+
+    #[tokio::test]
+    async fn late_tool_keeps_only_confirmed_narration_in_history_and_final_text_in_report() {
+        for (precision, expected) in [
+            (PlaybackPrecision::Confirmed, "assistant: First. Done"),
+            (PlaybackPrecision::Unknown, "assistant: Done"),
+        ] {
+            let (mut owner, audio) = speaking_owner("First. Unheard.", true);
+            next_reply(&mut owner).await;
+            tokio::task::yield_now().await;
+            assert_eq!(audio.playback().len(), 2);
+            audio.set_playback_position(Some(PlaybackPosition {
+                key: audio.playback_key().unwrap(),
+                precision,
+                samples: 600,
+            }));
+            owner.brain_event(Ok(BrainStep::ToolDelta)).await;
+            assert!(!audio.is_playing());
+            owner.respond(
+                Destination {
+                    tool: Some("export".into()),
+                    ..Destination::new(owner.proposal_origin())
+                },
+                Ok(ResultMsg::StillExported { observation_id: 1 }),
+            );
+            next_reply(&mut owner).await;
+            let (tx, rx) = oneshot::channel();
+            owner.terminal = Some(tx);
+            owner.finish_command();
+            let report = rx.await.unwrap().unwrap();
+            assert_eq!(report.text.as_deref(), Some("Done"));
+            assert_eq!(owner.context.conversation.summary(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn corrected_tool_batch_replaces_buffered_narration_in_report_history_and_speech() {
+        use crate::models::{ProfileConfig, exchange::http_reply};
+        use serde_json::json;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let brain = brain::build(
+            &ProfileConfig {
+                adapter: "openai-compat".into(),
+                endpoint: Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                model: Some("local".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        let voice = Arc::new(Voice {
+            stream_sentences: true,
+            ..Default::default()
+        });
+        let (mut owner, _) = speaking_owner_with("Inspect", brain, voice.clone());
+        let (tx, mut rx) = oneshot::channel();
+        owner.terminal = Some(tx);
+        let server = async {
+            let call = json!({"index":0,"id":"bad","function":{"name":"inspect","arguments":"{"}});
+            let delta = json!({"content":"narration.","tool_calls":[call]});
+            http_reply(
+                &listener,
+                &[
+                    json!({"choices":[{"delta":{"content":"Draft "}}]}),
+                    json!({"choices":[{"delta":delta,"finish_reason":"tool_calls"}]}),
+                ],
+            )
+            .await;
+            http_reply(
+                &listener,
+                &[json!({"choices":[{"delta":{"content":"Final answer"},"finish_reason":"stop"}]})],
+            )
+            .await;
+        };
+        let run = async {
+            loop {
+                let step = owner
+                    .dialogue
+                    .as_mut()
+                    .unwrap()
+                    .next_event(false, false, false, &owner.status)
+                    .await;
+                let finished = matches!(step, Ok(BrainStep::Event(BrainEvent::Finished, _)));
+                owner.brain_event(step).await;
+                if finished {
+                    break;
+                }
+            }
+            owner.settle_turn().await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, server) })
+            .await
+            .unwrap();
+        let report = rx.try_recv().unwrap().unwrap();
+        assert_eq!(report.text.as_deref(), Some("Final answer"));
+        assert_eq!(
+            owner.context.conversation.summary(),
+            "assistant: Final answer"
+        );
+        owner.playback.take().unwrap().await.unwrap();
+        assert_eq!(*voice.spoken.lock().unwrap(), ["Final answer"]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_unverified_turn_commits_only_the_heard_prefix() {
+        let (mut owner, audio) = speaking_owner("First. Unheard.", true);
+        owner.record_outcome(CommandOutcome::AppliedUnverified);
+        next_reply(&mut owner).await;
+        tokio::task::yield_now().await;
+        assert_eq!(audio.playback().len(), 2);
+        audio.set_playback_position(Some(PlaybackPosition {
+            key: audio.playback_key().unwrap(),
+            precision: PlaybackPrecision::Confirmed,
+            samples: 600,
+        }));
+        let (tx, rx) = oneshot::channel();
+        owner.terminal = Some(tx);
+        owner.interrupt_speech().await;
+        let report = rx.await.unwrap().unwrap();
+        assert_eq!(report.outcome, CommandOutcome::AppliedUnverified);
+        assert_eq!(owner.context.conversation.summary(), "assistant: First.");
+        assert_eq!(report.text, None);
+        assert!(!audio.is_playing());
+    }
+
+    #[tokio::test]
+    async fn paused_unverified_turn_commits_only_the_heard_prefix() {
+        let (mut owner, audio) = speaking_owner("First. Unheard.", true);
+        owner.record_outcome(CommandOutcome::AppliedUnverified);
+        next_reply(&mut owner).await;
+        tokio::task::yield_now().await;
+        assert_eq!(audio.playback().len(), 2);
+        audio.set_playback_position(Some(PlaybackPosition {
+            key: audio.playback_key().unwrap(),
+            precision: PlaybackPrecision::Confirmed,
+            samples: 600,
+        }));
+        let (tx, rx) = oneshot::channel();
+        owner.terminal = Some(tx);
+        owner.interrupt(Paused).await.unwrap();
+        let report = rx.await.unwrap().unwrap();
+        assert_eq!(report.outcome, CommandOutcome::AppliedUnverified);
+        assert_eq!(owner.context.conversation.summary(), "assistant: First.");
+        assert_eq!(report.text, None);
+        assert!(!audio.is_playing());
+    }
+
+    #[tokio::test]
+    async fn cancelled_brain_unverified_turn_commits_only_the_heard_prefix() {
+        let (mut owner, audio) = speaking_owner("First. Unheard.", true);
+        owner.record_outcome(CommandOutcome::AppliedUnverified);
+        next_reply(&mut owner).await;
+        tokio::task::yield_now().await;
+        assert_eq!(audio.playback().len(), 2);
+        audio.set_playback_position(Some(PlaybackPosition {
+            key: audio.playback_key().unwrap(),
+            precision: PlaybackPrecision::Confirmed,
+            samples: 600,
+        }));
+        let (tx, rx) = oneshot::channel();
+        owner.terminal = Some(tx);
+        owner.brain_event(Ok(BrainStep::Cancelled)).await;
+        let report = rx.await.unwrap().unwrap();
+        assert_eq!(report.outcome, CommandOutcome::AppliedUnverified);
+        assert_eq!(owner.context.conversation.summary(), "assistant: First.");
+        assert_eq!(report.text, None);
+        assert!(!audio.is_playing());
+    }
+
+    async fn final_playback(stream_sentences: bool) -> (Owner, Arc<MockAudio>) {
+        let (mut owner, audio) = speaking_owner("Done", stream_sentences);
+        next_reply(&mut owner).await;
+        let origin = owner.dialogue.as_ref().unwrap().origin();
+        owner
+            .brain_event(Ok(BrainStep::Event(BrainEvent::Finished, origin)))
+            .await;
+        owner.settle_turn().await;
+        assert_eq!(owner.status.state, Listening);
+        (owner, audio)
+    }
+
+    #[tokio::test]
+    async fn speech_started_flushes_device_after_playback_submission_finishes() {
+        let (mut owner, audio) = final_playback(true).await;
+        owner.playback.take().unwrap().await.unwrap();
+        assert!(audio.is_playing());
+
+        owner
+            .speech_event(VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechStarted))))
+            .await;
+        assert!(!audio.is_playing());
+        assert!(owner.speech.is_some());
+        assert_eq!(owner.status.state, Listening);
+    }
+
+    #[tokio::test]
+    async fn speech_started_stops_final_playback_after_returning_to_listening() {
+        let (mut owner, audio) = final_playback(false).await;
+        assert!(owner.playback.as_mut().unwrap().now_or_never().is_none());
+        assert!(audio.is_playing());
+
+        owner
+            .speech_event(VoiceInput::Raw(Some(Ok(SpeechEvent::SpeechStarted))))
+            .await;
+        assert!(!audio.is_playing());
+        assert!(owner.playback.is_none());
+        assert!(owner.speech.is_some());
+        assert_eq!(owner.status.state, Listening);
     }
 }

@@ -13,7 +13,7 @@ use reqwest::{
 use serde_json::Value;
 use tokio::{net::TcpStream, sync::mpsc, time::sleep_until};
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, client_async_tls,
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
         Error as WsError, Message, client::IntoClientRequest, error::ProtocolError,
         protocol::frame::coding::CloseCode,
@@ -206,6 +206,29 @@ pub fn parse_endpoint(endpoint: &str) -> Result<Url, ModelError> {
     Ok(base)
 }
 
+// Schannel does not read SSL_CERT_FILE. Keep its system roots and verification
+// defaults, and give HTTP and WebSocket handshakes the same extra anchors.
+#[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+fn native_connector(url: &Url) -> Result<Option<native_tls::TlsConnector>, ModelError> {
+    if !matches!(url.scheme(), "https" | "wss") {
+        return Ok(None);
+    }
+    let Some(path) = std::env::var_os("SSL_CERT_FILE") else {
+        return Ok(None);
+    };
+    let invalid = || ModelError::Config("Cannot load certificates from SSL_CERT_FILE".into());
+    let pem = std::fs::read_to_string(path).map_err(|_| invalid())?;
+    let roots = native_tls::Certificate::stack_from_pem(pem.as_bytes()).map_err(|_| invalid())?;
+    if roots.is_empty() {
+        return Err(invalid());
+    }
+    let mut builder = native_tls::TlsConnector::builder();
+    for root in roots {
+        builder.add_root_certificate(root);
+    }
+    builder.build().map(Some).map_err(|_| invalid())
+}
+
 /// Use reqwest's system matcher, but never interpret a malformed selected
 /// proxy as permission to send a diagnostic directly.
 pub(in crate::models) fn http_proxied(url: &Url) -> Result<bool, ModelError> {
@@ -265,6 +288,11 @@ impl Transport {
             value.set_sensitive(true);
             headers.insert(header, value);
         }
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        let client = match native_connector(&base)? {
+            Some(connector) => client.use_preconfigured_tls(connector),
+            None => client,
+        };
         let client = client
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -283,6 +311,51 @@ impl Transport {
         let mut transport = Self::new(base.as_str(), key, "authorization")?;
         transport.base = url;
         Ok(transport)
+    }
+
+    pub(in crate::models) fn is_local(&self) -> bool {
+        crate::models::catalog::is_local_host(&self.base)
+    }
+
+    pub(in crate::models) fn is_direct_http_loopback(&self) -> bool {
+        crate::models::catalog::is_direct_http_loopback(&self.base)
+    }
+
+    /// Derive the origin from the upgrade URL. A redirect must not carry
+    /// the bearer credential to a different resource.
+    pub(in crate::models) async fn realtime_capabilities(&self) -> Result<Value, ModelError> {
+        let mut url = self.base.clone();
+        let scheme = match url.scheme() {
+            "ws" => "http",
+            "wss" => "https",
+            _ => return Err(ModelError::Config("Expected a WebSocket endpoint".into())),
+        };
+        url.set_scheme(scheme).map_err(|_| invalid_response())?;
+        url.set_query(None);
+        url.set_path("/v1/realtime/capabilities");
+        let response = self
+            .with_headers(self.client.get(url))
+            .send()
+            .await
+            .map_err(|e| transport_error("Realtime capability request failed", &e))?;
+        if !response.status().is_success() {
+            return Err(http_error(response).await);
+        }
+        const LIMIT: usize = 64 * 1024;
+        let mut body = Vec::new();
+        let mut reader = response
+            .bytes_stream()
+            .map_err(io::Error::other)
+            .into_async_read()
+            .take((LIMIT + 1) as u64);
+        reader
+            .read_to_end(&mut body)
+            .await
+            .map_err(|e| transport_error("Realtime capability response failed", &e))?;
+        if body.len() > LIMIT {
+            return Err(invalid_response());
+        }
+        serde_json::from_slice(&body).map_err(|_| invalid_response())
     }
 
     pub fn websocket(&self) -> bool {
@@ -388,10 +461,16 @@ async fn ws_attempt(
             false,
         )
     })?;
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    let connector = native_connector(&url)
+        .map_err(|error| (error, false))?
+        .map(tokio_tungstenite::Connector::NativeTls);
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    let connector = None;
     let socket = proxy::connect(&url).await.map_err(|error| (error, false))?;
     let _ = socket.set_nodelay(true);
     // Keep the original authority for TLS verification, SNI and the upgrade.
-    client_async_tls(request, socket)
+    client_async_tls_with_config(request, socket, None, connector)
         .await
         .map(|(ws, _)| ws)
         .map_err(|error| {
@@ -596,6 +675,9 @@ async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError
             Message::Ping(_) => socket.flush().await.map_err(ws_error)?,
             msg if msg.is_text() || msg.is_binary() => {
                 let data = msg.into_data();
+                if data.is_empty() {
+                    continue;
+                }
                 let value = trace::json("websocket", None, data.len(), || {
                     serde_json::from_slice(&data)
                 })
@@ -783,6 +865,7 @@ mod test_support {
             .arg("--exact")
             .arg(format!("{module}::{test}"))
             .arg("--include-ignored")
+            .args(["--test-threads=1", "-q"])
             .env_remove("REQUEST_METHOD");
         for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
             command.env_remove(key).env_remove(key.to_ascii_lowercase());
@@ -836,6 +919,8 @@ mod tests {
                 .resolve_provider("observer", &provider, CapabilityRole::Decide)
                 .unwrap();
             assert_eq!(route.is_free_loopback(), case == "bypass");
+            let transport = Transport::new(&endpoint, None, "authorization").unwrap();
+            assert_eq!(transport.is_direct_http_loopback(), case == "bypass");
             probe(&Url::parse(&endpoint).unwrap()).await.unwrap();
             provider.kind = "openai-compat".into();
             provider.api_key_env = Some("PROBE_KEY".into());

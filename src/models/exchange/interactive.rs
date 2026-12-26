@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
@@ -21,7 +21,7 @@ use crate::{
     control::{BlockOutcome, ExecutionMode, RefusalCode, ResultMsg, StepRef},
     desktop::{NormPoint, Observation, ObservationRef},
     models::{
-        Brain, BrainEvent, BrainInput, BrainVisual, ContinuationTrigger, Ctx, ExchangeRef,
+        Brain, BrainEvent, BrainInput, BrainVisual, CallKey, ContinuationTrigger, Ctx, ExchangeRef,
         FrameDelivery, FrameView, Input, InteractiveCapabilities, ModelError, NegotiatedSession,
         Output, Pcm, PendingVisualContinuation, PlaybackKey, ResponseBinding, Speech, SpeechEvent,
         TurnAuthority, UsageScope,
@@ -59,6 +59,10 @@ pub(in crate::models) struct Answer<'a> {
 pub(in crate::models) enum Outbound<'a> {
     Text(&'a str),
     Audio(Pcm),
+    AudioVideo {
+        pcm: Pcm,
+        image: &'a str,
+    },
     Image(&'a str),
     Answers {
         items: Vec<Answer<'a>>,
@@ -66,6 +70,12 @@ pub(in crate::models) enum Outbound<'a> {
     },
     Commit,
     Respond,
+    PlaybackAck {
+        response_id: &'a str,
+        item_id: &'a str,
+        played_ms: usize,
+        truncate: bool,
+    },
     Playback {
         turn_id: &'a str,
         samples: usize,
@@ -103,10 +113,14 @@ pub(in crate::models) enum Completion {
 
 pub(in crate::models) enum Event {
     Started(Option<String>),
+    CallProgress(Option<String>),
+    Progress,
     EngineTurn(String),
     PlaybackAccepted(String),
     SpeechStarted,
     SpeechStopped,
+    Committed,
+    Listening,
     Interrupted,
     Transcript(String),
     Transcribed(String),
@@ -133,6 +147,19 @@ pub(in crate::models) enum AudioPolicy {
     Buffered,
 }
 
+pub(in crate::models) fn tools_permitted(session: &Value) -> bool {
+    let caps = &session["capabilities"];
+    session["tools"] != false
+        && caps["tools"] != false
+        && [
+            session.get("structured_tools"),
+            caps.get("structured_tools"),
+        ]
+        .into_iter()
+        .flatten()
+        .all(|decl| decl == true || matches!(decl.as_str(), Some("declared" | "named_subset")))
+}
+
 /// Apply the peer's declarations to the dialect configuration accepted at setup.
 /// Optional features stay off unless the peer or the codec declares them.
 pub(in crate::models) fn negotiate(
@@ -154,7 +181,7 @@ pub(in crate::models) fn negotiate(
         }
     }
     caps.tools &=
-        session["tools"] != false && !session["tools"].as_array().is_some_and(Vec::is_empty);
+        tools_permitted(session) && !session["tools"].as_array().is_some_and(Vec::is_empty);
     if let Some(size) = declared.get("max_image_size") {
         let (width, height): (u32, u32) =
             serde_json::from_value(size.clone()).map_err(|_| invalid_response())?;
@@ -169,7 +196,7 @@ pub(in crate::models) fn negotiate(
             .and_then(|n| u8::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or_else(invalid_response)?;
-        caps.max_fps = Some(limit);
+        caps.max_fps = Some(caps.max_fps.map_or(limit, |prior| prior.min(limit)));
     }
     if let Some(rule) = declared.get("image_prerequisite") {
         caps.image_prerequisite = Some(match rule.as_str() {
@@ -217,8 +244,23 @@ pub(in crate::models) fn negotiate(
 /// A fresh codec is created for each socket. No partially decoded function or
 /// microphone sample may survive replacement of that socket.
 pub(in crate::models) trait InteractiveWire: Send + Sync {
+    fn preflight<'a>(
+        &'a mut self,
+        _transport: &'a Transport,
+    ) -> BoxFuture<'a, Result<(), ModelError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn resume<'a>(
+        &'a mut self,
+        _transport: &'a Transport,
+    ) -> Option<BoxFuture<'a, Result<Socket, ModelError>>> {
+        None
+    }
+    fn allows_tool(&self, _name: &str) -> bool {
+        true
+    }
     fn setup<'a>(
-        &'a self,
+        &'a mut self,
         socket: &'a mut Socket,
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
@@ -231,6 +273,9 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
         value: Value,
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError>;
+    // Clear partial calls only on a confirmed interruption. A VAD hint
+    // suppressed by the echo gate does not cancel the response.
+    fn interrupted(&mut self) {}
     fn cancel(&self, _id: &str) -> Option<Value> {
         None
     }
@@ -259,10 +304,20 @@ impl Connection {
 
     // feed() accepts the image into the WS sink. Only flush() completing can
     // acknowledge it. No other writer is outstanding at image admission.
-    async fn enqueue_image(&mut self, ctx: &Ctx, data: &str) -> Result<(), ModelError> {
+    async fn enqueue_image(
+        &mut self,
+        ctx: &Ctx,
+        data: &str,
+        audio: Option<Pcm>,
+    ) -> Result<(), ModelError> {
         ctx.check_budget()?;
         self.billing.reserve()?;
-        let frames = self.wire.encode(Outbound::Image(data));
+        let message = match audio {
+            Some(pcm) if !pcm.is_empty() => Outbound::AudioVideo { pcm, image: data },
+            None if !self.capabilities.combined_av_frames => Outbound::Image(data),
+            _ => return Err(invalid_response()),
+        };
+        let frames = self.wire.encode(message);
         let [frame] = frames.now.as_slice() else {
             return Err(invalid_response());
         };
@@ -536,7 +591,26 @@ impl Playback {
             return None;
         }
         let position = crate::audio::heard_prefix(key, self.received, owner.playback_position());
-        match PlaybackReport::from_position(caps, key, Some(position), interrupted)? {
+        let report = PlaybackReport::from_position(caps, key, Some(position), interrupted)?;
+        if caps.supports_playback_ack {
+            let truncate = matches!(report, PlaybackReport::Truncate(_));
+            let played_ms = position.samples.checked_sub(self.item_start)? / 24;
+            if position.samples < self.reported
+                || (!truncate && played_ms <= self.reported.saturating_sub(self.item_start) / 24)
+            {
+                return None;
+            }
+            let response_id = self.engine_turn.as_deref()?;
+            let (item_id, _) = self.item.as_ref()?;
+            self.reported = position.samples;
+            return Some(Outbound::PlaybackAck {
+                response_id,
+                item_id,
+                played_ms,
+                truncate,
+            });
+        }
+        match report {
             PlaybackReport::Truncate(pos) => {
                 let (item_id, index) = self.item.as_ref()?;
                 Some(Outbound::Truncate {
@@ -584,6 +658,9 @@ pub(in crate::models) fn instruction_parts(
     let Some(base) = base else {
         return Vec::new();
     };
+    if split_summary {
+        return prefix.cached_instruction_parts(base);
+    }
     let mut lines = vec![base.to_owned()];
     for (kind, text) in prefix.anchors.entries() {
         lines.push(format!("{kind:?}: {text}"));
@@ -614,6 +691,8 @@ pub(in crate::models) struct Live {
     transport: Transport,
     wire: Arc<dyn Fn() -> Box<dyn InteractiveWire> + Send + Sync>,
     routed: bool,
+    local: bool,
+    context_window: Option<u32>,
     // None permits negotiation. A required tool route must not silently
     // degrade to conversation if the server declines its declarations.
     pub(in crate::models) tools: Option<bool>,
@@ -641,6 +720,12 @@ impl Live {
         profile: &crate::models::ProfileConfig,
     ) -> Self {
         Self {
+            local: transport.is_local()
+                && (matches!(
+                    profile.adapter.as_str(),
+                    "vllm-omni-realtime" | "sglang-omni-realtime" | "openai-realtime"
+                ) || profile.context_window.is_some()),
+            context_window: profile.context_window,
             transport,
             wire: Arc::new(move || Box::new(wire.clone())),
             motor,
@@ -661,8 +746,15 @@ impl Live {
         mut self,
         billing: Billing,
         action_block_enabled: bool,
+        structured_tools: crate::models::StructuredTools,
     ) -> Self {
         self.routed = true;
+        if structured_tools == crate::models::StructuredTools::None {
+            self.tools = Some(false);
+        }
+        if let Some(route) = billing.route() {
+            self.local = self.transport.is_local() && route.engine.is_known_local_engine();
+        }
         self.billing = billing;
         self.blocks = action_block_enabled;
         self
@@ -675,23 +767,43 @@ impl Live {
         retry: bool,
     ) -> Result<Connection, ModelError> {
         self.billing.reserve()?;
+        let mut wire = (self.wire)();
+        wire.preflight(&self.transport).await?;
         let mut socket = self
             .transport
             .connect_metered("", retry, Some(&self.usage))
             .await?;
-        let wire = (self.wire)();
         let route = self.billing.route();
         let tools = brain.then(|| {
-            if self.tools == Some(false) || route.is_some_and(|r| !r.capabilities.structured_tools)
-            {
+            if self.tools == Some(false) {
                 Vec::new()
             } else {
-                declarations(self.motor, prefix.execution_mode, self.blocks, self.still)
+                let mut list =
+                    declarations(self.motor, prefix.execution_mode, self.blocks, self.still);
+                list.retain(|t| {
+                    t["name"]
+                        .as_str()
+                        .is_some_and(|name| wire.allows_tool(name))
+                });
+                list
             }
         });
         let has_tools = tools.as_ref().is_some_and(|list| !list.is_empty());
-        let base =
-            brain.then(|| brain::base_instructions(self.motor, prefix.execution_mode, has_tools));
+        let base = brain.then(|| {
+            let mode = prefix.execution_mode;
+            let mut base = brain::base_instructions(self.motor, mode, has_tools);
+            if has_tools && matches!(mode, ExecutionMode::Standard | ExecutionMode::StepConfirm) {
+                base.push_str(
+                    " For spoken requests, use the conversation and latest screen to distinguish draft wording from speech addressed to you. \
+                     A recent click in a field is a clue, never permission to type. Reassess even if the caret stays there. \
+                     Wait for the complete thought. For a clear draft, apply self-corrections, remove fillers and lightly polish wording \
+                     while preserving facts, language and tone. Respect verbatim requests. Leave out asides and answer separately \
+                     if asked for feedback. When drafting, use the text tool only if available, insert only the intended wording and never submit it. \
+                     If the audience or target is unclear, ask before typing.",
+                );
+            }
+            base
+        });
         let negotiated = wire
             .setup(&mut socket, prefix, tools, base.as_deref())
             .await?;
@@ -701,13 +813,17 @@ impl Live {
             .and_then(ExchangeContext::latest)
             .map(|s| s.playback_precision)
             .unwrap_or_default();
-        negotiated.capabilities.validate(
+        let mut capabilities = negotiated.capabilities;
+        capabilities.tools &= has_tools;
+        capabilities.validate(
             brain && self.tools == Some(true),
             brain && self.strict_confirmed_playback,
             precision,
         )?;
-        let mut capabilities = negotiated.capabilities;
-        capabilities.tools &= self.tools != Some(false);
+        capabilities.context_window_tokens =
+            self.context_window.or(capabilities.context_window_tokens);
+        capabilities.single_slot_rotation |=
+            self.local && matches!(capabilities.context_window_tokens, Some(8192 | 16384));
         let edge = route
             .and_then(|r| r.vision_max_edge)
             .or(self.vision_max_edge);
@@ -721,16 +837,99 @@ impl Live {
         })
     }
 
+    /// Drain capture while setup is in flight. Keep the first sample or
+    /// reject the entire utterance: losing its opening can reverse an instruction.
+    async fn connect_buffered(
+        &self,
+        ctx: &Ctx,
+        brain: bool,
+        prefix: &EpochSnapshot,
+        retry: bool,
+        input: &mut futures::stream::Peekable<Input<BrainInput>>,
+    ) -> Result<Connection, ModelError> {
+        const MAX_SAMPLES: usize = 8 * 16_000;
+        let deadline = self
+            .owner
+            .as_ref()
+            .and_then(ExchangeContext::latest)
+            .and_then(|s| s.deadline)
+            .unwrap_or(ctx.deadline)
+            .min(ctx.deadline);
+        let setup = tokio::time::timeout_at(deadline, self.connect(brain, prefix, retry));
+        tokio::pin!(setup);
+        let mut buffered = VecDeque::new();
+        let mut samples = 0;
+        let mut expires = None;
+        let repeat = || {
+            ModelError::Unavailable(
+                "Speech exceeded the setup buffer. Please repeat the instruction.".into(),
+            )
+        };
+        let mut buffering = true;
+        let mut first_screen = None;
+        let mut successor = None;
+        let connection = loop {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(expires.unwrap_or(deadline)), if expires.is_some() => return Err(repeat()),
+                result = &mut setup => break result.map_err(|_| ModelError::DeadlineExceeded)??,
+                Some(next) = Pin::new(&mut *input).peek(), if buffering => {
+                    if !matches!(next, BrainInput::Audio(_) | BrainInput::Observation { .. })
+                        && !(buffered.is_empty() && matches!(next,BrainInput::Text(_))) {
+                        buffering=false;
+                        continue;
+                    }
+                    match input.next().await {
+                        Some(BrainInput::Audio(pcm)) if !pcm.is_empty() => {
+                            expires.get_or_insert_with(|| Instant::now() + Duration::from_secs(8));
+                            if pcm.len() > MAX_SAMPLES - samples {
+                                return Err(repeat());
+                            }
+                            samples += pcm.len();
+                            buffered.push_back(BrainInput::Audio(pcm));
+                        }
+                        Some(prompt @ BrainInput::Text(_)) => buffered.push_back(prompt),
+                        Some(frame @ BrainInput::Observation { .. }) if first_screen.is_none() => {
+                            first_screen = Some(buffered.len());
+                            buffered.push_back(frame);
+                        }
+                        Some(frame @ BrainInput::Observation { .. }) => successor = Some(frame),
+                        _ => {}
+                    }
+                }
+            }
+        };
+        // Owner queues the opening audio before its associated screen.
+        // Only combined encoders need to see that screen first.
+        if connection.capabilities.combined_av_frames
+            && samples > 0
+            && let Some(index) = first_screen
+            && let Some(screen) = buffered.remove(index)
+        {
+            buffered.push_front(screen);
+        }
+        buffered.extend(successor);
+        if !buffered.is_empty() {
+            let rest = std::mem::replace(input, futures::stream::empty().boxed().peekable());
+            *input = futures::stream::iter(buffered)
+                .chain(rest)
+                .boxed()
+                .peekable();
+        }
+        Ok(connection)
+    }
+
     fn session(&self, connection: &Connection, folded: SessionMemory) -> Session {
         Session {
             folded,
             prefixes: self.prefixes.clone(),
             audio_policy: connection.wire.audio_policy(),
+            response: response::Response::new(self.local),
             capabilities: connection.capabilities,
             pacer: connection
                 .capabilities
                 .max_fps
-                .map(FramePacer::new)
+                .map(|limit| FramePacer::new(limit.min(15)))
                 .unwrap_or_default(),
             owner: self.owner.clone(),
             blocks: self.blocks,
@@ -802,7 +1001,9 @@ impl Live {
                 prefix
             }
         };
-        let mut connection = self.connect(brain, &prefix, true).await?;
+        let mut connection = self
+            .connect_buffered(&ctx, brain, &prefix, true, &mut input)
+            .await?;
         let mut session = self.session(&connection, SessionMemory::from_summary(&prefix.summary));
         if tracked {
             session.start(&destination, EpochId(1)).await?;
@@ -813,24 +1014,36 @@ impl Live {
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut open = true;
-        let mut ready_frame: Option<EncodedFrame> = None;
         let mut playback_tick = tokio::time::interval(Duration::from_millis(100));
         playback_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         'session: loop {
+            if !session.eligible()
+                || !session.pending.is_empty()
+                || session.playback.draining.is_some()
+            {
+                session.response.disarm();
+            }
+            session
+                .response
+                .check(&destination, &mut connection.socket)
+                .await?;
             let next_frame = session
                 .pacer
                 .due_at(Instant::now())
                 .unwrap_or_else(Instant::now);
             let expired = session
-                .visual
-                .as_ref()
-                .is_some_and(|wait| Instant::now() >= wait.deadline);
+                .delivery_deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline);
             // A readable call still belongs to the last transmitted frame, and
             // an already-readable cancellation must settle before a queued local
             // tool response consumes its pending ID. Service one incoming item,
             // forward non-tool input so Audio/EOF cannot starve, and yield.
-            if ready_frame.is_some()
+            if session.delivery.ready(!session.buffered_mic.is_empty())
                 || expired
+                || (session.granted && session.capabilities.single_slot_rotation)
+                || (connection.after_screen.is_some()
+                    && !session.response.blocks_create()
+                    && session.visual.is_none())
                 || (session.visual.is_none() && !session.deferred_tools.is_empty())
             {
                 if let Some(incoming) =
@@ -838,16 +1051,14 @@ impl Live {
                 {
                     let can_answer =
                         open || session.visual.is_some() || !session.deferred_tools.is_empty();
-                    let Some(invalidated) = session
+                    let Some(_) = session
                         .handle_incoming(&ctx, &destination, &mut connection, incoming?, can_answer)
                         .await?
                     else {
                         return Ok(());
                     };
-                    if invalidated {
-                        ready_frame = None;
-                    }
                     if open
+                        && session.buffered_mic.is_empty()
                         && let Some(item) = tokio::task::unconstrained(input.next()).now_or_never()
                     {
                         session
@@ -856,7 +1067,7 @@ impl Live {
                                 &mut input,
                                 &mut connection,
                                 &mut open,
-                                ready_frame.is_none().then_some(next_frame),
+                                session.delivery.idle().then_some(next_frame),
                                 item,
                             )
                             .await?;
@@ -866,8 +1077,12 @@ impl Live {
                         continue 'session;
                     }
                 }
-                if expired {
-                    ready_frame = None;
+                if expired
+                    && session
+                        .delivery_deadline()
+                        .is_some_and(|d| Instant::now() >= d)
+                {
+                    session.delivery.cancel();
                     let reason = if session.can_upload() {
                         RefusalCode::FrameDeliveryTimeout
                     } else {
@@ -888,27 +1103,30 @@ impl Live {
                         )
                         .await?;
                 }
-                if let Some(frame) = ready_frame.take() {
+                if let Some(frame) = session
+                    .delivery
+                    .take_ready(!session.buffered_mic.is_empty())
+                {
                     session
                         .publish(&ctx, &destination, &mut connection, &mut input, frame)
                         .await?;
-                    if !session.buffered_mic.is_empty() {
-                        let audio = std::mem::take(&mut session.buffered_mic);
-                        session
-                            .send_input(&ctx, &mut connection, BrainInput::Audio(audio))
-                            .await?;
-                    }
                 }
             }
 
+            if session.delivery.idle() && !session.buffered_mic.is_empty() {
+                let audio = std::mem::take(&mut session.buffered_mic);
+                session
+                    .send_input(&ctx, &mut connection, BrainInput::Audio(audio))
+                    .await?;
+            }
             if session.visual.is_none() && !session.deferred_tools.is_empty() {
                 continue;
             }
             // Resolving a throttled frame can be the last work before an idle
             // rotation. Offer the barrier before waiting for another packet.
             if open
-                && ready_frame.is_none()
                 && session.quiet()
+                && connection.after_screen.is_none()
                 && let Some(rotation) = session.rotation
                 && let Destination::Brain(events) = &destination
             {
@@ -933,36 +1151,70 @@ impl Live {
                         next.summary = session.folded.summary();
                         (Arc::new(next), session.folded.clone())
                     };
-                    // Meter passive traffic on the old connection without restarting
-                    // the handshake or its timeout. New work revokes the grant.
-                    let new = {
-                        let setup = tokio::time::timeout(
-                            Duration::from_secs(8),
-                            self.connect(true, &replacement, false),
-                        );
-                        tokio::pin!(setup);
-                        loop {
-                            tokio::select! {
-                                biased;
-                                incoming = receive(&mut connection.socket) => {
-                                    let can_answer = open || session.visual.is_some() || !session.deferred_tools.is_empty();
-                                    if session.handle_incoming(&ctx, &destination, &mut connection, incoming?, can_answer).await?.is_none() {
-                                        return Ok(());
-                                    }
-                                }
-                                item = input.next() => {
-                                    session.handle_input(&ctx, &mut input, &mut connection, &mut open, Some(next_frame), item).await?;
-                                }
-                                new = &mut setup => break new.map_err(|_| ModelError::DeadlineExceeded)??,
-                            }
-                            if !session.granted {
-                                continue 'session;
-                            }
+                    if session.capabilities.single_slot_rotation {
+                        // The server cannot allocate a second context. Check both
+                        // cancellation and queued work before giving up this socket.
+                        if ctx.cancellation_token.is_cancelled() {
+                            return Err(ModelError::Cancelled);
                         }
-                    };
-                    let mut old = std::mem::replace(&mut connection, new);
-                    if old.socket.close(None).await.is_err() {
-                        tracing::debug!("Retired realtime connection already closed");
+                        if let Some(item) = tokio::task::unconstrained(input.next()).now_or_never()
+                        {
+                            session
+                                .handle_input(
+                                    &ctx,
+                                    &mut input,
+                                    &mut connection,
+                                    &mut open,
+                                    Some(next_frame),
+                                    item,
+                                )
+                                .await?;
+                            continue 'session;
+                        }
+                        let deadline = (Instant::now() + Duration::from_secs(8)).min(ctx.deadline);
+                        tokio::time::timeout_at(deadline, connection.socket.close(None))
+                            .await
+                            .map_err(|_| ModelError::DeadlineExceeded)?
+                            .map_err(|_| ModelError::Transport("WebSocket close failed".into()))?;
+                        drop(connection);
+                        connection = tokio::time::timeout_at(
+                            deadline,
+                            self.connect_buffered(&ctx, true, &replacement, false, &mut input),
+                        )
+                        .await
+                        .map_err(|_| ModelError::DeadlineExceeded)??;
+                    } else {
+                        // Meter passive traffic on the old connection without restarting
+                        // the handshake or its timeout. New work revokes the grant.
+                        let new = {
+                            let setup = tokio::time::timeout(
+                                Duration::from_secs(8),
+                                self.connect(true, &replacement, false),
+                            );
+                            tokio::pin!(setup);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    incoming = receive(&mut connection.socket) => {
+                                        let can_answer = open || session.visual.is_some() || !session.deferred_tools.is_empty();
+                                        if session.handle_incoming(&ctx, &destination, &mut connection, incoming?, can_answer).await?.is_none() {
+                                            return Ok(());
+                                        }
+                                    }
+                                    item = input.next() => {
+                                        session.handle_input(&ctx, &mut input, &mut connection, &mut open, Some(next_frame), item).await?;
+                                    }
+                                    new = &mut setup => break new.map_err(|_| ModelError::DeadlineExceeded)??,
+                                }
+                                if !session.granted {
+                                    continue 'session;
+                                }
+                            }
+                        };
+                        let mut old = std::mem::replace(&mut connection, new);
+                        if old.socket.close(None).await.is_err() {
+                            tracing::debug!("Retired realtime connection already closed");
+                        }
                     }
                     prefix = replacement;
                     ctx.execution_mode = prefix.execution_mode;
@@ -974,6 +1226,7 @@ impl Live {
                     }
                     session = Session {
                         seq: session.seq,
+                        seen_calls: session.seen_calls,
                         latest: session.latest.take(),
                         ..self.session(&connection, folded)
                     };
@@ -988,13 +1241,11 @@ impl Live {
                     session.offer = Some(Instant::now() + Duration::from_millis(500));
                 }
             }
-            if !session.pointing.is_empty() && session.encoding.is_empty() && ready_frame.is_none()
-            {
+            if !session.pointing.is_empty() && session.delivery.idle() {
                 session.admit_pointing(connection.image_limit);
             }
             if open
-                && session.encoding.is_empty()
-                && ready_frame.is_none()
+                && session.delivery.idle()
                 && Instant::now() >= next_frame
                 && session.latest.is_some()
                 && session.can_upload()
@@ -1013,45 +1264,56 @@ impl Live {
             // The owner queues a prompt/result followed by its observation.
             // Peek once so a text-only turn never waits for a future capture.
             if connection.after_screen.is_some()
+                && !session.response.blocks_create()
+                && session.pending.is_empty()
                 && session.visual.is_none()
-                && session.encoding.is_empty()
-                && ready_frame.is_none()
+                && session.delivery.idle()
                 && (session.latest.is_none() || !session.can_upload())
                 && !(open
-                    && session.can_upload()
-                    && matches!(
-                        tokio::task::unconstrained(Pin::new(&mut input).peek()).now_or_never(),
+                    && match tokio::task::unconstrained(Pin::new(&mut input).peek()).now_or_never()
+                    {
+                        Some(Some(BrainInput::Text(_))) => true,
                         Some(Some(
-                            BrainInput::Observation { .. } | BrainInput::Pointing { .. }
-                        ))
-                    ))
+                            BrainInput::Observation { .. } | BrainInput::Pointing { .. },
+                        )) => session.can_upload(),
+                        _ => false,
+                    })
                 && let Some(trigger) = connection.after_screen.take()
+                && session.eligible()
             {
                 connection.send(&ctx, trigger).await?;
+                session.interrupted = false;
+                session.response.requested();
+                session.awaiting_turn = true;
             }
             // An audio end can trigger the model's final reply. Let an admitted
             // screenshot or deferred tool response finish first, without
             // blocking reads or earlier PCM.
             if !open
-                && session.encoding.is_empty()
-                && ready_frame.is_none()
+                && session.delivery.idle()
                 && session.deferred_tools.is_empty()
                 && session.visual.is_none()
             {
                 if session.audio_policy == AudioPolicy::Continuous && session.audio {
                     connection.dispatch(&ctx, Outbound::Commit).await?;
+                    session.response.wait();
                     session.audio = false;
                 } else if session.audio_pending && !session.awaiting_turn {
                     connection.dispatch(&ctx, Outbound::Commit).await?;
                     session.awaiting_turn = true;
                     session.audio_pending = false;
+                    continue;
                 }
                 if session.done_while_pending
                     && let Destination::Brain(events) = &destination
                 {
                     session.finish_turn(&ctx, events).await?;
                 }
-                if !session.awaiting_turn && session.pending_interrupted.is_empty() {
+                if !session.awaiting_turn
+                    && !session.response.superseded()
+                    && session.pending_interrupted.is_empty()
+                    && connection.after_screen.is_none()
+                {
                     connection
                         .socket
                         .close(None)
@@ -1061,9 +1323,13 @@ impl Live {
                 }
             }
             tokio::task::consume_budget().await;
+            let watchdog = session.response.wakeup();
+            let frame_deadline = session.delivery_deadline();
+            let demand = session.demand_at();
             tokio::select! {
+                _ = tokio::time::sleep_until(watchdog.unwrap_or(next_frame)), if watchdog.is_some() => {},
                 _ = heartbeat.tick() => transport::ping(&mut connection.socket).await?,
-                _ = tokio::time::sleep_until(session.visual.as_ref().map_or(next_frame, |w| w.deadline)), if session.visual.is_some() => {},
+                _ = tokio::time::sleep_until(frame_deadline.unwrap_or(next_frame)), if frame_deadline.is_some() => {},
                 _ = playback_tick.tick(), if session.owner.is_some() && session.capabilities.cumulative_ack
                     && session.playback.engine_turn.is_some() && !session.playback.awaiting_ack
                     && session.playback.reported < session.playback.received => {
@@ -1072,32 +1338,63 @@ impl Live {
                     }
                 }
                 _ = tokio::time::sleep_until(session.offer.unwrap_or(next_frame)),
-                    if session.offer.is_some() && session.quiet() && ready_frame.is_none() && open => {},
-                Some(frame) = session.encoding.next(), if !session.encoding.is_empty() => {
-                    ready_frame = Some(frame);
-                }
+                    if session.offer.is_some() && session.quiet() && open => {},
+                _ = session.delivery.encode(session.capabilities.combined_av_frames), if session.delivery.encoding() => {}
                 incoming = receive(&mut connection.socket) => {
+                    // Only reattach an idle session. A resumed transport starts
+                    // with no response, pending tool, delivery or playback binding.
+                    if matches!(incoming, Err(ModelError::Transport(_)))
+                        && open && session.capabilities.resume && session.quiet()
+                        && !session.interrupted && !session.resumed && session.rotation.is_none()
+                        && session.playback.draining.is_none() && connection.after_screen.is_none()
+                        && let Some(epoch) = session.epoch
+                    {
+                        let Some(resume) = connection.wire.resume(&self.transport) else {
+                            return Err(incoming.unwrap_err());
+                        };
+                        let owner = session.snapshot().map(|s| (s.surface, s.response));
+                        self.billing.reserve()?;
+                        let socket = tokio::time::timeout(Duration::from_secs(8),resume).await
+                            .map_err(|_|ModelError::DeadlineExceeded)??;
+                        if ctx.cancellation_token.is_cancelled()
+                            || owner != session.snapshot().map(|s| (s.surface, s.response)) {
+                            return Err(ModelError::Cancelled);
+                        }
+                        connection.socket = socket;
+                        session = Session {
+                            seq: session.seq,
+                            retired_responses: session.retired_responses,
+                            seen_calls: session.seen_calls,
+                            images: session.images,
+                            resumed: true,
+                            ..self.session(&connection, session.folded)
+                        };
+                        session.start(&destination,epoch.prompt_epoch).await?;
+                        continue;
+                    }
                     let can_answer = open || session.visual.is_some() || !session.deferred_tools.is_empty();
-                    match session.handle_incoming(&ctx, &destination, &mut connection, incoming?, can_answer).await? {
-                        None => return Ok(()),
-                        Some(true) => ready_frame = None,
-                        Some(false) => {}
+                    if session.handle_incoming(&ctx, &destination, &mut connection, incoming?, can_answer).await?.is_none() {
+                        return Ok(());
                     }
                 }
-                item = input.next(), if open => {
+                item = input.next(), if open && session.buffered_mic.is_empty() => {
                     session
                         .handle_input(
                             &ctx,
                             &mut input,
                             &mut connection,
                             &mut open,
-                            ready_frame.is_none().then_some(next_frame),
+                            session.delivery.idle().then_some(next_frame),
                             item,
                         )
                         .await?;
                 }
+                _ = tokio::time::sleep_until(demand.unwrap_or(next_frame)), if open && demand.is_some() => {
+                    session.request_frame();
+                    tokio::task::yield_now().await;
+                }
                 _ = tokio::time::sleep_until(next_frame),
-                    if open && session.encoding.is_empty() && ready_frame.is_none() && session.latest.is_some() && session.can_upload() => {}
+                    if open && session.delivery.idle() && session.latest.is_some() && session.can_upload() => {}
             }
         }
     }
@@ -1172,6 +1469,7 @@ struct Session {
     visual: Option<VisualWait>,
     playback: Playback,
     pacer: FramePacer,
+    next_request: Option<Instant>,
     sequence: u64,
     baseline: Option<Baseline>,
     blocks: bool,
@@ -1189,7 +1487,7 @@ struct Session {
     audio_pending: bool,
     buffered_mic: Pcm,
     text_input: bool,
-    encoding: FuturesUnordered<BoxFuture<'static, EncodedFrame>>,
+    delivery: delivery::Delivery,
     awaiting_turn: bool,
     done_while_pending: bool,
     latest: Option<(Observation, u64)>,
@@ -1197,15 +1495,17 @@ struct Session {
     deferred_tools: VecDeque<(String, ResultMsg)>,
     scene: tools::Scene,
     seq: u64,
-    pending: HashMap<String, (String, TurnAuthority)>,
+    pending: HashMap<String, (String, CallKey)>,
     batches: ToolBatches,
-    seen_calls: VecDeque<String>,
+    seen_calls: VecDeque<CallKey>,
     motor: MotorMode,
     turns_ended: u64,
     malformed_calls: usize,
     interrupted: bool,
+    resumed: bool,
     turn_withdrawn: bool,
     active_response: Option<String>,
+    response: response::Response,
     retired_responses: VecDeque<String>,
     pending_interrupted: VecDeque<String>,
     echo: EchoGate,
@@ -1217,6 +1517,8 @@ struct Session {
     staged: StagedTurn,
 }
 
+mod delivery;
+mod response;
 mod session;
 
 #[cfg(test)]

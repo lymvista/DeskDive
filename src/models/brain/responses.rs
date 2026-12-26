@@ -318,10 +318,12 @@ impl Codec for ResponsesCodec {
             tool["strict"] = json!(false);
         }
         let mut body = json!({
-            "model":cfg.model, "instructions":super::base_instructions(cfg.motor, epoch.mode(), true), "stream":true,
+            "model":cfg.model, "instructions":super::base_instructions(cfg.motor, epoch.mode(), !tools.is_empty()), "stream":true,
             "store":false, "include":["reasoning.encrypted_content"],
-            "tools":tools,
         });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools);
+        }
         body["input"] = Value::Array(messages);
         if !epoch.prefix.is_empty() {
             body["input"].as_array_mut().unwrap().insert(
@@ -403,6 +405,13 @@ impl Codec for ResponsesCodec {
     }
     fn text(reply: &Reply) -> &str {
         &reply.text
+    }
+    fn tool_bytes(reply: &Reply) -> usize {
+        reply
+            .calls
+            .values()
+            .map(|pending| pending.call.tool_bytes())
+            .sum()
     }
     fn finish(&self, reply: Reply, completed: bool, _done: bool) -> Result<Assistant, ModelError> {
         if !completed {

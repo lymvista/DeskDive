@@ -74,6 +74,7 @@ pub(super) fn build(
 pub(in crate::models) struct DashScopeRealtime {
     cache: ProviderCacheConfig,
     custom: bool,
+    calls: realtime::ResponseCalls,
 }
 
 impl DashScopeRealtime {
@@ -86,6 +87,7 @@ impl DashScopeRealtime {
         let host = url.host_str().unwrap_or_default();
         let wire = Self {
             cache: profile.cache.clone().unwrap_or_default(),
+            calls: Default::default(),
             custom: !host.trim_end_matches('.').ends_with(".aliyuncs.com"),
         };
         Ok(Live::with_wire(
@@ -100,7 +102,7 @@ impl DashScopeRealtime {
 
 impl InteractiveWire for DashScopeRealtime {
     fn setup<'a>(
-        &'a self,
+        &'a mut self,
         socket: &'a mut Socket,
         prefix: &'a EpochSnapshot,
         tools: Option<Vec<Value>>,
@@ -124,6 +126,10 @@ impl InteractiveWire for DashScopeRealtime {
         })
     }
 
+    fn interrupted(&mut self) {
+        self.calls = Default::default();
+    }
+
     fn audio_policy(&self) -> AudioPolicy {
         AudioPolicy::Buffered
     }
@@ -133,7 +139,7 @@ impl InteractiveWire for DashScopeRealtime {
             Outbound::Image(data) => {
                 json!({"type":"input_image_buffer.append","image":data}).into()
             }
-            other => realtime::encode(other, true),
+            other => realtime::encode(other),
         }
     }
 
@@ -142,7 +148,7 @@ impl InteractiveWire for DashScopeRealtime {
         value: Value,
         stale: &dyn Fn(Option<&str>) -> bool,
     ) -> Result<Vec<Event>, ModelError> {
-        realtime::decode(value, stale)
+        self.calls.decode(value, stale, true)
     }
 }
 
@@ -216,7 +222,7 @@ mod tests {
         assert!(!caps.tools && !caps.image_ready(false, true));
         assert!(caps.image_ready(true, false));
         assert_eq!(caps.image_prerequisite, Some(ImagePrerequisite::AudioSent));
-        let text = realtime::encode(Outbound::Text("hello"), true);
+        let text = realtime::encode(Outbound::Text("hello"));
         assert_eq!(text.now.len(), 1);
         assert_eq!(text.now[0]["item"]["content"][0]["type"], "input_text");
         assert_eq!(text.after_screen.unwrap()["type"], "response.create");

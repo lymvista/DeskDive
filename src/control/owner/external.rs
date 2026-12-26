@@ -71,6 +71,45 @@ fn workflow_capable(caps: &crate::desktop::Capabilities) -> bool {
             .is_some_and(|i| i.source != crate::desktop::InterventionSource::Evdev)
 }
 
+fn capture_exclusion(desktop: &dyn DesktopBackend) -> bool {
+    #[cfg(all(target_os = "linux", feature = "wayland"))]
+    if let Some(proof) = desktop.wayland_evidence() {
+        return proof.supports_capture_exclusion();
+    }
+    desktop.capabilities().capture_exclusion
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland"))]
+fn wayland_permits(proof: crate::desktop::WaylandEvidence, action: &ExternalAction) -> bool {
+    let pointer = proof.supports_pointer(true);
+    let keyboard = proof.supports_keyboard(true);
+    match action {
+        ExternalAction::Update(Update::Ready(action)) => match action {
+            Action::Move { .. }
+            | Action::Click { .. }
+            | Action::Drag { .. }
+            | Action::Scroll { .. } => pointer,
+            Action::Key { .. } | Action::Text(_) => keyboard,
+            _ => true,
+        },
+        ExternalAction::Update(Update::Block(block)) => {
+            block.steps().iter().all(|step| match step {
+                ActionBlockStep::Move { .. }
+                | ActionBlockStep::Click { .. }
+                | ActionBlockStep::Scroll { .. } => pointer,
+                ActionBlockStep::PressKey { .. } | ActionBlockStep::TypeText { .. } => keyboard,
+                ActionBlockStep::Wait { .. } => true,
+            })
+        }
+        ExternalAction::Hold(spec) => {
+            proof.supports_hold(true)
+                && (matches!(spec.inputs, HeldGroup::Button { .. }) || keyboard)
+        }
+        // Workflow admission independently requires verified focus and hit ownership.
+        _ => true,
+    }
+}
+
 impl Remote {
     pub fn new(
         session: &str,
@@ -116,8 +155,23 @@ impl Remote {
         let native = desktop.binding().kind == SurfaceKind::Native;
         let intervention = (caps.physical_input_monitoring && caps.intervention.is_some())
             || desktop.external_intervention();
-        let act = live && caps.input_injection && intervention;
-        let hold = act && desktop.supports_hold();
+        let eligible = live && caps.input_injection && intervention;
+        let hold = eligible && desktop.supports_hold();
+        let confirmation = visible && intervention && live && overlay.supports_confirmation();
+        #[cfg(not(all(target_os = "linux", feature = "wayland")))]
+        let (pointer, keyboard, preflight) = (eligible, eligible, eligible);
+        #[cfg(all(target_os = "linux", feature = "wayland"))]
+        let (pointer, keyboard, hold, confirmation, preflight) = match desktop.wayland_evidence() {
+            Some(proof) => (
+                proof.supports_pointer(eligible),
+                proof.supports_keyboard(eligible),
+                proof.supports_hold(hold),
+                confirmation && proof.supports_confirmation(eligible),
+                proof.focus_and_hit_ownership,
+            ),
+            None => (eligible, eligible, hold, confirmation, eligible),
+        };
+        let act = pointer || keyboard;
         let mut surface = desktop
             .external()
             .map(|(s, _)| s.capabilities().clone())
@@ -125,13 +179,13 @@ impl Remote {
                 kind: SurfaceKind::Native,
                 binding_generation: desktop.binding().reference.binding_generation,
                 gestures: GestureSet {
-                    r#move: act,
-                    click: act,
-                    drag: act,
-                    scroll: act,
-                    key: act,
+                    r#move: pointer,
+                    click: pointer,
+                    drag: pointer,
+                    scroll: pointer,
+                    key: keyboard,
                     hold,
-                    text: act,
+                    text: keyboard,
                 },
                 max_hold_ms: config.max_hold_ms,
                 frame_formats: vec![FrameFormat::Jpeg],
@@ -161,11 +215,11 @@ impl Remote {
                 ..Default::default()
             },
             intervention: live && intervention,
-            confirmation: visible && intervention && live && overlay.supports_confirmation(),
-            preflight: act,
+            confirmation,
+            preflight: act && preflight,
             client_scope: ClientId(Uuid::nil()),
             action_admission: act && config.execution_mode <= ExecutionMode::StepConfirm,
-            text_entry: act
+            text_entry: keyboard
                 && (native
                     || config
                         .surface
@@ -317,7 +371,7 @@ impl Owner {
                 && self.overlay.supports_confirmation()
                 && self.intervention_available(),
             frame_tap: if visible
-                && self.desktop.capabilities().capture_exclusion
+                && capture_exclusion(self.desktop.as_ref())
                 && self
                     .overlay
                     .hud_diagnostics()
@@ -350,7 +404,7 @@ impl Owner {
                     || self.pending.is_some()
                     || !self.config.frame_tap.enabled
                     || !self.overlay.is_visible_surface()
-                    || !self.desktop.capabilities().capture_exclusion
+                    || !capture_exclusion(self.desktop.as_ref())
                     // The first capture can establish the strategy. Sharing requires positive evidence.
                     || self.overlay.hud_diagnostics().is_some_and(|hud| !keeps_indicator_visible(hud))
                     || self.active_tap.borrow().is_some()))
@@ -1016,6 +1070,13 @@ impl Owner {
                     _ => unreachable!(),
                 };
                 let admitted = action.and_then(|action| {
+                    #[cfg(all(target_os = "linux", feature = "wayland"))]
+                    if self.config.execution_mode != ExecutionMode::Guide
+                        && let Some(proof) = self.desktop.wayland_evidence()
+                        && !wayland_permits(proof, &action)
+                    {
+                        return Err(InputUnavailable);
+                    }
                     let scope = if matches!(action, ExternalAction::Workflow(_)) {
                         Some(self.workflow_scope(now)?)
                     } else {
@@ -1316,6 +1377,111 @@ impl Owner {
         }
         Ok(())
     }
+}
+
+#[cfg(all(test, target_os = "linux", feature = "wayland"))]
+#[test]
+fn wayland_host_negotiates_pointer_keyboard_and_exclusion_independently() {
+    use crate::desktop::{
+        Capabilities, InterventionCapability, InterventionSource, Receipt, WaylandEvidence,
+    };
+
+    struct Backend(WaylandEvidence);
+    impl DesktopBackend for Backend {
+        fn wayland_evidence(&self) -> Option<WaylandEvidence> {
+            Some(self.0)
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities(true)
+        }
+        fn supports_hold(&self) -> bool {
+            self.0.supports_hold(true)
+        }
+        fn observe(&self, _: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
+            unreachable!()
+        }
+        fn apply(
+            &self,
+            _: u64,
+            _: crate::desktop::Primitive,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<Receipt, DesktopError>> {
+            unreachable!()
+        }
+        fn release_all_inputs(&self) -> BoxFuture<'_, Result<(), DesktopError>> {
+            unreachable!()
+        }
+        fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+    }
+    let negotiate = |desktop: &dyn DesktopBackend| {
+        Remote::capabilities(
+            Uuid::nil(),
+            &ControlConfig::default(),
+            desktop,
+            &crate::overlay::FakeOverlay::new(),
+        )
+        .for_client(ClientId(Uuid::new_v4()))
+    };
+    for (pointer, keyboard, monitored, expected_pointer, expected_keys) in [
+        (true, false, true, true, false),
+        (false, true, true, false, true),
+        (true, true, true, true, true),
+        (true, true, false, false, false),
+        (false, false, true, false, false),
+    ] {
+        let desktop = Backend(WaylandEvidence {
+            pointer_verified: pointer,
+            keyboard_verified: keyboard,
+            compositor_authorized: true,
+            release_verified: true,
+            hold_verified: true,
+            live_takeover: monitored.then_some(InterventionCapability {
+                source: InterventionSource::Evdev,
+                relinquishment_bound: Duration::from_millis(100),
+            }),
+            ..Default::default()
+        });
+        let caps = negotiate(&desktop);
+        let gestures = caps.surface.gestures;
+        assert_eq!(gestures.r#move, expected_pointer);
+        assert_eq!(gestures.click, expected_pointer);
+        assert_eq!(gestures.drag, expected_pointer);
+        assert_eq!(gestures.scroll, expected_pointer);
+        assert_eq!(gestures.hold, expected_pointer);
+        assert_eq!(gestures.key, expected_keys);
+        assert_eq!(gestures.text, expected_keys);
+        assert_eq!(caps.text_entry, expected_keys);
+        assert_eq!(caps.operations.act, expected_pointer || expected_keys);
+        assert!(!caps.operations.workflow_v1);
+        assert!(!caps.confirmation && !caps.preflight);
+        assert!(!capture_exclusion(&desktop));
+        let point = Target::Point(NormPoint { x: 0.3, y: 0.2 });
+        let movement = ExternalAction::Update(Update::Ready(Action::Move {
+            target: point.clone(),
+        }));
+        let typing = ExternalAction::Update(Update::Ready(Action::Text("a".into())));
+        let block = ActionBlock::new(vec![
+            ActionBlockStep::Move { target: point },
+            ActionBlockStep::TypeText { text: "a".into() },
+        ])
+        .unwrap();
+        assert_eq!(wayland_permits(desktop.0, &movement), expected_pointer);
+        assert_eq!(wayland_permits(desktop.0, &typing), expected_keys);
+        assert_eq!(
+            wayland_permits(desktop.0, &ExternalAction::Update(Update::Block(block))),
+            expected_pointer && expected_keys
+        );
+    }
+    let exclusion = Backend(WaylandEvidence {
+        clean_exclusion: true,
+        ..Default::default()
+    });
+    assert!(capture_exclusion(&exclusion));
+    assert!(!negotiate(&exclusion).operations.act);
+    let native = negotiate(&crate::desktop::FakeDesktop::new());
+    assert!(native.surface.gestures.click && native.surface.gestures.key && native.text_entry);
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도구. 21 MiB 미만 단일 바이너리로 물리 입력 일시 정지, 로컬 Confirm, stdio MCP를 지원합니다.
+description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도구. 25 MiB 미만 단일 바이너리로 물리 입력 일시 정지, 로컬 Confirm, stdio MCP를 지원합니다.
 ---
 
 <div align="center">
@@ -11,7 +11,7 @@ description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도�
   <img alt="DeskDive" src="../../assets/deskdive-logo-light.png" width="260">
 </picture>
 
-<p><strong>21 MiB 미만의 단일 Rust 바이너리로 어떤 AI 모델이나 코딩 Agent에도 네이티브 데스크톱 제어 능력을 제공합니다.</strong></p>
+<p><strong>25 MiB 미만의 단일 Rust 바이너리로 어떤 AI 모델이나 코딩 Agent에도 네이티브 데스크톱 제어 능력을 제공합니다.</strong></p>
 
 <p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <strong>한국어</strong> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <a href="../../docs/i18n/README.ru.md">Русский</a></p>
 
@@ -30,7 +30,7 @@ description: Linux, macOS, Windows용 네이티브 Rust 데스크톱 제어 도�
 </div>
 
 - **제어권은 항상 사용자에게 있습니다.** 마우스나 키보드를 움직이면 즉시 일시 정지하고 눌린 키를 해제합니다. `Confirm` 창은 로컬 클릭만 허용되며 MCP로 우회할 수 없습니다.
-- **브라우저 런타임 없는 네이티브 속도.** `21 MiB` 미만의 단일 Rust 바이너리가 OS와 직접 통신하며 Electron과 GPU가 필요 없습니다.
+- **브라우저 런타임 없는 네이티브 속도.** `25 MiB` 미만의 단일 Rust 바이너리가 OS와 직접 통신하며 Electron과 GPU가 필요 없습니다.
 - **기존 워크플로우에 바로 연결.** stdio MCP로 6개 호스트에 연결하거나 설치된 CLI를 실행하고, `Ollama`로 오프라인 실행할 수 있습니다.
 
 ---
@@ -57,7 +57,7 @@ Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SK
 ```sh
 # Linux 또는 macOS(Linux 배포본은 Wayland 지원 포함)
 curl -fsSL https://deskdive.dev/install.sh | sh
-# 소스 빌드(v0.5.1, Rust 1.89+, Linux는 --features wayland 추가)
+# 소스 빌드(v0.5.2, Rust 1.89+, Linux는 --features wayland 추가)
 cargo install --locked --git https://github.com/lymvista/DeskDive
 ```
 
@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>v0.5.1 직접 다운로드, SHA256SUMS 검증 및 OS 첫 실행 안내</summary>
+<summary>v0.5.2 직접 다운로드, SHA256SUMS 검증 및 OS 첫 실행 안내</summary>
 
 | 플랫폼 | 아카이브(`SHA256SUMS` 포함) | 타깃 트리플 |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: 정식 서명 준비 기간에는 GitHub Actions 빌드를 체크섬과 함께 제공합니다. 확인 대상: [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**: 정식 서명 준비 기간에는 GitHub Actions 빌드를 체크섬과 함께 제공합니다. 확인 대상: [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**: 아직 서명·공증되지 않았습니다. 체크섬 확인 후 `xattr -d com.apple.quarantine "$(command -v deskdive)"`를 실행하고 화면 기록·손쉬운 사용 권한을 부여하세요. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: `--features wayland` 포함, `GLIBC 2.39`(Ubuntu 24.04) 기준. KDE Plasma는 최초 1회 `deskdive register`가 필요합니다. [docs/wayland.md](../../docs/wayland.md)
 - 공식 다운로드는 GitHub Releases와 `deskdive.dev`뿐입니다. 서명 상태: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![DeskDive 공식 릴리스 바이너리 크기 및 플랫폼 측정값](../../assets/deskdive-benchmarks.png)
 
-공식 릴리스 바이너리 크기는 **`14.4-18.8 MiB`**이며 모두 상한 `21 MiB` 미만입니다.
+공식 릴리스 바이너리 크기는 **`14.8-19.5 MiB`**이며 모두 상한 `25 MiB` 미만입니다.
 
 | 플랫폼 | 바이너리 크기 | 측정 요약 | 지원 범위 |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답 | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` 배율 | 캡처 전용; 네이티브 입력 실기기 대기 |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` 해제, `60.7 ms` Vision OCR | 네이티브 캡처 및 배율; USB HID 미측정 |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` Escape 해제, `69.1 ms` UIA 포커스 확인 | 네이티브 캡처·입력; 세부 한계는 문서 참고 |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답 | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` 배율 | 캡처 전용; 네이티브 입력 실기기 대기 |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` 해제, `60.7 ms` Vision OCR | 네이티브 캡처 및 배율; USB HID 미측정 |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` Escape 해제, `69.1 ms` UIA 포커스 확인 | 네이티브 캡처·입력; 세부 한계는 문서 참고 |
 
 전체 빌드 표, 테스트 내역, 하드웨어 한계: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 
@@ -158,7 +158,7 @@ DeskDive는 안전 검사를 모델 바깥에 둡니다. UI, CLI, MCP 호스트,
 | 모델 | 5개 역할에서 로컬/클라우드 모델 자유 교체 | OpenAI 모델 전용 |
 | 플랫폼 | Linux(X11 및 Wayland), macOS, Windows | macOS·Windows ChatGPT 앱(Linux 없음) |
 | 인터페이스 | 8개 언어 TUI, 18/19 CLI(`--json`), MCP, `agent_shell` | 일반 데스크톱 앱 UI |
-| 배포 | 단일 바이너리(`<= 21 MiB`), 자체 키/로컬 | 구독 플랜(날짜별 페이지 참고) |
+| 배포 | 단일 바이너리(`<= 25 MiB`), 자체 키/로컬 | 구독 플랜(날짜별 페이지 참고) |
 
 날짜별 가격·지역 제한·비교: [비교](https://deskdive.dev/openai-skydive-alternative/) · [비용 계산](https://deskdive.dev/skydive-cost-math/) · [EEA/UK/CH](https://deskdive.dev/openai-skydive-alternative-eu-uk/).
 

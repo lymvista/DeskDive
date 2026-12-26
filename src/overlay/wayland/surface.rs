@@ -28,6 +28,7 @@ use wayland_protocols::wp::viewporter::client::{
 pub(super) struct Shell {
     compositor: WlCompositor,
     shell: ZwlrLayerShellV1,
+    pub(super) keyboard: bool,
     shm: WlShm,
     viewporter: Option<WpViewporter>,
     kwin_display: Option<WlDisplay>,
@@ -38,6 +39,7 @@ impl Shell {
     pub fn bind(display: &Display) -> ResultOf<Self> {
         let missing = |name| OverlayError::Unavailable(format!("compositor lacks {name}"));
         Ok(Self {
+            keyboard: false,
             shell: display
                 .bind()
                 .ok_or_else(|| missing("zwlr_layer_shell_v1"))?,
@@ -53,6 +55,11 @@ impl Shell {
             qh: display.queue.handle(),
         })
     }
+
+    pub fn enable_keyboard(&mut self, requested: bool) -> bool {
+        self.keyboard = requested && self.shell.version() >= 4;
+        self.keyboard
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,6 +68,19 @@ pub(super) enum Role {
     Pill,
     Companion,
     Panel,
+}
+
+pub(super) fn keyboard_mode(
+    requested: bool,
+    version: u32,
+    role: Role,
+    interactive: bool,
+) -> KeyboardInteractivity {
+    if requested && version >= 4 && role == Role::Pill && interactive {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::None
+    }
 }
 
 pub(super) struct Plane {
@@ -373,6 +393,11 @@ impl Plane {
         !self.dirty
     }
 
+    pub fn editor_id(&self) -> Option<wayland_client::backend::ObjectId> {
+        let surface = self.surface.as_ref()?;
+        (self.role == Role::Pill && surface.input.is_some()).then(|| surface.wl.id())
+    }
+
     pub fn frame_ready(&self) -> bool {
         self.mapped()
             && self
@@ -517,6 +542,7 @@ impl Configure {
 struct Surface {
     wl: WlSurface,
     layer: ZwlrLayerSurfaceV1,
+    role: Role,
     viewport: Option<WpViewport>,
     configure: Arc<Mutex<Configure>>,
     ready: Arc<AtomicBool>,
@@ -535,6 +561,8 @@ impl Surface {
             Role::Companion => "deskdive-companion",
             Role::Panel => "deskdive-panel",
         };
+        // On niri a fullscreen application can cover the top layer. Keep
+        // annotations and controls visible together on the overlay layer.
         let layer = shell.shell.get_layer_surface(
             &wl,
             Some(&screen.output),
@@ -544,7 +572,6 @@ impl Surface {
             configure.clone(),
         );
         layer.set_exclusive_zone(if role == Role::Canvas { -1 } else { 0 });
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
         let viewport = shell
             .viewporter
             .as_ref()
@@ -552,6 +579,7 @@ impl Surface {
         let mut surface = Self {
             wl,
             layer,
+            role,
             viewport,
             configure,
             ready: Arc::new(AtomicBool::new(true)),
@@ -565,6 +593,14 @@ impl Surface {
     }
 
     fn region(&mut self, shell: &Shell, input: Option<InputShape>) {
+        // The initial all-edges probe, trusted presentations and canvases
+        // have empty input regions and must never gain keyboard focus.
+        self.layer.set_keyboard_interactivity(keyboard_mode(
+            shell.keyboard,
+            self.layer.version(),
+            self.role,
+            input.is_some(),
+        ));
         let region = shell.compositor.create_region(&shell.qh, ());
         if let Some(mask) = input {
             let logical = self.placement.unwrap().bounds;
@@ -689,6 +725,7 @@ fn resize_waits_for_its_own_configure_before_upload() -> ResultOf<()> {
     let qh = queue.handle();
     let registry = conn.display().get_registry(&qh, ());
     let shell = Shell {
+        keyboard: false,
         compositor: registry.bind(1, 4, &qh, ()),
         shell: registry.bind(2, 3, &qh, ()),
         shm: registry.bind(3, 1, &qh, ()),

@@ -11,9 +11,8 @@
 //! 4. Asking the user ([`ask`]), when a terminal is available
 //!
 //! Detection says what the desktop *is*. [`Control`] says which backend DeskDive
-//! can drive on it today. They differ on a Wayland desktop with XWayland: until
-//! native Wayland control exists, it is still driven through XWayland, as it
-//! always has been. Both come out of [`resolve`], so `run`, `mcp`, `bench`,
+//! can drive on it today. Most mixed sessions retain the XWayland backend.
+//! Both come out of [`resolve`], so `run`, `mcp`, `bench`,
 //! `doctor` and the overlay all make the same decision.
 //!
 //! This module never prompts by itself. The binary decides when asking is safe,
@@ -315,15 +314,34 @@ pub struct Control {
     pub note: Option<&'static str>,
 }
 
-const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. Native Wayland \
-    control is capture-only for now. Try it with --session wayland.";
+const XWAYLAND_NOTE: &str = "Wayland desktop, driving its XWayland windows. \
+    Select native Wayland with --session wayland.";
 
 pub(crate) const NO_WAYLAND_BUILD: &str = "this build has no Wayland support. Rebuild with \
     --features wayland, or use --session x11 to drive XWayland windows only";
 
-/// Native Wayland is capture-only, so a Wayland session that also offers
-/// XWayland keeps using X11 unless the user chose Wayland. That is what
-/// DeskDive did before sessions were detected.
+/// The current desktop takes precedence over an inherited IPC socket.
+pub(crate) fn niri(probe: &impl Probe) -> bool {
+    let named = |value: &str| {
+        value
+            .split(':')
+            .any(|part| part.trim().eq_ignore_ascii_case("niri"))
+    };
+    if let Some(current) = probe
+        .var("XDG_CURRENT_DESKTOP")
+        .filter(|v| !v.trim().is_empty())
+    {
+        return named(&current);
+    }
+    probe.var("SWAYSOCK").is_none()
+        && probe.var("HYPRLAND_INSTANCE_SIGNATURE").is_none()
+        && (probe
+            .var("NIRI_SOCKET")
+            .is_some_and(|v| !v.trim().is_empty())
+            || probe.var("DESKTOP_SESSION").is_some_and(|v| named(&v)))
+}
+
+/// Prefer niri's native display for capture and layer-shell when built.
 pub fn control_with(
     probe: &impl Probe,
     session: Session,
@@ -339,6 +357,7 @@ pub fn control_with(
             // Only a guess is second-guessed. When the user chose Wayland, X11
             // is never consulted: a hung X server must not stall that choice.
             let xwayland = matches!(how, How::Detected(_))
+                && !(wayland_built && niri(probe))
                 && probe
                     .var("DISPLAY")
                     .is_some_and(|d| probe.x11_reachable(&d));
@@ -796,6 +815,41 @@ mod tests {
             } => (session, control),
             other => panic!("expected a ready session, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn niri_prefers_the_native_backend_even_beside_xwayland() {
+        for (key, value) in [
+            ("XDG_CURRENT_DESKTOP", " Niri:GNOME"),
+            ("DESKTOP_SESSION", "niri"),
+            ("NIRI_SOCKET", "/run/user/1000/niri.sock"),
+        ] {
+            let mut probe = hyprland();
+            probe.vars.insert(key, value);
+            assert_eq!(
+                ready(resolve_with(&probe, None, None, true)).1.backend,
+                Session::Wayland
+            );
+            assert_eq!(
+                ready(resolve_with(&probe, None, None, false)).1.backend,
+                Session::X11
+            );
+            assert_eq!(
+                ready(resolve_with(&probe, Some(Session::X11), None, true))
+                    .1
+                    .backend,
+                Session::X11
+            );
+        }
+        let mut other = hyprland();
+        other.vars.insert("XDG_CURRENT_DESKTOP", "not-niri");
+        other
+            .vars
+            .insert("NIRI_SOCKET", "/run/user/1000/stale.sock");
+        assert_eq!(
+            ready(resolve_with(&other, None, None, true)).1.backend,
+            Session::X11
+        );
     }
 
     #[test]

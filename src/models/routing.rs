@@ -104,6 +104,10 @@ impl RoutingConfig {
 }
 
 fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
+    if matches!(profile.adapter.as_str(), "gemini-http" | "gemini-live") {
+        let live = (profile.adapter == "gemini-live").then(brain::Vision::default);
+        brain::gemini_http::generation_config(profile, live)?;
+    }
     if let Some(name) = &profile.api_key_env
         && (name.is_empty()
             || name.starts_with(|c: char| c.is_ascii_digit())
@@ -120,6 +124,14 @@ fn validate(profile: &ProfileConfig) -> Result<(), ModelError> {
 }
 
 impl ProfileConfig {
+    pub(crate) fn apply_grounding(&mut self, control: &ControlSettings) {
+        self.grounding_space = control.grounding_space;
+        self.grounding_max_tokens = control.grounding_max_tokens;
+        self.vision_format = control.vision_format;
+        self.grounding_format = control.grounding_format;
+        self.grounding_refine = control.grounding_refine;
+    }
+
     fn new(adapter: &str) -> Self {
         Self {
             adapter: adapter.into(),
@@ -182,7 +194,9 @@ impl ProfileConfig {
                 }
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
-                "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-http" | "gemini-decisions" => {
+                    Some("https://generativelanguage.googleapis.com")
+                }
                 "openai-compat"
                 | "openai-responses"
                 | "openai-decisions"
@@ -257,7 +271,7 @@ pub(crate) async fn probe_socket(
                 let (_, model) = brain::gemini_live::route(profile)?;
                 let setup = serde_json::json!({"setup":{
                     "model":format!("models/{model}"),
-                    "generationConfig":brain::gemini_live::generation_config(vision)?
+                    "generationConfig":brain::gemini_http::generation_config(profile, Some(vision))?
                 }});
                 send(&mut socket, setup).await?;
                 let ack = receive_live(&mut socket).await?;
@@ -590,6 +604,9 @@ impl super::RoutePlan {
             route.project_provider(&mut provider);
             let vision = brain::Vision::from(&provider);
             let mut profile = provider.profile();
+            if route.role == super::CapabilityRole::Motor {
+                profile.apply_grounding(&app.control);
+            }
             profile.adapter = match (route.protocol, route.engine) {
                 (WireProtocol::OpenAiChat, EnginePresetId::DeepSeek) => "deepseek-chat",
                 (protocol, _) => protocol.profile_adapter(),
@@ -754,37 +771,71 @@ fn assemble_bundle(
     let key = brain_route.key();
     let billing = brain_route.billing.clone();
     let vision = brain_route.vision.clone();
-    let protocol = brain_route
-        .billing
-        .route()
-        .map(|r| r.protocol)
-        .or_else(|| WireProtocol::from_name(&brain_profile.adapter));
-    let live = matches!(
-        protocol,
-        Some(
-            WireProtocol::GeminiLive
-                | WireProtocol::DashScopeRealtime
-                | WireProtocol::OpenAiRealtime
-                | WireProtocol::Aggregate
-        )
+    let protocol =
+        brain_route.billing.route().map(|r| r.protocol).or_else(|| {
+            match brain_profile.adapter.as_str() {
+                "deepseek-chat" | "cerebras" => Some(WireProtocol::OpenAiChat),
+                name => WireProtocol::from_name(name),
+            }
+        });
+    let mut declared = billing.route().map_or_else(
+        || {
+            protocol
+                .map(|p| p.brain_declaration(brain_profile.tools, brain_profile.duplex))
+                .unwrap_or_default()
+        },
+        |route| route.capabilities.declared,
     );
+    if brain_profile.tools == Some(false)
+        || billing
+            .route()
+            .is_some_and(|r| !r.capabilities.structured_tools)
+    {
+        declared.structured_tools = super::StructuredTools::None;
+    }
     let brain: Arc<dyn Brain> = match protocol {
+        // The legacy gateway always advertises actions in its Brain envelope.
+        Some(WireProtocol::Aggregate)
+            if declared.structured_tools == super::StructuredTools::None =>
+        {
+            return Err(ModelError::Config(
+                "Aggregate Brain requires structured tools".into(),
+            ));
+        }
         Some(WireProtocol::Aggregate) => brain_route
             .gateway
             .as_ref()
             .unwrap()
             .brain(motor_mode, blocks),
-        Some(WireProtocol::OpenAiRealtime) => Arc::new(
-            wire::realtime::OpenAiRealtime::client(&brain_profile, key, motor_mode, false)?
-                .routed(billing, blocks),
-        ),
+        Some(WireProtocol::OpenAiRealtime) => {
+            Arc::new(
+                wire::realtime::OpenAiRealtime::client(&brain_profile, key, motor_mode, false)?
+                    .routed(billing, blocks, declared.structured_tools),
+            )
+        }
         Some(WireProtocol::DashScopeRealtime) => Arc::new(
             brain::qwen_omni_realtime::DashScopeRealtime::client(&brain_profile, key, motor_mode)?
-                .routed(billing, blocks),
+                .routed(billing, blocks, declared.structured_tools),
         ),
-        Some(WireProtocol::GeminiLive) => Arc::new(
-            brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode, vision)?
-                .routed(billing, blocks),
+        Some(WireProtocol::GeminiLive) => {
+            Arc::new(
+                brain::gemini_live::Live::with_motor(&brain_profile, key, motor_mode, vision)?
+                    .routed(billing, blocks, declared.structured_tools),
+            )
+        }
+        Some(WireProtocol::VllmOmniRealtime) => Arc::new(
+            wire::vllm_omni::client(&brain_profile, key, motor_mode)?.routed(
+                billing,
+                blocks,
+                declared.structured_tools,
+            ),
+        ),
+        Some(WireProtocol::SglangOmniRealtime) => Arc::new(
+            wire::sglang_omni::client(&brain_profile, key, motor_mode)?.routed(
+                billing,
+                blocks,
+                declared.structured_tools,
+            ),
         ),
         Some(WireProtocol::GeminiHttp) => brain_route.http_brain(
             brain::gemini_http::GeminiHttp::wire(&brain_profile, key)?,
@@ -831,16 +882,16 @@ fn assemble_bundle(
                 &motor_profile,
                 motor_route.key(),
                 motor_route.billing.clone(),
-                control.and_then(|settings| settings.grounding_space),
             )?,
         },
         capabilities: ModelCapabilities {
             speech_input: speech_profile.adapter != "disabled",
-            brain_audio_input: live,
-            brain_audio_output: live,
-            brain_video: live,
+            brain_audio_input: declared.audio_input.is_some(),
+            brain_audio_output: declared.audio_output.is_some(),
+            brain_video: declared.vision_input == super::VisionInput::Streaming,
             continuous_motor: matches!(motor_profile.adapter.as_str(), "vla-msgpack" | "aggregate"),
             visual_verification,
+            declared,
         },
     })
 }
@@ -848,6 +899,50 @@ fn assemble_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_compatibility_projection_keeps_grounding_settings_on_the_motor_only() {
+        let config = RoutingConfig::from_toml_str(
+            r#"
+            version=1
+            [routing]
+            brain="local"
+            motor="local"
+            [providers.local]
+            kind="openai-compat"
+            model="fixture"
+            endpoint="http://127.0.0.1:8001/v1"
+            [control]
+            grounding_space="pixel"
+            grounding_max_tokens=64
+            vision_format="jpeg"
+            grounding_format="answer_tag"
+            grounding_refine="auto"
+        "#,
+        )
+        .unwrap();
+        let motor = &config.profiles[&config.routing.motor];
+        assert_eq!(
+            motor.grounding_space,
+            Some(crate::config::GroundingSpace::Pixel)
+        );
+        assert_eq!(motor.grounding_max_tokens, Some(64));
+        assert_eq!(
+            motor.vision_format,
+            Some(crate::config::VisionImageFormat::Jpeg)
+        );
+        assert_eq!(
+            motor.grounding_format,
+            Some(crate::config::GroundingReplyFormat::AnswerTag)
+        );
+        assert_eq!(
+            motor.grounding_refine,
+            Some(crate::config::GroundingRefineMode::Auto)
+        );
+        let brain = &config.profiles[&config.routing.brain];
+        assert!(brain.grounding_space.is_none());
+        assert!(brain.grounding_max_tokens.is_none());
+    }
 
     #[test]
     fn resolved_credentials_are_redacted() {

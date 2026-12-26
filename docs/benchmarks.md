@@ -4,7 +4,7 @@ All `v0.5.0` release measurements below come from verified stripped builds (`lto
 
 ## Release binary sizes (`v0.5.0`, fat-LTO stripped)
 
-All platforms share a single **`<= 21 MiB` (`22,020,096 B`)** unpacked stripped binary ceiling. Attribution review triggers above `19 MiB` or `+2 MiB` net growth over `v0.4.2`.
+Starting with `v0.5.2`, all platforms share a single **`<= 25 MiB` (`26,214,400 B`)** unpacked stripped binary ceiling (attribution review triggers above `22 MiB` / `23,068,672 B` or `+2 MiB` net growth vs `v0.5.1`). The historical `v0.5.0` and `v0.5.1` tables below were enforced against the prior `<= 21 MiB` (`22,020,096 B`) ceiling.
 
 | Target | Stripped Bytes | MiB | Aligned `v0.4.2` Base | Delta vs `v0.4.2` | Headroom Below `21 MiB` |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -15,7 +15,19 @@ All platforms share a single **`<= 21 MiB` (`22,020,096 B`)** unpacked stripped 
 | **Windows x64** (`x86_64-pc-windows-gnu`, ref build; official release ships `msvc`) | `15,929,344` | `15.191` | `12,515,328` | `+3,414,016` (`+3.256 MiB`) | `6,090,752` (`5.809 MiB`) |
 | **macOS Apple Silicon** (`aarch64-apple-darwin`) | `15,039,024` | `14.342` | `11,756,616` | `+3,282,408` (`+3.130 MiB`) | `6,981,072` (`6.658 MiB`) |
 
-Official CI-only targets (`aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) are enforced against the same `22,020,096 B` unpacked ceiling in Release CI before artifact publication.
+Official CI-only targets (`aarch64-unknown-linux-gnu`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`) are enforced against the active unpacked ceiling in Release CI (`26,214,400 B` starting in `v0.5.2`; `22,020,096 B` for `v0.5.0` and `v0.5.1`) before artifact publication.
+
+### Official `v0.5.2` Release artifacts (commit `629a2292`)
+
+| Target | Archive | Archive Bytes | Unpacked Bytes | Unpacked MiB | Headroom Below `25 MiB` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Windows x64** (`x86_64-pc-windows-msvc`) | `deskdive-x86_64-pc-windows-msvc.zip` | `8,414,309` | `20,448,256` | `19.501` | `5,766,144` (`5.499 MiB`) |
+| **Linux x86_64** (`--features wayland`) | `deskdive-x86_64-unknown-linux-gnu.tar.gz` | `8,785,827` | `19,407,600` | `18.509` | `6,806,800` (`6.491 MiB`) |
+| **Linux ARM64** (`--features wayland`) | `deskdive-aarch64-unknown-linux-gnu.tar.gz` | `8,253,997` | `17,376,008` | `16.571` | `8,838,392` (`8.429 MiB`) |
+| **macOS Intel** (`x86_64-apple-darwin`) | `deskdive-x86_64-apple-darwin.tar.gz` | `7,733,989` | `16,646,736` | `15.876` | `9,567,664` (`9.124 MiB`) |
+| **macOS Apple Silicon** (`aarch64-apple-darwin`) | `deskdive-aarch64-apple-darwin.tar.gz` | `7,286,811` | `15,519,360` | `14.800` | `10,695,040` (`10.200 MiB`) |
+
+`SHA256SUMS` (`522 B`) verifies all five archives on `https://github.com/lymvista/DeskDive/releases/tag/v0.5.2`. Windows x64, Linux x64, Linux ARM64, and macOS Intel archives were built by GitHub Actions run `51964559292`; macOS Apple Silicon (`aarch64-apple-darwin`) was built natively on Apple Silicon from tag `v0.5.2` (`MACOSX_DEPLOYMENT_TARGET=11.0`, `rustc 1.100.1`) after hosted ARM64 macOS CI jobs were cancelled prior to step execution. Windows `x86_64-pc-windows-msvc` PE metadata verified as `DeskDive / deskdive.exe / 0.5.2.0`.
 
 ### Official `v0.5.1` Release artifacts (commit `9a5fb901`)
 

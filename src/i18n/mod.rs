@@ -17,10 +17,11 @@ pub enum Locale {
     PtBr,
     Ru,
     De,
+    Tr,
 }
 
 impl Locale {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::En,
         Self::ZhCn,
         Self::Ja,
@@ -29,6 +30,7 @@ impl Locale {
         Self::PtBr,
         Self::Ru,
         Self::De,
+        Self::Tr,
     ];
 
     pub fn tag(self) -> &'static str {
@@ -41,6 +43,7 @@ impl Locale {
             Self::PtBr => "pt-BR",
             Self::Ru => "ru",
             Self::De => "de",
+            Self::Tr => "tr",
         }
     }
 
@@ -54,6 +57,7 @@ impl Locale {
             Self::PtBr => "Português (BR)",
             Self::Ru => "Русский",
             Self::De => "Deutsch",
+            Self::Tr => "Türkçe",
         }
     }
 
@@ -67,6 +71,7 @@ impl Locale {
             Self::PtBr => "Portuguese (BR)",
             Self::Ru => "Russian",
             Self::De => "German",
+            Self::Tr => "Turkish",
         }
     }
 
@@ -81,6 +86,7 @@ impl Locale {
             "pt" => Some(Self::PtBr),
             "ru" => Some(Self::Ru),
             "de" => Some(Self::De),
+            "tr" => Some(Self::Tr),
             _ => None,
         }
     }
@@ -161,6 +167,8 @@ msg_keys! {
     PhaseScrolling,
     PhaseTyping,
     PhaseChecking,
+    PhaseWaiting,
+    PhaseBackground,
     TuiMemoryAdd,
     TuiMemoryForget,
     TuiMemoryReload,
@@ -654,18 +662,18 @@ impl I18nCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
     use unicode_width::UnicodeWidthStr;
 
-    fn slots(s: &str) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+    fn slots(s: &str) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
         let bytes = s.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'{'
                 && let Some(end) = bytes[i..].iter().position(|&b| b == b'}')
             {
-                out.insert(s[i..=i + end].to_string());
+                *out.entry(s[i..=i + end].to_string()).or_default() += 1;
                 i += end + 1;
                 continue;
             }
@@ -675,9 +683,15 @@ mod tests {
     }
 
     #[test]
+    fn slots_check_uses_multiset_counts() {
+        assert_ne!(slots("{} {}"), slots("{}"));
+        assert_eq!(slots("{a} {b} {a}"), slots("{b} {a} {a}"));
+    }
+
+    #[test]
     fn all_485_keys_have_clean_translations_and_ascii_fallbacks() {
-        assert_eq!(Locale::ALL.len(), 8);
-        assert_eq!(MsgKey::ALL.len(), 476);
+        assert_eq!(Locale::ALL.len(), 9);
+        assert_eq!(MsgKey::ALL.len(), 478);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

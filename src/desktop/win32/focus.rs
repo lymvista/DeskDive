@@ -53,7 +53,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn is_window_cloaked(hwnd: HWND) -> bool {
+pub(super) fn is_window_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     let hr = unsafe {
         DwmGetWindowAttribute(

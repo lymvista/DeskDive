@@ -103,7 +103,7 @@ fn parse_frames(output: &[u8]) -> Vec<Value> {
 
 #[tokio::test]
 async fn standalone_handoff_drops_queued_image_behind_status() {
-    let replies = queued_handoff_replies(None, false).await;
+    let replies = queued_handoff_replies(None, false, false).await;
     assert_eq!(replies.len(), 3);
     assert_eq!(replies[1]["id"], 2);
     assert_eq!(replies[1]["error"]["code"], -32000);
@@ -112,7 +112,7 @@ async fn standalone_handoff_drops_queued_image_behind_status() {
 #[tokio::test]
 async fn standalone_handoff_preserves_queued_action_receipt_without_observation() {
     for policy in ["automatic", "client_managed"] {
-        let replies = queued_handoff_replies(Some(policy), false).await;
+        let replies = queued_handoff_replies(Some(policy), false, false).await;
         check_retired_receipt(&replies, policy);
     }
 }
@@ -120,10 +120,25 @@ async fn standalone_handoff_preserves_queued_action_receipt_without_observation(
 #[tokio::test]
 async fn attached_handoff_retires_stdout_before_ready_and_preserves_receipts() {
     for policy in ["automatic", "client_managed"] {
-        let replies = queued_handoff_replies(Some(policy), true).await;
+        let replies = queued_handoff_replies(Some(policy), true, false).await;
         assert_eq!(replies[1]["error"]["code"], -32000);
         check_retired_receipt(&replies, policy);
     }
+}
+
+#[tokio::test]
+async fn pooled_handoff_preserves_receipt_scope_and_removes_the_inline_active_window() {
+    let replies = queued_handoff_replies(Some("client_managed"), false, true).await;
+    let handle = &replies[0]["result"]["_meta"]["state_handle"];
+    assert!(handle.is_string());
+    assert_eq!(replies[1]["error"]["data"]["state_handle"], *handle);
+    let receipt = &replies[2]["result"];
+    assert_eq!(receipt["_meta"]["state_handle"], *handle);
+    assert_eq!(receipt["resultType"], "complete");
+    let data = &receipt["structuredContent"];
+    assert_eq!(data["status"], "applied_unverified");
+    assert!(data.get("observation").is_none());
+    assert!(data.get("active_window").is_none());
 }
 
 fn check_retired_receipt(replies: &[Value], policy: &str) {
@@ -155,16 +170,17 @@ fn check_retired_receipt(replies: &[Value], policy: &str) {
     }
 }
 
-async fn queued_handoff_replies(policy: Option<&str>, attached: bool) -> Vec<Value> {
+async fn queued_handoff_replies(policy: Option<&str>, attached: bool, pooled: bool) -> Vec<Value> {
     use deskdive::{desktop::TextEntryEvidence, mcp::serve_rw_standalone};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, duplex};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex};
     let io = Arc::new(Harness {
         entry: Some(TextEntryEvidence::Protected),
         ..Default::default()
     });
     let control = io.start().await;
     let (mut stdin, input) = duplex(4096);
-    let (mut stdout, output) = duplex(64);
+    let (stdout, output) = duplex(64);
+    let mut stdout = BufReader::new(stdout);
     let dir = tempfile::tempdir().unwrap();
     let (server, ipc) = ipc_peer(&control, dir.path());
     let listener = attached.then(|| spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap());
@@ -187,6 +203,14 @@ async fn queued_handoff_replies(policy: Option<&str>, attached: bool) -> Vec<Val
         calls.push(act);
     }
     calls.push(call(4, "desktop_act", json!({"action":{"text":"private"}})));
+    if pooled {
+        let observe = stateless(call(0, "desktop_observe", json!({})));
+        stdin.write_all(&request_lines(&[observe])).await.unwrap();
+        let mut first = String::new();
+        stdout.read_line(&mut first).await.unwrap();
+        let handle = &observed(&serde_json::from_str(&first).unwrap())["state_handle"];
+        calls = calls.into_iter().map(|call| scoped(handle, call)).collect();
+    }
     stdin.write_all(&request_lines(&calls)).await.unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while control
@@ -566,6 +590,324 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
 
 fn call(id: i64, name: &str, arguments: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}})
+}
+
+fn stateless(mut request: Value) -> Value {
+    request["params"]["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+    request
+}
+
+fn scoped(handle: &Value, mut request: Value) -> Value {
+    request["params"]["arguments"]["state_handle"] = handle.clone();
+    stateless(request)
+}
+
+fn observed(reply: &Value) -> Value {
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    let data: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(data["state_handle"].is_string(), "{data}");
+    assert_eq!(result["_meta"]["state_handle"], data["state_handle"]);
+    data
+}
+
+#[tokio::test]
+async fn legacy_requests_cannot_borrow_a_stateless_view_or_review() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let send = async |request| dispatcher.dispatch(request).await.unwrap();
+    let observe = || call(1, "desktop_observe", json!({}));
+    let status = || call(3, "session_status", json!({}));
+    send(json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}})).await;
+    let view = observed(&send(stateless(observe())).await);
+    let legacy = send(status()).await;
+    assert!(legacy["result"]["structuredContent"]["observation_id"].is_null());
+    let action = point_scroll("client_managed", false);
+    let mut forged = action.clone();
+    forged["params"]["arguments"]["envelope"] = view["envelope"].clone();
+    let annotation = call(4, "overlay_annotate", json!({"shapes":[]}));
+    for request in [action, forged, annotation] {
+        let refused = send(request).await;
+        assert_eq!(refused["error"]["message"], "stale_context", "{refused}");
+    }
+    assert!(io.applied.lock().unwrap().is_empty());
+    let review = send(scoped(&view["state_handle"], review_request())).await;
+    assert!(
+        review["result"]["structuredContent"]["review_id"].is_number(),
+        "{review}"
+    );
+    let legacy = send(status()).await;
+    let data = &legacy["result"]["structuredContent"];
+    assert_eq!(data["state"], "reviewing");
+    assert!(data["review_id"].is_null());
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stateless_receipts_only_disclose_the_callers_last_observation() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let send = async |request| dispatcher.dispatch(request).await.unwrap();
+    let observe = || call(1, "desktop_observe", json!({}));
+    let view = observed(&send(stateless(observe())).await);
+    let handle = &view["state_handle"];
+    let result = send(scoped(handle, point_scroll("automatic", false))).await;
+    let data = &result["result"]["structuredContent"];
+    assert_eq!(data["status"], "verified", "{result}");
+    assert!(data["observation_id"].is_null(), "{result}");
+
+    let current = observed(&send(scoped(handle, observe())).await);
+    let mut action = point_scroll("client_managed", false);
+    action["params"]["arguments"]["request_id"] = "1".into();
+    let applied = send(scoped(handle, action)).await;
+    assert_eq!(
+        applied["result"]["structuredContent"]["observation_id"],
+        current["observation_id"]
+    );
+    observed(&send(scoped(handle, observe())).await);
+    let lookup = send(scoped(
+        handle,
+        call(3, "session_status", json!({"get_result":"1"})),
+    ))
+    .await;
+    let data = &lookup["result"]["structuredContent"];
+    assert_eq!(data["status"], "executed", "{lookup}");
+    assert!(data["observation_id"].is_null(), "{lookup}");
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn stateless_observation_binds_one_client_and_never_adopts_another_view() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let send = async |request| dispatcher.dispatch(request).await.unwrap();
+    let observe = || call(1, "desktop_observe", json!({}));
+    let first = observed(&send(stateless(observe())).await);
+    let second = observed(&send(stateless(observe())).await);
+    let a = &first["state_handle"];
+    let b = &second["state_handle"];
+    assert_ne!(a, b);
+    for handle in [a, b] {
+        let status = send(scoped(handle, call(2, "session_status", json!({})))).await;
+        let data = &status["result"]["structuredContent"];
+        assert_eq!(data["host_capabilities"]["client_scope"], *handle);
+        assert!(data["grant_owner"].is_null());
+        if handle == a {
+            assert_ne!(data["observation_id"], second["observation_id"]);
+        }
+    }
+    let mut action = point_scroll("client_managed", false);
+    action["params"]["arguments"]["request_id"] = "1".into();
+    for request in [
+        stateless(action.clone()),
+        scoped(&json!("invalid"), action.clone()),
+        scoped(&json!(uuid::Uuid::new_v4()), action.clone()),
+        scoped(
+            a,
+            call(
+                3,
+                "desktop_observe",
+                json!({"source":second["viewport"]["source"],
+            "roi":{"x":0,"y":10,"width":20,"height":20}}),
+            ),
+        ),
+        scoped(
+            a,
+            call(
+                4,
+                "desktop_observe",
+                json!({"since_observation_id":second["observation_id"]}),
+            ),
+        ),
+    ] {
+        let reply = send(request).await;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    let mut forged = point_scroll("client_managed", false);
+    forged["params"]["arguments"]["envelope"] = second["envelope"].clone();
+    let refused = send(scoped(a, forged)).await;
+    assert_eq!(refused["error"]["message"], "stale_context", "{refused}");
+    let stale = send(scoped(a, action.clone())).await;
+    assert_eq!(
+        stale["result"]["structuredContent"]["state"]["refused"], "stale_context",
+        "{stale}"
+    );
+    assert!(io.applied.lock().unwrap().is_empty());
+    let applied = send(scoped(b, action.clone())).await;
+    assert_eq!(
+        applied["result"]["structuredContent"]["status"], "executed",
+        "{applied}"
+    );
+    assert_eq!(send(scoped(b, action)).await, applied);
+    for (handle, original) in [(a, stale), (b, applied)] {
+        let lookup = send(scoped(
+            handle,
+            call(5, "session_status", json!({"get_result":"1"})),
+        ))
+        .await;
+        assert_eq!(lookup["result"], original["result"]);
+    }
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    assert!(io.checks.lock().unwrap().is_empty());
+    assert_eq!(io.captures.load(Ordering::Relaxed), 2);
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn restarted_owner_rejects_previous_handles_before_lookup_or_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let observe = || stateless(call(1, "desktop_observe", json!({})));
+    let original = Arc::new(Harness::default()).start().await;
+    let (server, ipc) = ipc_peer(&original, dir.path());
+    let endpoint = ipc.endpoint().to_owned();
+    let listener = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+    let old_host = IpcHost::new(ipc);
+    let old = Dispatcher::new(&old_host);
+    let previous = observed(&old.dispatch(observe()).await.unwrap());
+    server.cancellation_token().cancel();
+    listener.await.unwrap().unwrap();
+    original.stop().await.unwrap();
+
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let (server, _) = ipc_peer(&control, dir.path());
+    let listener = spawn_ipc_server(&endpoint, server.clone()).unwrap();
+    let host = IpcHost::new(Arc::new(LocalIpcClient::new(endpoint)));
+    let fresh = Dispatcher::new(&host);
+    let current = observed(&fresh.dispatch(observe()).await.unwrap());
+    assert_ne!(current["state_handle"], previous["state_handle"]);
+    for dispatcher in [&old, &fresh] {
+        for request in [
+            call(2, "session_stop", json!({})),
+            call(3, "session_status", json!({"get_result":"1"})),
+            call(4, "desktop_observe", json!({})),
+        ] {
+            let rejected = dispatcher
+                .dispatch(scoped(&previous["state_handle"], request))
+                .await
+                .unwrap();
+            assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        }
+    }
+    assert_eq!(io.captures.load(Ordering::Relaxed), 1);
+    assert_ne!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    old.retire().await;
+    fresh.retire().await;
+    server.cancellation_token().cancel();
+    listener.await.unwrap().unwrap();
+    control.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn stateless_expiry_and_session_reset_never_renew_a_handle() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let host = LocalHost::new(control.clone());
+    let dispatcher = Dispatcher::new(&host);
+    let send = async |request| dispatcher.dispatch(request).await.unwrap();
+    let observe = || call(1, "desktop_observe", json!({}));
+    let first = observed(&send(stateless(observe())).await);
+    tokio::time::advance(Duration::from_secs(10 * 60)).await;
+    let second = observed(&send(stateless(observe())).await);
+    tokio::time::advance(Duration::from_secs(6 * 60)).await;
+    let expired = send(scoped(&first["state_handle"], observe())).await;
+    assert_eq!(expired["error"]["code"], -32602);
+    let active = observed(&send(scoped(&second["state_handle"], observe())).await);
+    assert_eq!(active["state_handle"], second["state_handle"]);
+    host.reset_session().await.unwrap();
+    let old = &active["state_handle"];
+    let lookup = send(scoped(
+        old,
+        call(2, "session_status", json!({"get_result":"1"})),
+    ))
+    .await;
+    assert_eq!(lookup["error"]["code"], -32602, "{lookup}");
+    assert_eq!(send(scoped(old, observe())).await["error"]["code"], -32602);
+    let fresh = observed(&send(stateless(observe())).await);
+    assert_ne!(fresh["state_handle"], *old);
+    assert_eq!(io.captures.load(Ordering::Relaxed), 4);
+    dispatcher.retire().await;
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_and_request_metadata_do_not_change_legacy_tool_contracts() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list"});
+    let mut discover = stateless(json!({"jsonrpc":"2.0","id":1,"method":"server/discover"}));
+    discover["params"]["_meta"]["io.modelcontextprotocol/clientInfo"] =
+        json!({"name":"test","version":"1"});
+    let mut unsupported = stateless(list.clone());
+    unsupported["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2099-01-01".into();
+    let versions = json!(["2026-07-28", "2025-11-25"]);
+    let mut requests = vec![discover, unsupported, list.clone()];
+    for meta in [
+        Value::Null,
+        json!({}),
+        json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28"}),
+        json!({"io.modelcontextprotocol/clientCapabilities":{}}),
+        json!({"io.modelcontextprotocol/protocolVersion":1,"io.modelcontextprotocol/clientCapabilities":{}}),
+        json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":[]}),
+        json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test"}}),
+    ] {
+        let mut bad = call(3, "desktop_observe", json!({}));
+        bad["params"]["_meta"] = meta;
+        requests.push(bad);
+    }
+    let end = requests.len();
+    requests.extend([
+        stateless(list.clone()),
+        json!({"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}),
+        list,
+    ]);
+    let replies = exchange(&control, &requests).await;
+    assert_eq!(replies.len(), requests.len());
+    let result = &replies[0]["result"];
+    assert_eq!(result["supportedVersions"], versions);
+    assert!(result["capabilities"]["tools"].is_object());
+    assert_eq!(
+        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "deskdive"
+    );
+    assert_eq!(replies[1]["error"]["code"], -32022);
+    assert_eq!(replies[1]["error"]["data"]["supported"], versions);
+    assert_eq!(replies[1]["error"]["data"]["requested"], "2099-01-01");
+    for reply in &replies[2..end] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    assert_eq!(replies[end]["result"]["resultType"], "complete");
+    for tool in replies[end]["result"]["tools"].as_array().unwrap() {
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["properties"]["state_handle"]["type"], "string");
+        assert_eq!(
+            schema["required"]
+                .as_array()
+                .is_some_and(|keys| keys.contains(&json!("state_handle"))),
+            tool["name"] != "desktop_observe"
+        );
+    }
+    assert_eq!(replies[end + 1]["result"]["protocolVersion"], "2025-11-25");
+    let legacy = &replies[end + 2]["result"];
+    assert_eq!(legacy["tools"].as_array().unwrap().len(), 6);
+    assert!(!legacy.to_string().contains("state_handle"));
+    assert!(!legacy.to_string().contains("resultType"));
+    assert_eq!(io.captures.load(Ordering::Relaxed), 0);
+    control.stop().await.unwrap();
 }
 
 fn review_request() -> Value {
@@ -2034,6 +2376,8 @@ async fn point_feedback_is_independent_of_verification_on_both_transports() {
                     assert!(result.get("structuredContent").is_none());
                     assert_eq!(data["observation"]["observation_id"], 2);
                     assert_eq!(data["observation"]["bounds"]["x"], -20);
+                    assert_eq!(data["active_window"]["title"], "Draft");
+                    assert_eq!(data["active_window"], data["observation"]["active_window"]);
                     assert_eq!(content.len(), 2);
                     assert_eq!(content[1]["mimeType"], "image/jpeg");
                     let jpeg = STANDARD
@@ -2050,6 +2394,7 @@ async fn point_feedback_is_independent_of_verification_on_both_transports() {
                     assert_eq!(content.len(), 1);
                     assert_eq!(result["structuredContent"], data);
                     assert!(data.get("observation").is_none());
+                    assert!(data.get("active_window").is_none());
                 }
             }
         }
@@ -4378,6 +4723,303 @@ async fn recv_rpc(
 }
 
 #[tokio::test]
+async fn pooled_controller_serves_five_clients_and_twenty_requests_with_independent_watermarks() {
+    use deskdive::host::{ClientId, ExternalHost, ExternalRequest};
+    use std::collections::HashSet;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, duplex};
+
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (server, ipc) = ipc_peer(&control, dir.path());
+    let listener = spawn_ipc_server(ipc.endpoint(), server.clone()).unwrap();
+    let (client, transport) = duplex(64 * 1024);
+    let (read, write) = tokio::io::split(transport);
+    let mcp = tokio::spawn(serve_rw_over_ipc(ipc, BufReader::new(read), write));
+    let (read, mut writer) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    for id in 0..5 {
+        send_rpc(
+            &mut writer,
+            stateless(call(id, "desktop_observe", json!({}))),
+        )
+        .await;
+    }
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let data = observed(&recv_rpc(&mut lines).await);
+        assert!(!handles.contains(&data["state_handle"]));
+        handles.push(data["state_handle"].clone());
+    }
+
+    // Each directory reuses the same typed JSON-RPC IDs. Only the first client
+    // skips over the low end of the Owner's mutation ID range.
+    let mut pending = HashSet::new();
+    for id in 1..=4 {
+        for (index, handle) in handles.iter().enumerate() {
+            let sequence = if index == 0 { id + 100 } else { id };
+            pending.insert((handle.clone(), json!(id)));
+            let take = call(
+                id,
+                "session_status",
+                json!({"take_command":true,"request_id":sequence.to_string()}),
+            );
+            send_rpc(&mut writer, scoped(handle, take)).await;
+        }
+    }
+    for _ in 0..20 {
+        let reply = recv_rpc(&mut lines).await;
+        let result = &reply["result"];
+        assert!(
+            pending.remove(&(result["_meta"]["state_handle"].clone(), reply["id"].clone())),
+            "{reply}"
+        );
+        assert_eq!(
+            result["structuredContent"]["state"],
+            json!({"command":null})
+        );
+    }
+    for id in 1..=4 {
+        for handle in &handles {
+            let lookup = call(
+                id,
+                "session_status",
+                json!({"get_result":id.to_string(),"wait_ms":1000}),
+            );
+            send_rpc(&mut writer, scoped(handle, lookup)).await;
+        }
+    }
+    for _ in 0..20 {
+        let reply = recv_rpc(&mut lines).await;
+        let result = &reply["result"];
+        let handle = &result["_meta"]["state_handle"];
+        assert!(handles.contains(handle), "{reply}");
+        assert!(pending.insert((handle.clone(), reply["id"].clone())));
+        let state = &result["structuredContent"]["state"];
+        if handle == &handles[0] {
+            assert_eq!(state, &json!({"refused":"result_unavailable"}));
+        } else {
+            assert_eq!(state, &json!({"command":null}));
+        }
+    }
+    assert_eq!(io.captures.load(Ordering::Relaxed), 5);
+    assert!(io.applied.lock().unwrap().is_empty());
+    // Only this handle stays active past the controller's original idle deadline.
+    for minutes in [10, 6] {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(minutes * 60)).await;
+        tokio::time::resume();
+        let args = if minutes == 10 {
+            json!({"take_command":true, "request_id":"105"})
+        } else {
+            json!({})
+        };
+        send_rpc(
+            &mut writer,
+            scoped(&handles[0], call(8, "session_status", args)),
+        )
+        .await;
+        let status = recv_rpc(&mut lines).await;
+        assert_eq!(
+            status["result"]["_meta"]["state_handle"], handles[0],
+            "{status}"
+        );
+    }
+    send_rpc(
+        &mut writer,
+        scoped(&handles[1], call(9, "session_status", json!({}))),
+    )
+    .await;
+    assert_eq!(recv_rpc(&mut lines).await["error"]["code"], -32602);
+    writer.shutdown().await.unwrap();
+    mcp.await.unwrap().unwrap();
+    for handle in handles {
+        let client: ClientId = serde_json::from_value(handle).unwrap();
+        assert!(
+            server
+                .host()
+                .request(ExternalRequest::Capabilities { client })
+                .await
+                .is_err()
+        );
+    }
+    server.cancellation_token().cancel();
+    listener.await.unwrap().unwrap();
+    control.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pooled_in_flight_ids_cannot_replace_an_unfinished_action_or_stop_it() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let (mut writer, mut lines, task) = spawn_standalone_pipe(control.clone());
+    send_rpc(
+        &mut writer,
+        stateless(call(1, "desktop_observe", json!({}))),
+    )
+    .await;
+    let handle = &observed(&recv_rpc(&mut lines).await)["state_handle"];
+    let action = |id| {
+        scoped(
+            handle,
+            call(
+                id,
+                "desktop_act",
+                json!({
+                    "request_id":"11","action":{"text":"slow"}
+                }),
+            ),
+        )
+    };
+    send_rpc(&mut writer, action(2)).await;
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !io.trace.lock().unwrap().contains(&"holding") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    send_rpc(
+        &mut writer,
+        scoped(handle, call(2, "session_stop", json!({}))),
+    )
+    .await;
+    send_rpc(&mut writer, action(3)).await;
+    for (id, code) in [(2, -32600), (3, -32602)] {
+        let rejected = recv_rpc(&mut lines).await;
+        assert_eq!(rejected["id"], id);
+        assert_eq!(rejected["error"]["code"], code, "{rejected}");
+    }
+    assert_ne!(
+        control.status().await.unwrap().state,
+        SessionState::Terminated
+    );
+    send_rpc(
+        &mut writer,
+        scoped(handle, call(4, "session_stop", json!({}))),
+    )
+    .await;
+    assert_eq!(recv_rpc(&mut lines).await["id"], 2);
+    let stopped = recv_rpc(&mut lines).await;
+    assert_eq!(
+        stopped["result"]["structuredContent"]["state"], "terminated",
+        "{stopped}"
+    );
+    task.await.unwrap().unwrap();
+    assert!(io.applied.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pooled_waits_reject_collisions_and_cancel_only_with_the_matching_handle() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let (mut writer, mut lines, task) = spawn_standalone_pipe(control.clone());
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        send_rpc(
+            &mut writer,
+            stateless(call(1, "desktop_observe", json!({}))),
+        )
+        .await;
+        handles.push(observed(&recv_rpc(&mut lines).await)["state_handle"].clone());
+    }
+    let (other, owner) = (&handles[0], &handles[1]);
+    send_rpc(&mut writer, scoped(owner, review_request())).await;
+    let review = recv_rpc(&mut lines).await;
+    let review_id = review["result"]["structuredContent"]["review_id"]
+        .as_u64()
+        .unwrap();
+    for handle in [other, owner] {
+        send_rpc(
+            &mut writer,
+            scoped(handle, call(3, "session_status", json!({}))),
+        )
+        .await;
+        let status = recv_rpc(&mut lines).await;
+        assert_eq!(
+            status["result"]["structuredContent"]["review_id"].as_u64(),
+            (handle == owner).then_some(review_id)
+        );
+    }
+    let wait = |id| {
+        scoped(
+            owner,
+            call(
+                id,
+                "session_status",
+                json!({"get_result":"1","wait_ms":10000}),
+            ),
+        )
+    };
+    send_rpc(&mut writer, wait(7)).await;
+    send_rpc(&mut writer, wait(8)).await;
+    let cancel = |id: Value| json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}});
+    send_rpc(&mut writer, cancel(json!(7))).await;
+    send_rpc(&mut writer, stateless(cancel(json!(7)))).await;
+    let mut wrong = stateless(cancel(json!(7)));
+    wrong["params"]["state_handle"] = other.clone();
+    send_rpc(&mut writer, wrong).await;
+    let mut typed = stateless(cancel(json!("7")));
+    typed["params"]["state_handle"] = owner.clone();
+    send_rpc(&mut writer, typed).await;
+    send_rpc(
+        &mut writer,
+        scoped(owner, call(7, "session_status", json!({}))),
+    )
+    .await;
+    let conflict = recv_rpc(&mut lines).await;
+    assert_eq!(conflict["error"]["code"], -32600, "{conflict}");
+    assert_eq!(conflict["error"]["data"]["state_handle"], *owner);
+    send_rpc(
+        &mut writer,
+        scoped(
+            other,
+            call(
+                7,
+                "session_status",
+                json!({"get_result":"1","wait_ms":10000}),
+            ),
+        ),
+    )
+    .await;
+    let foreign = recv_rpc(&mut lines).await;
+    assert_eq!(foreign["result"]["_meta"]["state_handle"], *other);
+    assert_eq!(
+        foreign["result"]["structuredContent"]["state"]["refused"],
+        "result_unavailable"
+    );
+    let mut valid = stateless(cancel(json!(8)));
+    valid["params"]["_meta"]["state_handle"] = owner.clone();
+    send_rpc(&mut writer, valid).await;
+    send_rpc(
+        &mut writer,
+        scoped(owner, call(9, "session_status", json!({"get_result":"1"}))),
+    )
+    .await;
+    assert_eq!(recv_rpc(&mut lines).await["result"], review["result"]);
+    io.confirm(review_id);
+    let settled = recv_rpc(&mut lines).await;
+    assert_eq!(settled["id"], 7, "{settled}");
+    assert_eq!(settled["result"]["_meta"]["state_handle"], *owner);
+    assert_eq!(
+        settled["result"]["structuredContent"]["status"],
+        "applied_unverified"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 1);
+    send_rpc(
+        &mut writer,
+        scoped(owner, call(7, "session_stop", json!({}))),
+    )
+    .await;
+    assert_eq!(
+        recv_rpc(&mut lines).await["result"]["structuredContent"]["state"],
+        "terminated"
+    );
+    task.await.unwrap().unwrap();
+    assert!(lines.next_line().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn four_waits_share_a_review_and_cancellation_only_matches_the_typed_rpc_id() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
@@ -4998,6 +5640,10 @@ async fn workflow_images_are_ordered_and_only_the_terminal_frame_binds_the_next_
         let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(meta["outcome"]["completed_steps"], 4);
         assert_eq!(meta["observation"].is_object(), terminal);
+        assert_eq!(
+            meta.get("active_window"),
+            meta["observation"].get("active_window")
+        );
         for (i, step) in checkpoints.as_array().unwrap().iter().enumerate() {
             assert_eq!(meta["checkpoints"][i]["step"], *step);
         }

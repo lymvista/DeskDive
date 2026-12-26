@@ -16,6 +16,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::*;
+use crate::models::speech::PlaybackEcho;
 use crate::recording::audio::timestamp_ns;
 
 pub struct LinuxAudio {
@@ -24,6 +25,7 @@ pub struct LinuxAudio {
     pub(super) microphone: Option<String>,
     voice_state: Arc<Mutex<VoiceDeviceState>>,
     output: Mutex<Output>,
+    echo: PlaybackEcho,
     tap: Option<Arc<AudioTap>>,
 }
 
@@ -67,6 +69,7 @@ impl LinuxAudio {
             microphone: None,
             voice_state: Arc::default(),
             output: Mutex::default(),
+            echo: PlaybackEcho::default(),
             tap: None,
         }
     }
@@ -79,6 +82,10 @@ impl LinuxAudio {
             .as_ref()
             .is_some_and(|active| Arc::ptr_eq(active, &session))
         {
+            // The last pipe write may have raced the cancellation request.
+            if session.stop.is_cancelled() {
+                self.echo.interrupted();
+            }
             output.current = None;
         }
         result.map_err(AudioError::Playback)
@@ -108,7 +115,7 @@ impl AudioBackend for LinuxAudio {
             self.tap.clone(),
             self.voice_state.clone(),
         ));
-        capture_stream(rx)
+        self.echo.capture(capture_stream(rx))
     }
 
     fn voice_device_state(&self) -> VoiceDeviceState {
@@ -129,6 +136,7 @@ impl AudioBackend for LinuxAudio {
                             &self.aplay,
                             pcm,
                             self.tap.clone(),
+                            self.echo.clone(),
                         )?));
                         return Ok(());
                     };
@@ -154,6 +162,7 @@ impl AudioBackend for LinuxAudio {
                 let mut output = self.output.lock().unwrap();
                 output.generation += 1;
                 let Some(active) = &output.current else {
+                    self.echo.interrupted();
                     return Ok(());
                 };
                 active.stop.cancel();
@@ -322,7 +331,12 @@ async fn read_frames(
 }
 
 impl Session {
-    fn start(program: &Path, first: Pcm, tap: Option<Arc<AudioTap>>) -> Result<Self, AudioError> {
+    fn start(
+        program: &Path,
+        first: Pcm,
+        tap: Option<Arc<AudioTap>>,
+        echo: PlaybackEcho,
+    ) -> Result<Self, AudioError> {
         let mut child = command(program, "24000")
             .stdin(Stdio::piped())
             .spawn()
@@ -334,7 +348,7 @@ impl Session {
             tokio::select! {
                 biased;
                 _ = cancelled.cancelled() => child.kill().await,
-                result = write_frames(&mut child, first, rx, tap.as_deref()) => {
+                result = write_frames(&mut child, first, rx, tap.as_deref(), &echo) => {
                     if result.is_err() && child.id().is_some() {
                         let _ = child.kill().await;
                     }
@@ -364,6 +378,7 @@ async fn write_frames(
     mut frame: Pcm,
     mut rx: mpsc::Receiver<Pcm>,
     tap: Option<&AudioTap>,
+    echo: &PlaybackEcho,
 ) -> io::Result<()> {
     // Allow two 20 ms packet intervals before signalling EOF to aplay.
     const IDLE: Duration = Duration::from_millis(40);
@@ -378,6 +393,7 @@ async fn write_frames(
                 *bytes = sample.to_le_bytes();
             }
             stdin.write_all(&buffer[..samples.len() * 2]).await?;
+            echo.speaker(samples);
             if let Some(tap) = tap.filter(|tap| tap.is_active()) {
                 // Pipe acceptance gives a recording timestamp. aplay exposes
                 // no device cursor that could confirm what the user heard.
@@ -478,9 +494,15 @@ mod tests {
         assert!(broken, "pipe read end did not close after child exit");
         child.stdin = Some(pipe);
         let (_, rx) = mpsc::channel(1);
-        let error = write_frames(&mut child, vec![123; 480], rx, Some(&tap))
-            .await
-            .unwrap_err();
+        let error = write_frames(
+            &mut child,
+            vec![123; 480],
+            rx,
+            Some(&tap),
+            &PlaybackEcho::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert!(frames.try_recv().is_err());
     }

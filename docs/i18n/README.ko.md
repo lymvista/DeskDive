@@ -74,17 +74,17 @@ deskdive doctor --json
 ```
 
 <details>
-<summary>v0.5.1 직접 다운로드, SHA256SUMS 검증 및 OS 첫 실행 안내</summary>
+<summary>v0.5.2 직접 다운로드, SHA256SUMS 검증 및 OS 첫 실행 안내</summary>
 
 | 플랫폼 | 아카이브(`SHA256SUMS` 포함) | 타깃 트리플 |
 | --- | --- | --- |
-| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
-| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
-| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
-| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
-| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
+| Windows x64 | [`deskdive-x86_64-pc-windows-msvc.zip`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-pc-windows-msvc.zip) | `x86_64-pc-windows-msvc` |
+| macOS Apple Silicon | [`deskdive-aarch64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-apple-darwin.tar.gz) | `aarch64-apple-darwin` |
+| macOS Intel | [`deskdive-x86_64-apple-darwin.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-apple-darwin.tar.gz) | `x86_64-apple-darwin` |
+| Linux x86_64 | [`deskdive-x86_64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-x86_64-unknown-linux-gnu.tar.gz) | `x86_64-unknown-linux-gnu` |
+| Linux ARM64 | [`deskdive-aarch64-unknown-linux-gnu.tar.gz`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/deskdive-aarch64-unknown-linux-gnu.tar.gz) | `aarch64-unknown-linux-gnu` |
 
-- **Windows**: 정식 서명 준비 기간에는 GitHub Actions 빌드를 체크섬과 함께 제공합니다. 확인 대상: [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.1/SHA256SUMS)
+- **Windows**: 정식 서명 준비 기간에는 GitHub Actions 빌드를 체크섬과 함께 제공합니다. 확인 대상: [`SHA256SUMS`](https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS)
 - **macOS**: 아직 서명·공증되지 않았습니다. 체크섬 확인 후 `xattr -d com.apple.quarantine "$(command -v deskdive)"`를 실행하고 화면 기록·손쉬운 사용 권한을 부여하세요. [docs/macos.md](../../docs/macos.md)
 - **Linux X11 / Wayland**: `--features wayland` 포함, `GLIBC 2.39`(Ubuntu 24.04) 기준. KDE Plasma는 최초 1회 `deskdive register`가 필요합니다. [docs/wayland.md](../../docs/wayland.md)
 - 공식 다운로드는 GitHub Releases와 `deskdive.dev`뿐입니다. 서명 상태: [SECURITY.md](../../SECURITY.md#current-signing-and-audit-status)
@@ -116,14 +116,14 @@ deskdive doctor --json
 
 ![DeskDive 공식 릴리스 바이너리 크기 및 플랫폼 측정값](../../assets/deskdive-benchmarks.png)
 
-공식 릴리스 바이너리 크기는 **`14.4-18.8 MiB`**이며 모두 상한 `25 MiB` 미만입니다.
+공식 릴리스 바이너리 크기는 **`14.8-19.5 MiB`**이며 모두 상한 `25 MiB` 미만입니다.
 
 | 플랫폼 | 바이너리 크기 | 측정 요약 | 지원 범위 |
 | --- | --- | --- | --- |
-| **Linux X11** | `17.87 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답 | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
-| **Linux Wayland** | `17.87 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` 배율 | 캡처 전용; 네이티브 입력 실기기 대기 |
-| **macOS Apple Silicon** | `14.36 MiB` | `5.6-10.6 ms p50` 해제, `60.7 ms` Vision OCR | 네이티브 캡처 및 배율; USB HID 미측정 |
-| **Windows x64** | `18.76 MiB` | `2.6 ms` Escape 해제, `69.1 ms` UIA 포커스 확인 | 네이티브 캡처·입력; 세부 한계는 문서 참고 |
+| **Linux X11** | `18.51 MiB` | `5.74 ms` 1080p 캡처, `10.74 ms` Stop 응답 | 캡처·입력·HUD·로컬 Confirm 전체 지원 |
+| **Linux Wayland** | `18.51 MiB` | KWin `ScreenShot2` `21.24 ms`, Sway `1.0-1.5x` 배율 | 캡처 전용; 네이티브 입력 실기기 대기 |
+| **macOS Apple Silicon** | `14.80 MiB` | `5.6-10.6 ms p50` 해제, `60.7 ms` Vision OCR | 네이티브 캡처 및 배율; USB HID 미측정 |
+| **Windows x64** | `19.50 MiB` | `2.6 ms` Escape 해제, `69.1 ms` UIA 포커스 확인 | 네이티브 캡처·입력; 세부 한계는 문서 참고 |
 
 전체 빌드 표, 테스트 내역, 하드웨어 한계: [docs/benchmarks.md](../../docs/benchmarks.md) · [inside-deskdive](https://deskdive.dev/inside-deskdive/).
 

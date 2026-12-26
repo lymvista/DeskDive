@@ -390,34 +390,52 @@ struct Coverage {
 
 impl Coverage {
     fn check(&self) -> Result<(), DesktopError> {
+        struct Probe<'a> {
+            coverage: &'a Coverage,
+            block: Option<win32_plan::CoverageBlock>,
+        }
+
         unsafe extern "system" fn inspect(hwnd: HWND, data: LPARAM) -> i32 {
-            let source = unsafe { &*(data as *const Coverage) };
+            // SAFETY: EnumWindows invokes this callback synchronously on the
+            // calling thread while `probe` remains exclusively owned on the
+            // stack in `Coverage::check`.
+            let probe = unsafe { &mut *(data as *mut Probe<'_>) };
             if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
                 return 1;
             }
             let mut affinity = WDA_NONE;
             let known = unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 };
-            if window_class(hwnd).as_deref() == Some("DeskDive.Layer") {
-                return i32::from(capture::proven(
+            let is_hud_layer = window_class(hwnd).as_deref() == Some("DeskDive.Layer");
+            let has_protected_affinity = known && affinity != WDA_NONE;
+            let hud_proven = is_hud_layer
+                && capture::proven(
                     known && affinity == WDA_EXCLUDEFROMCAPTURE,
-                    source.revision,
+                    probe.coverage.revision,
                     unsafe { GetPropW(hwnd, PIXEL_PROOF) } as usize,
                     unsafe { GetPropW(hwnd, WGC_DISPLAYS) } as usize,
-                    source.wgc_display,
-                ));
-            }
-            if known && affinity != WDA_NONE {
-                // A protected window wholly outside the source is harmless.
-                let Some(r) = focus::outer_bounds(hwnd) else {
-                    return 0;
-                };
-                let b = source.bounds;
-                return i32::from(
-                    r.x.saturating_add_unsigned(r.width) <= b.x
+                    probe.coverage.wgc_display,
+                );
+            let cloaked = !is_hud_layer && has_protected_affinity && focus::is_window_cloaked(hwnd);
+            let overlaps_source = if !is_hud_layer && has_protected_affinity && !cloaked {
+                focus::outer_bounds(hwnd).map(|r| {
+                    let b = probe.coverage.bounds;
+                    !(r.x.saturating_add_unsigned(r.width) <= b.x
                         || r.y.saturating_add_unsigned(r.height) <= b.y
                         || b.x.saturating_add_unsigned(b.width) <= r.x
-                        || b.y.saturating_add_unsigned(b.height) <= r.y,
-                );
+                        || b.y.saturating_add_unsigned(b.height) <= r.y)
+                })
+            } else {
+                None
+            };
+            if let Some(reason) = win32_plan::classify_coverage_window(
+                is_hud_layer,
+                hud_proven,
+                has_protected_affinity,
+                cloaked,
+                overlaps_source,
+            ) {
+                probe.block = Some(reason);
+                return 0;
             }
             1
         }
@@ -428,11 +446,20 @@ impl Coverage {
                 focused_editable(foreground, false),
                 Some((_, TextTarget::Protected))
             )
-            || unsafe { EnumWindows(Some(inspect), std::ptr::from_ref(self) as LPARAM) } == 0
         {
             return Err(DesktopError::Unavailable(
-                "Protected content or unverified HUD exclusion".into(),
+                win32_plan::CoverageBlock::ProtectedFocus.message().into(),
             ));
+        }
+        let mut probe = Probe {
+            coverage: self,
+            block: None,
+        };
+        if unsafe { EnumWindows(Some(inspect), std::ptr::from_mut(&mut probe) as LPARAM) } == 0 {
+            let reason = probe
+                .block
+                .unwrap_or(win32_plan::CoverageBlock::EnumerationFailed);
+            return Err(DesktopError::Unavailable(reason.message().into()));
         }
         Ok(())
     }

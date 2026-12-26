@@ -1236,3 +1236,386 @@ async fn singleton_candidate_score_timeout_never_dispatches() {
     assert!(io.checks.lock().unwrap().is_empty());
     c.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn gemini_decisions_encodes_v1beta_endpoint_auth_multimodal_and_typed_questions() {
+    use deskdive::models::{ConditionInput, ConditionVerdict};
+
+    let (url, requests) = fixture::http(vec![
+        json!({
+            "answers": { "command": { "type": "noul", "noul": 0.997, "confidence": 0.997 } },
+            "usage": {
+                "total_input_tokens": 120,
+                "input_tokens_by_modality": [{ "modality": "text", "tokens": 120 }],
+                "total_output_tokens": 0,
+                "total_tokens": 120
+            }
+        }),
+        json!({
+            "answers": { "review": { "type": "noul", "noul": 0.004, "confidence": 0.996 } }
+        }),
+        json!({
+            "answers": {
+                "effect": { "type": "noul", "noul": 0.92, "confidence": 0.92 },
+                "stop": { "type": "noul", "noul": 0.12, "confidence": 0.88 }
+            },
+            "usage": {
+                "total_input_tokens": 580,
+                "input_tokens_by_modality": [
+                    { "modality": "text", "tokens": 64 },
+                    { "modality": "image", "tokens": 516 }
+                ],
+                "total_output_tokens": 0,
+                "total_tokens": 580
+            }
+        }),
+        json!({
+            "answers": { "condition": { "type": "noul", "noul": 0.87, "confidence": 0.87 } }
+        }),
+        json!({
+            "answers": {
+                "candidate": {
+                    "type": "choice",
+                    "choice": "candidate_1",
+                    "confidence": 0.93,
+                    "probabilities": { "candidate_0": 0.07, "candidate_1": 0.93 }
+                }
+            }
+        }),
+        json!({
+            "answers": {
+                "candidate": {
+                    "type": "score",
+                    "score": 0.91,
+                    "confidence": 0.91,
+                    "legend": { "0": "Not a match", "1": "Unique match" },
+                    "probabilities": { "0": 0.09, "1": 0.91 }
+                }
+            }
+        }),
+    ])
+    .await;
+
+    let settled = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink_buf = settled.clone();
+    let meter = SessionMeter::new(None).with_usage_sink(Arc::new(move |event| {
+        sink_buf.lock().unwrap().push(event.usage);
+    }));
+    let d = routes(
+        &format!("{url}/proxy"),
+        "kind='gemini-decisions'\nmodel='gemini-decision-2'",
+        "",
+        Some(meter.clone()),
+    )
+    .unwrap()
+    .decider;
+
+    assert_eq!(
+        d.addressability_with_context(ctx(), "that one?".into(), vec!["file menu".into()])
+            .await
+            .unwrap(),
+        AddressabilityVerdict::Command
+    );
+    assert_eq!(
+        d.risk_escalation(ctx(), click("Downloads")).await.unwrap(),
+        RiskEscalation::Allow
+    );
+    let verified = d.verify_frames(ctx(), pair()).await.unwrap();
+    assert!(
+        matches!(verified, Verdict::Confirmed { ref reason } if reason.contains("0.92") && reason.contains("0.12")),
+        "{verified:?}"
+    );
+    let cond = d
+        .assess_condition(
+            ctx(),
+            ConditionInput {
+                frame: observation(1).frame,
+                condition: "Build badge is green".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(cond, ConditionVerdict::Match { ref reason } if reason.contains("0.87")),
+        "{cond:?}"
+    );
+    assert_eq!(
+        d.rerank_candidates(ctx(), candidates()).await.unwrap(),
+        RerankVerdict::Selected { index: 1 }
+    );
+    let mut single = candidates();
+    single.candidates.pop();
+    assert_eq!(
+        d.rerank_candidates(ctx(), single).await.unwrap(),
+        RerankVerdict::Selected { index: 0 }
+    );
+
+    let captured = requests.await.unwrap();
+    assert_eq!(captured.len(), 6);
+    for req in &captured {
+        assert!(
+            req.headers.starts_with("POST /proxy/v1beta/decisions HTTP"),
+            "{}",
+            req.headers
+        );
+        let headers = req.headers.to_lowercase();
+        assert!(headers.contains("x-goog-api-key: deskdive"), "{headers}");
+        assert!(!headers.contains("authorization:"), "{headers}");
+        assert_eq!(req.body["model"], "gemini-decision-2");
+        assert!(req.body.get("mode").is_none());
+    }
+
+    // Text-only addressability input & noul question.
+    let addr_input = captured[0].body["input"].as_array().unwrap();
+    assert_eq!(addr_input.len(), 1);
+    assert_eq!(addr_input[0]["type"], "text");
+    let addr_state: serde_json::Value =
+        serde_json::from_str(addr_input[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(addr_state["transcript"], "that one?");
+    assert_eq!(addr_state["recent_lines"], json!(["file menu"]));
+    assert!(addr_state.get("mode").is_none());
+    assert_eq!(captured[0].body["questions"]["command"]["type"], "noul");
+
+    // Two-frame verify_frames multimodal input & paired noul questions.
+    let vf_input = captured[2].body["input"].as_array().unwrap();
+    assert_eq!(vf_input.len(), 3);
+    assert_eq!(vf_input[0]["type"], "text");
+    assert_eq!(vf_input[1]["type"], "image");
+    assert_eq!(vf_input[1]["mime_type"], "image/png");
+    assert_eq!(vf_input[2]["type"], "image");
+    assert_eq!(vf_input[2]["mime_type"], "image/png");
+    let before_b64 = vf_input[1]["data"].as_str().unwrap();
+    let after_b64 = vf_input[2]["data"].as_str().unwrap();
+    assert!(before_b64.starts_with("iVBOR"), "{before_b64}");
+    assert!(after_b64.starts_with("iVBOR"), "{after_b64}");
+    assert_ne!(before_b64, after_b64);
+    assert_eq!(captured[2].body["questions"]["effect"]["type"], "noul");
+    assert_eq!(captured[2].body["questions"]["stop"]["type"], "noul");
+
+    // Single-frame assess_condition input.
+    let cond_input = captured[3].body["input"].as_array().unwrap();
+    assert_eq!(cond_input.len(), 2);
+    assert_eq!(cond_input[1]["type"], "image");
+    assert_eq!(cond_input[1]["mime_type"], "image/png");
+    assert_eq!(captured[3].body["questions"]["condition"]["type"], "noul");
+
+    // Choice question criteria map.
+    let choice = &captured[4].body["questions"]["candidate"];
+    assert_eq!(choice["type"], "choice");
+    assert_eq!(
+        choice["criteria"],
+        json!({ "candidate_0": "First", "candidate_1": "Second" })
+    );
+
+    // Score question criteria array (per Gemini Decisions API v1beta ScoreQuestion schema).
+    let score = &captured[5].body["questions"]["candidate"];
+    assert_eq!(score["type"], "score");
+    assert_eq!(score["criteria"], json!(["Not a match", "Unique match"]));
+    assert!(score.get("levels").is_none());
+
+    // Usage settled from total_input_tokens / input_tokens_by_modality.
+    let usages = settled.lock().unwrap();
+    assert_eq!(usages.len(), 2);
+    assert_eq!(usages[0].input_tokens, 120);
+    assert_eq!(usages[0].text_input_tokens, 120);
+    assert_eq!(usages[0].output_tokens, 0);
+    assert_eq!(usages[1].input_tokens, 580);
+    assert_eq!(usages[1].text_input_tokens, 64);
+    assert_eq!(usages[1].image_input_tokens, 516);
+    assert_eq!(usages[1].output_tokens, 0);
+}
+
+#[tokio::test]
+async fn gemini_decisions_normalizes_endpoint_paths_and_rejects_protocol_and_http_errors() {
+    use deskdive::config::ProviderConfig;
+    use deskdive::models::{CapabilityRole, EnginePresetId, WireProtocol};
+
+    // Endpoint normalization across bare, trailing-slash, /v1beta, and full /decisions paths.
+    for (suffix, expected_path) in [
+        ("", "/v1beta/decisions"),
+        ("/", "/v1beta/decisions"),
+        ("/v1beta", "/v1beta/decisions"),
+        ("/v1beta/", "/v1beta/decisions"),
+        ("/proxy/v1beta/decisions/", "/proxy/v1beta/decisions"),
+    ] {
+        let (url, requests) = fixture::http(vec![json!({
+            "answers": { "command": { "type": "noul", "noul": 0.9, "confidence": 0.9 } }
+        })])
+        .await;
+        let d = routes(
+            &format!("{url}{suffix}"),
+            "kind='gemini-decisions'\nmodel='gemini-decision-2'",
+            "",
+            None,
+        )
+        .unwrap()
+        .decider;
+        assert_eq!(
+            d.addressability(ctx(), "that one?".into()).await.unwrap(),
+            AddressabilityVerdict::Command
+        );
+        let req = &requests.await.unwrap()[0];
+        assert!(
+            req.headers
+                .starts_with(&format!("POST {expected_path} HTTP")),
+            "suffix={suffix:?}, headers={}",
+            req.headers
+        );
+    }
+
+    // Custom provider kind with explicit protocol="gemini-decisions" still uses x-goog-api-key.
+    {
+        let (url, requests) = fixture::http(vec![json!({
+            "answers": { "command": { "type": "noul", "noul": 0.1, "confidence": 0.9 } }
+        })])
+        .await;
+        let d = routes(
+            &url,
+            "kind='custom'\nprotocol='gemini-decisions'\nmodel='gemini-decision-2'",
+            "",
+            None,
+        )
+        .unwrap()
+        .decider;
+        assert_eq!(
+            d.addressability(ctx(), "that one?".into()).await.unwrap(),
+            AddressabilityVerdict::Ignore
+        );
+        let headers = requests.await.unwrap()[0].headers.to_lowercase();
+        assert!(headers.contains("x-goog-api-key: deskdive"), "{headers}");
+    }
+
+    // Config & catalog validation: default endpoint, env var, required model, and role boundaries.
+    let catalog = Catalog::builtin();
+    let cfg = AppConfig::from_toml_str(
+        "version=1\n[providers.gemini_decide]\nkind='gemini-decisions'\nmodel='gemini-decision-2'\n[routing]\ndecide='gemini_decide'\nverify='gemini_decide'\n",
+    )
+    .unwrap();
+    let plan = RoutePlan::resolve(&cfg, &catalog).unwrap();
+    let remote = match plan.decide {
+        deskdive::models::DecisionPlan::Composite { remote, .. } => remote,
+        other => panic!("expected composite decide route, got {other:?}"),
+    };
+    assert_eq!(remote.engine, EnginePresetId::Gemini);
+    assert_eq!(remote.protocol.as_str(), "gemini-decisions");
+    assert_eq!(
+        WireProtocol::from_name("gemini-decisions"),
+        Some(remote.protocol)
+    );
+    assert_eq!(
+        remote.endpoint.as_str(),
+        "https://generativelanguage.googleapis.com"
+    );
+    assert_eq!(remote.credential.env_override(), Some("GEMINI_API_KEY"));
+    assert!(remote.capabilities.decision_text);
+    assert!(remote.capabilities.decision_vision);
+
+    let missing_model = ProviderConfig {
+        kind: "gemini-decisions".into(),
+        ..Default::default()
+    };
+    assert!(
+        catalog
+            .resolve_provider("g", &missing_model, CapabilityRole::Decide)
+            .is_err()
+    );
+    assert!(catalog.supports_role(&missing_model, CapabilityRole::Decide));
+    assert!(catalog.supports_role(&missing_model, CapabilityRole::Verify));
+    assert!(!catalog.supports_role(&missing_model, CapabilityRole::Brain));
+    assert!(!catalog.supports_role(&missing_model, CapabilityRole::Speech));
+    assert!(!catalog.supports_role(&missing_model, CapabilityRole::Motor));
+
+    // Malformed / blocked / out-of-range / non-2xx / timeout handling.
+    let (url, _requests) = fixture::http(vec![
+        json!({ "prompt_feedback": { "block_reason": "safety" } }),
+        json!({ "usage": { "total_input_tokens": 10 } }),
+        json!({ "answers": { "command": { "type": "noul", "noul": 1.2, "confidence": 1.0 } } }),
+    ])
+    .await;
+    let d = decider::build(
+        &deskdive::models::ProfileConfig {
+            adapter: "gemini-decisions".into(),
+            endpoint: Some(url),
+            model: Some("gemini-decision-2".into()),
+            ..Default::default()
+        },
+        Some("test-key"),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let err = d
+            .addressability(ctx(), "open terminal".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ModelError::Protocol(_)), "{err:?}");
+    }
+
+    // HTTP 400 safety block, HTTP 429 transient error, invalid JSON body, and timeout.
+    type ErrorCheck = fn(&ModelError) -> bool;
+    let cases: [(&str, ErrorCheck); 3] = [
+        (
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 55\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"safety\",\"message\":\"Request blocked\"}}",
+            |e| matches!(e, ModelError::Unavailable(_)),
+        ),
+        (
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            |e| matches!(e, ModelError::Transport(_)),
+        ),
+        (
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\nnot-json",
+            |e| matches!(e, ModelError::Protocol(_)),
+        ),
+    ];
+    for (raw_response, check) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reply = raw_response.to_owned();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = fixture::request(&mut sock).await;
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let d = decider::build(
+            &deskdive::models::ProfileConfig {
+                adapter: "gemini-decisions".into(),
+                endpoint: Some(format!("http://{addr}")),
+                model: Some("gemini-decision-2".into()),
+                ..Default::default()
+            },
+            Some("test-key"),
+        )
+        .unwrap();
+        let err = d
+            .addressability(ctx(), "open terminal".into())
+            .await
+            .unwrap_err();
+        srv.await.unwrap();
+        assert!(check(&err), "{err:?}");
+    }
+
+    // Timeout produces DeadlineExceeded.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = fixture::request(&mut sock).await;
+        sock
+    });
+    let d = decider::build(
+        &deskdive::models::ProfileConfig {
+            adapter: "gemini-decisions".into(),
+            endpoint: Some(format!("http://{addr}")),
+            model: Some("gemini-decision-2".into()),
+            timeout_secs: Some(1),
+            ..Default::default()
+        },
+        Some("test-key"),
+    )
+    .unwrap();
+    let err = d
+        .addressability(ctx(), "open terminal".into())
+        .await
+        .unwrap_err();
+    let _kept_open = srv.await.unwrap();
+    assert!(matches!(err, ModelError::DeadlineExceeded), "{err:?}");
+}

@@ -46,13 +46,17 @@ impl Http {
             return Err(ModelError::Config("Invalid HTTP vision endpoint".into()));
         }
         let adapter = profile.adapter.as_str();
-        if endpoint.path() == "/" && !matches!(adapter, "ollama" | "deepseek-chat" | "gemini-http")
+        if endpoint.path() == "/"
+            && !matches!(
+                adapter,
+                "ollama" | "deepseek-chat" | "gemini-http" | "gemini-decisions"
+            )
         {
             endpoint.set_path("/v1");
         }
         let header = match adapter {
             "anthropic" => "x-api-key",
-            "gemini-http" => "x-goog-api-key",
+            "gemini-http" | "gemini-decisions" => "x-goog-api-key",
             _ => "authorization",
         };
         // A compatible grounder may be configured with a complete custom URL.

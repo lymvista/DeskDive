@@ -2267,6 +2267,16 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Решения OpenAI",
             "OpenAI Decisions",
         ],
+        ProtocolGeminiDecisions => [
+            "Gemini decisions",
+            "Gemini 决策接口",
+            "Gemini 判定 API",
+            "Gemini 판단 API",
+            "Gemini decisiones",
+            "Gemini decisões",
+            "Решения Gemini",
+            "Gemini Decisions",
+        ],
         ProtocolOpenAiTranscribe => [
             "OpenAI transcription",
             "OpenAI 语音转写",
@@ -6790,6 +6800,16 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "OpenAI decisoes",
             "Resheniya OpenAI",
             "OpenAI Decisions",
+        ],
+        ProtocolGeminiDecisions => [
+            "Gemini decisions",
+            "Gemini decisions",
+            "Gemini hantei API",
+            "Gemini pandan API",
+            "Gemini decisiones",
+            "Gemini decisoes",
+            "Resheniya Gemini",
+            "Gemini Decisions",
         ],
         ProtocolOpenAiTranscribe => [
             "OpenAI transcription",

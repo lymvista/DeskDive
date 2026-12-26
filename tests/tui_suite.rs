@@ -1940,6 +1940,7 @@ fn new_provider_form_requires_explicit_model_for_generic_protocols() {
         "ollama",
         "openai-transcribe",
         "openai-decisions",
+        "gemini-decisions",
     ] {
         let i = PROVIDER_KINDS.iter().position(|k| *k == kind).unwrap();
         let (_root, _path, mut a) = fixture("");

@@ -114,6 +114,8 @@ impl Billing {
                 let mut report = report.clone();
                 anthropic::usage(&mut report);
                 self.settle_usage(&report);
+            } else if report.get("total_input_tokens").is_some() {
+                self.settle_usage(&gemini_decisions_usage(report));
             } else {
                 self.settle_usage(report);
             }
@@ -152,4 +154,38 @@ pub(in crate::models) fn gemini_usage(usage: &Value) -> Value {
     json!({"input_tokens":usage["promptTokenCount"], "input_tokens_details":input,
         "output_tokens":output,
         "output_tokens_details":details(usage.get("responseTokensDetails").unwrap_or(&usage["candidatesTokensDetails"]))})
+}
+
+fn gemini_decisions_usage(usage: &Value) -> Value {
+    let modalities = |items: &Value| {
+        let mut counts = json!({});
+        for item in items.as_array().into_iter().flatten() {
+            let key = match item["modality"].as_str() {
+                Some(m) if m.eq_ignore_ascii_case("text") => "text_tokens",
+                Some(m) if m.eq_ignore_ascii_case("audio") => "audio_tokens",
+                Some(m) if m.eq_ignore_ascii_case("image") || m.eq_ignore_ascii_case("video") => {
+                    "image_tokens"
+                }
+                _ => continue,
+            };
+            counts[key] = json!(
+                counts[key]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_add(item["tokens"].as_u64().unwrap_or_default())
+            );
+        }
+        counts
+    };
+    let mut input = modalities(&usage["input_tokens_by_modality"]);
+    if let Some(cached) = usage.get("total_cached_tokens") {
+        input["cached_tokens"] = cached.clone();
+    }
+    input["cached_tokens_details"] = modalities(&usage["cached_tokens_by_modality"]);
+    json!({
+        "input_tokens": usage["total_input_tokens"],
+        "input_tokens_details": input,
+        "output_tokens": usage.get("total_output_tokens").cloned().unwrap_or(json!(0)),
+        "output_tokens_details": modalities(&usage["output_tokens_by_modality"]),
+    })
 }

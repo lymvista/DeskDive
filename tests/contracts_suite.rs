@@ -2684,6 +2684,15 @@ fn catalog_and_route_plan_preserve_legacy_compatibility_and_session_meter() {
         WireProtocol::OpenAiDecisions
     );
 
+    let gemini_decisions = ProviderConfig {
+        kind: "gemini-decisions".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        catalog.resolve_protocol(&gemini_decisions).unwrap(),
+        WireProtocol::GeminiDecisions
+    );
+
     let ollama = ProviderConfig {
         kind: "ollama".into(),
         model: Some("local-model".into()),

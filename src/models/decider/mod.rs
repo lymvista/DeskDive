@@ -10,7 +10,7 @@ use super::{
     brain::{gemini_http, transport},
     exchange::usage::Billing,
     motor::{cancellable, telemetry, vision},
-    wire::{decisions, systemone},
+    wire::{decisions, gemini_decisions, systemone},
 };
 use crate::control::Update;
 use crate::desktop::Observation;
@@ -224,6 +224,10 @@ pub(in crate::models) fn bind(
         WireProtocol::GeminiHttp => {
             vision::Http::new(profile, key, &gemini_http::endpoint(endpoint, model()?))?
         }
+        WireProtocol::GeminiDecisions => {
+            model()?;
+            vision::Http::new(profile, key, &gemini_decisions::endpoint(endpoint))?
+        }
         WireProtocol::LegacyVlx => {
             let base = endpoint
                 .strip_suffix("/systemone")
@@ -299,7 +303,7 @@ impl Remote {
     fn typed(&self) -> bool {
         matches!(
             self.wire,
-            WireProtocol::SystemOne | WireProtocol::OpenAiDecisions
+            WireProtocol::SystemOne | WireProtocol::OpenAiDecisions | WireProtocol::GeminiDecisions
         )
     }
 
@@ -337,6 +341,7 @@ impl Remote {
                 WireProtocol::LegacyVlx => vlx::send(http, data, images).await,
                 WireProtocol::SystemOne => systemone::send(http, data, images).await,
                 WireProtocol::OpenAiDecisions => decisions::send(http, data, images).await,
+                WireProtocol::GeminiDecisions => gemini_decisions::send(http, data, images).await,
                 WireProtocol::OllamaChat => ollama::send(http, prompt(data), images).await,
                 wire => openai::send(http, wire, prompt(data), images).await,
             }

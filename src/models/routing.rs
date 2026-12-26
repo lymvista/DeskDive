@@ -182,7 +182,9 @@ impl ProfileConfig {
                 }
                 "gemini-live" => Some("wss://generativelanguage.googleapis.com"),
                 "openai-realtime" => Some("wss://api.openai.com/v1/realtime"),
-                "gemini-http" => Some("https://generativelanguage.googleapis.com"),
+                "gemini-http" | "gemini-decisions" => {
+                    Some("https://generativelanguage.googleapis.com")
+                }
                 "openai-compat"
                 | "openai-responses"
                 | "openai-decisions"

@@ -198,3 +198,155 @@ async fn gemini_live_text_and_spoken_turns() {
         assert!(finished && samples > 0 && text.to_ascii_lowercase().contains("ready"));
     }
 }
+
+#[tokio::test]
+#[ignore = "requires a live Gemini account"]
+async fn gemini_decisions_round_trip() {
+    use std::sync::{Arc, Mutex};
+
+    use deskdive::{
+        config::{AppConfig, EnvFileStore},
+        desktop::MouseButton,
+        diagnostics::{ModelEvidence, probe_routed},
+        models::{
+            AddressabilityVerdict, Catalog, ConditionInput, ConditionVerdict, RerankInput,
+            RerankVerdict, RiskInput, RoutePlan, SessionMeter, Target, Verdict, VerifyFramesInput,
+        },
+    };
+    use image::{Rgba, RgbaImage};
+
+    let model = std::env::var("DESKDIVE_GEMINI_DECISION_MODEL")
+        .unwrap_or_else(|_| "gemini-decision-2".into());
+    let app = AppConfig::from_toml_str(&format!(
+        "version=1\n[providers.gemini_decide]\nkind='gemini-decisions'\nmodel='{model}'\n[routing]\ndecide='gemini_decide'\nverify='gemini_decide'\n"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = EnvFileStore::new(dir.path().join("keys"));
+
+    let probe = probe_routed(&app.providers["gemini_decide"], &store)
+        .await
+        .unwrap();
+    println!(
+        "probe model={model} status={} authenticated={:?} catalog={:?} evidence={:?}",
+        probe.status, probe.authenticated, probe.catalog, probe.model
+    );
+    assert_eq!(probe.status, 200);
+    assert_eq!(probe.authenticated, Some(true));
+    assert_eq!(probe.catalog, Some(true));
+    assert!(matches!(
+        probe.model,
+        ModelEvidence::Listed | ModelEvidence::NotListed
+    ));
+
+    let settled = Arc::new(Mutex::new(Vec::new()));
+    let sink = settled.clone();
+    let meter = SessionMeter::new(None).with_usage_sink(Arc::new(move |event| {
+        sink.lock().unwrap().push(event.usage);
+    }));
+    let bundle = RoutePlan::resolve(&app, &Catalog::builtin())
+        .unwrap()
+        .bind(&app, &store, Some(meter))
+        .unwrap();
+    let d = &bundle.decider;
+
+    let start = Instant::now();
+    let addr = d
+        .addressability_with_context(
+            context(),
+            "that one?".into(),
+            vec!["Settings window is focused".into()],
+        )
+        .await
+        .unwrap();
+    let mut risk_ctx = context();
+    risk_ctx.execution_mode = deskdive::control::ExecutionMode::StepConfirm;
+    let risk = d
+        .risk_escalation(
+            risk_ctx,
+            RiskInput {
+                update: Update::Ready(Action::Click {
+                    target: Target::Query("Downloads".into()),
+                    button: MouseButton::Left,
+                    count: 1,
+                }),
+                frame: None,
+            },
+        )
+        .await
+        .unwrap();
+    let red = Arc::new(RgbaImage::from_pixel(64, 64, Rgba([220, 40, 40, 255])));
+    let green = Arc::new(RgbaImage::from_pixel(64, 64, Rgba([40, 200, 60, 255])));
+    let verified = d
+        .verify_frames(
+            context(),
+            VerifyFramesInput {
+                before: red,
+                after: green.clone(),
+                expected_effect: "The solid red square changed to solid green".into(),
+                stop_condition: Some("The image is completely solid green".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let cond = d
+        .assess_condition(
+            context(),
+            ConditionInput {
+                frame: green,
+                condition: "The entire image is solid green".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let choice = d
+        .rerank_candidates(
+            context(),
+            RerankInput {
+                query: "persist changes to disk".into(),
+                candidates: vec!["Discard".into(), "Save".into()],
+                frame: None,
+            },
+        )
+        .await
+        .unwrap();
+    let score = d
+        .rerank_candidates(
+            context(),
+            RerankInput {
+                query: "persist changes to disk".into(),
+                candidates: vec!["Save".into()],
+                frame: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let usages = settled.lock().unwrap();
+    let total_in: u64 = usages.iter().map(|u| u.input_tokens).sum();
+    let total_text: u64 = usages.iter().map(|u| u.text_input_tokens).sum();
+    let total_img: u64 = usages.iter().map(|u| u.image_input_tokens).sum();
+    let total_out: u64 = usages.iter().map(|u| u.output_tokens).sum();
+    println!(
+        "live model={model} elapsed_ms={:.1} addr={addr:?} risk={risk:?} verify={verified:?} cond={cond:?} choice={choice:?} score={score:?} calls={} input_tokens={total_in} text_tokens={total_text} image_tokens={total_img} output_tokens={total_out}",
+        ms(start),
+        usages.len()
+    );
+
+    assert!(matches!(
+        addr,
+        AddressabilityVerdict::Command
+            | AddressabilityVerdict::Ignore
+            | AddressabilityVerdict::Uncertain
+    ));
+    assert!(
+        matches!(verified, Verdict::Confirmed { .. }),
+        "{verified:?}"
+    );
+    assert!(matches!(cond, ConditionVerdict::Match { .. }), "{cond:?}");
+    assert_eq!(choice, RerankVerdict::Selected { index: 1 });
+    assert_eq!(score, RerankVerdict::Selected { index: 0 });
+    assert_eq!(usages.len(), 6);
+    assert!(total_in > 0 && total_text > 0 && total_img > 0);
+    assert_eq!(total_out, 0);
+}

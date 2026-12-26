@@ -338,12 +338,17 @@ fn models_url(url: &Url, adapter: Option<&str>) -> Url {
                 .unwrap_or(path);
             format!("{base}/api/tags")
         }
-        Some("gemini-http") if !versioned => match path.rsplit_once("/models/") {
-            Some((prefix, method)) if method.ends_with(":generateContent") => {
+        Some("gemini-http" | "gemini-decisions") if !versioned => {
+            if let Some(base) = path.strip_suffix("/decisions") {
+                format!("{base}/models")
+            } else if let Some((prefix, method)) = path.rsplit_once("/models/")
+                && method.ends_with(":generateContent")
+            {
                 format!("{prefix}/models")
+            } else {
+                format!("{path}/v1beta/models")
             }
-            _ => format!("{path}/v1beta/models"),
-        },
+        }
         // Never move a credential up from an arbitrary gateway prefix.
         Some(_) => {
             let base = [
@@ -519,6 +524,17 @@ mod tests {
                 "/tenant/v1/models",
             ),
             ("gemini-http", "/tenant/v1beta", "/tenant/v1beta/models"),
+            ("gemini-decisions", "", "/v1beta/models"),
+            (
+                "gemini-decisions",
+                "/tenant/v1beta",
+                "/tenant/v1beta/models",
+            ),
+            (
+                "gemini-decisions",
+                "/tenant/v1beta/decisions",
+                "/tenant/v1beta/models",
+            ),
             ("ollama", "/tenant/api/chat", "/tenant/api/tags"),
         ] {
             let url = Url::parse(&format!("https://example.test{path}")).unwrap();

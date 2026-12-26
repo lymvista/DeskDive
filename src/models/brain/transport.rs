@@ -321,7 +321,7 @@ impl Transport {
         http_proxied(url)?;
         let header = match adapter {
             "anthropic" => "x-api-key",
-            "gemini-http" => "x-goog-api-key",
+            "gemini-http" | "gemini-decisions" => "x-goog-api-key",
             _ => "authorization",
         };
         let mut transport = Self::build(

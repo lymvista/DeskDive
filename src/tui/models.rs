@@ -125,6 +125,7 @@ pub(super) fn protocol(kind: &str, ui: Ui) -> String {
         K::ProtocolSglangOmni,
         K::ProtocolSystemOne,
         K::ProtocolOpenAiDecisions,
+        K::ProtocolGeminiDecisions,
         K::ProtocolOpenAiTranscribe,
         K::ProtocolOpenAiGrounding,
         K::ProtocolVlaMsgpack,
@@ -372,6 +373,7 @@ impl ProviderForm {
                     | "ollama"
                     | "openai-transcribe"
                     | "openai-decisions"
+                    | "gemini-decisions"
                     | "cerebras"
                     | "sglang-omni"
                     | "openai-grounding"

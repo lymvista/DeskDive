@@ -19,7 +19,7 @@ pub fn quote_micro_usd(provider: &str, model: &str, usage: &Usage) -> Option<u64
     let role = match kind {
         "openai-transcribe" | "openai-transcription" | "openai-stt" => CapabilityRole::Speech,
         "openai-grounding" => CapabilityRole::Motor,
-        "openai-decisions" => CapabilityRole::Decide,
+        "openai-decisions" | "gemini-decisions" => CapabilityRole::Decide,
         _ => CapabilityRole::Brain,
     };
     let mut provider = ProviderConfig {

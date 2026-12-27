@@ -265,11 +265,8 @@ mod tests {
         impl KWin {
             #[zbus(name = "loadScript")]
             async fn load_script(&self, path: &str, plugin: &str) -> i32 {
-                {
-                    let mut state = self.0.lock().unwrap();
-                    state.0 = std::fs::read_to_string(path).unwrap();
-                    state.1.push(plugin.into());
-                }
+                let source = std::fs::read_to_string(path).unwrap();
+                *self.0.lock().unwrap() = (source, vec![plugin.into()]);
                 if self.1 {
                     // KWin registered the script but the caller never saw the ID in time.
                     tokio::time::sleep(ANSWER + Duration::from_millis(100)).await;
@@ -320,20 +317,16 @@ mod tests {
             child => child.unwrap(),
         };
         let mut address = String::new();
-        BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut address)
-            .await
-            .unwrap();
+        let mut stdout = BufReader::new(daemon.stdout.take().unwrap());
+        stdout.read_line(&mut address).await.unwrap();
         let connect = async || Builder::address(address.trim()).build().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         for (answers, slow_load) in [(true, false), (false, false), (false, true)] {
             let kwin = KWin(Default::default(), slow_load);
+            let runner = Runner(kwin.clone(), connect().await, answers);
             let service = Builder::address(address.trim())
                 .serve_at("/Scripting", kwin.clone())
-                .serve_at(
-                    "/Scripting/Script7",
-                    Runner(kwin.clone(), connect().await, answers),
-                )
+                .serve_at("/Scripting/Script7", runner)
                 .name(KWIN)
                 .build()
                 .await
@@ -343,10 +336,7 @@ mod tests {
             assert_eq!(sample.ok(), answers.then_some(Sample { active, hit: None }));
             let (source, loaded) = kwin.0.lock().unwrap().clone();
             assert!(source.starts_with("const point = { x: 5, y: 6 };"));
-            assert!(
-                loaded.is_empty(),
-                "answers={answers}, slow_load={slow_load}"
-            );
+            assert!(loaded.is_empty(), "slow_load={slow_load}");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
             service.close().await.unwrap();
         }

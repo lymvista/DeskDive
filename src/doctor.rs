@@ -256,15 +256,25 @@ fn consent_checks(report: &mut Report, grants: Option<[Option<bool>; 5]>) {
     }
 }
 
-async fn executable(command: &mut Command) -> bool {
+async fn exit_code(command: &mut Command) -> Option<i32> {
     let probe = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    matches!(timeout(Duration::from_secs(3), probe).await, Ok(Ok(status)) if status.success())
+    timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()?
+        .ok()?
+        .code()
 }
+
+async fn executable(command: &mut Command) -> bool {
+    exit_code(command).await == Some(0)
+}
+
+const PYTHON_VERSION_MISMATCH: i32 = 42;
 
 fn worker_python(directory: &str, windows: bool) -> PathBuf {
     // Installed binaries must never probe paths on the build machine.
@@ -286,14 +296,22 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     let python = worker_python(&directory, cfg!(windows));
     // Do not import CUDA or load weights in the diagnostic process.
     let check = format!(
-        "import sys, importlib.util as u; sys.exit(0 if sys.version_info[:2] == (3,{minor}) and all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
+        "import sys, importlib.util as u\n\
+         if sys.version_info[:2] != (3,{minor}): sys.exit({PYTHON_VERSION_MISMATCH})\n\
+         sys.exit(0 if all(u.find_spec(m) for m in '{modules}'.split()) else 1)"
     );
-    let ok = executable(Command::new(&python).args(["-I", "-c", &check])).await;
+    let code = exit_code(Command::new(&python).args(["-I", "-c", &check])).await;
+    worker_result(report, name, minor, &python, code);
+}
+
+fn worker_result(report: &mut Report, name: &str, minor: u8, python: &Path, code: Option<i32>) {
+    let directory = format!("engine/{name}/.venv");
+    let mismatch = code == Some(PYTHON_VERSION_MISMATCH);
     let install = format!(
         "{} -m pip install -r engine/{name}/requirements.txt",
         python.display()
     );
-    let fix = if python.exists() {
+    let fix = if !mismatch && python.exists() {
         install
     } else if cfg!(windows) {
         // Let cmd handle && even when pasted into Windows PowerShell 5.1.
@@ -301,11 +319,23 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
     } else {
         format!("python3.{minor} -m venv {directory} && {install}")
     };
+    let mut detail = format!("(optional Python 3.{minor} worker)");
+    let fix = if mismatch {
+        detail.push_str(" Python version mismatch");
+        format!("Move {directory} aside, then run {fix}")
+    } else {
+        fix
+    };
+    let ok = code == Some(0);
+    let context = if mismatch {
+        format!("Python != 3.{minor}")
+    } else {
+        format!("Python 3.{minor}")
+    };
     report.check(
         directory,
         ok,
-        CheckText::availability(format!("(optional Python 3.{minor} worker)"), ok)
-            .with_context(format!("Python 3.{minor}")),
+        CheckText::availability(detail, ok).with_context(context),
         fix,
     );
 }
@@ -1492,6 +1522,34 @@ mod tests {
              engine/missing-worker/.venv/bin/python -m pip install -r engine/missing-worker/requirements.txt"
         };
         assert_eq!(fix, expected);
+    }
+
+    #[test]
+    fn wrong_worker_python_needs_a_fresh_environment_not_just_pip() {
+        let python = tempfile::NamedTempFile::new().unwrap();
+        let mut report = super::Report::default();
+        for code in [super::PYTHON_VERSION_MISMATCH, 1, 0] {
+            super::worker_result(&mut report, "vlx", 12, python.path(), Some(code));
+        }
+        let mismatch = &report.0[0];
+        assert!(!mismatch.ok && mismatch.detail.english.contains("version mismatch"));
+        let catalog = super::I18nCatalog::new(super::Locale::ZhCn);
+        assert!(mismatch.detail.render(catalog).contains("Python != 3.12"));
+        let fix = mismatch.fix.as_deref().unwrap();
+        assert!(fix.starts_with("Move engine/vlx/.venv aside, then run "));
+        assert!(fix.contains("3.12 -m venv engine/vlx/.venv && "));
+        assert!(fix.contains("-m pip install -r engine/vlx/requirements.txt"));
+        let packages = &report.0[1];
+        assert!(!packages.ok && !packages.detail.english.contains("version mismatch"));
+        assert!(packages.detail.render(catalog).contains("(Python 3.12)"));
+        assert_eq!(
+            packages.fix.as_ref().unwrap(),
+            &format!(
+                "{} -m pip install -r engine/vlx/requirements.txt",
+                python.path().display()
+            )
+        );
+        assert!(report.0[2].ok && report.0[2].fix.is_none());
     }
 
     #[test]

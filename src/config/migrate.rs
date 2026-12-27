@@ -75,6 +75,27 @@ pub(super) fn remove_empty_uplinks(doc: &mut DocumentMut) -> Result<bool, ModelE
     Ok(true)
 }
 
+const MOTOR_CONTROL_FIELDS: &[&str] = &[
+    "grounding_space",
+    "grounding_max_tokens",
+    "vision_format",
+    "grounding_format",
+    "grounding_refine",
+];
+
+fn remove_entry(table: &mut dyn TableLike, name: &str) -> Option<(toml_edit::Key, Item)> {
+    let key = table.key(name)?.clone();
+    let item = table.remove(name)?;
+    Some((key, item))
+}
+
+fn insert_entry(table: &mut dyn TableLike, key: &toml_edit::Key, item: Item) {
+    table.insert(key.get(), item);
+    if let Some(mut inserted) = table.key_mut(key.get()) {
+        *inserted.leaf_decor_mut() = key.leaf_decor().clone();
+    }
+}
+
 pub(super) fn migrate_document(
     source: &str,
     mut doc: DocumentMut,
@@ -85,19 +106,52 @@ pub(super) fn migrate_document(
     // AppConfig normalizes v0.3 and retains v1 role-specific overrides.
     let expected = AppConfig::from_toml_str(source)?;
     remove_empty_uplinks(&mut doc)?;
+    let motor = doc
+        .get("routing")
+        .and_then(Item::as_table_like)
+        .and_then(|routing| routing.get("motor"))
+        .and_then(Item::as_str)
+        .map(str::to_owned);
+    let mut control_entries = Vec::new();
     rename(doc.as_table_mut(), "profiles", "providers");
     if let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) {
-        for (_, provider) in providers.iter_mut() {
+        for (name, provider) in providers.iter_mut() {
+            let is_motor = motor.as_deref() == Some(name.get());
+            let inline = provider.is_inline_table();
             let table = provider
                 .as_table_like_mut()
                 .ok_or_else(|| invalid("Invalid profile"))?;
             rename(table, "adapter", "kind");
+            for &field in MOTOR_CONTROL_FIELDS {
+                if let Some((mut key, mut item)) = remove_entry(table, field)
+                    && is_motor
+                {
+                    if inline {
+                        key.leaf_decor_mut().clear();
+                        if let Some(val) = item.as_value_mut() {
+                            val.decor_mut().clear();
+                        }
+                    }
+                    control_entries.push((key, item));
+                }
+            }
         }
     }
-    if let Some((key, roi)) = doc.remove_entry("verify_roi") {
-        let mut control = toml_edit::Table::new();
-        control.insert_formatted(&key, roi);
-        doc["control"] = Item::Table(control);
+    if let Some(roi) = doc.remove_entry("verify_roi") {
+        control_entries.push(roi);
+    }
+    if !control_entries.is_empty() {
+        if let Some(control) = doc.get_mut("control").and_then(Item::as_table_like_mut) {
+            for (key, item) in control_entries {
+                insert_entry(control, &key, item);
+            }
+        } else {
+            let mut control = toml_edit::Table::new();
+            for (key, item) in control_entries {
+                control.insert_formatted(&key, item);
+            }
+            doc["control"] = Item::Table(control);
+        }
     }
     if !doc.contains_key("version") {
         doc["version"] = value(1);

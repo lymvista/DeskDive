@@ -1955,3 +1955,120 @@ fn populated_uplinks_require_manual_migration_before_normalization_or_save() {
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
     }
 }
+
+#[test]
+fn migration_moves_legacy_motor_grounding_settings_into_control() {
+    use deskdive::config::{
+        GroundingRefineMode, GroundingReplyFormat, GroundingSpace, VisionImageFormat,
+    };
+
+    let source = r#"[routing]
+speech = "disabled"
+brain = "claude"
+motor = "grounder"
+verify = "os"
+
+[verify_roi]
+x = 10
+y = 20
+width = 300
+height = 200
+
+[profiles.claude]
+adapter = "anthropic"
+model = "claude-sonnet-4-6"
+grounding_space = "normalized"
+
+[profiles.grounder]
+adapter = "openai-grounding"
+endpoint = "http://127.0.0.1:8080/v1"
+model = "qwen3-vl"
+grounding_space = "pixel" # retina coords
+grounding_max_tokens = 128
+vision_format = "jpeg"
+grounding_format = "bare_pair"
+grounding_refine = "always"
+"#;
+
+    let expected = AppConfig::from_toml_str(source).unwrap();
+    let preview = preview_legacy_toml(source).unwrap();
+    let migrated = AppConfig::from_toml_str(&preview.toml).unwrap();
+    assert_eq!(migrated, expected);
+    assert_eq!(
+        migrated.control.grounding_space,
+        Some(GroundingSpace::Pixel)
+    );
+    assert_eq!(migrated.control.grounding_max_tokens, Some(128));
+    assert_eq!(
+        migrated.control.vision_format,
+        Some(VisionImageFormat::Jpeg)
+    );
+    assert_eq!(
+        migrated.control.grounding_format,
+        Some(GroundingReplyFormat::BarePair)
+    );
+    assert_eq!(
+        migrated.control.grounding_refine,
+        Some(GroundingRefineMode::Always)
+    );
+    assert_eq!(migrated.control.verify_roi.unwrap().width, 300);
+    assert!(preview.toml.contains("# retina coords"));
+    assert!(preview.toml.contains("[control.verify_roi]"));
+
+    // Migrated output must be idempotent and also survive a TUI/CLI save path.
+    let second = preview_legacy_toml(&preview.toml).unwrap();
+    assert!(second.diff.is_empty());
+    assert_eq!(second.toml, preview.toml);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.toml");
+    fs::write(&path, source).unwrap();
+    save_runtime_settings_patch(&path, &RuntimeSettingsPatch::default()).unwrap();
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(saved, expected);
+
+    // Inline profile tables and each individual grounding field migrate cleanly too.
+    let inline = r#"[routing]
+speech = "disabled"
+brain = "claude"
+motor = "grounder"
+verify = "os"
+
+[profiles]
+claude = { adapter = "anthropic", model = "claude-sonnet-4-6" }
+grounder = { adapter = "openai-grounding", endpoint = "http://127.0.0.1:8080/v1", model = "qwen3-vl", grounding_space = "pixel", grounding_max_tokens = 64 }
+"#;
+    let inline_expected = AppConfig::from_toml_str(inline).unwrap();
+    let inline_preview = preview_legacy_toml(inline).unwrap();
+    assert_eq!(
+        AppConfig::from_toml_str(&inline_preview.toml).unwrap(),
+        inline_expected
+    );
+    assert!(
+        preview_legacy_toml(&inline_preview.toml)
+            .unwrap()
+            .diff
+            .is_empty()
+    );
+
+    for setting in [
+        "grounding_space = 'pixel'",
+        "grounding_max_tokens = 256",
+        "vision_format = 'jpeg'",
+        "grounding_format = 'tool_call'",
+        "grounding_refine = 'auto'",
+    ] {
+        let single = format!(
+            "[routing]\nspeech = 'disabled'\nbrain = 'b'\nmotor = 'm'\nverify = 'os'\n\
+             [profiles.b]\nadapter = 'anthropic'\nmodel = 'claude-sonnet-4-6'\n\
+             [profiles.m]\nadapter = 'openai-grounding'\nendpoint = 'http://127.0.0.1:8080/v1'\nmodel = 'qwen3-vl'\n{setting}\n"
+        );
+        let expected = AppConfig::from_toml_str(&single).unwrap();
+        let preview = preview_legacy_toml(&single).unwrap();
+        assert_eq!(
+            AppConfig::from_toml_str(&preview.toml).unwrap(),
+            expected,
+            "{setting}"
+        );
+    }
+}

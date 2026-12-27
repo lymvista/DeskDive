@@ -1411,6 +1411,45 @@ fn whitespace_paste_preserves_browsed_timeout_and_spaces_in_open_drafts() {
 }
 
 #[test]
+fn switching_a_gemini_live_provider_keeps_its_voice_only_while_the_protocol_supports_it() {
+    let edit = |fields: &str, change: &dyn Fn(&mut Console)| {
+        let (_dir, path, mut app) = fixture(&format!(
+            "brain='studio'\n[providers.studio]\nmodel='abc'\nvoice='Kore'\n{fields}\n"
+        ));
+        keys(&mut app, &[Char('2'), Char('e'), Down]);
+        change(&mut app);
+        keys(&mut app, &[End, Enter]);
+        assert_eq!(app.notice, Some(MsgKey::TuiSaved), "{}", draw(&app, 60, 24));
+        AppConfig::from_file(&path).unwrap().providers["studio"].clone()
+    };
+
+    let saved = edit("kind='gemini-live'", &|app| {
+        keys(app, &[Enter, Down, Enter]);
+        let form = draw(app, 120, 32);
+        assert!(form.contains("https://generativelanguage"), "{form}");
+    });
+    assert_eq!((saved.kind.as_str(), saved.voice), ("gemini-http", None));
+
+    let saved = edit("kind='gemini-live'", &|app| {
+        keys(app, &[Enter, Down, Enter]);
+        let form = draw(app, 120, 32);
+        assert!(form.contains("https://generativelanguage"), "{form}");
+        keys(app, &[Enter, Up, Enter]);
+    });
+    assert_eq!(saved.kind, "gemini-live");
+    assert_eq!(saved.voice.as_deref(), Some("Kore"));
+
+    let saved = edit("kind='gemini'\nendpoint='wss://example.com'", &|app| {
+        keys(app, &[Down, Enter]);
+        erase(app);
+        type_text(app, "https://example.com");
+        keys(app, &[Enter]);
+    });
+    assert_eq!(saved.endpoint.as_deref(), Some("https://example.com"));
+    assert_eq!(saved.voice, None);
+}
+
+#[test]
 fn provider_timeout_is_positive_or_inherited_and_saves_through_the_model_editor() {
     let (_dir, path, mut app) = fixture(
         "brain='studio'\n[providers.studio]\nkind='ollama'\nmodel='abc' # model\nvision_max_edge=900\ntimeout_secs=42 # timeout\n[control]\nmodel_timeout_secs=87 # global\n",

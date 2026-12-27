@@ -577,21 +577,26 @@ fn verify_exclusion(mut layers: [&mut Layer; 3]) -> ResultOf<Option<u64>> {
         enumerate_topology().map_err(|e| OverlayError::Unavailable(e.to_string()))?;
     let hwnds = [layers[0].hwnd, layers[1].hwnd, layers[2].hwnd];
     // Re-verification can run after a topology change while layers are visible.
-    // Hide all three first so none can occlude the 3x1 calibration backing.
-    for layer in &layers {
+    // Hide all three and clear their cached DIBs/bounds upfront so an early
+    // error cannot leave hidden layers with stale bounds.
+    for layer in &mut layers {
         unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+        layer.dib = None;
+        layer.bounds = None;
     }
     if revision as usize == 0 {
-        for layer in &mut layers {
-            layer.dib = None;
-            layer.bounds = None;
-        }
         clear_proof_props(&hwnds);
         flush()?;
         return Ok(None);
     }
     let mut verified = 0usize;
-    let mut backing = Layer::new(WS_DISABLED)?;
+    let mut backing = match Layer::new(WS_DISABLED) {
+        Ok(layer) => layer,
+        Err(error) => {
+            clear_proof_props(&hwnds);
+            return Err(error);
+        }
+    };
     let mut marker = Pixmap::new(3, 1).unwrap();
     marker
         .data_mut()
@@ -852,6 +857,18 @@ impl Windows {
         Ok(())
     }
 
+    fn reset_protected_layers(&mut self) {
+        if unsafe { GetCapture() } == self.panel.hwnd {
+            unsafe { ReleaseCapture() };
+        }
+        for layer in [&mut self.canvas, &mut self.pill, &mut self.panel] {
+            unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+            layer.dib = None;
+            layer.bounds = None;
+        }
+        self.panel_visible = false;
+    }
+
     fn reprove_exclusion_with(
         &mut self,
         probe: impl FnOnce([&mut Layer; 3]) -> ResultOf<Option<u64>>,
@@ -863,8 +880,9 @@ impl Windows {
             flush()?;
         }
         let result = probe([&mut self.canvas, &mut self.pill, &mut self.panel]);
-        // The probe hides all three protected layers and clears their DIBs.
-        self.panel_visible = false;
+        // Reset all three protected layers regardless of whether the probe
+        // failed before hiding anything or after hiding without clearing bounds.
+        self.reset_protected_layers();
         match result {
             Ok(Some(revision)) => {
                 self.proof_revision = Some(revision);
@@ -912,6 +930,9 @@ impl Windows {
             || hud_snapshot::clean_recording()
         {
             self.withdraw_annotations()?;
+            if reprobed && self.visible {
+                let _ = flush();
+            }
             return Err(OverlayError::Unavailable(
                 "Passive annotations unavailable".into(),
             ));
@@ -993,7 +1014,7 @@ impl Windows {
                 ShowWindow(layer.hwnd, command);
             }
             ShowWindow(self.pill.hwnd, command);
-            if self.panel_visible {
+            if command == SW_HIDE || self.panel_visible {
                 ShowWindow(self.panel.hwnd, command);
             }
         }
@@ -1784,6 +1805,91 @@ mod tests {
         if windows.layers_excluded() {
             assert!(windows.capture_guard.is_none());
         }
+    }
+
+    #[test]
+    fn reprove_failure_resets_layers_and_hide_always_withdraws_panel() {
+        let mut windows = Windows::new().unwrap();
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 16,
+        };
+        let pixels = Pixmap::new(bounds.width, bounds.height).unwrap();
+        let make_update = |with_panel: bool| DrawUpdate {
+            canvas: Some(&pixels),
+            recording_canvas: None,
+            recording_tiles: None,
+            pill: &pixels,
+            panel: with_panel.then_some((&pixels, bounds)),
+            panel_dirty: with_panel,
+            workspace: bounds,
+            pill_bounds: bounds,
+            damage: None,
+            pill_dirty: true,
+            pill_damage: None,
+            dock_id: "",
+            face: FaceKind::Pill,
+            pill_input: None,
+            panel_input: None,
+        };
+
+        // Case 1: probe fails before hiding anything (e.g. mutex timeout).
+        windows.draw_update(make_update(true)).unwrap();
+        windows.set_visible(true).unwrap();
+        assert!(windows.panel_visible);
+        for hwnd in windows.layer_hwnds() {
+            assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        }
+        assert!(
+            !windows
+                .reprove_exclusion_with(|_| Err(OverlayError::Backend("timeout".into())))
+                .unwrap()
+        );
+        assert_eq!(windows.exclusion, Exclusion::Mixed);
+        assert_eq!(windows.proof_revision, None);
+        assert!(!windows.panel_visible);
+        for layer in [&windows.canvas, &windows.pill, &windows.panel] {
+            assert_eq!(unsafe { IsWindowVisible(layer.hwnd) }, 0);
+            assert!(layer.dib.is_none());
+            assert!(layer.bounds.is_none());
+        }
+        windows.draw_update(make_update(false)).unwrap();
+        assert_ne!(unsafe { IsWindowVisible(windows.canvas.hwnd) }, 0);
+        assert_ne!(unsafe { IsWindowVisible(windows.pill.hwnd) }, 0);
+        assert_eq!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
+
+        // Case 2: probe fails after hiding layers but before clearing bounds.
+        windows.draw_update(make_update(true)).unwrap();
+        for hwnd in windows.layer_hwnds() {
+            assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        }
+        windows.exclusion = Exclusion::All;
+        assert!(
+            !windows
+                .reprove_exclusion_with(|layers| {
+                    for layer in layers {
+                        unsafe { ShowWindow(layer.hwnd, SW_HIDE) };
+                    }
+                    Err(OverlayError::Unavailable("backing".into()))
+                })
+                .unwrap()
+        );
+        assert!(!windows.panel_visible);
+        for layer in [&windows.canvas, &windows.pill, &windows.panel] {
+            assert!(layer.bounds.is_none());
+        }
+        windows.draw_update(make_update(true)).unwrap();
+        for hwnd in windows.layer_hwnds() {
+            assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+        }
+
+        // Case 3: SW_HIDE withdraws panel even when panel_visible is stale/false.
+        windows.panel_visible = false;
+        assert_ne!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
+        windows.show_layers(SW_HIDE);
+        assert_eq!(unsafe { IsWindowVisible(windows.panel.hwnd) }, 0);
     }
 
     #[tokio::test]

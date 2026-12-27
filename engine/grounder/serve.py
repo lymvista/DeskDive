@@ -19,15 +19,23 @@ def remote_code(config):
     return bool(config.get("auto_map"))
 
 
-def decode_png(url):
-    prefix = "data:image/png;base64,"
-    if not isinstance(url, str) or not url.startswith(prefix):
-        raise ValueError("Expected an inline PNG")
-    raw = base64.b64decode(url[len(prefix):], validate=True)
-    with Image.open(BytesIO(raw), formats=["PNG"]) as image:
-        if image.width * image.height > 8192 * 4320:
-            raise ValueError("Image too large")
-        return image.convert("RGB")
+IMAGE_DATA_PREFIXES = (
+    ("data:image/png;base64,", "PNG"),
+    ("data:image/jpeg;base64,", "JPEG"),
+)
+
+
+def decode_image(url):
+    if not isinstance(url, str):
+        raise TypeError("Expected an inline PNG or JPEG")
+    for prefix, image_format in IMAGE_DATA_PREFIXES:
+        if url.startswith(prefix):
+            raw = base64.b64decode(url[len(prefix):], validate=True)
+            with Image.open(BytesIO(raw), formats=[image_format]) as image:
+                if image.width * image.height > 8192 * 4320:
+                    raise ValueError("Image too large")
+                return image.convert("RGB")
+    raise ValueError("Expected an inline PNG or JPEG")
 
 
 def conversation(messages):
@@ -45,7 +53,7 @@ def conversation(messages):
             if part["type"] == "text" and isinstance(part["text"], str):
                 content.append({"type": "text", "text": part["text"]})
             elif part["type"] == "image_url":
-                image = decode_png(part["image_url"]["url"])
+                image = decode_image(part["image_url"]["url"])
                 content.append({"type": "image", "image": image})
                 has_image = True
             else:
@@ -135,6 +143,24 @@ def normalize_answer(messages, answer: str) -> str:
     return json.dumps({"x": point["x"], "y": point["y"], "space": "norm1000"}, separators=(",", ":"))
 
 
+def call_generate(generate, messages, max_tokens):
+    if max_tokens is None:
+        return generate(messages)
+    params = list(inspect.signature(generate).parameters.values())
+    positional = sum(
+        1 for p in params
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    )
+    if positional >= 2 or any(p.kind == p.VAR_POSITIONAL for p in params):
+        return generate(messages, max_tokens)
+    if any(
+        (p.name == "max_tokens" and p.kind == p.KEYWORD_ONLY) or p.kind == p.VAR_KEYWORD
+        for p in params
+    ):
+        return generate(messages, max_tokens=max_tokens)
+    return generate(messages)
+
+
 def create_app(model_id, generate, memory):
     app = FastAPI(title="DeskDive Grounder")
     lock = Lock()
@@ -147,13 +173,16 @@ def create_app(model_id, generate, memory):
     def complete(request: dict):
         if request.get("model", model_id) != model_id or request.get("stream", False):
             raise HTTPException(422, "Expected the loaded model and a non-streaming request")
+        max_tokens = request.get("max_tokens")
+        if max_tokens is not None and (type(max_tokens) is not int or max_tokens <= 0):
+            raise HTTPException(422, "Expected a positive integer max_tokens")
         start = perf_counter_ns()
         try:
             messages = conversation(request["messages"])
         except (KeyError, TypeError, ValueError, OSError, Image.DecompressionBombError) as exc:
-            raise HTTPException(422, "Expected chat messages with an inline PNG") from exc
+            raise HTTPException(422, "Expected chat messages with an inline PNG or JPEG") from exc
         with lock:
-            answer = generate(messages)
+            answer = call_generate(generate, messages, max_tokens)
         answer = normalize_answer(messages, answer)
         elapsed = (perf_counter_ns() - start) / 1_000_000
         return {
@@ -201,9 +230,12 @@ def load(model_id, max_new_tokens, device="cuda:0"):
         generation_options["eos_token_id"] = eos_ids
 
     @torch.inference_mode()
-    def generate(messages):
+    def generate(messages, max_tokens=None):
         inputs = chat_inputs(processor, messages).to(device=target_device, dtype=dtype)
-        output = model.generate(**inputs, **generation_options)
+        options = generation_options
+        if max_tokens is not None:
+            options = {**generation_options, "max_new_tokens": min(max_tokens, max_new_tokens)}
+        output = model.generate(**inputs, **options)
         new_tokens = output[0, inputs["input_ids"].shape[1]:]
         return processor.decode(new_tokens, skip_special_tokens=True)
 

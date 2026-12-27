@@ -33,10 +33,11 @@ def send(app, method, path, **kwargs):
     return asyncio.run(perform())
 
 
-def url(fmt="PNG"):
+def url(fmt="PNG", mime=None):
     buf = BytesIO()
     Image.new("RGBA", (7, 5), (19, 29, 89, 255)).convert("RGB").save(buf, fmt)
-    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+    mime = mime or f"image/{fmt.lower()}"
+    return f"data:{mime};base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def request(image):
@@ -76,11 +77,27 @@ def test_openai_messages_and_memory():
     assert data["usage"]["latency_ms"] > 0
 
 
+def test_accepts_inline_jpeg():
+    def generate(messages):
+        img = messages[1]["content"][1]
+        assert img["type"] == "image"
+        assert img["image"].mode == "RGB" and img["image"].size == (7, 5)
+        return '{"x":500,"y":500}'
+
+    app = create_app("test/model", generate, dict)
+    body = request(url("JPEG"))
+    body["messages"][-1]["content"][0]["text"] = GROUNDING_PROMPT
+    response = send(app, "POST", "/v1/chat/completions", json=body)
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == '{"x":500,"y":500,"space":"norm1000"}'
+
+
 @pytest.mark.parametrize("image", [
     "https://example.invalid/remote", "data:image/png;base64,!", "data:image/png;base64,eA==",
-    url("JPEG"), "file:///tmp/example",
+    "data:image/jpeg;base64,!", "data:image/webp;base64,UklGRg==",
+    url("JPEG", mime="image/png"), url("PNG", mime="image/jpeg"), "file:///tmp/example",
 ])
-def test_accepts_only_inline_png(image):
+def test_accepts_only_inline_png_or_jpeg(image):
     app = create_app("test/model", lambda _: pytest.fail("called model"), dict)
     response = send(app, "POST", "/v1/chat/completions", json=request(image))
     assert response.status_code == 422
@@ -91,11 +108,33 @@ def test_accepts_only_inline_png(image):
     {"model": "wrong"}, {"stream": True}, {"messages": []},
     {"messages": [{"role": "user", "content": "No screenshot"}]},
     {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
+    {"max_tokens": 0}, {"max_tokens": -4}, {"max_tokens": True}, {"max_tokens": "32"}, {"max_tokens": 1.5},
 ])
 def test_bad_requests_do_not_run_inference(change):
     app = create_app("test/model", lambda _: pytest.fail("called model"), dict)
     response = send(app, "POST", "/v1/chat/completions", json=request(url()) | change)
     assert response.status_code == 422
+
+
+def test_create_app_forwards_optional_max_tokens():
+    seen = []
+
+    def generate_pos(messages, max_tokens=None):
+        seen.append(max_tokens)
+        return "ok"
+
+    def generate_kw(messages, *, max_tokens=None):
+        seen.append(("kw", max_tokens))
+        return "ok"
+
+    app_pos = create_app("test/model", generate_pos, dict)
+    assert send(app_pos, "POST", "/v1/chat/completions", json=request(url())).status_code == 200
+    assert send(app_pos, "POST", "/v1/chat/completions", json=request(url()) | {"max_tokens": 48}).status_code == 200
+    assert send(app_pos, "POST", "/v1/chat/completions", json=request(url()) | {"max_tokens": None}).status_code == 200
+
+    app_kw = create_app("test/model", generate_kw, dict)
+    assert send(app_kw, "POST", "/v1/chat/completions", json=request(url()) | {"max_tokens": 32}).status_code == 200
+    assert seen == [None, 48, None, ("kw", 32)]
 
 
 def test_native_and_custom_config():
@@ -356,6 +395,7 @@ def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
             return self
 
         def generate(self, **kwargs):
+            seen.setdefault("generate_max_new_tokens", []).append(kwargs["max_new_tokens"])
             class Batch:
                 def __getitem__(self, item):
                     row, cols = item
@@ -399,3 +439,7 @@ def test_load_forwards_selected_device_to_model_inputs_and_health(monkeypatch):
     assert resp.status_code == 200
     assert seen["inputs_to"] == ("cuda:1", "bf16")
     assert resp.json()["choices"][0]["message"]["content"] == '{"x":10,"y":20,"space":"norm1000"}'
+
+    assert send(app, "POST", "/v1/chat/completions", json=body | {"max_tokens": 24}).status_code == 200
+    assert send(app, "POST", "/v1/chat/completions", json=body | {"max_tokens": 200}).status_code == 200
+    assert seen["generate_max_new_tokens"] == [64, 24, 64]

@@ -1352,26 +1352,29 @@ pub(in crate::models) mod tests {
 
     #[tokio::test]
     async fn http_watchdog_counts_private_reasoning_without_emitting_text() {
-        let mut http = PendingHttp::start(20).await;
-        let start = Instant::now();
-        http.send(SSE_HEADERS).await;
-        let reasoning = json!({"choices":[{"delta":{"reasoning_content":"thinking"}}]});
-        for _ in 0..5 {
-            http.send(&format!("data: {reasoning}\n\n")).await;
-            http.wait_cue().await;
+        for field in ["reasoning_content", "reasoning"] {
+            let mut http = PendingHttp::start(20).await;
+            let start = Instant::now();
+            http.send(SSE_HEADERS).await;
+            let reasoning = json!({"choices":[{"delta":{field:"thinking"}}]});
+            for _ in 0..5 {
+                http.send(&format!("data: {reasoning}\n\n")).await;
+                http.wait_cue().await;
+            }
+            assert!(start.elapsed() > Duration::from_secs(8));
+            let final_text =
+                json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]});
+            http.send(&format!("data: {final_text}\n\ndata: [DONE]\n\n"))
+                .await;
+            assert_eq!(
+                http.events.next().await.unwrap().unwrap(),
+                BrainEvent::TextDelta("Done".into())
+            );
+            assert_eq!(
+                http.events.next().await.unwrap().unwrap(),
+                BrainEvent::Finished
+            );
         }
-        assert!(start.elapsed() > Duration::from_secs(8));
-        let final_text = json!({"choices":[{"delta":{"content":"Done"},"finish_reason":"stop"}]});
-        http.send(&format!("data: {final_text}\n\ndata: [DONE]\n\n"))
-            .await;
-        assert_eq!(
-            http.events.next().await.unwrap().unwrap(),
-            BrainEvent::TextDelta("Done".into())
-        );
-        assert_eq!(
-            http.events.next().await.unwrap().unwrap(),
-            BrainEvent::Finished
-        );
     }
 
     #[tokio::test]

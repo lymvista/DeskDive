@@ -32,6 +32,7 @@ pub(in crate::models) struct Reply {
     saw_refusal_delta: bool,
     calls: BTreeMap<u64, PendingCall>,
     indices: HashMap<String, u64>,
+    reasoning_bytes: usize,
 }
 
 fn check_id(field: Option<&Value>) -> Result<Option<&str>, ModelError> {
@@ -350,6 +351,9 @@ impl Codec for ResponsesCodec {
                 }
                 reply.emit_text(record.get("output_index"), &record["delta"])?;
             }
+            Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+                reply.reasoning_bytes += record["delta"].as_str().map_or(0, str::len);
+            }
             Some("response.refusal.done") => {
                 if !reply.saw_refusal_delta {
                     reply.emit_text(record.get("output_index"), &record["refusal"])?;
@@ -413,6 +417,9 @@ impl Codec for ResponsesCodec {
             .map(|pending| pending.call.tool_bytes())
             .sum()
     }
+    fn reasoning_bytes(reply: &Reply) -> usize {
+        reply.reasoning_bytes
+    }
     fn finish(&self, reply: Reply, completed: bool, _done: bool) -> Result<Assistant, ModelError> {
         if !completed {
             return Err(ModelError::Protocol(
@@ -465,6 +472,32 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(codec.finish(reply, true, false).unwrap().items, items);
+        }
+    }
+
+    #[test]
+    fn reasoning_deltas_advance_only_private_progress() {
+        let codec = ResponsesCodec {
+            reasoning_effort: None,
+            supports_store_false: true,
+        };
+        for kind in [
+            "response.reasoning_text.delta",
+            "response.reasoning_summary_text.delta",
+        ] {
+            let mut reply = Reply::default();
+            for (delta, bytes) in [(json!("a"), 1), (json!(""), 1), (json!("β"), 3)] {
+                let record = json!({"type":kind,"output_index":0,"delta":delta});
+                assert!(
+                    !codec
+                        .absorb(&mut reply, record)
+                        .map_err(|e| e.error)
+                        .unwrap()
+                );
+                assert_eq!(ResponsesCodec::reasoning_bytes(&reply), bytes, "{kind}");
+                assert!(ResponsesCodec::text(&reply).is_empty());
+            }
+            assert!(codec.finish(reply, true, false).unwrap().items.is_empty());
         }
     }
 }

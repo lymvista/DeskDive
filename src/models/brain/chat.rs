@@ -30,6 +30,8 @@ pub(in crate::models) enum Protocol {
 pub(in crate::models) struct Reply {
     pub text: String,
     pub reasoning: Option<String>,
+    /// Private `reasoning` deltas, counted for the watchdog and never replayed.
+    pub reasoning_bytes: usize,
     pub calls: BTreeMap<u64, Call>,
     pub blocks: BTreeMap<u64, anthropic::Block>,
     pub truncated: bool,
@@ -250,7 +252,8 @@ impl Codec for Protocol {
         reply.calls.values().map(Call::tool_bytes).sum()
     }
     fn reasoning_bytes(reply: &Reply) -> usize {
-        reply.reasoning.as_deref().map_or(0, str::len)
+        reply.reasoning_bytes
+            + reply.reasoning.as_deref().map_or(0, str::len)
             + reply
                 .blocks
                 .values()
@@ -309,4 +312,42 @@ fn ollama_and_anthropic_thinking_advance_only_private_progress() {
             assert!(Protocol::text(reply).is_empty());
         }
     }
+}
+
+#[test]
+fn compatible_reasoning_advances_only_private_progress() {
+    let mut reply = Reply::default();
+    for (delta, bytes) in [
+        (json!({"reasoning":"a"}), 1),
+        (json!({"reasoning":""}), 1),
+        (json!({"reasoning":null}), 1),
+        (json!({"reasoning_content":null,"reasoning":"β"}), 3),
+        (json!({"reasoning_content":"","reasoning":"c"}), 4),
+    ] {
+        openai_compat::absorb(&mut reply, &json!({"choices":[{"delta":delta}]})).unwrap();
+        assert_eq!(Protocol::reasoning_bytes(&reply), bytes);
+        assert!(Protocol::text(&reply).is_empty());
+    }
+}
+
+#[test]
+fn deepseek_replays_only_its_own_reasoning_field() {
+    let codec = Protocol::DeepSeek(deepseek::Mode::Reasoning {
+        effort: "low".into(),
+    });
+    let finish = |delta: Value| {
+        let mut reply = Reply::default();
+        let record = json!({"choices":[{"finish_reason":"stop","delta":delta}]});
+        openai_compat::absorb(&mut reply, &record).unwrap();
+        codec.finish(reply, true, true)
+    };
+    let both = finish(json!({"content":"ok","reasoning_content":"own","reasoning":"other"}));
+    assert_eq!(
+        both.unwrap().items,
+        [json!({"role":"assistant","content":"ok","reasoning_content":"own"})]
+    );
+    assert!(matches!(
+        finish(json!({"content":"ok","reasoning":"other"})),
+        Err(ModelError::Protocol(message)) if message == "Missing DeepSeek reasoning_content"
+    ));
 }

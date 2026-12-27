@@ -62,6 +62,8 @@ pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelErr
     if let Some(raw) = delta["reasoning_content"].as_str() {
         reply.reasoning.get_or_insert_default().push_str(raw);
     }
+    // vLLM and Ollama's /v1 stream private reasoning under this name.
+    reply.reasoning_bytes += delta["reasoning"].as_str().map_or(0, str::len);
     if let Some(calls) = delta["tool_calls"].as_array() {
         for (position, part) in calls.iter().enumerate() {
             let id = match &part["id"] {

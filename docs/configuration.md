@@ -12,7 +12,8 @@ Dotted keys name the TOML table and field. For example, `control.review_policy` 
 
 | TOML key | Default | Allowed values | CLI / TUI | Reload / restart | Key effect |
 | --- | --- | --- | --- | --- | --- |
-| `control.execution_mode` | `"standard"` | `standard`, `step_confirm`, `dry_run`, `guide` | TUI System / local HUD | Live mode control, restart for file edits | Sets whether actions may run. An attached TUI can only tighten the mode. |
+| `control.execution_mode` | `"standard"` | `standard`, `step_confirm`, `dry_run`, `guide` | Setup wizard / TUI System / local HUD | Live mode control, restart for file edits | Sets whether actions may run. The wizard saves **Confirm each step** as `step_confirm`. An attached TUI can only tighten the mode. |
+| `control.pacing` | `"standard"` | `calm`, `standard`, `fast` | Setup wizard / TUI System / local HUD | Live pacing control, restart for file edits | Adjusts [pointer speed and the pause before a click](#pacing-grounding-and-hud-settings). |
 | `control.review_policy` | `"standard"` | `standard`, `reduced`, `unattended` | `--review-policy` / local TUI startup | Owner launch | Selects built-in prompts in Standard execution. Unattended needs a local launch choice. |
 | `control.unknown_text_focus` | `"block"` | `block`, `confirm` | TOML | Restart | On macOS, permit a local review for a narrow case of unknown focus. Strict entry takes priority. |
 | `control.action_block_enabled` | `false` | `true`, `false` | TOML | Restart | Enable Brain `action_block` and legacy MCP `update.block`, up to three steps each. Explicit `desktop_act.workflow` has its own capability check. |
@@ -406,7 +407,7 @@ Local loopback endpoints (`127.0.0.1`, `localhost`) skip API keys unless you exp
 The [options reference](#options-reference) covers execution mode, review and hold limits. Other `[control]` fields adjust how the desktop reacts.
 
 - `grounding_space` sets the coordinate units for an `openai-grounding` motor. Choose `"pixel"` for zero-based pixels in the image sent to the model, `"normalized"` for values from 0 to 1, or `"norm1000"` for integers from 0 to 1000. Leave it unset to use the adapter's default. DeskDive maps the returned point from the delivered image to the desktop once.
-- `pacing` defaults to `"standard"` for human-readable motion. `"fast"` minimizes the pre-click pause. `"calm"` adds a 300 ms guard before clicking. Moving the pointer past the threshold (3 px observed on 2x macOS) cancels the click.
+- `pacing` defaults to `"standard"` for human-readable motion. `"fast"` minimizes the pre-click pause. `"calm"` adds a 300 ms guard before clicking. After the guard, DeskDive cancels the click if it cannot read the pointer position or the pointer is at least 3 pixels from the target.
 - `interrupt_on_external_input` defaults to `false`. When enabled, external injected input may pause or trigger double-Escape. It cannot approve requests, send F8 cues or restore monitor health.
 - `wayland_monitor` defaults to `false`. It enables read-only evdev monitoring for physical interruption tracking on Linux Wayland.
 - `wayland_input` defaults to `false`. Opt-in gate for Wayland RemoteDesktop portal input experiments; remains hardware-gated without verified Hold release and confirmation origin on the target compositor.
@@ -511,6 +512,9 @@ enabled = false
 - `timeout_secs`: optional positive integer (`>= 1`).
 - `vision_max_edge`: optional positive pixel limit (`>= 1`); HTTP Brain defaults to `1280` without upscaling.
 - `vision_detail`: optional image detail (`auto`, `low`, `high`, or `original`); Gemini Live uses high resolution for omitted, `auto` or `high`, low for `low` and omits `mediaResolution` for `original`.
+- `voice`: optional [preset voice](https://ai.google.dev/gemini-api/docs/live-api/capabilities#change-voice-and-language) for Gemini Live replies, such as `"Kore"`. Set it on the provider bound to `brain`. Gemini HTTP and Gemini Decisions reject it.
+- `reasoning_effort`, `thinking_budget`, `thinking`: optional thinking controls for Gemini Live and Gemini HTTP. Leave all three unset for the model default, or choose one that your model supports. `reasoning_effort` (`minimal`, `low`, `medium`, `high` or `xhigh`) sends `thinkingLevel`. `thinking_budget` sends `thinkingBudget` in tokens, where `-1` lets the model decide and `0` requests no thinking. On its own, `thinking = true` or `false` sends a budget of `-1` or `0`. [Supported values](https://ai.google.dev/gemini-api/docs/thinking#thinking-levels) depend on the model: `gemini-live-1` and `gemini-4-live` support neither budgets nor `xhigh`, so use only `reasoning_effort` up to `high` there.
+- `temperature` (`0` to `2`), `top_p` (`0` to `1`): optional sampling values sent only to Gemini Live and Gemini HTTP. A Gemini HTTP `decide` route uses `temperature = 0` when it is unset.
 - `http_headers`: optional map of non-secret public HTTP headers sent on HTTP model and transcription requests only (never on proxy handshakes or WebSocket upgrades).
 - `transcription_language`: optional BCP 47 tag sent only on Speech transcription requests, independent of `[ui] locale`.
 - `supports_store_false`: opt-in confirmation that a Responses endpoint actually honors `store: false` for client-managed replay (unverified endpoints refuse replay).

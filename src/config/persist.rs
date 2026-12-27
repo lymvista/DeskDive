@@ -236,8 +236,15 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
         ModelEdit::Edit {
             original,
             name,
-            provider,
+            mut provider,
         } => {
+            // Only Gemini Live uses the voice. Other Gemini protocols reject it, the rest ignore it.
+            if crate::models::Catalog::builtin()
+                .resolve_protocol(&provider)
+                .is_ok_and(|protocol| protocol != crate::models::WireProtocol::GeminiLive)
+            {
+                provider.voice = None;
+            }
             if !current.providers.contains_key(&original) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,

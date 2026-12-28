@@ -9,8 +9,12 @@ use std::{
 
 use futures::{FutureExt, SinkExt, StreamExt, future::BoxFuture};
 use serde_json::{Value, json};
-use tokio::time::Instant;
-use tokio_tungstenite::tungstenite::Message;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::Instant,
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 
 use super::{
     CapturePriority, CleanSource, ExchangeContext, ExchangeSnapshot, FramePacer, ToolBatches,
@@ -297,8 +301,8 @@ pub(in crate::models) trait InteractiveWire: Send + Sync {
     }
 }
 
-struct Connection {
-    socket: Socket,
+struct Connection<S = MaybeTlsStream<TcpStream>> {
+    socket: WebSocketStream<S>,
     wire: Box<dyn InteractiveWire>,
     billing: Billing,
     capabilities: InteractiveCapabilities,
@@ -307,7 +311,7 @@ struct Connection {
     writing_image: bool,
 }
 
-impl Connection {
+impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     async fn dispatch(&mut self, ctx: &Ctx, message: Outbound<'_>) -> Result<(), ModelError> {
         let frames = self.wire.encode(message);
         for frame in frames.now {
@@ -382,7 +386,9 @@ enum Progress {
     Incoming(Option<Value>),
 }
 
-async fn socket_progress(socket: &mut Socket) -> Result<Progress, ModelError> {
+async fn socket_progress<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Result<Progress, ModelError> {
     use std::task::Poll;
 
     std::future::poll_fn(|cx| {
@@ -1013,7 +1019,7 @@ impl Live {
         Ok(connection)
     }
 
-    fn session(&self, connection: &Connection, folded: SessionMemory) -> Session {
+    fn session<S>(&self, connection: &Connection<S>, folded: SessionMemory) -> Session {
         Session {
             folded,
             prefixes: self.prefixes.clone(),

@@ -112,10 +112,10 @@ impl Session {
         }
     }
 
-    pub(super) async fn forward_ready_audio(
+    pub(super) async fn forward_ready_audio<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
     ) -> Result<bool, ModelError> {
         if ctx.cancellation_token.is_cancelled() {
@@ -171,11 +171,11 @@ impl Session {
         }
     }
 
-    async fn flush_image(
+    async fn flush_image<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         destination: &Destination,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
     ) -> Result<bool, ModelError> {
         let mut retired = false;
@@ -236,11 +236,11 @@ impl Session {
         }
     }
 
-    pub(super) async fn publish(
+    pub(super) async fn publish<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         destination: &Destination,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
         frame: EncodedFrame,
     ) -> Result<(), ModelError> {
@@ -654,11 +654,11 @@ impl Session {
         }
     }
 
-    pub(super) async fn drain_and_admit(
+    pub(super) async fn drain_and_admit<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         open: &mut bool,
         next_frame: Instant,
         initial_fresh: bool,
@@ -720,11 +720,11 @@ impl Session {
         }
     }
 
-    pub(super) async fn handle_input(
+    pub(super) async fn handle_input<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         input: &mut futures::stream::Peekable<Input<BrainInput>>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         open: &mut bool,
         next_frame: Option<Instant>,
         item: Option<BrainInput>,
@@ -890,10 +890,10 @@ impl Session {
         Ok(())
     }
 
-    pub(super) async fn send_input(
+    pub(super) async fn send_input<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         item: BrainInput,
     ) -> Result<(), ModelError> {
         match item {
@@ -1167,10 +1167,10 @@ impl Session {
         Ok(())
     }
 
-    async fn answer_tool(
+    async fn answer_tool<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         id: &str,
         output: Value,
     ) -> Result<(), ModelError> {
@@ -1203,10 +1203,10 @@ impl Session {
         output["retryable"] = json!(false);
     }
 
-    pub(super) async fn resume_visual(
+    pub(super) async fn resume_visual<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         failure: Option<RefusalCode>,
     ) -> Result<(), ModelError> {
         let Some(wait) = self.visual.take() else {
@@ -1279,7 +1279,7 @@ impl Session {
         }
     }
 
-    fn account(&mut self, connection: &Connection, usage: &Value) {
+    fn account<S>(&mut self, connection: &Connection<S>, usage: &Value) {
         if usage.is_object() {
             self.usage.record(usage);
             connection.billing.settle_usage(usage);
@@ -1298,9 +1298,9 @@ impl Session {
 
     // Terminal usage belongs to its original response even after barge-in.
     // Only the active response can end a turn or issue new tool calls.
-    fn retire(
+    fn retire<S>(
         &mut self,
-        connection: &Connection,
+        connection: &Connection<S>,
         id: Option<String>,
         usage: &Value,
         cancelled: bool,
@@ -1346,11 +1346,11 @@ impl Session {
         true
     }
 
-    pub(super) async fn handle_incoming(
+    pub(super) async fn handle_incoming<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         destination: &Destination,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         incoming: Option<Value>,
         can_answer: bool,
     ) -> Result<Option<bool>, ModelError> {
@@ -1747,10 +1747,10 @@ impl Session {
         self.scene = tools::Scene::default();
     }
 
-    async fn interrupt_output(
+    async fn interrupt_output<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         events: &Events<BrainEvent>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
     ) -> Result<(), ModelError> {
         // Sample before Owner flushes playback. Retire locally before any
         // cancellation or playback write can block on the socket.
@@ -1816,11 +1816,11 @@ impl Session {
         upstream.await
     }
 
-    async fn tool_calls(
+    async fn tool_calls<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         ctx: &Ctx,
         events: &Events<BrainEvent>,
-        connection: &mut Connection,
+        connection: &mut Connection<S>,
         calls: Vec<ToolCall>,
     ) -> Result<(), ModelError> {
         if !self.eligible() || self.interrupted {

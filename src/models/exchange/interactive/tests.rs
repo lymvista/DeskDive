@@ -726,12 +726,17 @@ fn playback_needs_the_real_key_and_position_and_respects_strict_precision() {
 const WAIT: Duration = Duration::from_secs(3);
 type Peer = WebSocketStream<TcpStream>;
 
-pub(in crate::models) async fn read(ws: &mut Peer) -> Value {
+pub(in crate::models) async fn read<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Value {
     let packet = timeout(WAIT, ws.next()).await.unwrap().unwrap().unwrap();
     serde_json::from_slice(&packet.into_data()).unwrap()
 }
 
-pub(in crate::models) async fn write(ws: &mut Peer, packet: Value) {
+pub(in crate::models) async fn write<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    packet: Value,
+) {
     ws.send(Message::text(packet.to_string())).await.unwrap();
 }
 
@@ -2115,28 +2120,78 @@ async fn go_away_drains_revoked_work_once_and_freezes_the_latest_owner_handover(
 
 #[tokio::test]
 async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_order() {
-    use tokio::net::TcpSocket;
-    use tokio_tungstenite::{MaybeTlsStream, client_async};
+    use std::{
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Poll},
+    };
+    use tokio::{
+        io::{DuplexStream, duplex},
+        sync::Notify,
+    };
+    use tokio_tungstenite::client_async;
 
-    // Bound both kernel buffers so a legal image cannot flush until the
-    // peer reads it. Peek proves the interruption occurs after write start.
-    let server = TcpSocket::new_v4().unwrap();
-    server.set_recv_buffer_size(8192).unwrap();
-    server.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let listener = server.listen(1).unwrap();
-    let live = client(&listener, "openai-realtime");
-    let sender = TcpSocket::new_v4().unwrap();
-    sender.set_send_buffer_size(8192).unwrap();
-    let addr = listener.local_addr().unwrap();
-    let tcp = sender.connect(addr).await.unwrap();
-    let (ws, mut peer) = tokio::join!(
-        client_async(format!("ws://{addr}"), MaybeTlsStream::Plain(tcp)),
-        async {
-            accept_async(listener.accept().await.unwrap().0)
-                .await
-                .unwrap()
+    struct NotifyWrite {
+        inner: DuplexStream,
+        armed: Arc<AtomicBool>,
+        wrote: Arc<Notify>,
+        notified: bool,
+    }
+
+    impl AsyncRead for NotifyWrite {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
         }
+    }
+
+    impl AsyncWrite for NotifyWrite {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(poll, Poll::Ready(Ok(n)) if n > 0)
+                && self.armed.load(Ordering::Acquire)
+                && !self.notified
+            {
+                self.notified = true;
+                self.wrote.notify_one();
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    // Use a bounded in-memory duplex stream so a legal image cannot flush
+    // until the peer reads it, independent of OS TCP loopback buffering.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = client(&listener, "openai-realtime");
+    let (client_io, server_io) = duplex(4096);
+    let armed = Arc::new(AtomicBool::new(false));
+    let wrote = Arc::new(Notify::new());
+    let wrapped = NotifyWrite {
+        inner: client_io,
+        armed: armed.clone(),
+        wrote: wrote.clone(),
+        notified: false,
+    };
+    let (ws, peer) = tokio::join!(
+        client_async("ws://127.0.0.1/", wrapped),
+        accept_async(server_io)
     );
+    let peer = &mut peer.unwrap();
     let mut connection = Connection {
         socket: ws.unwrap().0,
         wire: (live.wire)(),
@@ -2156,14 +2211,7 @@ async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_o
         connection_id: ConnectionId(1),
         prompt_epoch: EpochId(1),
     });
-    // Windows loopback buffers exceed 256 KiB even with small SO_SNDBUF/SO_RCVBUF;
-    // keep the payload below tungstenite's 16 MiB frame ceiling while guaranteeing
-    // mid-flush backpressure before the peer reads.
-    #[cfg(windows)]
-    let payload_len = 8 * 1024 * 1024;
-    #[cfg(not(windows))]
-    let payload_len = media::REALTIME_BASE64_LIMIT;
-    let data = Arc::new("A".repeat(payload_len));
+    let data = Arc::new("A".repeat(media::REALTIME_BASE64_LIMIT));
     let frame = EncodedFrame {
         exchange: session.exchange(),
         offered: session.next_sequence(),
@@ -2182,6 +2230,7 @@ async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_o
             unchanged: None,
         }),
     };
+    armed.store(true, Ordering::Release);
     let mut events = output(ctx(), move |sink| async move {
         let mut input = futures::stream::pending().boxed().peekable();
         session
@@ -2199,23 +2248,13 @@ async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_o
         connection.dispatch(&ctx(), Outbound::Audio(vec![1])).await
     });
     let (event, ()) = tokio::join!(events.next(), async {
-        assert!(
-            timeout(WAIT, peer.get_mut().peek(&mut [0; 16]))
-                .await
-                .unwrap()
-                .unwrap()
-                > 0
-        );
-        write(
-            &mut peer,
-            json!({"type":"input_audio_buffer.speech_started"}),
-        )
-        .await;
+        timeout(WAIT, wrote.notified()).await.unwrap();
+        write(peer, json!({"type":"input_audio_buffer.speech_started"})).await;
     });
     assert_eq!(event.unwrap().unwrap(), BrainEvent::Interrupted);
     assert!(events.next().now_or_never().is_none());
     let (end, ()) = tokio::join!(events.next(), async {
-        let frame = read(&mut peer).await;
+        let frame = read(peer).await;
         assert_eq!(
             frame["item"]["content"][0]["image_url"]
                 .as_str()
@@ -2224,8 +2263,8 @@ async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_o
                 .unwrap(),
             data.as_str()
         );
-        assert_eq!(read(&mut peer).await["type"], "response.cancel");
-        assert_eq!(read(&mut peer).await["type"], "input_audio_buffer.append");
+        assert_eq!(read(peer).await["type"], "response.cancel");
+        assert_eq!(read(peer).await["type"], "input_audio_buffer.append");
     });
     assert!(end.is_none());
 }

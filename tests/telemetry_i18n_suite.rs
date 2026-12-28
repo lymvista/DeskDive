@@ -570,7 +570,9 @@ fn rtx4090_example_configs_parse_cleanly() {
         "examples/rtx4090/http/deskdive.toml",
     ] {
         let path = root.join(rel);
-        deskdive::config::AppConfig::from_file(&path)
+        let source =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        deskdive::config::AppConfig::from_toml_str(&source)
             .unwrap_or_else(|e| panic!("failed to parse {rel}: {e}"));
     }
 }

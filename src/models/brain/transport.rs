@@ -11,7 +11,12 @@ use reqwest::{
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
 };
 use serde_json::Value;
-use tokio::{net::TcpStream, sync::mpsc, time::sleep_until};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    sync::mpsc,
+    time::sleep_until,
+};
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
     tungstenite::{
@@ -701,7 +706,10 @@ pub(in crate::models) async fn ping(socket: &mut Socket) -> Result<(), ModelErro
         .map_err(ws_error)
 }
 
-pub async fn send(socket: &mut Socket, value: Value) -> Result<(), ModelError> {
+pub async fn send<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    value: Value,
+) -> Result<(), ModelError> {
     socket
         .send(Message::text(value.to_string()))
         .await
@@ -710,8 +718,8 @@ pub async fn send(socket: &mut Socket, value: Value) -> Result<(), ModelError> {
 
 // Realtime endpoints may echo a credential even in a string error code.
 // Only a numeric HTTP status is safe to retain from a rejected event.
-pub(in crate::models) async fn receive_live(
-    socket: &mut Socket,
+pub(in crate::models) async fn receive_live<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
 ) -> Result<Option<Value>, ModelError> {
     let value = receive_packet(socket).await?;
     if let Some(event) = &value
@@ -749,7 +757,9 @@ pub async fn receive(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
     Ok(value)
 }
 
-async fn receive_packet(socket: &mut Socket) -> Result<Option<Value>, ModelError> {
+async fn receive_packet<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+) -> Result<Option<Value>, ModelError> {
     while let Some(message) = socket.next().await {
         match message.map_err(ws_error)? {
             Message::Close(Some(frame)) if frame.code != CloseCode::Normal => {

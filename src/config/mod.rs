@@ -1144,6 +1144,17 @@ pub struct ResolvedRole {
     pub timeout: Duration,
 }
 
+pub(crate) fn is_builtin_route(role: &str, name: &str) -> bool {
+    matches!(
+        (role, name),
+        ("speech", "disabled" | "passthrough")
+            | ("brain", "disabled")
+            | ("decide", "disabled" | "local")
+            | ("motor", "direct")
+            | ("verify", "disabled" | "os")
+    )
+}
+
 /// The routing adapter and model editor still distinguish v0.3 profiles.
 pub(crate) fn is_v1(doc: &toml_edit::DocumentMut) -> bool {
     !doc.contains_key("profiles") && !doc.contains_key("verify_roi")
@@ -1356,14 +1367,7 @@ impl AppConfig {
         route: &RoleRoute,
     ) -> Result<Option<ProviderConfig>, ModelError> {
         let name = route.provider();
-        if matches!(
-            (role, name),
-            (_, "disabled")
-                | ("speech", "passthrough")
-                | ("decide", "local")
-                | ("motor", "direct")
-                | ("verify", "os")
-        ) {
+        if is_builtin_route(role, name) {
             return match route {
                 RoleRoute::Named(_) => Ok(None),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),
@@ -1378,16 +1382,7 @@ impl AppConfig {
             provider.model = Some(model.clone());
         }
         provider.validate()?;
-        if provider.protocol.is_none()
-            && matches!(
-                (role, provider.kind.as_str()),
-                (_, "disabled")
-                    | ("speech", "passthrough")
-                    | ("decide", "local")
-                    | ("motor", "direct")
-                    | ("verify", "os")
-            )
-        {
+        if provider.protocol.is_none() && is_builtin_route(role, provider.kind.as_str()) {
             return match route {
                 RoleRoute::Named(_) => Ok(Some(provider)),
                 _ => Err(invalid("Built-in routes do not accept model overrides")),

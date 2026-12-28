@@ -222,7 +222,11 @@ fn set_route(routing: &mut dyn TableLike, role: &str, route: &RoleRoute) -> io::
     let mut next = match route {
         RoleRoute::Named(name) => Value::from(name.as_str()),
         RoleRoute::WithModel { provider, model } => {
-            if !valid_provider_name(provider) || model.trim().is_empty() {
+            if provider.trim().is_empty()
+                || super::is_builtin_route(role, provider)
+                || looks_secret(provider)
+                || model.trim().is_empty()
+            {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
             if let Some(table) = routing.get_mut(role).and_then(Item::as_table_like_mut) {
@@ -343,8 +347,8 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
                     "Provider does not exist",
                 ));
             }
-            if !valid_provider_name(&name)
-                || (original != name && current.providers.contains_key(&name))
+            if original != name
+                && (!valid_provider_name(&name) || current.providers.contains_key(&name))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -371,7 +375,7 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
             if original != name {
                 let mut renamed = Vec::new();
                 for (role, route) in current.routing.iter() {
-                    if route.provider() == original {
+                    if route.provider() == original && !super::is_builtin_route(role, &original) {
                         let next = match route {
                             RoleRoute::Named(_) => RoleRoute::Named(name.clone()),
                             RoleRoute::WithModel { model, .. } => RoleRoute::WithModel {
@@ -401,11 +405,9 @@ pub fn save_model_edit(path: &Path, edit: ModelEdit) -> io::Result<AppConfig> {
                     "Provider does not exist",
                 ));
             }
-            if current
-                .routing
-                .iter()
-                .any(|(_, route)| route.provider() == name)
-            {
+            if current.routing.iter().any(|(role, route)| {
+                route.provider() == name && !super::is_builtin_route(role, &name)
+            }) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Provider is still bound to a role",
@@ -721,5 +723,40 @@ macos_stream_idle_secs = 3
         assert!(text.contains("# overlay"));
         assert!(!text.contains("output_dir"));
         assert!(!text.contains("max_disk_mb"));
+    }
+
+    #[test]
+    fn motor_bound_to_disabled_provider_updates_only_motor_on_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "version = 2\n[routing]\nmotor = 'disabled'\n[providers.disabled]\nkind = 'openai-grounding'\nendpoint = 'http://127.0.0.1:8000/v1'\nmodel = 'ground'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            save_model_edit(
+                &path,
+                ModelEdit::Remove {
+                    name: "disabled".into(),
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let provider = AppConfig::from_file(&path).unwrap().providers["disabled"].clone();
+        let renamed = save_model_edit(
+            &path,
+            ModelEdit::Edit {
+                original: "disabled".into(),
+                name: "grounder".into(),
+                provider,
+            },
+        )
+        .unwrap();
+        assert_eq!(renamed.routing.motor, RoleRoute::Named("grounder".into()));
+        assert_eq!(renamed.routing.brain, RoleRoute::Named("disabled".into()));
+        assert_eq!(renamed.routing.speech, RoleRoute::Named("disabled".into()));
     }
 }

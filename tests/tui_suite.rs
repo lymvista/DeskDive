@@ -1857,6 +1857,43 @@ fn binding_paste_edits_only_the_model_override() {
     );
 }
 
+#[test]
+fn models_preserves_local_provider_override_and_deletes_unused_disabled_provider() {
+    let (_root, path, mut app) = fixture(
+        "brain = { provider = 'local', model = 'special' }\n[providers.local]\nkind = 'openai-compat'\nendpoint = 'http://127.0.0.1:8000/v1'\nmodel = 'default'\n",
+    );
+    // Open Models -> select Brain -> Enter twice to keep `local` -> Save.
+    keys(&mut app, &[Char('2'), Down, Down, Enter, Enter, End, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    let saved = AppConfig::from_file(&path).unwrap();
+    assert_eq!(
+        saved.routing.brain,
+        RoleRoute::WithModel {
+            provider: "local".into(),
+            model: "special".into(),
+        }
+    );
+    assert_eq!(saved.routing.decide, RoleRoute::Named("local".into()));
+
+    // Built-in Decide = `local` does not expose a model override field and stays built-in.
+    keys(&mut app, &[Down, Enter, Enter]);
+    assert!(!draw(&app, 80, 24).contains("special"));
+    keys(&mut app, &[Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    assert_eq!(
+        AppConfig::from_file(&path).unwrap().routing.decide,
+        RoleRoute::Named("local".into())
+    );
+
+    // Unused `[providers.disabled]` can be deleted from TUI Models.
+    let (_root, path, mut app) = fixture(
+        "[providers.disabled]\nkind = 'openai-compat'\nendpoint = 'http://127.0.0.1:8000/v1'\nmodel = 'default'\n",
+    );
+    keys(&mut app, &[Char('2'), Char('d'), Down, Enter]);
+    assert_eq!(app.notice, Some(MsgKey::TuiSaved));
+    assert!(AppConfig::from_file(&path).unwrap().providers.is_empty());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn clipboard_reader_discards_failed_incomplete_and_timed_out_output() {

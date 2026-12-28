@@ -5007,6 +5007,110 @@ fn preview_is_read_only_and_provider_edits_round_trip_through_the_binary() {
 }
 
 #[test]
+fn provider_rename_remove_and_route_distinguish_builtin_route_keywords() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("custom.toml");
+    let run = |args: &[&str], code| {
+        let mut cmd = management(dir.path(), args);
+        cmd.arg("--config")
+            .arg(&file)
+            .env_remove("DESKDIVE_SESSION");
+        json_result(cmd, code)
+    };
+
+    // 1. Unused provider named `disabled` must not enable Brain/Speech on rename,
+    //    and must be removable when no role points to it.
+    std::fs::write(
+        &file,
+        "version = 2\n[routing]\n[providers.disabled]\nkind = \"sglang-omni\"\nendpoint = \"http://127.0.0.1:30000/v1\"\nmodel = \"qwen\"\n",
+    )
+    .unwrap();
+    let renamed = run(&["provider", "edit", "disabled", "--rename", "renamed"], 0);
+    assert_eq!(renamed["routing"]["brain"], "disabled");
+    assert_eq!(renamed["routing"]["speech"], "disabled");
+    assert!(renamed["providers"].get("renamed").is_some());
+    assert!(renamed["providers"].get("disabled").is_none());
+
+    std::fs::write(
+        &file,
+        "version = 2\n[routing]\n[providers.disabled]\nkind = \"openai-compat\"\nendpoint = \"http://127.0.0.1:8000/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let removed = run(&["provider", "remove", "disabled"], 0);
+    assert_eq!(removed["providers"], serde_json::json!({}));
+
+    // 2. Provider named `local` bound to Brain (with model override) while Decide
+    //    uses the built-in `local` default.
+    std::fs::write(
+        &file,
+        "version = 2\n[routing]\nbrain = { provider = \"local\", model = \"special\" }\n[providers.local]\nkind = \"openai-compat\"\nendpoint = \"http://127.0.0.1:8000/v1\"\nmodel = \"default\"\n",
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(run(&["provider", "remove", "local"], 3)["error"], "config");
+    assert_eq!(
+        run(
+            &["provider", "route", "decide", "local", "--model", "special"],
+            3
+        )["error"],
+        "config"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    let rerouted = run(
+        &["provider", "route", "brain", "local", "--model", "override"],
+        0,
+    );
+    assert_eq!(
+        rerouted["routing"]["brain"],
+        serde_json::json!({"provider": "local", "model": "override"})
+    );
+    let moved = run(&["provider", "edit", "local", "--rename", "renamed"], 0);
+    assert_eq!(
+        moved["routing"]["brain"],
+        serde_json::json!({"provider": "renamed", "model": "override"})
+    );
+    assert_eq!(moved["routing"]["decide"], "local");
+
+    // 3. Unused providers colliding with other built-in defaults can be removed cleanly.
+    std::fs::write(
+        &file,
+        r#"version = 2
+[routing]
+brain = "live"
+speech = "passthrough"
+[providers.live]
+kind = "gemini-live"
+[providers.local]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "m"
+[providers.direct]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "m"
+[providers.os]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "m"
+[providers.passthrough]
+kind = "openai-compat"
+endpoint = "http://127.0.0.1:8000/v1"
+model = "m"
+"#,
+    )
+    .unwrap();
+    for name in ["local", "direct", "os", "passthrough"] {
+        run(&["provider", "remove", name], 0);
+    }
+    let remaining = run(&["provider", "list"], 0);
+    assert_eq!(remaining["routing"]["decide"], "local");
+    assert_eq!(remaining["routing"]["motor"], "direct");
+    assert_eq!(remaining["routing"]["verify"], "os");
+    assert_eq!(remaining["routing"]["speech"], "passthrough");
+}
+
+#[test]
 fn credentials_are_read_from_stdin_and_never_echoed_in_management_output() {
     use std::{io::Write, process::Stdio};
     let dir = tempfile::tempdir().unwrap();

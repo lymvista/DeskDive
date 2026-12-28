@@ -1,6 +1,5 @@
 use super::*;
 use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
-use foreign_types::ForeignType;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,

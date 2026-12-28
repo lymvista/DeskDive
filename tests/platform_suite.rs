@@ -7,7 +7,9 @@ use deskdive::{
     ui_copy::*,
 };
 use futures::{StreamExt, poll};
-use tokio::time::{Instant, timeout};
+#[cfg(target_os = "linux")]
+use tokio::time::Instant;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]

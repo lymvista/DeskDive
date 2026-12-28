@@ -2844,14 +2844,14 @@ mod native_contract {
         })
         .unwrap();
         let selected = full
-            .capture_bounds(Default::default())
+            .capture_bounds(&Default::default())
             .await
             .unwrap()
             .unwrap();
         assert!(selected.0.is_none());
         assert!(selected.1.contains(other.bounds.x, other.bounds.y));
         assert!(selected.1.contains(main.bounds.x, main.bounds.y));
-        let selected = full.capture_bounds(request(other)).await.unwrap().unwrap();
+        let selected = full.capture_bounds(&request(other)).await.unwrap().unwrap();
         assert_eq!(selected, (Some(other.id.clone()), other.bounds));
     }
 

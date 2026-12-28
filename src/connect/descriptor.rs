@@ -86,41 +86,57 @@ pub(crate) fn codex_registration(raw: &str) -> io::Result<bool> {
 }
 
 impl HostKind {
-    /// An explicit config file takes precedence over the host default.
-    pub(super) fn config_path(self, host_config: Option<&Path>) -> io::Result<PathBuf> {
-        let home = std::env::home_dir();
+    fn env_config_override(self) -> Option<(&'static str, &'static [&'static str])> {
+        match self {
+            HostKind::Codex => Some(("CODEX_HOME", &["config.toml"])),
+            HostKind::ClaudeCode => Some(("CLAUDE_CONFIG_DIR", &[".claude.json"])),
+            HostKind::OpenCode => Some(("XDG_CONFIG_HOME", &["opencode", "opencode.json"])),
+            _ => None,
+        }
+    }
+
+    pub(super) fn resolve_config_path(
+        self,
+        host_config: Option<&Path>,
+        env_dir: Option<&std::ffi::OsStr>,
+        home: Option<&Path>,
+    ) -> io::Result<PathBuf> {
         if self == HostKind::GithubCopilot {
-            return super::copilot_config_path(
-                host_config,
-                std::env::var_os("COPILOT_HOME").as_deref(),
-                home.as_deref(),
-            );
+            return super::copilot_config_path(host_config, env_dir, home);
         }
         if let Some(path) = host_config {
             return Ok(path.to_owned());
         }
         let descriptor = host_descriptor(self);
-        let variable = match self {
-            HostKind::Codex => Some("CODEX_HOME"),
-            HostKind::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
-            _ => None,
-        };
-        if let Some(dir) = variable
-            .and_then(std::env::var_os)
-            .filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
+        if let Some((_, segments)) = self.env_config_override()
+            && let Some(dir) = env_dir.filter(|v| v.to_str().is_none_or(|s| !s.trim().is_empty()))
         {
-            let dir = PathBuf::from(dir);
+            let mut dir = PathBuf::from(dir);
             if !dir.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Expected an absolute host configuration directory",
                 ));
             }
-            return Ok(dir.join(Path::new(descriptor.relative_path).file_name().unwrap()));
+            for segment in segments {
+                dir.push(segment);
+            }
+            return Ok(dir);
         }
         Ok(home
             .ok_or_else(|| io::Error::other("home directory unavailable"))?
             .join(descriptor.relative_path))
+    }
+
+    /// An explicit config file takes precedence over the host default.
+    pub(super) fn config_path(self, host_config: Option<&Path>) -> io::Result<PathBuf> {
+        let home = std::env::home_dir();
+        let env_dir = match self {
+            HostKind::GithubCopilot => Some("COPILOT_HOME"),
+            _ => self.env_config_override().map(|(var, _)| var),
+        }
+        .and_then(std::env::var_os);
+        self.resolve_config_path(host_config, env_dir.as_deref(), home.as_deref())
     }
 
     pub fn default_path(self) -> io::Result<PathBuf> {

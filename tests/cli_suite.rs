@@ -5824,3 +5824,94 @@ fn connect_and_disconnect_cli_refuse_hard_linked_host_configs() {
         assert_eq!(std::fs::symlink_metadata(&shared).unwrap().nlink(), 2);
     }
 }
+
+fn opencode_entry(path: &std::path::Path) -> serde_json::Value {
+    let raw = std::fs::read_to_string(path).unwrap();
+    serde_json::from_str::<serde_json::Value>(&raw).unwrap()["mcp"]["servers"]["deskdive"].clone()
+}
+
+#[test]
+fn opencode_connect_and_disconnect_respect_xdg_config_home() {
+    use std::{fs, path::Path};
+    let (home, cwd, xdg, other) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (h, c) = (home.path(), cwd.path());
+    let run = |env: Option<&str>, args: &[&str]| {
+        let mut cmd = management(h, args);
+        cmd.current_dir(c);
+        for k in [
+            "DESKDIVE_SESSION",
+            "XDG_CONFIG_HOME",
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "COPILOT_HOME",
+        ] {
+            cmd.env_remove(k);
+        }
+        if let Some(v) = env {
+            cmd.env("XDG_CONFIG_HOME", v);
+        }
+        cmd.output().unwrap()
+    };
+    let default = h.join(".config/opencode/opencode.json");
+    for blank in [None, Some(""), Some(" \t ")] {
+        assert_eq!(run(blank, &["connect", "opencode"]).status.code(), Some(0));
+        assert_eq!(opencode_entry(&default)["type"], "local", "{blank:?}");
+        assert_eq!(
+            run(blank, &["disconnect", "opencode"]).status.code(),
+            Some(0)
+        );
+        assert!(opencode_entry(&default).is_null(), "{blank:?}");
+    }
+
+    assert_eq!(run(None, &["connect", "opencode"]).status.code(), Some(0));
+    let saved = fs::read_to_string(&default).unwrap();
+
+    let xdg_val = xdg.path().to_str();
+    let xdg_file = xdg.path().join("opencode").join("opencode.json");
+    assert_eq!(
+        run(xdg_val, &["connect", "opencode"]).status.code(),
+        Some(0)
+    );
+    let entry = opencode_entry(&xdg_file);
+    assert_eq!(entry["type"], "local");
+    assert_eq!(entry["pool"], true);
+    assert_eq!(entry["command"][1], "mcp");
+    assert!(Path::new(entry["command"][0].as_str().unwrap()).is_absolute());
+    let written = fs::read_to_string(&xdg_file).unwrap();
+    assert_eq!(
+        run(xdg_val, &["connect", "opencode"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(fs::read_to_string(&xdg_file).unwrap(), written);
+    assert_eq!(
+        run(xdg_val, &["disconnect", "opencode"]).status.code(),
+        Some(0)
+    );
+    assert!(opencode_entry(&xdg_file).is_null());
+    let xdg_saved = fs::read_to_string(&xdg_file).unwrap();
+
+    for rel in ["relative/xdg", ".", "./xdg", "  relative  "] {
+        for verb in ["connect", "disconnect"] {
+            let out = run(Some(rel), &[verb, "opencode"]);
+            assert!(!out.status.success(), "{verb} {rel:?} {out:?}");
+        }
+    }
+
+    let explicit = other.path().join("explicit.json");
+    let exp = explicit.to_str().unwrap();
+    for env in [Some("relative/xdg"), xdg_val] {
+        for verb in ["connect", "disconnect"] {
+            let args = [verb, "opencode", "--host-config", exp];
+            assert_eq!(run(env, &args).status.code(), Some(0), "{verb} {env:?}");
+        }
+        assert!(opencode_entry(&explicit).is_null());
+    }
+    assert_eq!(fs::read_to_string(&xdg_file).unwrap(), xdg_saved);
+    assert_eq!(fs::read_to_string(&default).unwrap(), saved);
+    assert!(is_empty_dir(c));
+}

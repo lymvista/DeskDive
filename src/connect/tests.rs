@@ -338,6 +338,55 @@ fn copilot_path_rejects_relative_home_and_missing_home() {
 }
 
 #[test]
+fn opencode_path_respects_xdg_config_home_and_precedence() {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    let tmp = std::env::temp_dir();
+    let (home, xdg, cfg) = (tmp.join("h"), tmp.join("xdg"), tmp.join("explicit.json"));
+    let default = home.join(".config/opencode/opencode.json");
+    let p = |c: Option<&Path>, e: Option<&OsStr>| {
+        HostKind::OpenCode.resolve_config_path(c, e, Some(&home))
+    };
+    assert_eq!(p(None, None).unwrap(), default);
+    for blank in ["", " ", " \t "] {
+        assert_eq!(p(None, Some(OsStr::new(blank))).unwrap(), default);
+    }
+    assert_eq!(
+        p(None, Some(xdg.as_os_str())).unwrap(),
+        xdg.join("opencode").join("opencode.json")
+    );
+    assert_eq!(p(Some(&cfg), Some(xdg.as_os_str())).unwrap(), cfg);
+    assert_eq!(p(Some(&cfg), Some(OsStr::new("rel/xdg"))).unwrap(), cfg);
+    for rel in ["rel/xdg", ".", "./xdg"] {
+        assert_eq!(
+            p(None, Some(OsStr::new(rel))).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert!(
+        HostKind::OpenCode
+            .resolve_config_path(None, None, None)
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let abs = OsStr::from_bytes(b"/tmp/\xff");
+        assert_eq!(
+            p(None, Some(abs)).unwrap(),
+            Path::new(abs).join("opencode").join("opencode.json")
+        );
+        assert_eq!(
+            p(None, Some(OsStr::from_bytes(b"rel\xff")))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}
+
+#[test]
 fn copilot_entry_has_exact_four_fields_and_is_managed() {
     use super::{copilot_entry, is_managed_copilot};
 

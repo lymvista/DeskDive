@@ -3040,6 +3040,101 @@ async fn attached_terminal_summaries_preserve_failure_and_uncertainty() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn attached_post_prompt_refresh_failure_handles_eof_followup_and_legacy_fallback() {
+    use deskdive::{
+        control::CommandOutcome::{Cancelled, Completed, Failed},
+        daemon::{IpcRequest, IpcResponse},
+    };
+    let cases = [
+        ("error", false, "", Some(Completed), 0),
+        ("error", true, "", Some(Completed), 0),
+        ("disconnect", false, "", Some(Completed), 0),
+        ("error", false, "second\n", Some(Completed), 4),
+        ("disconnect", false, "second\n", Some(Completed), 4),
+        ("legacy_ok", false, "second\n", Some(Completed), 0),
+        ("disconnect", false, "", Some(Failed), 1),
+        ("disconnect", false, "", Some(Cancelled), 1),
+        ("disconnect", false, "", None, 4),
+    ];
+    for (mode, json, stdin, outcome, expected_code) in cases {
+        let nonce = uuid::Uuid::new_v4();
+        let status = IpcResponse::Status(serde_json::from_value(serde_json::json!({
+            "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+            "prompt_report":true, "instance":{"pid":1,"nonce":nonce,"protocol_version":2}
+        })).unwrap());
+        let (mut status_calls, mut legacy_calls, mut prompts) = (0, 0, Vec::new());
+        let args: &[&str] = if json {
+            &["--headless", "--prompt", "hello", "--json"]
+        } else {
+            &["--headless", "--prompt", "hello"]
+        };
+        let output = ipc_peer(
+            "run",
+            args,
+            stdin.as_bytes(),
+            0o600,
+            std::process::Stdio::piped(),
+            |req| match req {
+                IpcRequest::StatusCurrent => {
+                    status_calls += 1;
+                    if status_calls <= 2 || (mode == "legacy_ok" && status_calls > 3) {
+                        Some(status.clone())
+                    } else if mode == "error" {
+                        Some(IpcResponse::Error {
+                            code: "unavailable".into(),
+                            message: "refresh unavailable".into(),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                IpcRequest::Status => {
+                    legacy_calls += 1;
+                    (mode == "legacy_ok").then(|| status.clone())
+                }
+                IpcRequest::PromptWithReport { nonce: seen, text } => {
+                    assert_eq!(seen, nonce);
+                    let reply = if text == "hello" {
+                        "answer"
+                    } else {
+                        "follow-up"
+                    };
+                    prompts.push(text);
+                    outcome.map(|o| IpcResponse::PromptReport {
+                        outcome: o,
+                        failure: None,
+                        text: (o == Completed).then(|| reply.into()),
+                    })
+                }
+                other => panic!("unexpected request {other:?}"),
+            },
+        )
+        .await;
+        assert_eq!(
+            output.status.code(),
+            Some(expected_code),
+            "{mode} {outcome:?} {output:?}"
+        );
+        if mode == "legacy_ok" {
+            assert_eq!(legacy_calls, 1);
+            assert_eq!(prompts, ["hello", "second"]);
+            assert_eq!(output.stdout, b"answer\nfollow-up\n");
+        } else {
+            assert_eq!(prompts, ["hello"], "{mode} {outcome:?}");
+            if outcome == Some(Completed) {
+                assert_eq!(output.stdout, b"answer\n");
+                assert_eq!(legacy_calls, usize::from(mode == "disconnect"));
+            }
+            if expected_code == 0 {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.to_ascii_lowercase().contains("warning"), "{stderr}");
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn interactive_shell_refusals_never_read_and_lost_ack_never_restarts() {
     use deskdive::{
         control::CommandOutcome,
@@ -3222,6 +3317,7 @@ async fn ipc_peer(
     let mut command = tokio::process::Command::new(BIN);
     command
         .env("HOME", home.path())
+        .env_remove("DESKDIVE_SESSION")
         .arg(noun)
         .args(args)
         .kill_on_drop(true)

@@ -449,10 +449,9 @@ pub fn task_name(kind: TaskKind) -> &'static str {
     }
 }
 
-async fn show_attached(host: &IpcHost, startup: bool) -> Result<(), Error> {
+async fn show_attached(host: &IpcHost, startup: bool, stderr: &Stderr) -> Result<(), Error> {
     let status = host.daemon_status().await?;
     let review = status.session.supervision.as_ref().and_then(|s| s.handoff);
-    let stderr = Stderr::default();
     if startup {
         stderr.line(format_args!(
             "task_kind={} stop=[deskdive stop, /stop{}]",
@@ -477,7 +476,7 @@ async fn show_attached(host: &IpcHost, startup: bool) -> Result<(), Error> {
         status.session.pause_cause,
         status.session.error_pause,
         status.settings.locale,
-        &stderr,
+        stderr,
     );
     Ok(())
 }
@@ -543,9 +542,27 @@ pub async fn attached(
     shell_peer: Option<uuid::Uuid>,
     prompt: Option<String>,
 ) -> Result<(), Error> {
-    let mut lines = console()?;
-    let mut first = prompt;
-    show_attached(host, true).await?;
+    attached_with(
+        host,
+        ipc,
+        shell_peer,
+        prompt,
+        console()?,
+        &Stderr::default(),
+    )
+    .await
+}
+
+async fn attached_with(
+    host: &IpcHost,
+    ipc: &dyn DaemonIpc,
+    shell_peer: Option<uuid::Uuid>,
+    mut first: Option<String>,
+    mut lines: mpsc::Receiver<io::Result<String>>,
+    stderr: &Stderr,
+) -> Result<(), Error> {
+    let mut refresh_error: Option<Error> = None;
+    show_attached(host, true, stderr).await?;
     loop {
         let line = match first.take() {
             Some(prompt) => prompt,
@@ -554,10 +571,17 @@ pub async fn attached(
                 None => return Ok(()),
             },
         };
-        match line.trim() {
-            "" => continue,
-            "/quit" => return Ok(()),
-            text if text.eq_ignore_ascii_case("quit") => return Ok(()),
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "/quit" || trimmed.eq_ignore_ascii_case("quit") {
+            return Ok(());
+        }
+        if let Some(err) = refresh_error.take() {
+            return Err(err);
+        }
+        match trimmed {
             "/stop" => return Ok(host.stop().await?),
             "/pause" => host.pause().await?,
             "/resume" => {
@@ -568,7 +592,7 @@ pub async fn attached(
                     .and_then(|s| s.handoff)
                     .is_some_and(|r| r.local_resume_required)
                 {
-                    Stderr::default().line(
+                    stderr.line(
                         I18nCatalog::new(status.settings.locale).text(ReviewLocalResumeRequired),
                     );
                     continue;
@@ -608,7 +632,7 @@ pub async fn attached(
                     writeln!(io::stdout(), "{}", text.trim_end_matches(['\r', '\n']))?;
                 }
                 // A later status failure must never overwrite a confirmed outcome.
-                let status = show_attached(host, false).await;
+                let status = show_attached(host, false, stderr).await;
                 match outcome {
                     Some(
                         CommandOutcome::Failed
@@ -624,7 +648,7 @@ pub async fn attached(
                         return Err("Command cancelled".into());
                     }
                     Some(CommandOutcome::Planned) => {
-                        let _ = writeln!(io::stderr(), "Planned");
+                        stderr.line("Planned");
                     }
                     Some(CommandOutcome::AppliedUnverified) => {
                         if let Some(detail) = failure {
@@ -634,14 +658,109 @@ pub async fn attached(
                             )
                             .into());
                         }
-                        let _ = writeln!(io::stderr(), "Applied without verification");
+                        stderr.line("Applied without verification");
                     }
                     Some(CommandOutcome::Completed) | None => {}
                 }
-                status?;
+                if let Err(err) = status {
+                    if outcome.is_some() && failure.is_none() {
+                        stderr.line(format_args!(
+                            "Warning: could not refresh daemon status after completed command: {err}"
+                        ));
+                        refresh_error = Some(err);
+                    } else {
+                        return Err(err);
+                    }
+                }
                 continue;
             }
         }
-        show_attached(host, false).await?;
+        show_attached(host, false, stderr).await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::future::BoxFuture;
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedIpc(Mutex<Box<dyn FnMut(IpcRequest) -> io::Result<IpcResponse> + Send>>);
+    impl DaemonIpc for ScriptedIpc {
+        fn request(&self, req: IpcRequest) -> BoxFuture<'_, io::Result<IpcResponse>> {
+            let reply = (self.0.lock().unwrap())(req);
+            Box::pin(async move { reply })
+        }
+    }
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn attached_post_prompt_timeout_preserves_completed_exit_at_eof_and_blocks_followup() {
+        for (report, queued) in [(true, None), (true, Some("second")), (false, None)] {
+            let nonce = uuid::Uuid::new_v4();
+            let status = IpcResponse::Status(serde_json::from_value(serde_json::json!({
+                "session":{"state":"ready","session_id":"active","generation_id":1,"scene_revision":0,"next_seq":1},
+                "prompt_report": report, "instance":{"pid":1,"nonce":nonce,"protocol_version":2}
+            })).unwrap());
+            let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen = prompts.clone();
+            let mut status_calls = 0;
+            let ipc = Arc::new(ScriptedIpc(Mutex::new(Box::new(move |req| match req {
+                IpcRequest::StatusCurrent => {
+                    status_calls += 1;
+                    if status_calls == 1 {
+                        Ok(status.clone())
+                    } else {
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                }
+                IpcRequest::PromptWithReport { text, .. } => {
+                    seen.lock().unwrap().push(text);
+                    Ok(IpcResponse::PromptReport {
+                        outcome: CommandOutcome::Completed,
+                        failure: None,
+                        text: Some("answer".into()),
+                    })
+                }
+                IpcRequest::Prompt { text } => {
+                    seen.lock().unwrap().push(text);
+                    Ok(IpcResponse::Accepted)
+                }
+                other => panic!("unexpected {other:?}"),
+            }))));
+            let host = IpcHost::new(ipc.clone());
+            let (tx, rx) = mpsc::channel(2);
+            if let Some(next) = queued {
+                tx.send(Ok(next.into())).await.unwrap();
+            }
+            drop(tx);
+            let err_buf = Arc::new(Mutex::new(Vec::new()));
+            let (sink, worker) = transcript::Sink::with_writer(Capture(err_buf.clone())).unwrap();
+            let stderr = Stderr {
+                transcript: Some(sink),
+            };
+            let res =
+                attached_with(&host, ipc.as_ref(), None, Some("hello".into()), rx, &stderr).await;
+            drop(stderr);
+            worker.join().unwrap();
+            assert_eq!(*prompts.lock().unwrap(), ["hello"]);
+            let err_text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+            if report && queued.is_none() {
+                assert!(res.is_ok(), "{res:?}");
+                assert!(err_text.contains("Warning:"), "{err_text}");
+            } else {
+                assert!(res.is_err(), "report={report} queued={queued:?}");
+            }
+        }
     }
 }

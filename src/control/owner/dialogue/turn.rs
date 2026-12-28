@@ -373,10 +373,11 @@ impl Owner {
             // beyond the session lifetime. Dropping either stream cancels it.
             ctx.deadline = Instant::now() + Duration::from_secs(u32::MAX.into());
         } else {
-            ctx.deadline = self
-                .turn
-                .as_ref()
-                .map_or(deadline, |t| t.deadlines.task_end);
+            ctx.deadline = self.turn.as_ref().map_or(deadline, |t| {
+                t.deadlines
+                    .task_end
+                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(u32::MAX.into()))
+            });
         }
         ctx
     }
@@ -1219,7 +1220,7 @@ impl Owner {
                     brain.deadline = self
                         .turn
                         .as_ref()
-                        .map(|t| t.deadlines.response_end.unwrap_or(t.deadline));
+                        .and_then(|t| t.deadlines.response_end.or(t.deadline));
                     self.cancel_work();
                     self.audio_queue
                         .retain(|(chunk_turn, _)| *chunk_turn != turn_id);
@@ -1385,7 +1386,7 @@ impl Owner {
             task.response.tool = true;
             task.deadlines.response_end = None;
             let brain = self.dialogue.as_mut().unwrap();
-            brain.deadline = Some(task.deadlines.task_end);
+            brain.deadline = task.deadlines.task_end;
         }
         self.submit(
             envelope,
@@ -2475,7 +2476,7 @@ mod tests {
         owner.finish_command();
         let deadline = Instant::now() + Duration::from_secs(3600);
         owner.begin_turn_until(deadline);
-        assert_eq!(owner.turn.as_ref().unwrap().deadline, deadline);
+        assert_eq!(owner.turn.as_ref().unwrap().deadline, Some(deadline));
     }
 
     async fn http_brain() -> (tokio::net::TcpListener, Arc<dyn Brain>) {
@@ -2560,7 +2561,7 @@ mod tests {
     #[tokio::test]
     async fn synchronous_sibling_refusals_consume_one_decision() {
         let (mut owner, _) = autonomous_owner();
-        let before = owner.turn.as_ref().unwrap().deadlines.responses_left;
+        owner.turn.as_mut().unwrap().deadlines.responses_left = Some(10);
         let events = (1..=3)
             .map(|seq| {
                 Ok(BrainEvent::Update {
@@ -2588,7 +2589,7 @@ mod tests {
             next_reply(&mut owner).await;
         }
         let task = owner.turn.as_ref().unwrap();
-        assert_eq!(task.deadlines.responses_left, before - 1);
+        assert_eq!(task.deadlines.responses_left, Some(9));
         assert!(task.stop_reason.is_none());
     }
 
@@ -2636,7 +2637,7 @@ mod tests {
     async fn task_seam_repeated_responses_continue_under_the_same_task_budget() {
         let (mut owner, requests) = autonomous_owner();
         let origin = owner.proposal_origin();
-        let before = owner.turn.as_ref().unwrap().deadlines.responses_left;
+        owner.turn.as_mut().unwrap().deadlines.responses_left = Some(16);
         for index in 0..9 {
             match index {
                 1..=3 | 7 => {
@@ -2651,7 +2652,7 @@ mod tests {
             owner.settle_turn().await;
             let task = owner.turn.as_ref().unwrap();
             assert_eq!(task.origin, origin);
-            assert_eq!(task.deadlines.responses_left, before - index - 1);
+            assert_eq!(task.deadlines.responses_left, Some(16 - index - 1));
             assert_eq!(task.empty_retries, 0);
         }
         assert_eq!(requests.lock().unwrap().len(), 9);
@@ -2902,19 +2903,69 @@ mod tests {
 
     #[tokio::test]
     async fn task_seam_task_deadline_and_response_budget_never_renew() {
-        let (mut owner, _) = autonomous_owner();
+        let mut models = build_models(&RoutingConfig::default()).unwrap();
+        models.brain = Arc::new(Continuations(Arc::default()));
+        models.capabilities.speech_input = true;
+        models.capabilities.declared.structured_tools = crate::models::StructuredTools::Declared;
+        let mut owner = Owner::new(
+            ControlConfig {
+                max_task_responses: Some(4),
+                max_task_secs: Some(60),
+                ..Default::default()
+            },
+            Arc::new(crate::desktop::FakeDesktop::new()),
+            Arc::new(crate::overlay::FakeOverlay::new()),
+            Some(Arc::new(MockAudio::new())),
+            models,
+            ControlRuntime {
+                voice_output: Some(Arc::new(Voice::default())),
+                ..Default::default()
+            },
+        );
+        owner.status.state = Running;
+        owner.begin_turn();
+        owner.start_turn(BrainInput::Text("bounded".into()));
         let task = owner.turn.as_mut().unwrap();
-        assert_eq!(task.deadlines.responses_left, 127);
-        let original = task.deadlines.task_end;
+        assert_eq!(task.deadlines.responses_left, Some(3));
+        let original = task.deadlines.task_end.expect("configured task_end");
+        assert_eq!(task.deadline, Some(original));
         assert_eq!(
             task.start_response(Duration::from_secs(3600)),
             Some(original)
         );
-        for _ in 0..126 {
+        for _ in 0..2 {
             assert!(task.start_response(Duration::from_secs(1)).is_some());
         }
         assert!(task.start_response(Duration::from_secs(1)).is_none());
-        assert_eq!(task.deadlines.task_end, original);
+        assert_eq!(task.deadlines.task_end, Some(original));
+    }
+
+    #[tokio::test]
+    async fn task_deadlines_default_is_unbounded_with_per_response_cap() {
+        let defaults = TaskDeadlines::default();
+        assert!(defaults.task_end.is_none());
+        assert!(defaults.responses_left.is_none());
+
+        let (mut owner, _) = autonomous_owner();
+        let task = owner.turn.as_mut().unwrap();
+        assert!(task.deadline.is_none());
+        assert!(task.deadlines.task_end.is_none());
+        assert!(task.deadlines.responses_left.is_none());
+        for _ in 0..205 {
+            let before = Instant::now();
+            let end = task.start_response(Duration::from_secs(5)).unwrap();
+            assert!(end >= before);
+            assert!(end <= Instant::now() + Duration::from_secs(5));
+            assert!(task.deadlines.responses_left.is_none());
+        }
+
+        owner.finish_command();
+        owner.config.max_task_responses = Some(7);
+        let deadline = Instant::now() + Duration::from_secs(120);
+        owner.begin_turn_until(deadline);
+        let bounded = owner.turn.as_ref().unwrap();
+        assert_eq!(bounded.deadline, Some(deadline));
+        assert_eq!(bounded.deadlines.responses_left, Some(7));
     }
 
     #[tokio::test]

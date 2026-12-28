@@ -393,12 +393,10 @@ impl Owner {
             .and_then(|id| self.reference(id)),
             ..Default::default()
         };
-        let mut deadline = self
-            .turn
-            .as_ref()
-            .unwrap()
-            .deadline
-            .min(Instant::now() + self.config.model_timeout);
+        let mut deadline = Instant::now() + self.config.model_timeout;
+        if let Some(end) = self.turn.as_ref().unwrap().deadline {
+            deadline = deadline.min(end);
+        }
         if let Some(scope) = self.workflow() {
             deadline = deadline.min(scope.deadline);
         }

@@ -144,6 +144,12 @@ impl ReplyStream {
 const TRUNCATED: &str = "\n[reply truncated]";
 
 impl Task {
+    pub(super) fn active_stream_deadline(&self) -> Instant {
+        self.deadlines
+            .task_end
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(u32::MAX.into()))
+    }
+
     pub(super) fn start_response(&mut self, timeout: Duration) -> Option<Instant> {
         let now = Instant::now();
         if self.deadlines.task_end.is_some_and(|end| now >= end)

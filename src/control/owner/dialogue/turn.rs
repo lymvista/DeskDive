@@ -373,11 +373,10 @@ impl Owner {
             // beyond the session lifetime. Dropping either stream cancels it.
             ctx.deadline = Instant::now() + Duration::from_secs(u32::MAX.into());
         } else {
-            ctx.deadline = self.turn.as_ref().map_or(deadline, |t| {
-                t.deadlines
-                    .task_end
-                    .unwrap_or_else(|| Instant::now() + Duration::from_secs(u32::MAX.into()))
-            });
+            ctx.deadline = self
+                .turn
+                .as_ref()
+                .map_or(deadline, |t| t.active_stream_deadline());
         }
         ctx
     }
@@ -591,23 +590,24 @@ impl Owner {
             let voice = self.voice_grant.take();
             if self.interrupt(Running).await.is_ok() {
                 self.voice_grant = voice;
+                self.speech = microphone;
                 self.begin_turn();
                 if let Err(error) = self.context.try_set_objective(self.turn_id, objective) {
-                    self.speech = microphone;
                     self.brain_error(error.into()).await;
                     return;
                 }
+                let task = self.turn.as_mut().unwrap();
+                let Some(deadline) = task.start_response(self.brain_timeout) else {
+                    self.brain_error(ModelError::DeadlineExceeded.into()).await;
+                    return;
+                };
                 // An interactive socket already retired its interrupted response.
                 if brain.epoch.is_none() {
                     brain.exchange.stream_turn += 1;
                 }
-                brain.deadline = self
-                    .turn
-                    .as_mut()
-                    .and_then(|task| task.start_response(self.brain_timeout));
+                brain.deadline = Some(deadline);
                 brain.committed = self.proposal_origin();
                 self.dialogue = Some(brain);
-                self.speech = microphone;
                 if let Err(error) = self.present().await {
                     self.fail_control(error).await;
                 }
@@ -1217,10 +1217,11 @@ impl Owner {
                             queued_turn == turn_id && e.command_id == tool.command_id
                         })
                     });
-                    brain.deadline = self
-                        .turn
-                        .as_ref()
-                        .and_then(|t| t.deadlines.response_end.or(t.deadline));
+                    brain.deadline = self.turn.as_ref().map(|t| {
+                        t.deadlines
+                            .response_end
+                            .unwrap_or_else(|| t.active_stream_deadline())
+                    });
                     self.cancel_work();
                     self.audio_queue
                         .retain(|(chunk_turn, _)| *chunk_turn != turn_id);
@@ -1386,7 +1387,7 @@ impl Owner {
             task.response.tool = true;
             task.deadlines.response_end = None;
             let brain = self.dialogue.as_mut().unwrap();
-            brain.deadline = task.deadlines.task_end;
+            brain.deadline = Some(task.active_stream_deadline());
         }
         self.submit(
             envelope,
@@ -2938,6 +2939,72 @@ mod tests {
         }
         assert!(task.start_response(Duration::from_secs(1)).is_none());
         assert_eq!(task.deadlines.task_end, Some(original));
+    }
+
+    #[tokio::test]
+    async fn redirect_stops_when_the_response_budget_is_exhausted() {
+        let (mut owner, _) = autonomous_owner();
+        owner.models.capabilities.brain_audio_input = true;
+        owner.listen();
+        owner.turn.as_mut().unwrap().deadlines.responses_left = Some(0);
+        let mut events = owner.events.subscribe();
+        owner.barge_in("open settings".into()).await;
+        assert!(owner.turn.is_none());
+        assert!(owner.dialogue.is_none());
+        assert_eq!(owner.status.state, Listening);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(SessionEvent::Error(text)) if text == ModelError::DeadlineExceeded.to_string()
+        ));
+    }
+
+    async fn owner_with_pending_wait() -> Owner {
+        let (mut owner, _) = autonomous_owner();
+        let envelope = Envelope {
+            session_id: owner.status.session_id.clone(),
+            generation_id: owner.status.generation_id,
+            seq: owner.status.next_seq,
+            command_id: "wait".into(),
+            observation_id: None,
+            scene_revision: owner.status.scene_revision,
+        };
+        emit(
+            &mut owner,
+            BrainEvent::Update {
+                envelope,
+                update: Update::Ready(Action::Wait(Duration::from_secs(1))),
+            },
+        )
+        .await;
+        assert!(owner.active_command.is_some());
+        let task = owner.turn.as_ref().unwrap();
+        assert!(task.deadlines.task_end.is_none());
+        assert!(task.deadlines.response_end.is_none());
+        owner
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_task_keeps_stream_deadline_during_tool() {
+        let owner = owner_with_pending_wait().await;
+        assert!(owner.dialogue.as_ref().unwrap().deadline.is_some());
+        assert!(owner.turn.as_ref().unwrap().deadline.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_task_keeps_stream_deadline_after_tool_withdrawal() {
+        let mut owner = owner_with_pending_wait().await;
+        let turn_id = owner.dialogue.as_ref().unwrap().exchange.stream_turn;
+        emit(
+            &mut owner,
+            BrainEvent::ToolWithdrawn {
+                command_id: "wait".into(),
+                turn_id,
+            },
+        )
+        .await;
+        assert!(owner.active_command.is_none());
+        assert!(owner.dialogue.as_ref().unwrap().deadline.is_some());
+        assert!(owner.turn.as_ref().unwrap().deadline.is_none());
     }
 
     #[tokio::test]

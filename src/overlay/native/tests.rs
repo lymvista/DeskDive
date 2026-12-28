@@ -2593,7 +2593,7 @@ fn redraw_does_not_reopen_a_dismissed_editor() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn synthetic_root_click_can_only_stop() {
+fn synthetic_root_click_marks_resume_unverified_and_keeps_stop() {
     let mut hud = live_on(1920, 96);
     let mut events = hud.events.stream();
     show(&mut hud, PillState::Paused);
@@ -2608,6 +2608,12 @@ fn synthetic_root_click_can_only_stop() {
         });
     }
     hud.poll().unwrap();
+    assert_eq!(
+        events.next().now_or_never().unwrap().unwrap().unwrap(),
+        OverlayEvent::ResumeClicked {
+            verified_origin: false,
+        }
+    );
     assert_eq!(
         events.next().now_or_never().unwrap().unwrap().unwrap(),
         OverlayEvent::StopClicked

@@ -2156,7 +2156,14 @@ async fn partial_image_flush_retires_locally_before_control_and_preserves_wire_o
         connection_id: ConnectionId(1),
         prompt_epoch: EpochId(1),
     });
-    let data = Arc::new("A".repeat(media::REALTIME_BASE64_LIMIT));
+    // Windows loopback buffers exceed 256 KiB even with small SO_SNDBUF/SO_RCVBUF;
+    // keep the payload below tungstenite's 16 MiB frame ceiling while guaranteeing
+    // mid-flush backpressure before the peer reads.
+    #[cfg(windows)]
+    let payload_len = 8 * 1024 * 1024;
+    #[cfg(not(windows))]
+    let payload_len = media::REALTIME_BASE64_LIMIT;
+    let data = Arc::new("A".repeat(payload_len));
     let frame = EncodedFrame {
         exchange: session.exchange(),
         offered: session.next_sequence(),

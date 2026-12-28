@@ -827,8 +827,7 @@ impl Owner {
         let must_pause = state != Terminated
             && (self.status.pause_cause == Some(PauseCause::MonitorLost)
                 || self.resume_gate == ResumeGate::HandoffPending
-                || self.hold_state() == HoldState::ReleasePending
-                || !self.held.clear());
+                || ((self.holding.is_none() || self.release_retry_finished) && !self.held.clear()));
         if must_pause {
             if self.authority.is_active() {
                 self.revoke_visual_history();

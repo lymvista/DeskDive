@@ -1920,12 +1920,7 @@ impl<S: Surfaces> Hud<S> {
         if old_stop || displayed_stop || current_stop {
             return self.emit(OverlayEvent::StopClicked);
         }
-        if (server.is_some() && source == InputSource::Synthetic)
-            || !active
-            || predates
-            || point != local
-            || !current
-        {
+        if !active || predates || point != local || !current {
             return Ok(());
         }
         if let Some(event) = event {

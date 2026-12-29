@@ -10,6 +10,7 @@ use crate::desktop::{NormPoint, Rect};
 pub mod companion;
 mod fake;
 pub(crate) mod foreground;
+pub(crate) use foreground::ModelPicker;
 pub use foreground::{AssistantReply, Foreground};
 pub mod hud_snapshot;
 mod layout;

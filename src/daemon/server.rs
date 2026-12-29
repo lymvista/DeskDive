@@ -1115,6 +1115,10 @@ impl DaemonServer {
             }
             SetMode(v) => patch.mode = Some(v),
             SetPacing(v) => patch.pacing = Some(v),
+            SetAgentModel { profile, model } => {
+                let saved = self.set_agent_model(profile, model).await;
+                return saved.unwrap_or_else(Into::into);
+            }
             SelectSkin(v) => patch.skin = Some(v),
             SetLocale(v) => patch.locale = Some(v),
             SetHudStyle(v) => patch.hud_style = Some(v),
@@ -1131,6 +1135,21 @@ impl DaemonServer {
         self.update_settings(patch, false)
             .await
             .unwrap_or_else(Into::into)
+    }
+
+    async fn set_agent_model(&self, profile: String, model: Option<String>) -> Response {
+        // The Owner refuses a click on a panel drawn for another profile.
+        let control = self.control();
+        control
+            .set_agent_model(profile.clone(), model.clone())
+            .await?;
+        let path = self.0.config.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::config::persist::save_agent_model(&path, &profile, model.as_deref())
+        })
+        .await
+        .map_err(|_| Failure::Invalid("settings_unavailable"))??;
+        Ok(IpcResponse::Accepted)
     }
 
     async fn update_settings(&self, p: RuntimeSettingsPatch, toggle: bool) -> Response {

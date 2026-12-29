@@ -3,7 +3,7 @@
 use super::{
     ResumeHandle, ShellEffect, ShellError,
     ShellFailure::{self, *},
-    ShellPhase, ShellReply, ShellRun, WireInput, command, line,
+    ShellPhase, ShellReply, ShellRun, WireInput, command, line, models,
 };
 use crate::connect::{
     McpState, ShellPermission,
@@ -29,6 +29,8 @@ pub(super) struct Acp {
     pub(super) permission: Option<Box<PermissionGate>>,
     setup: Value,
     prompt: String,
+    model: Option<String>,
+    selecting: bool,
     session: Option<String>,
     resumable: bool,
     waiting: bool,
@@ -42,6 +44,7 @@ impl Acp {
         kind: ShellKind,
         timing: AttachmentTiming,
         run: &ShellRun,
+        model: Option<String>,
         cwd: &Path,
     ) -> Result<Self, ShellError> {
         let cwd = cwd.to_str().ok_or(ShellProtocolUnsupported)?;
@@ -56,6 +59,8 @@ impl Acp {
             permission: None,
             setup: json!({"cwd":cwd,"mcpServers":servers}),
             prompt: run.prompt.clone(),
+            model,
+            selecting: false,
             session: run.resume.as_ref().map(|h| h.0.clone()),
             resumable: false,
             waiting: run.mcp.is_some() && timing == AttachmentTiming::EarlyBeforePrompt,
@@ -108,6 +113,33 @@ impl Acp {
         };
         self.request(phase, 2, method, setup, emit);
         Ok(())
+    }
+
+    // Hold the prompt until the agent confirms. It must not run on another model.
+    fn select_model(
+        &mut self,
+        session: &Value,
+        emit: &mut dyn FnMut(ShellEffect),
+    ) -> Result<bool, ShellError> {
+        let Some(model) = self.model.take() else {
+            return Ok(false);
+        };
+        let (method, params) = if let Some(option) = models::option(session) {
+            (
+                "session/set_config_option",
+                json!({"sessionId":self.session,"configId":option["id"],"value":model}),
+            )
+        } else if session["models"].is_object() {
+            (
+                "session/set_model",
+                json!({"sessionId":self.session,"modelId":model}),
+            )
+        } else {
+            return Err(ShellProtocolUnsupported.into());
+        };
+        self.selecting = true;
+        self.request(self.phase, 4, method, params, emit);
+        Ok(true)
     }
 
     // A load reply can share a read with trailing history. Keep consuming
@@ -255,7 +287,13 @@ impl Acp {
         }
         let expected = match self.phase {
             ShellPhase::Initializing => 1,
-            ShellPhase::Opening | ShellPhase::Resuming | ShellPhase::Loading if !self.opened => 2,
+            ShellPhase::Opening | ShellPhase::Resuming | ShellPhase::Loading if !self.opened => {
+                if self.selecting {
+                    4
+                } else {
+                    2
+                }
+            }
             ShellPhase::Prompting => 3,
             _ => return Ok(()),
         };
@@ -268,6 +306,11 @@ impl Acp {
         let result = frame.get("result").ok_or(ShellProtocolError)?;
         match self.phase {
             ShellPhase::Initializing => self.open(result, emit)?,
+            _ if self.selecting => {
+                self.selecting = false;
+                self.opened = true;
+                self.prompt_when_ready(false, emit);
+            }
             ShellPhase::Opening | ShellPhase::Resuming | ShellPhase::Loading => {
                 if self.phase == ShellPhase::Opening {
                     let id = result["sessionId"].as_str().ok_or(ShellProtocolError)?;
@@ -278,8 +321,10 @@ impl Acp {
                 {
                     return Err(ShellResumeUnavailable.into());
                 }
-                self.opened = true;
-                self.prompt_when_ready(false, emit);
+                if !self.select_model(result, emit)? {
+                    self.opened = true;
+                    self.prompt_when_ready(false, emit);
+                }
             }
             ShellPhase::Prompting => {
                 if let Some(id) = result.get("sessionId")

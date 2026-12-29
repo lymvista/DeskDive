@@ -1202,6 +1202,33 @@ async fn media_echo_is_separate_from_control_and_final_reply() {
 }
 
 #[tokio::test]
+async fn panel_model_choice_is_saved_for_the_displayed_profile_only() {
+    use deskdive::overlay::panel::PanelAction::SetAgentModel;
+    let f = Fixture::new("off", 10).await;
+    let path = f.dir.path().join("config.toml");
+    let before = fs::read_to_string(&path).unwrap();
+    let pick = |profile: &str, model: Option<&str>| {
+        f.server.panel_action(SetAgentModel {
+            profile: profile.into(),
+            model: model.map(Into::into),
+        })
+    };
+    // A click queued on a panel drawn for another profile, or an option-like ID.
+    for (profile, model) in [("other", "x/1"), ("peer", "--yolo")] {
+        let refused = pick(profile, Some(model)).await;
+        assert!(matches!(refused, IpcResponse::Error { .. }), "{refused:?}");
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    assert_eq!(pick("peer", Some("x/1")).await, IpcResponse::Accepted);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(AppConfig::from_toml_str(&saved).is_ok());
+    assert!(saved.contains(r#"model = "x/1""#), "{saved}");
+    assert_eq!(pick("peer", None).await, IpcResponse::Accepted);
+    assert!(!fs::read_to_string(&path).unwrap().contains("model ="));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn five_relay_refusals_precede_turn_creation_and_process_resolution() {
     use deskdive::config::EnvFileStore;
     let root = tempfile::tempdir().unwrap();

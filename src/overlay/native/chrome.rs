@@ -162,6 +162,7 @@ impl Chrome {
             Some(
                 PanelAction::SetMode(_)
                     | PanelAction::SetPacing(_)
+                    | PanelAction::SetAgentModel { .. }
                     | PanelAction::SetLocale(_)
                     | PanelAction::SelectSkin(_)
             ) | None

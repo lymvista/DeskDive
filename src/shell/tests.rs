@@ -67,7 +67,7 @@ fn acp_run(kind: ShellKind, timing: AttachmentTiming, resume: bool) -> Driver {
     if resume {
         run.resume = Some(ResumeHandle("session-X".into()));
     }
-    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, &run, &cwd).unwrap());
+    let mut driver = Driver::Acp(acp::Acp::new(kind, timing, &run, None, &cwd).unwrap());
     let init = writes(&tick(&mut driver, WireInput::Started).unwrap());
     assert_eq!(
         init[0],
@@ -1006,4 +1006,53 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"session-Y"}' \
                 .any(|(key, _)| key.to_str().unwrap().starts_with("DESKDIVE_"))
         );
     }
+}
+
+#[test]
+fn acp_prompt_waits_until_the_agent_confirms_the_chosen_model() {
+    let open = |model: &str, session: Value| {
+        let cwd = std::env::current_dir().unwrap();
+        let (run, timing) = (invocation(&cwd, false), AttachmentTiming::None);
+        let acp = acp::Acp::new(ShellKind::OpenCode, timing, &run, Some(model.into()), &cwd);
+        let mut driver = Driver::Acp(acp.unwrap());
+        tick(&mut driver, WireInput::Started).unwrap();
+        let init = json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}});
+        feed(&mut driver, init).unwrap();
+        let mut result = session;
+        result["sessionId"] = "s".into();
+        let sent = feed(&mut driver, json!({"jsonrpc":"2.0","id":2,"result":result}));
+        sent.map(|effects| (driver, writes(&effects)))
+    };
+    let option = json!({"configOptions":[{"id":"m","category":"model","options":[]}]});
+    for (session, method, params) in [
+        (
+            option.clone(),
+            "session/set_config_option",
+            json!({"sessionId":"s","configId":"m","value":"x/1"}),
+        ),
+        (
+            json!({"models":{"availableModels":[]}}),
+            "session/set_model",
+            json!({"sessionId":"s","modelId":"x/1"}),
+        ),
+    ] {
+        let (mut driver, sent) = open("x/1", session).unwrap();
+        assert_eq!(sent.len(), 1, "the prompt must wait");
+        assert_eq!(
+            (&sent[0]["method"], &sent[0]["params"]),
+            (&json!(method), &params)
+        );
+        let reply = json!({"jsonrpc":"2.0","id":4,"result":{}});
+        let prompt = writes(&feed(&mut driver, reply).unwrap());
+        assert_eq!(prompt[0]["method"], "session/prompt");
+    }
+    // A refused or unsupported choice never falls back to another model.
+    let (mut driver, _) = open("gone", option).unwrap();
+    let refused = json!({"jsonrpc":"2.0","id":4,"error":{"code":-32602,"message":"unknown"}});
+    assert_eq!(
+        feed(&mut driver, refused).unwrap_err(),
+        ShellFailure::ShellProtocolError
+    );
+    let unsupported = open("x/1", json!({})).err();
+    assert_eq!(unsupported, Some(ShellFailure::ShellProtocolUnsupported));
 }

@@ -1,6 +1,7 @@
 //! Foreground agent transport contracts. A run owns one process and one prompt.
 mod acp;
 mod command;
+pub(crate) mod models;
 mod ndjson;
 mod session;
 #[cfg(test)]
@@ -217,6 +218,7 @@ impl ShellDriver for Driver {
                 profile.kind,
                 descriptor.attachment_timing,
                 run,
+                profile.model.clone(),
                 &spec.cwd,
             )?),
             ShellTransport::Ndjson => Self::Ndjson(ndjson::Ndjson::new(profile.kind, run, private)),

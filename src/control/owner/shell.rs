@@ -2,20 +2,22 @@
 //! Only the Owner can turn a listener-authenticated registration into a binding.
 use super::*;
 use crate::{
-    config::PromptTarget,
+    config::{PromptTarget, ShellProfile},
     connect::{McpState, ShellHome, ShellLink, ShellPermission},
     daemon::{IpcResponse, ShellRequest, ShellStatus},
     host::{ClientId, CommandDestination, ExternalReply, HostError},
     models::{SessionMeter, ShellSummary},
+    overlay::ModelPicker,
     shell::{
         self, AttachmentState, Completion, McpBinding, ResumeHandle, ShellCompletion, ShellFailure,
-        ShellPhase, ShellProfileId, ShellReply, ShellRun,
+        ShellPhase, ShellProfileId, ShellReply, ShellRun, models::ModelChoice,
     },
     surface::ConnectionScope,
 };
 use std::{path::PathBuf, sync::OnceLock};
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
+pub(super) type ModelList = (String, Vec<ModelChoice>);
 type ResultRecord = Result<ShellReply, ShellFailure>;
 
 struct Invocation {
@@ -57,6 +59,9 @@ pub(in crate::control) struct ShellSession {
     local: Option<(Uuid, oneshot::Receiver<Result<CommandReport, ControlError>>)>,
     resume: Option<(PathBuf, ResumeHandle)>,
     home: Option<Arc<ShellHome>>,
+    models: Option<(String, Arc<[ModelChoice]>)>,
+    // Dropping the guard ends a listing process that is still running.
+    listing: Option<tokio_util::sync::DropGuard>,
 }
 
 pub(super) enum Event {
@@ -343,6 +348,58 @@ impl Owner {
             self.report_error(error);
         }
         IpcResponse::Accepted
+    }
+
+    pub(super) fn model_picker(&self) -> Option<ModelPicker> {
+        let name = self.config.shell.selected.as_ref()?;
+        let profile = self.config.shells.get(name)?;
+        (self.shell_selected() && profile.selects_model()).then(|| ModelPicker {
+            profile: name.clone(),
+            current: profile.model.clone(),
+            choices: self
+                .shell
+                .models
+                .as_ref()
+                .filter(|(owner, _)| owner == name)
+                .map(|(_, list)| list.clone()),
+            open: self.model_lists.0.clone(),
+        })
+    }
+
+    pub(super) async fn agent_models(&mut self, event: Option<ModelList>) {
+        if let Some((name, list)) = event {
+            self.shell.models = Some((name, list.into()));
+        } else if let Some(picker) = self.model_picker()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            let profile = self.config.shells[&picker.profile].clone();
+            let cancel = CancellationToken::new();
+            self.shell.listing = Some(cancel.clone().drop_guard());
+            tokio::spawn(async move {
+                let list = shell::models::list(profile, &cwd, cancel.clone()).await;
+                if !cancel.is_cancelled() {
+                    let _ = picker.open.send(Some((picker.profile, list))).await;
+                }
+            });
+        }
+        let _ = self.present().await;
+    }
+
+    pub(super) async fn set_agent_model(
+        &mut self,
+        profile: String,
+        model: Option<String>,
+    ) -> Result<(), ControlError> {
+        let current = self.model_picker().is_some_and(|p| p.profile == profile);
+        let valid = model.as_deref().is_none_or(ShellProfile::valid_model);
+        if !current || !valid || !self.can_select_destination() {
+            return Err(ControlError::Blocked(self.status.state));
+        }
+        if let Some(shell) = self.config.shells.get_mut(&profile) {
+            shell.model = model;
+        }
+        let _ = self.present().await;
+        Ok(())
     }
 
     fn suspend_native(&mut self) {

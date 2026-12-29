@@ -472,6 +472,11 @@ pub(super) struct Owner {
         mpsc::Sender<crate::config::PromptTarget>,
         mpsc::Receiver<crate::config::PromptTarget>,
     ),
+    /// None asks the selected agent. Its answer returns with the profile name.
+    model_lists: (
+        mpsc::Sender<Option<shell::ModelList>>,
+        mpsc::Receiver<Option<shell::ModelList>>,
+    ),
     instant_turn: bool,
     command_origin: Option<CommandOrigin>,
     command_acted: bool,
@@ -834,6 +839,7 @@ impl Owner {
             voice_revision: 0,
             voice_active: false,
             foreground: mpsc::channel(1),
+            model_lists: mpsc::channel(2),
             instant_turn: false,
             command_origin: None,
             command_acted: false,
@@ -1061,6 +1067,7 @@ impl Owner {
                     };
                     let _ = self.shell_request(crate::daemon::ShellRequest::Select { profile }).await;
                 }
+                Some(event) = self.model_lists.1.recv() => self.agent_models(event).await,
                 Some(LateProtected { step, binding, external }) = self.late_protection.1.recv() => {
                     if step.origin.session_id != self.status.session_id || binding != self.desktop.binding() {
                         continue;
@@ -1562,6 +1569,9 @@ impl Owner {
                 self.refresh_local_panel();
                 let _ = reply.send(Ok(()));
             }
+            Control::SetAgentModel(profile, model, reply) => {
+                let _ = reply.send(self.set_agent_model(profile, model).await);
+            }
             Control::SetMotionTrail(enabled, reply) => {
                 self.config.motion_trail = enabled;
                 self.overlay.set_motion_trail(enabled);
@@ -1723,6 +1733,9 @@ impl Owner {
             SetPacing(pacing) => {
                 self.config.pacing = pacing;
             }
+            SetAgentModel { profile, model } => {
+                let _ = self.set_agent_model(profile, model).await;
+            }
             SetLocale(locale) => {
                 self.local_locale = locale;
                 self.overlay.set_locale(locale);
@@ -1754,11 +1767,13 @@ impl Owner {
     fn hud_context(&self) -> HudContext {
         HudContext {
             foreground: self.shell_status().map(|status| {
-                crate::overlay::Foreground::new(
+                let mut view = crate::overlay::Foreground::new(
                     &status,
                     self.foreground.0.clone(),
                     self.shell.hud_reply(),
-                )
+                );
+                view.models = self.model_picker();
+                view
             }),
             handoff: Some(self.handoff_status()),
             handoff_stop_failed: self.handoff_stop_failed,

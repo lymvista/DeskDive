@@ -10,7 +10,7 @@ use crate::{
     daemon::{WatchState, WatchStatus},
     i18n::measure::measure_width,
     overlay::{
-        OverlayError,
+        ModelPicker, OverlayError,
         foreground::target_key,
         render::{draw_buffer, face, fill, rounded, stroke},
     },
@@ -327,6 +327,7 @@ impl Sheet<'_> {
                     | PanelTarget::Skin
                     | PanelTarget::Destination
                     | PanelTarget::Assistant
+                    | PanelTarget::AgentModel
             )
         );
         let x = if back { 44. } else { 24. };
@@ -496,6 +497,36 @@ impl Sheet<'_> {
         );
         self.divider();
         self.footer();
+    }
+
+    fn agent_models(&mut self, picker: &ModelPicker, state: SessionState) {
+        let l = self.locale;
+        let idle = matches!(state, SessionState::Ready | SessionState::Listening);
+        let action = |model: Option<String>| {
+            let profile = picker.profile.clone();
+            idle.then_some(PanelTarget::Action(PanelAction::SetAgentModel {
+                profile,
+                model,
+            }))
+        };
+        let default = l.text(MsgKey::TuiDefault);
+        self.row(default, None, action(None), picker.current.is_none(), None);
+        for choice in picker.choices.iter().flat_map(|c| c.iter()) {
+            let selected = picker.current.as_ref() == Some(&choice.id);
+            self.row(
+                &choice.name,
+                None,
+                action(Some(choice.id.clone())),
+                selected,
+                None,
+            );
+        }
+        let notice = match &picker.choices {
+            None => MsgKey::PhaseChecking,
+            Some(list) if list.is_empty() => MsgKey::TuiUnavailable,
+            _ => return,
+        };
+        self.row(l.text(notice), None, None, false, None);
     }
 
     fn choices(&mut self, model: &QuickPanel, picker: &PanelTarget, notice: Option<MsgKey>) {
@@ -690,6 +721,11 @@ impl Popover {
                             }
                         }
                     }
+                    PanelTarget::AgentModel => {
+                        if let Some(m) = self.foreground.as_ref().and_then(|v| v.models.as_ref()) {
+                            sheet.agent_models(m, model.state());
+                        }
+                    }
                     PanelTarget::Assistant => {
                         if let Some(reply) = self.foreground.as_ref().and_then(|v| v.reply.as_ref())
                         {
@@ -734,6 +770,16 @@ impl Popover {
                         false,
                         (view.target == PromptTarget::AgentShell).then(|| locale.text(view.notice)),
                     );
+                    if let Some(models) = &view.models {
+                        let name = models.label().unwrap_or(locale.text(MsgKey::TuiDefault));
+                        sheet.row(
+                            locale.text(MsgKey::CliModel),
+                            Some(name),
+                            idle.then_some(PanelTarget::AgentModel),
+                            false,
+                            None,
+                        );
+                    }
                     if let Some(reply) = &view.reply {
                         sheet.row(
                             locale.text(MsgKey::ShellAssistant),

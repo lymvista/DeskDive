@@ -70,6 +70,9 @@ pub struct ShellProfile {
     #[serde(skip)]
     relay: Option<Arc<RelayBinding>>,
     pub(crate) kind: ShellKind,
+    /// One of the agent's own model IDs. Unset keeps the agent's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     desktop: Desktop,
     pub(crate) transport: Option<ShellTransport>,
     pub(crate) executable: Option<PathBuf>,
@@ -87,6 +90,19 @@ impl std::fmt::Debug for ShellProfile {
 }
 
 impl ShellProfile {
+    pub(crate) fn valid_model(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 256
+            && !id.starts_with('-')
+            && !id.chars().any(char::is_control)
+            && !super::looks_secret(id)
+    }
+
+    /// Relay fixes the model itself and one-shot text has no way to choose one.
+    pub(crate) fn selects_model(&self) -> bool {
+        self.route == ShellRoute::Native && self.transport != Some(ShellTransport::Text)
+    }
+
     pub fn desktop_required(&self) -> bool {
         self.desktop == Desktop::Required
     }
@@ -94,6 +110,11 @@ impl ShellProfile {
     pub(crate) fn descriptor(&self) -> Result<ShellDescriptor, &'static str> {
         if self.route == ShellRoute::Native && self.relay_brain.is_some() {
             return Err("relay_brain requires route = 'relay'");
+        }
+        if let Some(id) = &self.model
+            && !(self.selects_model() && Self::valid_model(id))
+        {
+            return Err("model requires route = 'native' and one of the agent's model IDs");
         }
         let mut descriptor = *shell_descriptor(self.kind).ok_or("Unknown agent")?;
         if self.kind != ShellKind::Custom {
@@ -391,6 +412,11 @@ mod tests {
         assert!(!check("kind='codex'\ndesktop='off'\nrelay_brain='other'"));
         assert!(check("kind='cline'\ndesktop='off'"));
         assert!(!check("kind='cline'\ndesktop='required'"));
+        assert!(check("kind='codex'\ndesktop='off'\nmodel='gpt-6'"));
+        assert!(!check("kind='codex'\ndesktop='off'\nmodel='--yolo'"));
+        assert!(!check(
+            "kind='codex'\ndesktop='off'\nroute='relay'\nmodel='gpt-6'"
+        ));
         assert!(!check("kind='codex'\ndesktop='required'\nargv=['--trust']"));
         assert!(
             toml::from_str::<ShellProfile>("kind='codex'\ndesktop='off'\nenv={KEY='value'}")

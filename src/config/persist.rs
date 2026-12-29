@@ -199,6 +199,26 @@ pub fn save_runtime_settings_patch(path: &Path, p: &RuntimeSettingsPatch) -> io:
     save_document(path, doc, io::ErrorKind::InvalidData).map(drop)
 }
 
+/// Set or clear one existing agent profile's model.
+pub fn save_agent_model(path: &Path, profile: &str, model: Option<&str>) -> io::Result<()> {
+    let _guard = credentials::lock(path)?;
+    let (mut doc, _) = read_document(path, true)?;
+    let table = doc
+        .get_mut("shells")
+        .and_then(|shells| shells.get_mut(profile))
+        .and_then(Item::as_table_like_mut)
+        .ok_or(io::ErrorKind::NotFound)?;
+    match model {
+        Some(model) => {
+            table.insert("model", toml_edit::value(model));
+        }
+        None => {
+            table.remove("model");
+        }
+    }
+    save_document(path, doc, io::ErrorKind::InvalidData).map(drop)
+}
+
 // Edit only requested fields, preserving the original spelling and comments of
 // session-only settings, including alias phrases normalized by the runtime.
 fn save_document(path: &Path, doc: DocumentMut, kind: io::ErrorKind) -> io::Result<AppConfig> {

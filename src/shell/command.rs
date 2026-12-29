@@ -416,6 +416,9 @@ pub(super) fn prepare(
                 args.extend(["-c".into(), "mcp_servers.deskdive.enabled=false".into()]);
             }
             args.extend(["--skip-git-repo-check".into(), "--json".into()]);
+            if let Some(model) = &profile.model {
+                args.extend(["--model".into(), model.into()]);
+            }
             if let Some(handle) = &run.resume {
                 args.extend(["resume".into(), handle.0.clone().into()]);
             }
@@ -433,6 +436,9 @@ pub(super) fn prepare(
                     let file = binding.claude_config()?;
                     args.extend(["--mcp-config".into(), file.0.clone().into()]);
                     *private = Some(file);
+                }
+                if let Some(model) = &profile.model {
+                    args.extend(["--model".into(), model.into()]);
                 }
                 if let Some(handle) = &run.resume {
                     args.extend(["--resume".into(), handle.0.clone().into()]);
@@ -469,6 +475,27 @@ pub(super) fn prepare(
         program,
         args,
         env,
+        cwd,
+        transport: d.transport,
+    })
+}
+
+/// Launch settings for a model listing: no prompt and no desktop callback.
+pub(super) fn probe(profile: &ShellProfile, cwd: PathBuf) -> Result<SpawnSpec, ShellError> {
+    let d = profile.descriptor().map_err(|_| ShellProtocolUnsupported)?;
+    let mut args: Vec<_> = match d.kind {
+        ShellKind::Codex => vec!["app-server".into()],
+        ShellKind::Custom => profile.argv.iter().flatten().map(Into::into).collect(),
+        _ => d.args.iter().map(Into::into).collect(),
+    };
+    let program = match &profile.executable {
+        Some(path) => executable(path).ok_or(ShellNotFound)?,
+        None => resolve(d.executable, &mut args)?,
+    };
+    Ok(SpawnSpec {
+        program,
+        args,
+        env: environment(&d),
         cwd,
         transport: d.transport,
     })

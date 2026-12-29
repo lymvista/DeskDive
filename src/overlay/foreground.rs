@@ -5,6 +5,7 @@ use crate::{
     control::CommandOutcome,
     daemon::{IpcResponse, ShellStatus},
     i18n::MsgKey,
+    shell::models::ModelChoice,
 };
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -120,6 +121,29 @@ impl AssistantReply {
     }
 }
 
+/// A picker for the selected agent's own models. `choices` is None until the
+/// agent has answered, and empty if it offers none.
+#[derive(Clone, Debug)]
+pub(crate) struct ModelPicker {
+    pub profile: String,
+    pub current: Option<String>,
+    pub choices: Option<Arc<[ModelChoice]>>,
+    pub open: mpsc::Sender<Option<(String, Vec<ModelChoice>)>>,
+}
+
+impl ModelPicker {
+    pub(super) fn label(&self) -> Option<&str> {
+        let id = self.current.as_deref()?;
+        let known = self.choices.iter().flat_map(|c| c.iter());
+        Some(
+            known
+                .into_iter()
+                .find(|m| m.id == id)
+                .map_or(id, |m| &m.name),
+        )
+    }
+}
+
 /// The Owner supplies a fresh view and receives selection intents. A click
 /// never changes the displayed destination until the Owner publishes it.
 #[derive(Clone, Debug)]
@@ -128,6 +152,7 @@ pub struct Foreground {
     pub(super) notice: MsgKey,
     pub(super) reply: Option<AssistantReply>,
     pub(super) select: mpsc::Sender<PromptTarget>,
+    pub(crate) models: Option<ModelPicker>,
 }
 
 impl Foreground {
@@ -143,6 +168,7 @@ impl Foreground {
                 status.selected.is_some() && status.phase == "idle" && status.error.is_none()
             }),
             select,
+            models: None,
         }
     }
 }

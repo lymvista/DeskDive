@@ -24,6 +24,7 @@ Dotted keys name the TOML table and field. For example, `control.task_kind` mean
 | `shell.timeout_secs` | `900` | Integer `1` to `86400` | TOML | Restart | Bound the whole agent turn. |
 | `shells.<id>.route` | `"native"` | `native`, `relay` | TOML | Restart | Use the agent's own model settings or a DeskDive HTTP route. |
 | `shells.<id>.relay_brain` | `routing.brain` | Provider ID or role route | TOML | Restart | Override the model for `relay` only. |
+| `shells.<id>.model` | Agent default | One of the agent's model IDs | Live picker | Next prompt | Choose the agent's own model. Requires `native` and is not available for one-shot text agents. |
 | `ui.voice_transcript` | `false` | Boolean | TOML | Restart | Show one private speech line on the HUD. |
 | `ui.native_ocr` | `false` | Boolean | TOML | Restart | Allow macOS Vision to supplement eligible image replies. |
 | `screenshots.macos_stream_idle_secs` | `0` | Nonnegative integer | TOML | Restart | Leave at `0` for one-shot capture. A positive value sets the idle timeout in seconds for a reusable [macOS capture stream](./macos.md#display-capture-screencapturekit-and-quartz-fallback). |

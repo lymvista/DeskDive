@@ -1193,6 +1193,7 @@ enum Control {
     Pause(PauseCause, Reply<()>),
     SetTaskKind(TaskKind, Reply<()>),
     SetPacing(ActionPacing, Reply<()>),
+    SetAgentModel(String, Option<String>, Reply<()>),
     SetMotionTrail(bool, Reply<()>),
     SetMuted(bool, Reply<()>),
     ReloadMemory(Reply<()>),
@@ -1649,6 +1650,18 @@ impl ControlHandle {
 
     pub async fn set_pacing(&self, pacing: ActionPacing) -> Result<(), ControlError> {
         ask(&self.controls, |tx| Control::SetPacing(pacing, tx)).await
+    }
+
+    /// Applies from the next prompt. Refused unless `profile` is still selected and idle.
+    pub async fn set_agent_model(
+        &self,
+        profile: String,
+        model: Option<String>,
+    ) -> Result<(), ControlError> {
+        ask(&self.controls, |tx| {
+            Control::SetAgentModel(profile, model, tx)
+        })
+        .await
     }
 
     pub async fn set_motion_trail(&self, enabled: bool) -> Result<(), ControlError> {

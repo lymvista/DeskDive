@@ -25,6 +25,11 @@ pub enum PanelAction {
     SetHudAnchor(HudAnchor),
     SetMode(TaskKind),
     SetPacing(ActionPacing),
+    /// The profile the picker was drawn for. None restores the agent's default.
+    SetAgentModel {
+        profile: String,
+        model: Option<String>,
+    },
     StartRecording,
     StopRecording,
     ReplayHistory {
@@ -150,6 +155,7 @@ pub enum PanelTarget {
     Destination,
     SelectTarget(PromptTarget),
     Assistant,
+    AgentModel,
     Mode,
     Pacing,
     Language,
@@ -259,6 +265,12 @@ impl Popover {
                     && *choice != view.target
                 {
                     let _ = view.select.try_send(*choice);
+                }
+                None
+            }
+            PanelTarget::AgentModel => {
+                if let Some(models) = self.foreground.as_ref().and_then(|v| v.models.as_ref()) {
+                    let _ = models.open.try_send(None);
                 }
                 None
             }

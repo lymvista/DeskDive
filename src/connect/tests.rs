@@ -559,3 +559,239 @@ fn codex_persistent_entries_never_own_invocation_options() {
         );
     }
 }
+
+fn empty_config_for(host: HostKind) -> &'static str {
+    if host == HostKind::Codex { "" } else { "{}\n" }
+}
+
+fn dir_entry_count(dir: &std::path::Path) -> usize {
+    fs::read_dir(dir).unwrap().count()
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_host_configs_are_refused_without_replacing_links_or_targets() {
+    use clap::ValueEnum;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    let exe = env::current_exe().unwrap();
+    for &host in HostKind::value_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfile");
+        let empty = empty_config_for(host);
+        fs::write(&target, empty).unwrap();
+
+        let rel_link = dir.path().join("rel-host");
+        symlink("dotfile", &rel_link).unwrap();
+        let abs_link = dir.path().join("abs-host");
+        symlink(&target, &abs_link).unwrap();
+        let chain_link = dir.path().join("chain-host");
+        symlink(&rel_link, &chain_link).unwrap();
+
+        let expected_links = [
+            (&rel_link, PathBuf::from("dotfile")),
+            (&abs_link, target.clone()),
+            (&chain_link, rel_link.clone()),
+        ];
+        let baseline_entries = dir_entry_count(dir.path());
+
+        // Unregistered target: disconnect is a no-op; connect must refuse without replacing link.
+        for (link, link_dest) in &expected_links {
+            assert_eq!(
+                disconnect(host, Some(link)).unwrap(),
+                AlreadyDisconnected,
+                "{host:?} {link:?}"
+            );
+            let err = connect(host, &exe, Some(link)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{host:?} {link:?}");
+            assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+            assert_eq!(&fs::read_link(link).unwrap(), link_dest);
+            assert_eq!(fs::read_to_string(&target).unwrap(), empty);
+            assert_eq!(dir_entry_count(dir.path()), baseline_entries);
+        }
+
+        // Registering the real target directly succeeds.
+        assert_eq!(connect(host, &exe, Some(&target)).unwrap(), Added);
+        let registered = fs::read_to_string(&target).unwrap();
+
+        // Registered target: connect is a no-op; disconnect must refuse without replacing link.
+        for (link, link_dest) in &expected_links {
+            assert_eq!(
+                connect(host, &exe, Some(link)).unwrap(),
+                AlreadyConnected,
+                "{host:?} {link:?}"
+            );
+            let err = disconnect(host, Some(link)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{host:?} {link:?}");
+            assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+            assert_eq!(&fs::read_link(link).unwrap(), link_dest);
+            assert_eq!(fs::read_to_string(&target).unwrap(), registered);
+            assert_eq!(dir_entry_count(dir.path()), baseline_entries);
+        }
+
+        // On Linux, Codex updates legacy entries without env_vars; links must still be refused.
+        if host == HostKind::Codex && cfg!(target_os = "linux") {
+            let legacy = format!(
+                "[mcp_servers.deskdive]\ncommand = {}\nargs = ['mcp']\n",
+                json!(exe)
+            );
+            fs::write(&target, &legacy).unwrap();
+            let err = connect(host, &exe, Some(&rel_link)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(fs::symlink_metadata(&rel_link).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&target).unwrap(), legacy);
+        }
+
+        // Dangling symlink: both connect and disconnect must refuse fail-closed.
+        let dangling_target = dir.path().join("missing-dotfile");
+        let dangling = dir.path().join("dangling-host");
+        symlink(&dangling_target, &dangling).unwrap();
+        let with_dangling_entries = dir_entry_count(dir.path());
+        for result in [
+            connect(host, &exe, Some(&dangling)),
+            disconnect(host, Some(&dangling)),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{host:?}");
+            assert!(fs::symlink_metadata(&dangling).unwrap().is_symlink());
+            assert_eq!(fs::read_link(&dangling).unwrap(), dangling_target);
+            assert!(!dangling_target.exists());
+            assert_eq!(dir_entry_count(dir.path()), with_dangling_entries);
+        }
+
+        // Symlink loop: fail closed with InvalidInput and leave both links intact.
+        let loop_a = dir.path().join("loop-a");
+        let loop_b = dir.path().join("loop-b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        for result in [
+            connect(host, &exe, Some(&loop_a)),
+            disconnect(host, Some(&loop_a)),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{host:?}");
+            assert!(fs::symlink_metadata(&loop_a).unwrap().is_symlink());
+            assert!(fs::symlink_metadata(&loop_b).unwrap().is_symlink());
+        }
+    }
+}
+
+#[test]
+fn hard_linked_host_configs_are_refused_without_splitting_shared_file() {
+    use clap::ValueEnum;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let exe = env::current_exe().unwrap();
+    for &host in HostKind::value_variants() {
+        for extra_links in [1usize, 2usize] {
+            let dir = tempfile::tempdir().unwrap();
+            let primary = dir.path().join("primary");
+            let empty = empty_config_for(host);
+            fs::write(&primary, empty).unwrap();
+            let mut aliases = Vec::with_capacity(extra_links);
+            for i in 0..extra_links {
+                let alias = dir.path().join(format!("alias-{i}"));
+                fs::hard_link(&primary, &alias).unwrap();
+                aliases.push(alias);
+            }
+            #[cfg(unix)]
+            let expected_nlink = (extra_links + 1) as u64;
+            let baseline_entries = dir_entry_count(dir.path());
+            #[cfg(unix)]
+            let original_ino = fs::symlink_metadata(&primary).unwrap().ino();
+
+            // Unregistered shared file: disconnect is no-op; connect must refuse.
+            assert_eq!(
+                disconnect(host, Some(&primary)).unwrap(),
+                AlreadyDisconnected
+            );
+            let err = connect(host, &exe, Some(&primary)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{host:?}");
+            assert_eq!(fs::read_to_string(&primary).unwrap(), empty);
+            for alias in &aliases {
+                assert_eq!(fs::read_to_string(alias).unwrap(), empty);
+            }
+            assert_eq!(dir_entry_count(dir.path()), baseline_entries);
+            #[cfg(unix)]
+            {
+                let meta = fs::symlink_metadata(&primary).unwrap();
+                assert_eq!(meta.ino(), original_ino);
+                assert_eq!(meta.nlink(), expected_nlink);
+                for alias in &aliases {
+                    assert_eq!(fs::symlink_metadata(alias).unwrap().ino(), original_ino);
+                }
+            }
+
+            // Remove aliases to edit as a single-link file, then re-link to test disconnect.
+            for alias in &aliases {
+                fs::remove_file(alias).unwrap();
+            }
+            assert_eq!(connect(host, &exe, Some(&primary)).unwrap(), Added);
+            let registered = fs::read_to_string(&primary).unwrap();
+            for alias in &aliases {
+                fs::hard_link(&primary, alias).unwrap();
+            }
+            #[cfg(unix)]
+            let registered_ino = fs::symlink_metadata(&primary).unwrap().ino();
+
+            assert_eq!(
+                connect(host, &exe, Some(&primary)).unwrap(),
+                AlreadyConnected
+            );
+            let err = disconnect(host, Some(&primary)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{host:?}");
+            assert_eq!(fs::read_to_string(&primary).unwrap(), registered);
+            for alias in &aliases {
+                assert_eq!(fs::read_to_string(alias).unwrap(), registered);
+            }
+            assert_eq!(dir_entry_count(dir.path()), baseline_entries);
+            #[cfg(unix)]
+            {
+                let meta = fs::symlink_metadata(&primary).unwrap();
+                assert_eq!(meta.ino(), registered_ino);
+                assert_eq!(meta.nlink(), expected_nlink);
+                for alias in &aliases {
+                    assert_eq!(fs::symlink_metadata(alias).unwrap().ino(), registered_ino);
+                }
+            }
+
+            // Dropping extra links restores normal single-link disconnect.
+            for alias in &aliases {
+                fs::remove_file(alias).unwrap();
+            }
+            assert_eq!(disconnect(host, Some(&primary)).unwrap(), Removed);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_host_config_inside_symlinked_parent_dir_still_updates() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("real");
+    fs::create_dir(&real_dir).unwrap();
+    let dir_link = dir.path().join("linked-dir");
+    symlink(&real_dir, &dir_link).unwrap();
+
+    let path = dir_link.join("claude.json");
+    let exe = env::current_exe().unwrap();
+    assert_eq!(
+        disconnect(HostKind::ClaudeCode, Some(&path)).unwrap(),
+        AlreadyDisconnected
+    );
+    assert_eq!(
+        connect(HostKind::ClaudeCode, &exe, Some(&path)).unwrap(),
+        Added
+    );
+    assert!(fs::symlink_metadata(&dir_link).unwrap().is_symlink());
+    assert!(real_dir.join("claude.json").is_file());
+    assert_eq!(
+        disconnect(HostKind::ClaudeCode, Some(&path)).unwrap(),
+        Removed
+    );
+    assert!(fs::symlink_metadata(&dir_link).unwrap().is_symlink());
+}

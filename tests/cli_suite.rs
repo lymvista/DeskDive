@@ -5671,3 +5671,156 @@ fn connect_uses_host_homes_and_gemini_settings_with_explicit_path_precedence() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn connect_and_disconnect_cli_refuse_symlinked_host_configs() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().unwrap();
+    let run = |verb: &str, path: Option<&std::path::Path>| {
+        let mut cmd = management(home.path(), &[verb, "claude-code"]);
+        cmd.env_remove("DESKDIVE_SESSION")
+            .env_remove("CLAUDE_CONFIG_DIR");
+        if let Some(p) = path {
+            cmd.arg("--host-config").arg(p);
+        }
+        cmd.output().unwrap()
+    };
+
+    // Valid symlink via --host-config: mutating connect/disconnect exit 3 and keep link + target intact.
+    let target = home.path().join("dotfile.json");
+    std::fs::write(&target, "{}\n").unwrap();
+    let link = home.path().join("host.json");
+    symlink("dotfile.json", &link).unwrap();
+
+    let out = run("connect", Some(&link));
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "{}\n");
+
+    let out = run("disconnect", Some(&link));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!("already_disconnected")
+    );
+
+    // Direct target edit works; symlink no-op succeeds; symlink disconnect exits 3.
+    let out = run("connect", Some(&target));
+    assert!(out.status.success(), "{out:?}");
+    let registered = std::fs::read_to_string(&target).unwrap();
+
+    let out = run("connect", Some(&link));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!("already_connected")
+    );
+
+    let out = run("disconnect", Some(&link));
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), registered);
+
+    // Default host path (~/.claude.json) as a symlink is also refused fail-closed.
+    let default_target = home.path().join("default-dotfile.json");
+    std::fs::write(&default_target, "{}\n").unwrap();
+    let default_link = home.path().join(".claude.json");
+    symlink(&default_target, &default_link).unwrap();
+    let out = run("connect", None);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        std::fs::symlink_metadata(&default_link)
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&default_target).unwrap(), "{}\n");
+
+    // Dangling symlink exits 3 on both connect and disconnect without creating target.
+    let missing_target = home.path().join("missing.json");
+    let dangling = home.path().join("dangling.json");
+    symlink("missing.json", &dangling).unwrap();
+    for verb in ["connect", "disconnect"] {
+        let out = run(verb, Some(&dangling));
+        assert_eq!(out.status.code(), Some(3), "{verb}: {out:?}");
+        assert!(std::fs::symlink_metadata(&dangling).unwrap().is_symlink());
+        assert!(!missing_target.exists());
+    }
+}
+
+#[test]
+fn connect_and_disconnect_cli_refuse_hard_linked_host_configs() {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let run = |verb: &str, path: &std::path::Path| {
+        let mut cmd = management(home.path(), &[verb, "claude-code"]);
+        cmd.env_remove("DESKDIVE_SESSION")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .arg("--host-config")
+            .arg(path);
+        cmd.output().unwrap()
+    };
+
+    // Genuinely missing file stays a no-op on disconnect.
+    let missing = home.path().join("truly-missing.json");
+    let out = run("disconnect", &missing);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!("already_disconnected")
+    );
+
+    // Hard-linked config exits 3 on mutating connect and preserves the shared file.
+    let shared = home.path().join("shared.json");
+    let alias = home.path().join("shared-alias.json");
+    std::fs::write(&shared, "{}\n").unwrap();
+    std::fs::hard_link(&shared, &alias).unwrap();
+    #[cfg(unix)]
+    let ino = std::fs::symlink_metadata(&shared).unwrap().ino();
+
+    let out = run("disconnect", &shared);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!("already_disconnected")
+    );
+
+    let out = run("connect", &shared);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "{}\n");
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "{}\n");
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::symlink_metadata(&shared).unwrap().ino(), ino);
+        assert_eq!(std::fs::symlink_metadata(&shared).unwrap().nlink(), 2);
+    }
+
+    // Register as single-link, re-link, then verify disconnect exits 3 and connect is no-op.
+    std::fs::remove_file(&alias).unwrap();
+    let out = run("connect", &shared);
+    assert!(out.status.success(), "{out:?}");
+    let registered = std::fs::read_to_string(&shared).unwrap();
+    std::fs::hard_link(&shared, &alias).unwrap();
+    #[cfg(unix)]
+    let reg_ino = std::fs::symlink_metadata(&shared).unwrap().ino();
+
+    let out = run("connect", &shared);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+        serde_json::json!("already_connected")
+    );
+
+    let out = run("disconnect", &shared);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), registered);
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), registered);
+    #[cfg(unix)]
+    {
+        assert_eq!(std::fs::symlink_metadata(&shared).unwrap().ino(), reg_ino);
+        assert_eq!(std::fs::symlink_metadata(&shared).unwrap().nlink(), 2);
+    }
+}

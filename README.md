@@ -13,7 +13,7 @@ description: Native Rust open-source alternative to OpenAI Skydive for Linux, ma
 
 <p><strong>Native Rust open-source alternative to OpenAI Skydive. Give any AI model or coding agent desktop eyes and hands in one binary under 25 MiB.</strong></p>
 
-<p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="docs/i18n/README.de.md">Deutsch</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.ko.md">한국어</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt-BR.md">Português</a> | <a href="docs/i18n/README.ru.md">Русский</a></p>
+<p><strong>English</strong> | <a href="README.zh-CN.md">简体中文</a> | <a href="docs/i18n/README.de.md">Deutsch</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.ko.md">한국어</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt-BR.md">Português</a> | <a href="docs/i18n/README.ru.md">Русский</a> | <a href="docs/i18n/README.vi.md">Tiếng Việt</a></p>
 
 <p>
   <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>

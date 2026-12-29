@@ -7,14 +7,14 @@ DeskDive `v0.6.0` provides an interactive terminal console (`deskdive ui`), scri
 Run `deskdive ui` in any terminal (local or over SSH):
 
 - **First-run wizard** (when no `deskdive.toml` exists yet):
-  1. Choose interface language (auto-selects from your system locale across 9 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`, `tr`).
+  1. Choose interface language (auto-selects from your system locale across 10 languages: `en`, `zh-cn`, `ja`, `ko`, `es`, `pt-br`, `ru`, `de`, `tr`, `vi`).
   2. Pick a model provider preset or skip configuration for now.
   3. Choose a [task kind](configuration.md#task-kinds-and-boundaries) and pacing, then press `Enter` to save.
 - **Four console views** (switch with `1`-`4` or `Tab`, exit with `q`):
   - **`1 Live`**: Resident daemon status, `[s] Start daemon`, typed pause reason when paused, active route, execution defaults, local recording toggle (`v`), transient path-free still-export notices, and most recent run.
   - **`2 Models`**: Manage named providers, assign the 5 roles (`Brain`, `Decide`, `Motor`, `Verify`, `Speech`), set credentials, and test reachability. When a shared provider omits a provider-level `model`, the detail pane displays `Model override`.
   - **`3 Activity`**: Recent 7-day execution history (`u` opens usage and estimated cost).
-  - **`4 System`**: Persistent preferences (9 locales, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
+  - **`4 System`**: Persistent preferences (10 locales, desktop HUD style/anchor/skin, execution mode, pacing, recording settings), memory browser (`g`), diagnostics (`h`), and session reset (`x`).
 
 The console shows the active task kind and boundaries. Edit [boundary rules](configuration.md#task-kinds-and-boundaries) in the configuration file. Switching to Run requires an available desktop claim.
 

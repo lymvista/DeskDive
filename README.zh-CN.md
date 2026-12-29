@@ -13,7 +13,7 @@ description: OpenAI Skydive 的原生 Rust 开源替代方案，支持 Linux、m
 
 <p><strong>OpenAI Skydive 的原生 Rust 开源替代方案。单个不到 25 MiB 的二进制，让任何 AI 模型或编程 Agent 拥有原生桌面视觉与操控能力。</strong></p>
 
-<p><a href="README.md">English</a> | <strong>简体中文</strong> | <a href="docs/i18n/README.de.md">Deutsch</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.ko.md">한국어</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt-BR.md">Português</a> | <a href="docs/i18n/README.ru.md">Русский</a></p>
+<p><a href="README.md">English</a> | <strong>简体中文</strong> | <a href="docs/i18n/README.de.md">Deutsch</a> | <a href="docs/i18n/README.ja.md">日本語</a> | <a href="docs/i18n/README.ko.md">한국어</a> | <a href="docs/i18n/README.es.md">Español</a> | <a href="docs/i18n/README.pt-BR.md">Português</a> | <a href="docs/i18n/README.ru.md">Русский</a> | <a href="docs/i18n/README.vi.md">Tiếng Việt</a></p>
 
 <p>
   <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>

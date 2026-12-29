@@ -11,12 +11,13 @@ fn col(locale: Locale) -> usize {
         Locale::Ru => 6,
         Locale::De => 7,
         Locale::Tr => 8,
+        Locale::Vi => 9,
     }
 }
 
 pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
     use MsgKey::*;
-    let rows: [&'static str; 9] = match key {
+    let rows: [&'static str; 10] = match key {
         Ready | StatusReady => [
             "Ready",
             "就绪",
@@ -27,6 +28,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Готово",
             "Bereit",
             "Hazır",
+            "Sẵn sàng",
         ],
         StatusListening => [
             "Listening",
@@ -38,6 +40,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Слушаю",
             "Hört zu",
             "Dinliyor",
+            "Đang nghe",
         ],
         StatusRunning => [
             "Running",
@@ -49,6 +52,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выполняется",
             "Läuft",
             "Çalışıyor",
+            "Đang chạy",
         ],
         StatusPaused => [
             "Paused (you have control)",
@@ -60,6 +64,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза (управление у вас)",
             "Pausiert (Steuerung bei Ihnen)",
             "Duraklatıldı (kontrol sizde)",
+            "Đã tạm dừng (bạn đang điều khiển)",
         ],
         StatusStopped => [
             "Stopped",
@@ -71,6 +76,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Остановлено",
             "Gestoppt",
             "Durduruldu",
+            "Đã dừng",
         ],
         Cancel => [
             "Cancel",
@@ -82,9 +88,11 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отмена",
             "Abbrechen",
             "İptal",
+            "Hủy",
         ],
         BtnStop => [
             "Stop", "停止", "停止", "중지", "Detener", "Parar", "Стоп", "Stopp", "Durdur",
+            "Dừng",
         ],
         BtnPause => [
             "Pause",
@@ -96,6 +104,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза",
             "Pause",
             "Duraklat",
+            "Tạm dừng",
         ],
         BtnResume => [
             "Resume",
@@ -107,6 +116,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Продолжить",
             "Fortsetzen",
             "Sürdür",
+            "Tiếp tục",
         ],
         HintDoubleEsc => [
             "Double-Esc to stop",
@@ -118,6 +128,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Дважды Esc для остановки",
             "Doppel-Esc zum Stoppen",
             "Durdurmak için Esc tuşuna iki kez basın",
+            "Nhấn Esc hai lần để dừng",
         ],
         ModeGuide => [
             "Guide",
@@ -129,6 +140,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Подсказки",
             "Hinweis",
             "Rehber",
+            "Chỉ dẫn",
         ],
         ModeStandard => [
             "Standard",
@@ -140,6 +152,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Стандартный",
             "Standard",
             "Standart",
+            "Tiêu chuẩn",
         ],
         ModeGuideDesc => [
             "Highlights targets without mouse or keyboard input.",
@@ -151,6 +164,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Подсвечивает цели без ввода мышью и клавиатурой.",
             "Hebt Ziele ohne Maus- oder Tastatureingaben hervor.",
             "Fare veya klavye girdisi göndermeden hedefleri vurgular.",
+            "Làm nổi bật mục tiêu, không gửi thao tác chuột hay bàn phím.",
         ],
         ModeDryRunDesc => [
             "Plans steps and shows numbered previews with zero input.",
@@ -162,6 +176,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Планирует шаги и показывает предпросмотр без ввода.",
             "Plant Schritte und zeigt nummerierte Vorschauen ohne Eingaben.",
             "Adımları planlar ve sıfır girdiyle numaralı önizleme gösterir.",
+            "Lập kế hoạch các bước và hiện bản xem trước đánh số, không gửi thao tác nào.",
         ],
         PacingCalm => [
             "Calm",
@@ -173,6 +188,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Спокойный",
             "Ruhig",
             "Sakin",
+            "Thong thả",
         ],
         PacingStandard => [
             "Standard",
@@ -184,6 +200,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Обычный",
             "Standard",
             "Standart",
+            "Tiêu chuẩn",
         ],
         PacingFast => [
             "Fast",
@@ -195,6 +212,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Быстрый",
             "Schnell",
             "Hızlı",
+            "Nhanh",
         ],
         PanelResetSession => [
             "Reset session",
@@ -206,6 +224,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сбросить сеанс",
             "Sitzung zurücksetzen",
             "Oturumu sıfırla",
+            "Đặt lại phiên",
         ],
         PanelSkin => [
             "Companion skin",
@@ -217,6 +236,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Облик помощника",
             "Begleiter-Design",
             "Eşlikçi görünümü",
+            "Skin bạn đồng hành",
         ],
         PanelLanguage => [
             "Language",
@@ -228,6 +248,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Язык",
             "Sprache",
             "Dil",
+            "Ngôn ngữ",
         ],
         PanelOpenConsole => [
             "Open console",
@@ -239,6 +260,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Открыть консоль",
             "Konsole öffnen",
             "Konsolu aç",
+            "Mở console",
         ],
         TabLive => [
             "Live",
@@ -250,6 +272,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сеанс",
             "Live",
             "Canlı",
+            "Trực tiếp",
         ],
         SelfCheckBtn => [
             "Run local HUD check",
@@ -261,6 +284,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Локальная проверка HUD",
             "Lokalen HUD-Test starten",
             "Yerel HUD kontrolünü çalıştır",
+            "Chạy kiểm tra HUD cục bộ",
         ],
         PlaceholderInput => [
             "Type a command...",
@@ -272,6 +296,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Введите команду...",
             "Befehl eingeben...",
             "Bir komut yazın...",
+            "Nhập một lệnh...",
         ],
         PhaseThinking => [
             "Thinking",
@@ -283,6 +308,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Думаю",
             "Denkt nach",
             "Düşünüyor",
+            "Đang suy nghĩ",
         ],
         PhaseLocating => [
             "Locating",
@@ -294,6 +320,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ищу цель",
             "Sucht Ziel",
             "Konumlandırıyor",
+            "Đang định vị",
         ],
         PhaseMoving => [
             "Moving",
@@ -305,6 +332,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Перемещаю",
             "Bewegt Zeiger",
             "Taşıyor",
+            "Đang di chuyển",
         ],
         PhaseClicking => [
             "Clicking",
@@ -316,6 +344,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нажимаю",
             "Klickt",
             "Tıklıyor",
+            "Đang nhấp",
         ],
         PhaseDragging => [
             "Dragging",
@@ -327,6 +356,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Перетаскиваю",
             "Zieht",
             "Sürüklüyor",
+            "Đang kéo",
         ],
         PhaseScrolling => [
             "Scrolling",
@@ -338,6 +368,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Прокручиваю",
             "Scrollt",
             "Kaydırıyor",
+            "Đang cuộn",
         ],
         PhaseTyping => [
             "Typing",
@@ -349,6 +380,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ввожу текст",
             "Tippt",
             "Yazıyor",
+            "Đang gõ",
         ],
         PhaseChecking => [
             "Checking",
@@ -360,6 +392,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверяю",
             "Prüft",
             "Kontrol ediyor",
+            "Đang kiểm tra",
         ],
         PhaseWaiting => [
             "Waiting for model",
@@ -371,6 +404,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ожидание модели",
             "Warte auf Modell",
             "Model bekleniyor",
+            "Đang chờ model",
         ],
         PhaseBackground => [
             "Background action",
@@ -382,6 +416,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Фоновое действие",
             "Hintergrundaktion",
             "Arka plan işlemi",
+            "Thao tác nền",
         ],
         TuiMemoryAdd => [
             "Add memory",
@@ -393,6 +428,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Добавить память",
             "Notiz hinzufügen",
             "Bellek ekle",
+            "Thêm bộ nhớ",
         ],
         TuiMemoryForget => [
             "Delete memory",
@@ -404,6 +440,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Удалить память",
             "Notiz löschen",
             "Bellek sil",
+            "Xóa bộ nhớ",
         ],
         TuiMemoryReload => [
             "Reload memory",
@@ -415,6 +452,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Обновить память",
             "Speicher neu laden",
             "Belleği yenile",
+            "Tải lại bộ nhớ",
         ],
 
         StatusEditing => [
@@ -427,6 +465,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Редактирование",
             "Eingabe",
             "Düzenleniyor",
+            "Đang chỉnh sửa",
         ],
         PanelMicMute => [
             "Mute mic",
@@ -438,6 +477,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выкл. микрофон",
             "Mikro stummschalten",
             "Mikrofonu kapat",
+            "Tắt tiếng micro",
         ],
         PanelSkinDefault => [
             "Vermilion helmet",
@@ -449,6 +489,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Киноварный шлем",
             "Zinnober-Helm",
             "Kırmızı kask",
+            "Mũ bảo hiểm đỏ son",
         ],
         PanelQuit => [
             "Quit",
@@ -460,6 +501,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выход",
             "Beenden",
             "Çıkış",
+            "Thoát",
         ],
         BtnReplay => [
             "Replay last trace",
@@ -471,6 +513,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Повторить последний след",
             "Letzte Spur abspielen",
             "Son izi tekrar oynat",
+            "Phát lại bản ghi gần nhất",
         ],
         ReplayHint => [
             "Visual replay only. Zero input sent.",
@@ -482,6 +525,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Только визуальный повтор. Ввод не выполняется.",
             "Nur visuelle Wiedergabe. Keine Eingaben.",
             "Yalnızca görsel tekrar. Sıfır girdi gönderilir.",
+            "Chỉ phát lại hình ảnh. Không gửi thao tác nào.",
         ],
         ModeDryRun => [
             "Dry run",
@@ -493,6 +537,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пробный запуск",
             "Testlauf",
             "Deneme çalışması",
+            "Chạy thử",
         ],
         ModeStdDesc => [
             "Runs routine actions directly and asks before risky steps.",
@@ -504,6 +549,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выполняет обычные действия сразу и спрашивает перед рискованными.",
             "Führt Routineaktionen direkt aus und fragt bei heiklen Schritten.",
             "Olağan işlemleri doğrudan çalıştırır, riskli adımlardan önce sorar.",
+            "Chạy trực tiếp các thao tác thường lệ và hỏi trước bước rủi ro.",
         ],
         SetupTitle => [
             "DeskDive Setup",
@@ -515,6 +561,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Настройка DeskDive",
             "DeskDive-Einrichtung",
             "DeskDive Kurulumu",
+            "Thiết lập DeskDive",
         ],
         SetupStep1 => [
             "Choose display language",
@@ -526,6 +573,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выберите язык интерфейса",
             "Anzeigesprache wählen",
             "Görüntü dilini seçin",
+            "Chọn ngôn ngữ hiển thị",
         ],
         SetupStep2 => [
             "Connect a model or skip",
@@ -537,6 +585,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Подключите модель или пропустите",
             "Modell verbinden oder überspringen",
             "Bir model bağlayın veya atlayın",
+            "Kết nối model hoặc bỏ qua",
         ],
         SetupStep2Skip => [
             "Skip for now",
@@ -548,6 +597,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пропустить пока",
             "Vorerst überspringen",
             "Şimdilik atla",
+            "Bỏ qua lúc này",
         ],
         SetupStep3 => [
             "Select starting execution mode",
@@ -559,6 +609,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выберите начальный режим",
             "Startmodus wählen",
             "Başlangıç yürütme modunu seçin",
+            "Chọn chế độ thực thi ban đầu",
         ],
         SetupDashscopeRegion => [
             "DashScope region",
@@ -570,6 +621,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Регион DashScope",
             "DashScope-Region",
             "DashScope bölgesi",
+            "Khu vực DashScope",
         ],
         SetupRegionBeijing => [
             "Beijing",
@@ -581,6 +633,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пекин",
             "Peking",
             "Pekin",
+            "Bắc Kinh",
         ],
         SetupRegionSg => [
             "Singapore",
@@ -592,6 +645,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сингапур",
             "Singapur",
             "Singapur",
+            "Singapore",
         ],
         SelfCheckOk => [
             "Capture, HUD, exclusion, and monitor passed.",
@@ -603,6 +657,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Захват, HUD, исключение и монитор в норме.",
             "Aufnahme, HUD, Ausschluss und Überwachung bestanden.",
             "Yakalama, HUD, dışlama ve izleyici geçti.",
+            "Kiểm tra chụp, HUD, loại trừ và màn hình đều đạt.",
         ],
         TuiConfiguredEnv => [
             "Env",
@@ -614,6 +669,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Среда",
             "Umgebung",
             "Ortam",
+            "Biến môi trường",
         ],
         TuiConfiguredFile => [
             "File",
@@ -625,6 +681,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Файл",
             "Datei",
             "Dosya",
+            "Tệp",
         ],
         TuiMissing => [
             "Missing",
@@ -636,6 +693,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нет",
             "Fehlt",
             "Eksik",
+            "Thiếu",
         ],
         TuiDoctorAuth => [
             "Check active route auth",
@@ -647,6 +705,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверить авторизацию маршрутов",
             "Anmeldung aktiver Routen prüfen",
             "Etkin rota kimlik doğrulamasını kontrol et",
+            "Kiểm tra xác thực route đang dùng",
         ],
         TuiCostUnknown => [
             "Unknown",
@@ -658,6 +717,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Неизвестно",
             "Unbekannt",
             "Bilinmiyor",
+            "Không rõ",
         ],
         TabLiveCompact => [
             "Live",
@@ -669,6 +729,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сеанс",
             "Live",
             "Canlı",
+            "Trực tiếp",
         ],
         TabSettings => [
             "Preferences",
@@ -680,6 +741,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Параметры",
             "Einstellungen",
             "Tercihler",
+            "Cài đặt",
         ],
         TabUsage => [
             "Usage",
@@ -691,6 +753,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Расход",
             "Nutzung",
             "Kullanım",
+            "Mức dùng",
         ],
         TabHistory => [
             "History",
@@ -702,6 +765,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "История",
             "Verlauf",
             "Geçmiş",
+            "Lịch sử",
         ],
         TabDiagnostics => [
             "Diagnostics",
@@ -713,6 +777,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Диагностика",
             "Diagnose",
             "Tanılama",
+            "Chẩn đoán",
         ],
         TabMemory => [
             "Memory",
@@ -724,6 +789,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Память",
             "Speicher",
             "Bellek",
+            "Bộ nhớ",
         ],
 
         // Desktop chrome and selectors (26)
@@ -737,6 +803,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза",
             "Pausiert",
             "Duraklatıldı",
+            "Đã tạm dừng",
         ],
         StatusMicMuted => [
             "Mic muted",
@@ -748,6 +815,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Микрофон выкл.",
             "Mikro stumm",
             "Mikrofon kapalı",
+            "Micro đã tắt tiếng",
         ],
         PanelTitle => [
             "Quick controls",
@@ -759,6 +827,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Быстрое управление",
             "Schnellsteuerung",
             "Hızlı kontroller",
+            "Điều khiển nhanh",
         ],
         PanelMode => [
             "Execution mode",
@@ -770,6 +839,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Режим работы",
             "Ausführungsmodus",
             "Yürütme modu",
+            "Chế độ thực thi",
         ],
         PanelPacing => [
             "Pacing",
@@ -781,6 +851,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Темп",
             "Tempo",
             "Tempo",
+            "Nhịp",
         ],
         PanelMicOn => [
             "Mic on",
@@ -792,6 +863,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Микр. вкл.",
             "Mikro an",
             "Mikrofon açık",
+            "Micro đang bật",
         ],
         PanelMicOff => [
             "Mic off",
@@ -803,6 +875,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Микр. выкл.",
             "Mikro aus",
             "Mikrofon kapalı",
+            "Micro đang tắt",
         ],
         PanelMicUnmute => [
             "Unmute mic",
@@ -814,6 +887,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Вкл. микрофон",
             "Mikro aktivieren",
             "Mikrofonu aç",
+            "Bật tiếng micro",
         ],
         PanelTrayOnly => [
             "Tray only",
@@ -825,6 +899,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Только трей",
             "Nur Symbolleiste",
             "Yalnızca tepsi",
+            "Chỉ khay hệ thống",
         ],
         PanelShowHud => [
             "Show HUD",
@@ -836,6 +911,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Показать HUD",
             "HUD zeigen",
             "HUD göster",
+            "Hiện HUD",
         ],
         PanelRouteNone => [
             "No model bound",
@@ -847,6 +923,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Модель не выбрана",
             "Kein Modell gebunden",
             "Bağlı model yok",
+            "Chưa gắn model",
         ],
         PanelReplayBusy => [
             "Finish current work first",
@@ -858,6 +935,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сначала завершите текущую задачу",
             "Laufende Aufgabe zuerst beenden",
             "Önce mevcut işi bitirin",
+            "Hãy hoàn thành công việc hiện tại trước",
         ],
         PanelNoTrace => [
             "No trace yet",
@@ -869,6 +947,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Следов пока нет",
             "Noch keine Spur",
             "Henüz iz yok",
+            "Chưa có bản ghi nào",
         ],
         HudStyle => [
             "Desktop appearance",
@@ -880,6 +959,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Вид на экране",
             "Desktop-Darstellung",
             "Masaüstü görünümü",
+            "Giao diện trên màn hình",
         ],
         HudPill => [
             "Pill",
@@ -891,6 +971,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Капсула",
             "Kapsel",
             "Hap",
+            "Viên nang",
         ],
         HudCompanion => [
             "Companion",
@@ -902,6 +983,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Помощник",
             "Begleiter",
             "Eşlikçi",
+            "Bạn đồng hành",
         ],
         HudAnchor => [
             "Companion position",
@@ -913,6 +995,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Позиция помощника",
             "Position des Begleiters",
             "Eşlikçi konumu",
+            "Vị trí bạn đồng hành",
         ],
         HudTopLeft => [
             "Top left",
@@ -924,6 +1007,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сверху слева",
             "Oben links",
             "Sol üst",
+            "Trên bên trái",
         ],
         HudTopRight => [
             "Top right",
@@ -935,6 +1019,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сверху справа",
             "Oben rechts",
             "Sağ üst",
+            "Trên bên phải",
         ],
         HudMiddleLeft => [
             "Center left",
@@ -946,6 +1031,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "По центру слева",
             "Mitte links",
             "Orta sol",
+            "Giữa bên trái",
         ],
         HudMiddleRight => [
             "Center right",
@@ -957,6 +1043,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "По центру справа",
             "Mitte rechts",
             "Orta sağ",
+            "Giữa bên phải",
         ],
         HudBottomLeft => [
             "Bottom left",
@@ -968,6 +1055,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Снизу слева",
             "Unten links",
             "Sol alt",
+            "Dưới bên trái",
         ],
         HudBottomRight => [
             "Bottom right",
@@ -979,6 +1067,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Снизу справа",
             "Unten rechts",
             "Sağ alt",
+            "Dưới bên phải",
         ],
         SkinUnavailable => [
             "Built-in helmet in use",
@@ -990,6 +1079,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Используется встроенный шлем",
             "Standard-Helm aktiv",
             "Yerleşik kask kullanımda",
+            "Đang dùng mũ bảo hiểm tích hợp",
         ],
         SkinDiscoveryFailed => [
             "Could not scan local skins",
@@ -1001,6 +1091,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удалось прочитать локальные облики",
             "Lokale Designs konnten nicht gelesen werden",
             "Yerel görünümler taranamadı",
+            "Không quét được skin cục bộ",
         ],
 
         // Action names
@@ -1014,6 +1105,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Переместить указатель",
             "Zeiger bewegen",
             "İşaretçiyi taşı",
+            "Di chuyển con trỏ",
         ],
         ReviewDrag => [
             "Drag target",
@@ -1025,6 +1117,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Перетащить цель",
             "Ziel ziehen",
             "Hedefi sürükle",
+            "Kéo mục tiêu",
         ],
         ReviewFocusWindow => [
             "Focus window",
@@ -1036,6 +1129,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Активировать окно",
             "Fenster fokussieren",
             "Pencereye odaklan",
+            "Chuyển tiêu điểm tới cửa sổ",
         ],
         ReviewDisplay => [
             "Display {number}",
@@ -1047,6 +1141,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Экран {number}",
             "Bildschirm {number}",
             "Ekran {number}",
+            "Màn hình {number}",
         ],
 
         // Navigation, editing and state (38)
@@ -1060,6 +1155,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Модели",
             "Modelle",
             "Modeller",
+            "Model",
         ],
         TabModelsCompact => [
             "Models",
@@ -1071,6 +1167,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Модели",
             "Modelle",
             "Modeller",
+            "Model",
         ],
         TabActivity => [
             "Activity",
@@ -1082,6 +1179,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Журнал",
             "Aktivität",
             "Etkinlik",
+            "Hoạt động",
         ],
         TabActivityCompact => [
             "Activity",
@@ -1093,6 +1191,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Журнал",
             "Aktivität",
             "Etkinlik",
+            "Hoạt động",
         ],
         TabSystem => [
             "System",
@@ -1104,6 +1203,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Система",
             "System",
             "Sistem",
+            "Hệ thống",
         ],
         TabSystemCompact => [
             "System",
@@ -1115,6 +1215,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Система",
             "System",
             "Sistem",
+            "Hệ thống",
         ],
         TuiNextView => [
             "Next view",
@@ -1126,6 +1227,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Следующий вид",
             "Nächste Ansicht",
             "Sonraki görünüm",
+            "Màn tiếp theo",
         ],
         TuiSelect => [
             "Select",
@@ -1137,6 +1239,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выбрать",
             "Auswählen",
             "Seç",
+            "Chọn",
         ],
         TuiMove => [
             "Move",
@@ -1148,6 +1251,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Двигать",
             "Bewegen",
             "Taşı",
+            "Di chuyển",
         ],
         TuiDetails => [
             "Details",
@@ -1159,6 +1263,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Подробно",
             "Details",
             "Ayrıntılar",
+            "Chi tiết",
         ],
         TuiBack => [
             "Back",
@@ -1170,6 +1275,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Назад",
             "Zurück",
             "Geri",
+            "Quay lại",
         ],
         TuiClose => [
             "Close",
@@ -1181,6 +1287,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Закрыть",
             "Schließen",
             "Kapat",
+            "Đóng",
         ],
         TuiSave => [
             "Save changes",
@@ -1192,6 +1299,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сохранить",
             "Änderungen speichern",
             "Değişiklikleri kaydet",
+            "Lưu thay đổi",
         ],
         TuiSaved => [
             "Changes saved.",
@@ -1203,6 +1311,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Изменения сохранены.",
             "Änderungen gespeichert.",
             "Değişiklikler kaydedildi.",
+            "Đã lưu thay đổi.",
         ],
         TuiDiscard => [
             "Discard",
@@ -1214,6 +1323,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сбросить",
             "Verwerfen",
             "Vazgeç",
+            "Bỏ thay đổi",
         ],
         TuiKeepEditing => [
             "Keep editing",
@@ -1225,6 +1335,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Продолжить правку",
             "Weiter bearbeiten",
             "Düzenlemeye devam et",
+            "Tiếp tục chỉnh sửa",
         ],
         TuiUnsaved => [
             "Unsaved changes",
@@ -1236,6 +1347,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Несохраненные изменения",
             "Ungespeicherte Änderungen",
             "Kaydedilmemiş değişiklikler",
+            "Thay đổi chưa lưu",
         ],
         TuiApplyField => [
             "Apply",
@@ -1247,6 +1359,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Применить",
             "Übernehmen",
             "Uygula",
+            "Áp dụng",
         ],
         TuiRetry => [
             "Retry",
@@ -1258,9 +1371,11 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Повтор",
             "Erneut versuchen",
             "Yeniden dene",
+            "Thử lại",
         ],
         TuiOn => [
             "On", "开启", "オン", "켜짐", "Activo", "Ativo", "Вкл.", "Ein", "Açık",
+            "Bật",
         ],
         TuiOff => [
             "Off",
@@ -1272,6 +1387,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выкл.",
             "Aus",
             "Kapalı",
+            "Tắt",
         ],
         TuiDefault => [
             "Default",
@@ -1283,6 +1399,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "По умолчанию",
             "Standard",
             "Varsayılan",
+            "Mặc định",
         ],
         TuiBusy => [
             "Another task owns control.",
@@ -1294,6 +1411,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Управление занято другой задачей.",
             "Eine andere Aufgabe hält die Steuerung.",
             "Kontrol başka bir görevde.",
+            "Tác vụ khác đang giữ quyền điều khiển.",
         ],
         TuiUnavailable => [
             "Daemon unavailable right now.",
@@ -1305,6 +1423,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Фоновая служба сейчас недоступна.",
             "Dienst derzeit nicht erreichbar.",
             "Arka plan servisi şu anda kullanılamıyor.",
+            "Daemon hiện không khả dụng.",
         ],
         TuiPermissionDenied => [
             "Local access denied.",
@@ -1316,6 +1435,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Доступ отклонен.",
             "Lokaler Zugriff verweigert.",
             "Yerel erişim reddedildi.",
+            "Quyền truy cập cục bộ bị từ chối.",
         ],
         TuiTimedOut => [
             "Request timed out.",
@@ -1327,6 +1447,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Время ожидания истекло.",
             "Anfrage abgelaufen.",
             "İstek zaman aşımına uğradı.",
+            "Yêu cầu đã hết thời gian chờ.",
         ],
         TuiInvalidConfig => [
             "Invalid configuration in {path}. File left unchanged.",
@@ -1338,6 +1459,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Неверный файл {path}. Он не изменен.",
             "Ungültige Konfiguration in {path}. Datei unverändert.",
             "{path} içinde geçersiz yapılandırma. Dosya değiştirilmedi.",
+            "Cấu hình trong {path} không hợp lệ. Tệp được giữ nguyên.",
         ],
         TuiConfigUnreadable => [
             "Cannot read {path}.",
@@ -1349,6 +1471,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удается прочитать {path}.",
             "{path} kann nicht gelesen werden.",
             "{path} okunamıyor.",
+            "Không đọc được {path}.",
         ],
         TuiConfigConflict => [
             "Config file changed on disk. Reloaded latest state.",
@@ -1360,6 +1483,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Файл конфигурации изменился. Загружена свежая копия.",
             "Konfigurationsdatei wurde extern geändert. Stand neu geladen.",
             "Yapılandırma dosyası diskte değişti. En güncel durum yüklendi.",
+            "Tệp cấu hình trên đĩa đã thay đổi. Đã tải lại trạng thái mới nhất.",
         ],
         TuiMigrationRequired => [
             "Preview legacy config migration before saving edits.",
@@ -1371,6 +1495,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сначала посмотрите предпросмотр переноса старой конфигурации.",
             "Alte Konfiguration zuerst in der Vorschau migrieren.",
             "Düzenlemeleri kaydetmeden önce eski yapılandırma geçişini önizleyin.",
+            "Xem trước việc chuyển đổi cấu hình cũ trước khi lưu chỉnh sửa.",
         ],
         TuiSaveFailed => [
             "Could not save changes.",
@@ -1382,6 +1507,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удалось сохранить изменения.",
             "Änderungen konnten nicht gespeichert werden.",
             "Değişiklikler kaydedilemedi.",
+            "Không lưu được thay đổi.",
         ],
         TuiModeLocalOnly => [
             "Switching to a looser mode must be done from the desktop HUD.",
@@ -1393,6 +1519,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ослабить режим можно только с рабочего стола.",
             "Ein lockerer Modus lässt sich nur über das Desktop-HUD wählen.",
             "Daha gevşek bir moda geçiş yalnızca masaüstü HUD üzerinden yapılabilir.",
+            "Việc chuyển sang chế độ ít hạn chế hơn phải thực hiện từ HUD trên màn hình.",
         ],
         TuiResetDone => [
             "Session context reset.",
@@ -1404,6 +1531,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Контекст сеанса сброшен.",
             "Sitzungskontext zurückgesetzt.",
             "Oturum bağlamı sıfırlandı.",
+            "Đã đặt lại ngữ cảnh phiên.",
         ],
         TuiResetBlocked => [
             "Finish or cancel the pending card on screen first.",
@@ -1415,6 +1543,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сначала завершите активную карточку на экране.",
             "Offene Karte auf dem Bildschirm zuerst beenden oder abbrechen.",
             "Önce ekrandaki bekleyen kartı tamamlayın veya iptal edin.",
+            "Hoàn thành hoặc hủy thẻ đang chờ trên màn hình trước.",
         ],
         TuiMemoryEmpty => [
             "No saved memory entries yet.",
@@ -1426,6 +1555,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Записей памяти пока нет.",
             "Noch keine gespeicherten Notizen.",
             "Henüz kayıtlı bellek girdisi yok.",
+            "Chưa có mục bộ nhớ nào đã lưu.",
         ],
         TuiMemoryConflict => [
             "Memory changed on disk. Reload and try again.",
@@ -1437,6 +1567,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Память изменилась на диске. Обновите и повторите.",
             "Speicherdatei geändert. Neu laden und erneut versuchen.",
             "Bellek diskte değişti. Yenileyip tekrar deneyin.",
+            "Bộ nhớ trên đĩa đã thay đổi. Tải lại và thử lại.",
         ],
         TuiMemoryRejected => [
             "Entry looks sensitive or invalid and was not saved.",
@@ -1448,6 +1579,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись выглядит чувствительной или неверной и не сохранена.",
             "Eintrag wirkt vertraulich oder ungültig und wurde nicht gespeichert.",
             "Girdi hassas veya geçersiz görünüyor, kaydedilmedi.",
+            "Mục này có vẻ nhạy cảm hoặc không hợp lệ nên chưa được lưu.",
         ],
         TuiMemoryProfile => [
             "Profile",
@@ -1459,6 +1591,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Профиль",
             "Profil",
             "Profil",
+            "Hồ sơ",
         ],
 
         // Live and setup (21)
@@ -1472,6 +1605,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сеанс",
             "Sitzung",
             "Oturum",
+            "Phiên",
         ],
         LiveChecking => [
             "Checking daemon...",
@@ -1483,6 +1617,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверка службы...",
             "Prüfe Dienst...",
             "Arka plan servisi kontrol ediliyor...",
+            "Đang kiểm tra daemon...",
         ],
         LiveStopped => [
             "Daemon stopped",
@@ -1494,6 +1629,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Служба остановлена",
             "Dienst gestoppt",
             "Arka plan servisi durduruldu",
+            "Daemon đã dừng",
         ],
         LiveStart => [
             "Start daemon",
@@ -1505,6 +1641,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запустить службу",
             "Dienst starten",
             "Arka plan servisini başlat",
+            "Khởi động daemon",
         ],
         LiveStarting => [
             "Starting daemon...",
@@ -1516,6 +1653,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запуск службы...",
             "Dienst startet...",
             "Arka plan servisi başlatılıyor...",
+            "Đang khởi động daemon...",
         ],
         LiveStartFailed => [
             "Daemon did not start.",
@@ -1527,6 +1665,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удалось запустить службу.",
             "Dienst konnte nicht starten.",
             "Arka plan servisi başlatılamadı.",
+            "Daemon không khởi động được.",
         ],
         LiveOfflineHint => [
             "You can edit models, read history, and run local checks offline.",
@@ -1538,6 +1677,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Без службы доступны модели, история и локальные проверки.",
             "Modelle bearbeiten, Verlauf lesen und lokale Tests laufen auch offline.",
             "Çevrimdışıyken modelleri düzenleyebilir, geçmişi okuyabilir ve yerel kontrolleri çalıştırabilirsiniz.",
+            "Bạn có thể chỉnh sửa model, đọc lịch sử và chạy kiểm tra cục bộ khi ngoại tuyến.",
         ],
         LiveNeedsDaemon => [
             "Start the daemon first for this action.",
@@ -1549,6 +1689,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Для этого действия сначала запустите службу.",
             "Für diese Aktion zuerst den Dienst starten.",
             "Bu işlem için önce arka plan servisini başlatın.",
+            "Khởi động daemon trước để thực hiện thao tác này.",
         ],
         LiveNeedsModel => [
             "Bind a model provider in Models first.",
@@ -1560,6 +1701,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сначала подключите модель в разделе Модели.",
             "Zuerst unter Modelle einen Anbieter binden.",
             "Önce Modeller bölümünde bir model sağlayıcısı bağlayın.",
+            "Gắn nhà cung cấp model trong mục Model trước.",
         ],
         LiveStartingSettings => [
             "Startup settings",
@@ -1571,6 +1713,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Начальные параметры",
             "Starteinstellungen",
             "Başlangıç ayarları",
+            "Cài đặt khởi động",
         ],
         LiveSavedRoute => [
             "Saved route",
@@ -1582,6 +1725,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сохраненный маршрут",
             "Gespeicherte Route",
             "Kayıtlı rota",
+            "Route đã lưu",
         ],
         LiveActiveRoute => [
             "Active route",
@@ -1593,6 +1737,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Активный маршрут",
             "Aktive Route",
             "Etkin rota",
+            "Route đang dùng",
         ],
         LiveLastRun => [
             "Last run",
@@ -1604,6 +1749,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Последний запуск",
             "Letzter Lauf",
             "Son çalışma",
+            "Lần chạy gần nhất",
         ],
         LiveStale => [
             "Stale",
@@ -1615,6 +1761,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Устарело",
             "Veraltet",
             "Güncel değil",
+            "Dữ liệu đã cũ",
         ],
         SetupCustom => [
             "Custom provider",
@@ -1626,6 +1773,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Свой провайдер",
             "Eigener Anbieter",
             "Özel sağlayıcı",
+            "Nhà cung cấp tùy chỉnh",
         ],
         SetupFinish => [
             "Finish setup",
@@ -1637,6 +1785,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Завершить настройку",
             "Einrichtung abschließen",
             "Kurulumu tamamla",
+            "Hoàn tất thiết lập",
         ],
         SetupExistingKey => [
             "Existing key found",
@@ -1648,6 +1797,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Найден сохраненный ключ",
             "Vorhandener Schlüssel gefunden",
             "Mevcut anahtar bulundu",
+            "Đã tìm thấy khóa hiện có",
         ],
         SetupConflict => [
             "Existing config or key preserved.",
@@ -1659,6 +1809,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Существующий файл или ключ сохранен.",
             "Bestehende Konfiguration oder Schlüssel erhalten.",
             "Mevcut yapılandırma veya anahtar korundu.",
+            "Cấu hình hoặc khóa hiện có được giữ nguyên.",
         ],
         SetupModelLater => [
             "Open Models anytime to add or switch providers.",
@@ -1670,6 +1821,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Добавить или сменить модель можно в разделе Модели.",
             "Anbieter lassen sich jederzeit unter Modelle hinzufügen.",
             "Sağlayıcı eklemek veya değiştirmek için istediğiniz zaman Modeller bölümünü açın.",
+            "Mở Model bất cứ lúc nào để thêm hoặc đổi nhà cung cấp.",
         ],
 
         // Models and keys (45)
@@ -1683,6 +1835,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Провайдеры",
             "Anbieter",
             "Sağlayıcılar",
+            "Nhà cung cấp",
         ],
         ModelsRoles => [
             "Roles",
@@ -1694,6 +1847,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Роли",
             "Rollen",
             "Roller",
+            "Vai trò",
         ],
         ModelsAdd => [
             "Add provider",
@@ -1705,6 +1859,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Добавить провайдер",
             "Anbieter hinzufügen",
             "Sağlayıcı ekle",
+            "Thêm nhà cung cấp",
         ],
         ModelsEdit => [
             "Edit provider",
@@ -1716,6 +1871,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Изменить провайдер",
             "Anbieter bearbeiten",
             "Sağlayıcıyı düzenle",
+            "Sửa nhà cung cấp",
         ],
         ModelsDelete => [
             "Delete provider",
@@ -1727,6 +1883,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Удалить провайдер",
             "Anbieter löschen",
             "Sağlayıcıyı sil",
+            "Xóa nhà cung cấp",
         ],
         ModelsDeletePrompt => [
             "Delete provider {name}?",
@@ -1738,6 +1895,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Удалить провайдер {name}?",
             "Anbieter {name} löschen?",
             "{name} sağlayıcısı silinsin mi?",
+            "Xóa nhà cung cấp {name}?",
         ],
         ModelsInUse => [
             "Rebind affected roles before deleting.",
@@ -1749,6 +1907,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сначала переназначьте зависимые роли.",
             "Betroffene Rollen vor dem Löschen neu zuweisen.",
             "Silmeden önce etkilenen rolleri yeniden bağlayın.",
+            "Gán lại các vai trò liên quan trước khi xóa.",
         ],
         ModelsUsedBy => [
             "Used by",
@@ -1760,9 +1919,11 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Используется в",
             "Genutzt von",
             "Kullanan",
+            "Đang dùng bởi",
         ],
         ModelsName => [
             "Name", "名称", "名前", "이름", "Nombre", "Nome", "Имя", "Name", "Ad",
+            "Tên",
         ],
         ModelsProtocol => [
             "Protocol",
@@ -1774,6 +1935,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Протокол",
             "Protokoll",
             "Protokol",
+            "Giao thức",
         ],
         ModelsEndpoint => [
             "Endpoint",
@@ -1785,6 +1947,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Адрес",
             "Endpunkt",
             "Uç nokta",
+            "Endpoint",
         ],
         ModelsModelId => [
             "Model ID",
@@ -1796,6 +1959,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "ID модели",
             "Modell-ID",
             "Model kimliği",
+            "ID model",
         ],
         ModelsThinking => [
             "Thinking",
@@ -1807,6 +1971,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Размышления",
             "Denken",
             "Düşünme",
+            "Suy luận",
         ],
         ModelsWorkspace => [
             "Workspace ID",
@@ -1818,6 +1983,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "ID пространства",
             "Arbeitsbereich-ID",
             "Çalışma alanı kimliği",
+            "ID của workspace",
         ],
         ModelsApiKey => [
             "API key",
@@ -1829,6 +1995,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ключ API",
             "API-Schlüssel",
             "API anahtarı",
+            "Khóa API",
         ],
         ModelsBind => [
             "Bind role",
@@ -1840,6 +2007,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Назначить роль",
             "Rolle binden",
             "Rolü bağla",
+            "Gán vai trò",
         ],
         ModelsOverride => [
             "Model override",
@@ -1851,6 +2019,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Своя модель",
             "Modell überschreiben",
             "Model geçersiz kılma",
+            "Model ghi đè",
         ],
         ModelsInherit => [
             "Use provider model",
@@ -1862,6 +2031,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Модель провайдера",
             "Anbietermodell verwenden",
             "Sağlayıcı modelini kullan",
+            "Dùng model của nhà cung cấp",
         ],
         ModelsNextStart => [
             "Saved for the next daemon start.",
@@ -1873,6 +2043,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сохранено для следующего запуска службы.",
             "Für den nächsten Dienststart gespeichert.",
             "Sonraki arka plan servisi başlangıcı için kaydedildi.",
+            "Đã lưu cho lần khởi động daemon tiếp theo.",
         ],
         ModelsRequired => [
             "Value required.",
@@ -1884,6 +2055,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Требуется значение.",
             "Wert erforderlich.",
             "Değer gerekli.",
+            "Cần nhập giá trị.",
         ],
         ModelsNameTaken => [
             "A provider with this name already exists.",
@@ -1895,6 +2067,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Провайдер с таким именем уже есть.",
             "Ein Anbieter mit diesem Namen existiert bereits.",
             "Bu adda bir sağlayıcı zaten var.",
+            "Đã có nhà cung cấp trùng tên này.",
         ],
         ModelsInvalidEndpoint => [
             "Invalid endpoint address for this protocol.",
@@ -1906,6 +2079,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Неверный адрес для этого протокола.",
             "Ungültige Adresse für dieses Protokoll.",
             "Bu protokol için geçersiz uç nokta adresi.",
+            "Địa chỉ endpoint không hợp lệ với giao thức này.",
         ],
         ModelsInvalidWorkspace => [
             "Workspace ID or custom endpoint required for Qwen 3.8.",
@@ -1917,6 +2091,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Для Qwen 3.8 нужен ID пространства или свой адрес.",
             "Für Qwen 3.8 sind Arbeitsbereich-ID oder eigener Endpunkt nötig.",
             "Qwen 3.8 için çalışma alanı kimliği veya özel uç nokta gereklidir.",
+            "Cần ID workspace hoặc endpoint tùy chỉnh cho Qwen 3.8.",
         ],
         ModelsInvalidRoute => [
             "This protocol does not support the selected role or model.",
@@ -1928,6 +2103,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Протокол не поддерживает эту роль или модель.",
             "Dieses Protokoll unterstützt die gewählte Rolle oder das Modell nicht.",
             "Bu protokol seçilen rolü veya modeli desteklemiyor.",
+            "Giao thức này không hỗ trợ vai trò hoặc model đã chọn.",
         ],
         ModelsKeyless => [
             "No key required",
@@ -1939,6 +2115,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ключ не нужен",
             "Kein Schlüssel nötig",
             "Anahtar gerekmiyor",
+            "Không cần khóa",
         ],
         ModelsKeySet => [
             "Set key",
@@ -1950,6 +2127,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Задать ключ",
             "Schlüssel setzen",
             "Anahtar belirle",
+            "Đặt khóa",
         ],
         ModelsKeyReplace => [
             "Replace key",
@@ -1961,6 +2139,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Заменить ключ",
             "Schlüssel ersetzen",
             "Anahtarı değiştir",
+            "Thay khóa",
         ],
         ModelsKeyRemove => [
             "Remove stored key",
@@ -1972,6 +2151,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Удалить ключ",
             "Gespeicherten Schlüssel entfernen",
             "Kayıtlı anahtarı sil",
+            "Xóa khóa đã lưu",
         ],
         ModelsKeyShared => [
             "Shared by another provider.",
@@ -1983,6 +2163,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Используется другим провайдером.",
             "Von einem anderen Anbieter mitgenutzt.",
             "Başka bir sağlayıcıyla paylaşılıyor.",
+            "Đang dùng chung với nhà cung cấp khác.",
         ],
         ModelsKeyOverride => [
             "Process environment variable still takes precedence.",
@@ -1994,6 +2175,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Переменная среды имеет приоритет.",
             "Umgebungsvariable hat weiterhin Vorrang.",
             "İşlem ortam değişkeni önceliğini korur.",
+            "Biến môi trường của tiến trình vẫn được ưu tiên.",
         ],
         ModelsKeyInvalid => [
             "Enter a single non-empty key line.",
@@ -2005,6 +2187,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Введите одну непустую строку ключа.",
             "Eine einzelne nicht leere Zeile eingeben.",
             "Tek satırlık boş olmayan bir anahtar girin.",
+            "Nhập một dòng khóa duy nhất, không để trống.",
         ],
         ModelsKeyError => [
             "Private key store unavailable.",
@@ -2016,6 +2199,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Личное хранилище ключей недоступно.",
             "Privater Schlüsselspeicher nicht verfügbar.",
             "Özel anahtar deposu kullanılamıyor.",
+            "Không dùng được kho khóa riêng.",
         ],
         ModelsKeyRemoved => [
             "Stored key removed.",
@@ -2027,6 +2211,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сохраненный ключ удален.",
             "Gespeicherter Schlüssel entfernt.",
             "Kayıtlı anahtar silindi.",
+            "Đã xóa khóa đã lưu.",
         ],
         ModelsKeyPartial => [
             "Provider saved, but the key could not be stored. Press k to retry.",
@@ -2038,6 +2223,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Провайдер сохранен, но ключ не записан. Нажмите k для повтора.",
             "Anbieter gespeichert, Schlüssel jedoch nicht. k drücken zum Wiederholen.",
             "Sağlayıcı kaydedildi, ancak anahtar saklanamadı. Yeniden denemek için k tuşuna basın.",
+            "Đã lưu nhà cung cấp nhưng không lưu được khóa. Nhấn k để thử lại.",
         ],
         RoleBrain => [
             "Brain",
@@ -2049,6 +2235,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Модель",
             "Planung",
             "Beyin",
+            "Bộ não",
         ],
         RoleDecide => [
             "Decide",
@@ -2060,6 +2247,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Решение",
             "Entscheidung",
             "Karar",
+            "Quyết định",
         ],
         RoleMotor => [
             "Motor",
@@ -2071,6 +2259,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Действие",
             "Steuerung",
             "Motor",
+            "Điều khiển",
         ],
         RoleVerify => [
             "Verify",
@@ -2082,6 +2271,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверка",
             "Prüfung",
             "Doğrula",
+            "Kiểm chứng",
         ],
         RoleSpeech => [
             "Speech",
@@ -2093,6 +2283,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Речь",
             "Sprache",
             "Ses",
+            "Giọng nói",
         ],
         RouteDisabled => [
             "Disabled",
@@ -2104,6 +2295,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выключено",
             "Deaktiviert",
             "Devre dışı",
+            "Đã tắt",
         ],
         RouteLocal => [
             "Local rules",
@@ -2115,6 +2307,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Локальные правила",
             "Lokale Regeln",
             "Yerel kurallar",
+            "Quy tắc cục bộ",
         ],
         RouteDirect => [
             "Direct coords",
@@ -2126,6 +2319,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Прямые координаты",
             "Direkte Koordinaten",
             "Doğrudan koordinatlar",
+            "Tọa độ trực tiếp",
         ],
         RouteOs => [
             "Screen diff",
@@ -2137,6 +2331,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Изменение экрана",
             "Bildvergleich",
             "Ekran farkı",
+            "So sánh màn hình",
         ],
         RoutePassthrough => [
             "Pass audio to Brain",
@@ -2148,6 +2343,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Передавать звук в модель",
             "Audio an Planung senden",
             "Sesi Beyin rolüne aktar",
+            "Chuyển âm thanh cho Bộ não",
         ],
 
         // Protocol labels in PROVIDER_KINDS order (15)
@@ -2161,8 +2357,10 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Совместимый с OpenAI",
             "OpenAI-kompatibel",
             "OpenAI uyumlu",
+            "Tương thích OpenAI",
         ],
         ProtocolOpenAiResponses => [
+            "OpenAI Responses",
             "OpenAI Responses",
             "OpenAI Responses",
             "OpenAI Responses",
@@ -2183,8 +2381,10 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Anthropic",
             "Anthropic",
             "Anthropic",
+            "Anthropic",
         ],
         ProtocolDeepSeekChat => [
+            "DeepSeek Chat",
             "DeepSeek Chat",
             "DeepSeek Chat",
             "DeepSeek Chat",
@@ -2205,8 +2405,10 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Gemini Live",
             "Gemini Live",
             "Gemini Live",
+            "Gemini Live",
         ],
         ProtocolGeminiHttp => [
+            "Gemini HTTP",
             "Gemini HTTP",
             "Gemini HTTP",
             "Gemini HTTP",
@@ -2227,12 +2429,15 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Qwen Omni Realtime",
             "Qwen Omni Realtime",
             "Qwen Omni Realtime",
+            "Qwen Omni Realtime",
         ],
         ProtocolOllama => [
             "Ollama", "Ollama", "Ollama", "Ollama", "Ollama", "Ollama", "Ollama", "Ollama",
             "Ollama",
+            "Ollama",
         ],
         ProtocolSglangOmni => [
+            "SGLang Omni",
             "SGLang Omni",
             "SGLang Omni",
             "SGLang Omni",
@@ -2253,6 +2458,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "SystemOne",
             "SystemOne",
             "SystemOne",
+            "SystemOne",
         ],
         ProtocolOpenAiDecisions => [
             "OpenAI decisions",
@@ -2264,6 +2470,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Решения OpenAI",
             "OpenAI Decisions",
             "OpenAI kararları",
+            "OpenAI Decisions",
         ],
         ProtocolOpenAiTranscribe => [
             "OpenAI transcription",
@@ -2275,6 +2482,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Распознавание OpenAI",
             "OpenAI-Transkription",
             "OpenAI döküm",
+            "Phiên âm OpenAI",
         ],
         ProtocolOpenAiGrounding => [
             "OpenAI grounding",
@@ -2286,8 +2494,10 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Наведение OpenAI",
             "OpenAI-Grounding",
             "OpenAI konumlandırma",
+            "Định vị OpenAI",
         ],
         ProtocolVlaMsgpack => [
+            "VLA MessagePack",
             "VLA MessagePack",
             "VLA MessagePack",
             "VLA MessagePack",
@@ -2308,12 +2518,14 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Агрегатор",
             "Sammel-Gateway",
             "Toplayıcı ağ geçidi",
+            "Cổng tổng hợp",
         ],
         ProtocolOpenAiRealtime => [
             "OpenAI Realtime",
             "OpenAI 实时协议",
             "OpenAI リアルタイム",
             "OpenAI 실시간",
+            "OpenAI Realtime",
             "OpenAI Realtime",
             "OpenAI Realtime",
             "OpenAI Realtime",
@@ -2332,6 +2544,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверить связь",
             "Verbindung testen",
             "Bağlantıyı test et",
+            "Kiểm tra kết nối",
         ],
         ProbeRunning => [
             "Testing endpoint...",
@@ -2343,6 +2556,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверка адреса...",
             "Teste Endpunkt...",
             "Uç nokta test ediliyor...",
+            "Đang kiểm tra endpoint...",
         ],
         ProbeScope => [
             "Endpoint reachability only",
@@ -2354,6 +2568,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Только доступность адреса",
             "Nur Erreichbarkeit des Endpunkts",
             "Yalnızca uç nokta erişilebilirliği",
+            "Chỉ kiểm tra endpoint có tới được không",
         ],
         ProbeReachable => [
             "Reachable in {ms} ms",
@@ -2365,6 +2580,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Доступен за {ms} мс",
             "Erreichbar in {ms} ms",
             "{ms} ms içinde erişildi",
+            "Tới được trong {ms} ms",
         ],
         ProbeLatency => [
             "Elapsed {ms} ms",
@@ -2376,6 +2592,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Время {ms} мс",
             "Dauer {ms} ms",
             "Geçen süre {ms} ms",
+            "Đã qua {ms} ms",
         ],
         ProbeAuthRequired => [
             "Reached endpoint; authentication required.",
@@ -2387,6 +2604,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Адрес отвечает; нужна авторизация.",
             "Endpunkt erreicht, Anmeldung erforderlich.",
             "Uç noktaya ulaşıldı; kimlik doğrulaması gerekiyor.",
+            "Đã tới endpoint; cần xác thực.",
         ],
         ProbeDns => [
             "DNS lookup failed.",
@@ -2398,6 +2616,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка поиска DNS.",
             "DNS-Auflösung fehlgeschlagen.",
             "DNS sorgusu başarısız oldu.",
+            "Tra cứu DNS thất bại.",
         ],
         ProbeTcp => [
             "TCP connection refused or unreachable.",
@@ -2409,6 +2628,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удалось подключиться по TCP.",
             "TCP-Verbindung abgelehnt oder nicht erreichbar.",
             "TCP bağlantısı reddedildi veya erişilemiyor.",
+            "Kết nối TCP bị từ chối hoặc không tới được.",
         ],
         ProbeTls => [
             "TLS certificate verification failed.",
@@ -2420,6 +2640,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка проверки сертификата TLS.",
             "TLS-Zertifikatsprüfung fehlgeschlagen.",
             "TLS sertifika doğrulaması başarısız oldu.",
+            "Xác minh chứng chỉ TLS thất bại.",
         ],
         ProbeHttp => [
             "HTTP request failed.",
@@ -2431,6 +2652,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка запроса HTTP.",
             "HTTP-Anfrage fehlgeschlagen.",
             "HTTP isteği başarısız oldu.",
+            "Yêu cầu HTTP thất bại.",
         ],
         ProbeStatus => [
             "Endpoint returned HTTP {status}.",
@@ -2442,6 +2664,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ответ сервера HTTP {status}.",
             "Endpunkt antwortete mit HTTP {status}.",
             "Uç nokta HTTP {status} döndürdü.",
+            "Endpoint trả về HTTP {status}.",
         ],
         ProbeWebSocket => [
             "WebSocket upgrade failed.",
@@ -2453,6 +2676,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка перехода на WebSocket.",
             "WebSocket-Aufbau fehlgeschlagen.",
             "WebSocket yükseltmesi başarısız oldu.",
+            "Nâng cấp WebSocket thất bại.",
         ],
         ProbeUnsupported => [
             "Protocol probe not supported here.",
@@ -2464,6 +2688,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверка протокола здесь недоступна.",
             "Protokollprüfung hier nicht verfügbar.",
             "Protokol testi burada desteklenmiyor.",
+            "Giao thức này không hỗ trợ kiểm tra tại đây.",
         ],
         CheckCapture => [
             "Screen capture",
@@ -2475,6 +2700,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Захват экрана",
             "Bildschirmaufnahme",
             "Ekran yakalama",
+            "Chụp màn hình",
         ],
         CheckHud => [
             "Native overlay",
@@ -2486,6 +2712,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нативный HUD",
             "Natives Overlay",
             "Yerel katman",
+            "Lớp phủ gốc",
         ],
         CheckExclusion => [
             "Capture excludes overlay",
@@ -2497,6 +2724,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Захват без HUD",
             "Aufnahme blendet Overlay aus",
             "Yakalama katmanı dışlar",
+            "Chụp màn hình loại trừ lớp phủ",
         ],
         CheckMonitor => [
             "Physical input monitor",
@@ -2508,6 +2736,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отслеживание ввода",
             "Physische Eingabeüberwachung",
             "Fiziksel girdi izleyicisi",
+            "Theo dõi nhập liệu vật lý",
         ],
         CheckPassed => [
             "Passed",
@@ -2519,6 +2748,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пройдено",
             "Bestanden",
             "Geçti",
+            "Đạt",
         ],
         CheckFailed => [
             "Failed",
@@ -2530,6 +2760,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка",
             "Fehlgeschlagen",
             "Başarısız",
+            "Không đạt",
         ],
         CheckUnavailable => [
             "Unsupported here",
@@ -2541,6 +2772,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не поддерживается",
             "Hier nicht unterstützt",
             "Burada desteklenmiyor",
+            "Không được hỗ trợ ở đây",
         ],
         CheckRunning => [
             "Checking this computer...",
@@ -2552,6 +2784,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверка системы...",
             "Prüfe diesen Rechner...",
             "Bu bilgisayar kontrol ediliyor...",
+            "Đang kiểm tra máy này...",
         ],
         CheckDisplayMissing => [
             "Configured display not connected.",
@@ -2563,6 +2796,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выбранный экран не подключен.",
             "Gewählter Bildschirm nicht verbunden.",
             "Yapılandırılan ekran bağlı değil.",
+            "Màn hình đã cấu hình chưa kết nối.",
         ],
         CheckGnomeLimited => [
             "Portal capture and terminal mode available on GNOME.",
@@ -2574,6 +2808,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "На GNOME доступен захват Portal и режим терминала.",
             "Portal-Aufnahme und Terminalmodus unter GNOME verfügbar.",
             "GNOME üzerinde portal yakalama ve terminal modu kullanılabilir.",
+            "Trên GNOME có chụp qua portal và chế độ terminal.",
         ],
         CheckDesktopAccess => [
             "Grant screen recording and accessibility access in system settings.",
@@ -2585,6 +2820,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Разрешите запись экрана и доступ к управлению в настройках.",
             "Bildschirmaufnahme und Bedienungshilfen in den Systemeinstellungen erlauben.",
             "Sistem ayarlarından ekran kaydı ve erişilebilirlik izni verin.",
+            "Cấp quyền ghi màn hình và trợ năng trong cài đặt hệ thống.",
         ],
         CheckAuthPassed => [
             "Authenticated {count} route(s).",
@@ -2596,6 +2832,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Авторизовано маршрутов: {count}.",
             "{count} Route(n) angemeldet.",
             "{count} rota doğrulandı.",
+            "Đã xác thực {count} route.",
         ],
         CheckAuthFailed => [
             "Authentication failed for {name}.",
@@ -2607,6 +2844,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка авторизации для {name}.",
             "Anmeldung für {name} fehlgeschlagen.",
             "{name} için kimlik doğrulaması başarısız oldu.",
+            "Xác thực {name} thất bại.",
         ],
         CliConfiguration => [
             "Configuration",
@@ -2618,6 +2856,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Конфигурация",
             "Konfiguration",
             "Yapılandırma",
+            "Cấu hình",
         ],
         CliMigrationPreview => [
             "Configuration migration preview",
@@ -2629,6 +2868,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Предпросмотр переноса конфигурации",
             "Vorschau der Konfigurationsmigration",
             "Yapılandırma geçiş önizlemesi",
+            "Xem trước chuyển đổi cấu hình",
         ],
         CliMigrationApplied => [
             "Configuration migrated with backup.",
@@ -2640,6 +2880,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Конфигурация перенесена с резервной копией.",
             "Konfiguration mit Sicherung migriert.",
             "Yapılandırma yedeklenerek taşındı.",
+            "Đã chuyển đổi cấu hình, có bản sao lưu.",
         ],
         CliCredentials => [
             "Credentials",
@@ -2651,6 +2892,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ключи",
             "Zugangsdaten",
             "Kimlik bilgileri",
+            "Thông tin xác thực",
         ],
         CliStatus => [
             "Status",
@@ -2662,6 +2904,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Статус",
             "Status",
             "Durum",
+            "Trạng thái",
         ],
         CliProvider => [
             "Provider",
@@ -2673,6 +2916,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Провайдер",
             "Anbieter",
             "Sağlayıcı",
+            "Nhà cung cấp",
         ],
         CliModel => [
             "Model",
@@ -2684,9 +2928,11 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Модель",
             "Modell",
             "Model",
+            "Model",
         ],
         CliRole => [
             "Role", "角色", "役割", "역할", "Rol", "Função", "Роль", "Rolle", "Rol",
+            "Vai trò",
         ],
         CliResult => [
             "Result",
@@ -2698,6 +2944,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Результат",
             "Ergebnis",
             "Sonuç",
+            "Kết quả",
         ],
         CliBlocked => [
             "Blocked",
@@ -2709,6 +2956,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Заблокировано",
             "Blockiert",
             "Engellendi",
+            "Bị chặn",
         ],
         CliUsageError => [
             "Invalid arguments. Check command usage.",
@@ -2720,6 +2968,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Неверные аргументы команды.",
             "Ungültige Argumente. Befehlsaufruf prüfen.",
             "Geçersiz argümanlar. Komut kullanımını kontrol edin.",
+            "Đối số không hợp lệ. Kiểm tra cách dùng lệnh.",
         ],
         CliRuntimeError => [
             "Operation failed.",
@@ -2731,6 +2980,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Операция не выполнена.",
             "Vorgang fehlgeschlagen.",
             "İşlem başarısız oldu.",
+            "Thao tác thất bại.",
         ],
 
         // Activity and replay (41)
@@ -2744,6 +2994,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сегодня, UTC",
             "Heute, UTC",
             "Bugün, UTC",
+            "Hôm nay, UTC",
         ],
         ActivityRecent => [
             "Recent 7 days, UTC",
@@ -2755,6 +3006,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "За 7 дней, UTC",
             "Letzte 7 Tage, UTC",
             "Son 7 gün, UTC",
+            "7 ngày gần đây, UTC",
         ],
         ActivityNoHistory => [
             "No recorded runs in the past 7 days.",
@@ -2766,6 +3018,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "За последние 7 дней запусков нет.",
             "Keine gespeicherten Läufe in den letzten 7 Tagen.",
             "Son 7 günde kayıtlı çalışma yok.",
+            "Không có lần chạy nào được ghi trong 7 ngày qua.",
         ],
         ActivityNoUsage => [
             "No token usage recorded today.",
@@ -2777,6 +3030,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сегодня расход токенов не записан.",
             "Heute kein Token-Verbrauch erfasst.",
             "Bugün token kullanımı kaydedilmedi.",
+            "Hôm nay chưa ghi nhận lượng token sử dụng nào.",
         ],
         ActivityLedgerError => [
             "Cannot read local activity files.",
@@ -2788,6 +3042,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удается прочитать локальный журнал.",
             "Lokale Aktivitätsdateien nicht lesbar.",
             "Yerel etkinlik dosyaları okunamıyor.",
+            "Không đọc được tệp hoạt động cục bộ.",
         ],
         ActivityElapsed => [
             "Elapsed",
@@ -2799,6 +3054,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Время",
             "Dauer",
             "Geçen süre",
+            "Thời gian đã qua",
         ],
         ActivitySteps => [
             "{count} steps",
@@ -2810,6 +3066,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "{count} шаг.",
             "{count} Schritte",
             "{count} adım",
+            "{count} bước",
         ],
         ActivityConfirmed => [
             "Physically confirmed",
@@ -2821,6 +3078,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Подтверждено вручную",
             "Physisch bestätigt",
             "Fiziksel olarak onaylandı",
+            "Đã xác nhận bằng thao tác vật lý",
         ],
         ActivityPlanned => [
             "Planned",
@@ -2832,6 +3090,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запланировано",
             "Geplant",
             "Planlandı",
+            "Đã lên kế hoạch",
         ],
         ActivityExecuted => [
             "Executed",
@@ -2843,6 +3102,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выполнено",
             "Ausgeführt",
             "Yürütüldü",
+            "Đã thực thi",
         ],
         ActivityVerified => [
             "Verified",
@@ -2854,6 +3114,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Проверено",
             "Geprüft",
             "Doğrulandı",
+            "Đã kiểm chứng",
         ],
         ActivityUnverified => [
             "Applied, unverified",
@@ -2865,6 +3126,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Применено без проверки",
             "Angewendet, ungeprüft",
             "Uygulandı, doğrulanmadı",
+            "Đã áp dụng, chưa kiểm chứng",
         ],
         ActivityBlocked => [
             "Blocked",
@@ -2876,6 +3138,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Заблокировано",
             "Blockiert",
             "Engellendi",
+            "Bị chặn",
         ],
         ActivityCancelled => [
             "Cancelled",
@@ -2887,6 +3150,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отменено",
             "Abgebrochen",
             "İptal edildi",
+            "Đã hủy",
         ],
         ActivityFailed => [
             "Failed",
@@ -2898,6 +3162,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сбой",
             "Fehlgeschlagen",
             "Başarısız",
+            "Thất bại",
         ],
         ActivityKey => [
             "Key press",
@@ -2909,6 +3174,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нажатие клавиши",
             "Tastendruck",
             "Tuş basımı",
+            "Nhấn phím",
         ],
         ActivityText => [
             "Text entry",
@@ -2920,6 +3186,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ввод текста",
             "Texteingabe",
             "Metin girişi",
+            "Nhập văn bản",
         ],
         ActivityClick => [
             "Click",
@@ -2931,6 +3198,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Клик",
             "Klick",
             "Tıklama",
+            "Nhấp chuột",
         ],
         ActivityScroll => [
             "Scroll",
@@ -2942,6 +3210,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Прокрутка",
             "Scrollen",
             "Kaydırma",
+            "Cuộn",
         ],
         ActivityWait => [
             "Wait",
@@ -2953,6 +3222,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ожидание",
             "Warten",
             "Bekleme",
+            "Chờ",
         ],
         ActivityInspect => [
             "Inspect",
@@ -2964,6 +3234,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Осмотр",
             "Prüfen",
             "İnceleme",
+            "Kiểm tra",
         ],
         ActivityLaunch => [
             "Open target",
@@ -2975,6 +3246,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Открыть цель",
             "Ziel öffnen",
             "Hedefi aç",
+            "Mở đích",
         ],
         ActivityReplay => [
             "Replay trace",
@@ -2986,6 +3258,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Повторить след",
             "Spur abspielen",
             "İzi tekrar oynat",
+            "Phát lại bản ghi",
         ],
         ActivityNoGeometry => [
             "This run has no spatial steps to draw.",
@@ -2997,6 +3270,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "В этом запуске нет координатных шагов.",
             "Dieser Lauf enthält keine räumlichen Schritte.",
             "Bu çalışmada çizilecek uzamsal adım yok.",
+            "Lần chạy này không có bước không gian để vẽ.",
         ],
         ActivityTraceMissing => [
             "That trace is no longer available.",
@@ -3008,6 +3282,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Этот след больше недоступен.",
             "Diese Spur ist nicht mehr verfügbar.",
             "Bu iz artık kullanılamıyor.",
+            "Bản ghi đó không còn nữa.",
         ],
         ActivityReplayUnavailable => [
             "Visual replay is unavailable on this screen.",
@@ -3019,6 +3294,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Визуальный повтор недоступен на этом экране.",
             "Visuelle Wiedergabe auf diesem Bildschirm nicht verfügbar.",
             "Görsel tekrar bu ekranda kullanılamıyor.",
+            "Không thể phát lại hình ảnh trên màn hình này.",
         ],
         UsageCost => [
             "Cost",
@@ -3030,6 +3306,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Стоимость",
             "Kosten",
             "Maliyet",
+            "Chi phí",
         ],
         UsageSubtotal => [
             "{amount} plus unknown",
@@ -3041,6 +3318,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "{amount} и неизвестно",
             "{amount} plus unbekannt",
             "{amount} artı bilinmeyen",
+            "{amount} cộng phần chưa rõ",
         ],
         UsageRecords => [
             "Records",
@@ -3052,6 +3330,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Записи",
             "Einträge",
             "Kayıtlar",
+            "Bản ghi",
         ],
         UsageInput => [
             "Input tokens",
@@ -3063,6 +3342,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Входные токены",
             "Eingabe-Tokens",
             "Girdi tokenları",
+            "Token đầu vào",
         ],
         UsageOutput => [
             "Output tokens",
@@ -3074,6 +3354,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выходные токены",
             "Ausgabe-Tokens",
             "Çıktı tokenları",
+            "Token đầu ra",
         ],
         UsageTextIn => [
             "Text input",
@@ -3085,6 +3366,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Текст, вход",
             "Texteingabe",
             "Metin girdisi",
+            "Văn bản vào",
         ],
         UsageImageIn => [
             "Image input",
@@ -3096,6 +3378,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Изображения, вход",
             "Bildeingabe",
             "Görsel girdisi",
+            "Hình ảnh vào",
         ],
         UsageAudioIn => [
             "Audio input",
@@ -3107,6 +3390,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Аудио, вход",
             "Audioeingabe",
             "Ses girdisi",
+            "Âm thanh vào",
         ],
         UsageTextOut => [
             "Text output",
@@ -3118,6 +3402,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Текст, выход",
             "Textausgabe",
             "Metin çıktısı",
+            "Văn bản ra",
         ],
         UsageAudioOut => [
             "Audio output",
@@ -3129,6 +3414,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Аудио, выход",
             "Audioausgabe",
             "Ses çıktısı",
+            "Âm thanh ra",
         ],
         UsageCached => [
             "Cached tokens",
@@ -3140,6 +3426,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Из кэша",
             "Zwischengespeicherte Tokens",
             "Önbelleklenen tokenlar",
+            "Token trong bộ nhớ đệm",
         ],
         UsageImagesSent => [
             "Images sent",
@@ -3151,6 +3438,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отправлено кадров",
             "Gesendete Bilder",
             "Gönderilen görseller",
+            "Hình ảnh đã gửi",
         ],
         UsageFramesSkipped => [
             "Frames skipped",
@@ -3162,6 +3450,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пропущено кадров",
             "Übersprungene Bilder",
             "Atlanan kareler",
+            "Khung hình đã bỏ qua",
         ],
         UsageBytesAvoided => [
             "Bytes saved",
@@ -3173,6 +3462,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сэкономлено байт",
             "Gesparte Bytes",
             "Tasarruf edilen bayt",
+            "Byte đã tiết kiệm",
         ],
         UsageDecisionsSaved => [
             "Decisions saved",
@@ -3184,6 +3474,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сэкономлено проверок",
             "Gesparte Entscheidungen",
             "Tasarruf edilen kararlar",
+            "Quyết định đã tiết kiệm",
         ],
         RecRow => [
             "Screen recording",
@@ -3195,6 +3486,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись экрана",
             "Bildschirmaufnahme",
             "Ekran kaydı",
+            "Ghi màn hình",
         ],
         RecStart => [
             "Start recording",
@@ -3206,6 +3498,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Начать запись",
             "Aufnahme starten",
             "Kaydı başlat",
+            "Bắt đầu ghi",
         ],
         RecStop => [
             "Stop recording",
@@ -3217,6 +3510,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Остановить запись",
             "Aufnahme stoppen",
             "Kaydı durdur",
+            "Dừng ghi",
         ],
         RecActive => [
             "REC {elapsed}",
@@ -3228,6 +3522,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "REC {elapsed}",
             "AUFN {elapsed}",
             "KAYIT {elapsed}",
+            "REC {elapsed}",
         ],
         RecOff => [
             "Off",
@@ -3239,6 +3534,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выкл.",
             "Aus",
             "Kapalı",
+            "Tắt",
         ],
         RecUnavailable => [
             "Unavailable",
@@ -3250,6 +3546,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Недоступно",
             "Nicht verfügbar",
             "Kullanılamıyor",
+            "Không khả dụng",
         ],
         RecIncludeHud => [
             "Include HUD",
@@ -3261,6 +3558,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Включать HUD",
             "HUD einbeziehen",
             "HUD dahil",
+            "Kèm HUD",
         ],
         RecDir => [
             "Recordings folder",
@@ -3272,6 +3570,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Папка записей",
             "Aufnahmeordner",
             "Kayıt klasörü",
+            "Thư mục bản ghi",
         ],
         RecDiskLimit => [
             "Disk limit (MB)",
@@ -3283,6 +3582,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Лимит диска (МБ)",
             "Speicherlimit (MB)",
             "Disk sınırı (MB)",
+            "Giới hạn đĩa (MB)",
         ],
         RecDiskLimitOff => [
             "Unlimited (never auto-deletes)",
@@ -3294,6 +3594,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Без лимита (без автоудаления)",
             "Unbegrenzt (löscht nie automatisch)",
             "Sınırsız (eski dosyalar silinmez)",
+            "Không giới hạn (không bao giờ tự xóa)",
         ],
         RecDiskFull => [
             "Recording limit reached. Old files kept.",
@@ -3305,6 +3606,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Достигнут лимит. Старые файлы сохранены.",
             "Speicherlimit erreicht. Alte Dateien behalten.",
             "Kayıt sınırı doldu. Eski dosyalar korundu.",
+            "Đã chạm giới hạn ghi. Giữ lại tệp cũ.",
         ],
         RecNoFfmpeg => [
             "Install system ffmpeg to record on Linux.",
@@ -3316,6 +3618,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Для записи на Linux установите ffmpeg.",
             "Für Aufnahmen unter Linux System-ffmpeg installieren.",
             "Linux üzerinde kayıt için sistem ffmpeg paketini kurun.",
+            "Cài ffmpeg của hệ thống để ghi hình trên Linux.",
         ],
         RecProtectedPaused => [
             "Paused for protected input",
@@ -3327,6 +3630,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза на время защищенного ввода",
             "Für geschützte Eingabe pausiert",
             "Korunan giriş nedeniyle duraklatıldı",
+            "Đã tạm dừng vì ô nhập được bảo vệ",
         ],
         RecCleanUnsupported => [
             "Clean HUD-free recording is unsupported here.",
@@ -3338,6 +3642,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись без HUD здесь не поддерживается.",
             "Aufnahme ohne HUD wird hier nicht unterstützt.",
             "HUD içermeyen temiz kayıt burada desteklenmiyor.",
+            "Ghi hình sạch không có HUD không được hỗ trợ tại đây.",
         ],
         RecNoticeStarted => [
             "Recording started.",
@@ -3349,6 +3654,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись начата.",
             "Aufnahme gestartet.",
             "Kayıt başladı.",
+            "Đã bắt đầu ghi hình.",
         ],
         RecNoticeStopped => [
             "Recording saved.",
@@ -3360,6 +3666,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись сохранена.",
             "Aufnahme gespeichert.",
             "Kayıt kaydedildi.",
+            "Đã lưu bản ghi.",
         ],
         RecNoticeFailed => [
             "Recording failed.",
@@ -3371,6 +3678,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка записи.",
             "Aufnahme fehlgeschlagen.",
             "Kayıt başarısız oldu.",
+            "Ghi hình thất bại.",
         ],
         WatchRow => [
             "Watcher",
@@ -3382,6 +3690,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Наблюдатель",
             "Beobachter",
             "İzleyici",
+            "Bộ theo dõi",
         ],
         WatchIdle => [
             "Idle",
@@ -3393,6 +3702,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ожидание",
             "Bereit",
             "Boşta",
+            "Đang chờ",
         ],
         WatchActive => [
             "Watching",
@@ -3404,6 +3714,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Наблюдает",
             "Beobachtet",
             "İzliyor",
+            "Đang theo dõi",
         ],
         WatchMatched => [
             "Matched",
@@ -3415,6 +3726,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Совпадение",
             "Treffer",
             "Eşleşti",
+            "Đã khớp",
         ],
         WatchLocalOnly => [
             "Local route only",
@@ -3426,6 +3738,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Только локальный маршрут",
             "Nur lokale Route",
             "Yalnızca yerel rota",
+            "Chỉ route cục bộ",
         ],
         WatchUnavailable => [
             "Unavailable",
@@ -3437,6 +3750,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Недоступно",
             "Nicht verfügbar",
             "Kullanılamıyor",
+            "Không khả dụng",
         ],
         DoctorTitle => [
             "DeskDive diagnostics",
@@ -3448,12 +3762,15 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Диагностика DeskDive",
             "DeskDive-Diagnose",
             "DeskDive tanılama",
+            "Chẩn đoán DeskDive",
         ],
         DoctorStatusOk => [
             "ok", "正常", "正常", "정상", "ok", "ok", "ок", "ok", "tamam",
+            "ok",
         ],
         DoctorStatusMissing => [
             "missing", "缺失", "不足", "누락", "falta", "ausente", "нет", "fehlt", "eksik",
+            "thiếu",
         ],
         DoctorFixPrefix => [
             "Fix: {fix}",
@@ -3465,6 +3782,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Исправление: {fix}",
             "Lösung: {fix}",
             "Çözüm: {fix}",
+            "Khắc phục: {fix}",
         ],
         DoctorCheckDesktop => [
             "Desktop",
@@ -3476,6 +3794,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Рабочий стол",
             "Desktop",
             "Masaüstü",
+            "Desktop",
         ],
         DoctorCheckDisplay => [
             "Display session",
@@ -3487,6 +3806,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сеанс дисплея",
             "Anzeigesitzung",
             "Ekran oturumu",
+            "Phiên hiển thị",
         ],
         DoctorCheckDisplayControl => [
             "Display control",
@@ -3498,6 +3818,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Управление дисплеем",
             "Anzeigesteuerung",
             "Ekran kontrolü",
+            "Điều khiển hiển thị",
         ],
         DoctorCheckInputMonitor => [
             "Physical input monitoring",
@@ -3509,6 +3830,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отслеживание ввода",
             "Physische Eingabeüberwachung",
             "Fiziksel girdi izleme",
+            "Theo dõi nhập liệu vật lý",
         ],
         DoctorCheckInputInjection => [
             "Input injection",
@@ -3520,6 +3842,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отправка ввода",
             "Eingabesteuerung",
             "Girdi enjeksiyonu",
+            "Tiêm đầu vào",
         ],
         DoctorCheckCaptureExclusion => [
             "Capture exclusion",
@@ -3531,6 +3854,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Исключение HUD",
             "Aufnahmeausschluss",
             "Yakalama dışlaması",
+            "Loại trừ khi chụp màn hình",
         ],
         DoctorCheckHudScale => [
             "HUD scale",
@@ -3542,6 +3866,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Масштаб HUD",
             "HUD-Skalierung",
             "HUD ölçeği",
+            "Tỷ lệ HUD",
         ],
         DoctorCheckMonitor => [
             "Monitor {id}",
@@ -3553,6 +3878,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Монитор {id}",
             "Monitor {id}",
             "Ekran {id}",
+            "Màn hình {id}",
         ],
         DoctorCheckCredentials => [
             "Credentials",
@@ -3564,6 +3890,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ключи доступа",
             "Zugangsdaten",
             "Kimlik bilgileri",
+            "Thông tin xác thực",
         ],
         DoctorCheckEndpoint => [
             "Provider endpoint",
@@ -3575,6 +3902,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Адрес провайдера",
             "Anbieter-Endpunkt",
             "Sağlayıcı uç noktası",
+            "Endpoint của nhà cung cấp",
         ],
         DoctorCheckRealtimeAuth => [
             "Realtime auth",
@@ -3586,6 +3914,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Авторизация в реальном времени",
             "Echtzeit-Anmeldung",
             "Gerçek zamanlı doğrulama",
+            "Xác thực thời gian thực",
         ],
         DoctorCheckRecording => [
             "Screen recording",
@@ -3597,6 +3926,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись экрана",
             "Bildschirmaufnahme",
             "Ekran kaydı",
+            "Ghi màn hình",
         ],
         DoctorDetailAvailable => [
             "available",
@@ -3608,6 +3938,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "доступно",
             "verfügbar",
             "kullanılabilir",
+            "khả dụng",
         ],
         DoctorDetailUnavailable => [
             "unavailable",
@@ -3619,6 +3950,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "недоступно",
             "nicht verfügbar",
             "kullanılamıyor",
+            "không khả dụng",
         ],
         DoctorDetailActive => [
             "active",
@@ -3630,6 +3962,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "активно",
             "aktiv",
             "etkin",
+            "đang hoạt động",
         ],
         DoctorDetailPresent => [
             "present",
@@ -3641,6 +3974,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "есть",
             "vorhanden",
             "mevcut",
+            "đã có",
         ],
         DoctorDetailMissing => [
             "missing",
@@ -3652,6 +3986,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "отсутствует",
             "fehlt",
             "eksik",
+            "thiếu",
         ],
         DoctorDetailConnected => [
             "connected",
@@ -3663,6 +3998,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "подключено",
             "verbunden",
             "bağlı",
+            "đã kết nối",
         ],
         CliLabelState => [
             "State",
@@ -3674,10 +4010,12 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Состояние",
             "Status",
             "Durum",
+            "Trạng thái",
         ],
         CliLabelPid => [
             "PID",
             "进程号",
+            "PID",
             "PID",
             "PID",
             "PID",
@@ -3696,6 +4034,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Журнал",
             "Protokolle",
             "Günlükler",
+            "Nhật ký",
         ],
         CliLabelHost => [
             "Host",
@@ -3707,9 +4046,11 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Хост",
             "Host",
             "Ana makine",
+            "Máy chủ",
         ],
         CliLabelPath => [
             "Path", "路径", "パス", "경로", "Ruta", "Caminho", "Путь", "Pfad", "Yol",
+            "Đường dẫn",
         ],
         CliLabelChanged => [
             "Changed",
@@ -3721,6 +4062,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Изменено",
             "Geändert",
             "Değişti",
+            "Đã thay đổi",
         ],
         CliLabelBackup => [
             "Backup",
@@ -3732,6 +4074,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Копия",
             "Sicherung",
             "Yedek",
+            "Bản sao lưu",
         ],
         CliLabelProfile => [
             "Profile",
@@ -3743,6 +4086,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Профиль",
             "Profil",
             "Profil",
+            "Hồ sơ",
         ],
         CliLabelEntries => [
             "Entries",
@@ -3754,6 +4098,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Записи",
             "Einträge",
             "Girdiler",
+            "Mục",
         ],
         CliLabelRoute => [
             "Route",
@@ -3765,6 +4110,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Маршрут",
             "Route",
             "Rota",
+            "Route",
         ],
         CliLabelRecording => [
             "Recording",
@@ -3776,6 +4122,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запись",
             "Aufnahme",
             "Kayıt",
+            "Ghi hình",
         ],
         CliLabelElapsed => [
             "Elapsed",
@@ -3787,6 +4134,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Длительность",
             "Dauer",
             "Geçen süre",
+            "Đã trôi qua",
         ],
         CliLabelFile => [
             "File",
@@ -3798,6 +4146,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Файл",
             "Datei",
             "Dosya",
+            "Tệp",
         ],
         CliLabelDirectory => [
             "Directory",
@@ -3809,6 +4158,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Каталог",
             "Ordner",
             "Dizin",
+            "Thư mục",
         ],
         CliLabelError => [
             "Error",
@@ -3820,6 +4170,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка",
             "Fehler",
             "Hata",
+            "Lỗi",
         ],
         CliLabelDetail => [
             "Detail",
@@ -3831,8 +4182,9 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Подробно",
             "Details",
             "Ayrıntı",
+            "Chi tiết",
         ],
-        CliLabelYes => ["yes", "是", "はい", "예", "sí", "sim", "да", "ja", "evet"],
+        CliLabelYes => ["yes", "是", "はい", "예", "sí", "sim", "да", "ja", "evet", "có",],
         CliLabelNo => [
             "no",
             "否",
@@ -3843,6 +4195,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "нет",
             "nein",
             "hayır",
+            "không",
         ],
         // v0.4.2 (24)
         PausePhysicalInput => [
@@ -3855,6 +4208,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Физический ввод поставил автоматизацию на паузу.",
             "Physische Eingabe hat die Automatisierung pausiert.",
             "Fiziksel girdi otomasyonu duraklattı.",
+            "Đầu vào vật lý đã tạm dừng tự động hóa.",
         ],
         PauseExternalInput => [
             "External input paused automation under opt-in.",
@@ -3866,6 +4220,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Внешний ввод поставил автоматизацию на паузу по настройке.",
             "Externe Eingabe hat die Automatisierung laut Einstellung pausiert.",
             "İsteğe bağlı ayar kapsamında harici girdi otomasyonu duraklattı.",
+            "Đầu vào bên ngoài đã tạm dừng tự động hóa theo tùy chọn đã bật.",
         ],
         PauseMonitorLost => [
             "Physical monitor failed; restore it before resuming.",
@@ -3877,6 +4232,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Мониторинг ввода прерван. Восстановите его перед продолжением.",
             "Eingabeüberwachung unterbrochen. Vor dem Fortsetzen wiederherstellen.",
             "Fiziksel izleyici başarısız oldu; sürdürmeden önce geri yükleyin.",
+            "Bộ theo dõi vật lý bị lỗi; hãy khôi phục trước khi tiếp tục.",
         ],
         PauseNoProgress => [
             "Stopped advancing after three ineffective actions.",
@@ -3888,6 +4244,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Три действия подряд не дали результата; работа на паузе.",
             "Nach drei wirkungslosen Aktionen pausiert.",
             "Etkisiz üç işlemden sonra ilerleme durduruldu.",
+            "Không tiến triển thêm sau ba thao tác không hiệu quả.",
         ],
         ReviewFocusChanged => [
             "Active app or focused window changed.",
@@ -3899,6 +4256,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Активное приложение или окно изменилось.",
             "Aktive App oder fokussiertes Fenster hat sich geändert.",
             "Etkin uygulama veya odaklanan pencere değişti.",
+            "Ứng dụng đang hoạt động hoặc cửa sổ đang focus đã thay đổi.",
         ],
         ReviewDisplayChanged => [
             "Display geometry, scale, or layout changed.",
@@ -3910,6 +4268,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Параметры, масштаб или расположение экранов изменились.",
             "Anzeigegeometrie, Skalierung oder Anordnung geändert.",
             "Ekran geometrisi, ölçeği veya düzeni değişti.",
+            "Hình học, tỷ lệ hoặc bố cục hiển thị đã thay đổi.",
         ],
         ReviewTargetChanged => [
             "Target area or drag endpoint changed.",
@@ -3921,6 +4280,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Целевая область или точка перетаскивания изменилась.",
             "Zielbereich oder Zieh-Endpunkt hat sich geändert.",
             "Hedef alanı veya sürükleme bitiş noktası değişti.",
+            "Vùng đích hoặc điểm cuối kéo đã thay đổi.",
         ],
         ReviewEvidenceUnavailable => [
             "Clean baseline or fresh screen frame unavailable.",
@@ -3932,6 +4292,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Чистый исходный или свежий кадр недоступен.",
             "Sauberes Referenzbild oder aktueller Frame nicht verfügbar.",
             "Temiz temel görüntü veya güncel ekran karesi kullanılamıyor.",
+            "Không có hình nền sạch hoặc khung hình màn hình mới.",
         ],
         ReviewExpired => [
             "This confirmation card expired.",
@@ -3943,6 +4304,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Срок действия карточки подтверждения истек.",
             "Diese Bestätigungskarte ist abgelaufen.",
             "Bu onay kartının süresi doldu.",
+            "Thẻ xác nhận này đã hết hạn.",
         ],
         ReviewWithdrawn => [
             "Pending action proposal was withdrawn.",
@@ -3954,6 +4316,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ожидающее предложение действия отозвано.",
             "Ausstehender Aktionsvorschlag wurde zurückgezogen.",
             "Bekleyen işlem önerisi geri çekildi.",
+            "Đề xuất thao tác đang chờ đã bị rút lại.",
         ],
         ReviewAuthorityLost => [
             "Original grant, epoch, or card is no longer valid.",
@@ -3965,6 +4328,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Исходное разрешение, эпоха или карточка больше недействительны.",
             "Ursprüngliche Freigabe, Epoche oder Karte ist nicht mehr gültig.",
             "Özgün yetki, dönem veya kart artık geçerli değil.",
+            "Quyền được cấp, epoch hoặc thẻ gốc không còn hợp lệ.",
         ],
         ReviewEntryBlocked => [
             "Protected or untrusted text entry was blocked.",
@@ -3976,6 +4340,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Защищенный или недоверенный ввод текста заблокирован.",
             "Geschützte oder nicht vertrauenswürdige Texteingabe blockiert.",
             "Korunan veya güvenilmeyen metin girişi engellendi.",
+            "Đã chặn nhập văn bản được bảo vệ hoặc không đáng tin.",
         ],
         PointingActive => [
             "Pointing (F8 held)",
@@ -3987,6 +4352,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Указание (F8 нажата)",
             "Zeigen (F8 gedrückt)",
             "İşaret ediliyor (F8 basılı)",
+            "Đang chỉ (giữ F8)",
         ],
         ReviewUnknownFocus => [
             "Text target unclear in {application}.",
@@ -3998,6 +4364,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удалось определить поле ввода в {application}.",
             "Textziel in {application} nicht eindeutig erkennbar.",
             "{application} içinde metin hedefi belirsiz.",
+            "Chưa rõ đích nhập văn bản trong {application}.",
         ],
         ShareAnnotationsActive => [
             "Passive annotations shared",
@@ -4009,6 +4376,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Видны только пассивные пометки",
             "Passive Markierungen freigegeben",
             "Pasif açıklamalar paylaşılıyor",
+            "Đã chia sẻ chú thích thụ động",
         ],
         ShareAnnotationsUnavailable => [
             "Cannot isolate passive marks from protected controls.",
@@ -4020,6 +4388,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нельзя отделить пометки от защищенных элементов.",
             "Markierungen lassen sich nicht von geschützten Elementen trennen.",
             "Pasif işaretler korunan kontrollerden ayrılamıyor.",
+            "Không thể tách dấu thụ động khỏi các điều khiển được bảo vệ.",
         ],
         ReviewStillExport => [
             "Save the displayed source image locally.",
@@ -4031,6 +4400,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сохранить показанный исходный снимок локально.",
             "Angezeigtes Quellbild lokal speichern.",
             "Görüntülenen kaynak görseli yerel olarak kaydet.",
+            "Lưu hình nguồn đang hiển thị tại máy này.",
         ],
         StillExportSaving => [
             "Saving image locally...",
@@ -4042,6 +4412,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сохранение снимка...",
             "Bild wird lokal gespeichert...",
             "Görsel yerel olarak kaydediliyor...",
+            "Đang lưu hình tại máy này...",
         ],
         StillExportSaved => [
             "Image saved locally.",
@@ -4053,6 +4424,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Снимок сохранен локально.",
             "Bild lokal gespeichert.",
             "Görsel yerel olarak kaydedildi.",
+            "Đã lưu hình tại máy này.",
         ],
         StillExportFailed => [
             "Local image save failed.",
@@ -4064,6 +4436,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не удалось сохранить снимок локально.",
             "Lokales Speichern des Bildes fehlgeschlagen.",
             "Yerel görsel kaydı başarısız oldu.",
+            "Lưu hình tại máy này thất bại.",
         ],
         StillExportUnavailable => [
             "Export folder or visible local notice is unavailable.",
@@ -4075,6 +4448,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Папка сохранения или видимое локальное уведомление недоступны.",
             "Zielordner oder sichtbarer lokaler Hinweis nicht verfügbar.",
             "Dışa aktarma klasörü veya görünür yerel bildirim kullanılamıyor.",
+            "Thư mục xuất hoặc thông báo cục bộ đang hiển thị không khả dụng.",
         ],
         BrainUnavailable => [
             "This request requires a configured Brain model.",
@@ -4086,6 +4460,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Для этого запроса требуется настроенная основная модель.",
             "Diese Anfrage erfordert ein konfiguriertes Brain-Modell.",
             "Bu istek için yapılandırılmış bir Beyin modeli gereklidir.",
+            "Yêu cầu này cần một model Bộ não đã được cấu hình.",
         ],
         DoctorCheckRemoteDesktop => [
             "Remote desktop devices",
@@ -4097,6 +4472,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Устройства удаленного рабочего стола",
             "Remote-Desktop-Geräte",
             "Uzak masaüstü aygıtları",
+            "Thiết bị desktop từ xa",
         ],
         DoctorDetailDeviceTypes => [
             "advertised devices: {devices} (passive query only)",
@@ -4108,9 +4484,11 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "доступные устройства: {devices} (только чтение)",
             "gemeldete Geräte: {devices} (nur lesende Abfrage)",
             "duyurulan aygıtlar: {devices} (yalnızca pasif sorgu)",
+            "thiết bị được thông báo: {devices} (chỉ truy vấn thụ động)",
         ],
         FrameTapLiveBadge => [
             "LIVE", "实时", "共有", "공유", "VIVO", "VIVO", "ЭФИР", "LIVE", "CANLI",
+            "LIVE",
         ],
         FrameTapSharing => [
             "Sharing clean frames locally",
@@ -4122,6 +4500,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Локальный обмен чистыми кадрами",
             "Lokale Freigabe sauberer Bilder",
             "Temiz kareler yerel olarak paylaşılıyor",
+            "Đang chia sẻ khung hình sạch tại máy này",
         ],
         FrameTapRevoked => [
             "Local frame sharing stopped",
@@ -4133,6 +4512,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Локальный обмен кадрами остановлен",
             "Lokale Bildfreigabe gestoppt",
             "Yerel kare paylaşımı durduruldu",
+            "Đã dừng chia sẻ khung hình cục bộ",
         ],
         ExternalWorking => [
             "External client working",
@@ -4144,6 +4524,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Внешний клиент работает",
             "Externer Client arbeitet",
             "Harici istemci çalışıyor",
+            "Client bên ngoài đang làm việc",
         ],
         ExternalHeld => [
             "Input held",
@@ -4155,6 +4536,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ввод удерживается",
             "Eingabe gehalten",
             "Girdi basılı tutuluyor",
+            "Đầu vào đang bị giữ",
         ],
         ExternalReleasePending => [
             "Waiting for input release",
@@ -4166,6 +4548,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ожидание освобождения ввода",
             "Warten auf Eingabefreigabe",
             "Girdinin bırakılması bekleniyor",
+            "Đang chờ thả đầu vào",
         ],
         HudAutoHidden => [
             "Overlay hidden; trusted confirmation unavailable",
@@ -4177,6 +4560,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Слой скрыт; локальное подтверждение недоступно",
             "Overlay ausgeblendet; lokale Bestätigung nicht verfügbar",
             "Katman gizlendi; güvenilir onay kullanılamıyor",
+            "Lớp phủ đang ẩn; xác nhận tin cậy không khả dụng",
         ],
         CompanionConnected => [
             "Companion connected",
@@ -4188,6 +4572,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Компаньон подключен",
             "Begleitdienst verbunden",
             "Eşlikçi bağlandı",
+            "Bạn đồng hành đã kết nối",
         ],
         CompanionDisconnected => [
             "Companion disconnected",
@@ -4199,6 +4584,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Компаньон отключен",
             "Begleitdienst getrennt",
             "Eşlikçi bağlantısı kesildi",
+            "Bạn đồng hành đã ngắt kết nối",
         ],
         SpeechGateOpen => [
             "Voice forwarding open",
@@ -4210,6 +4596,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Передача речи открыта",
             "Sprachweiterleitung offen",
             "Ses aktarımı açık",
+            "Chuyển tiếp giọng nói đang mở",
         ],
         SpeechGateClosed => [
             "Voice forwarding closed",
@@ -4221,6 +4608,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Передача речи закрыта",
             "Sprachweiterleitung geschlossen",
             "Ses aktarımı kapalı",
+            "Chuyển tiếp giọng nói đang đóng",
         ],
         SpeechGateStale => [
             "Voice forwarding paused (signal expired)",
@@ -4232,6 +4620,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Передача речи приостановлена (сигнал устарел)",
             "Sprachweiterleitung pausiert (Signal abgelaufen)",
             "Ses aktarımı duraklatıldı (sinyal süresi doldu)",
+            "Chuyển tiếp giọng nói đã tạm dừng (tín hiệu đã hết hạn)",
         ],
         PolicyAppNotAllowed => [
             "Blocked by policy: app is not on the allowlist",
@@ -4243,6 +4632,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: приложение не в списке разрешенных",
             "Durch Richtlinie blockiert: App nicht freigegeben",
             "Politika nedeniyle engellendi: uygulama izin listesinde değil",
+            "Bị chặn bởi chính sách: ứng dụng không nằm trong danh sách cho phép",
         ],
         PolicyUrlHostNotAllowed => [
             "Blocked by policy: host is not on the allowlist",
@@ -4254,6 +4644,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: хост не в списке разрешенных",
             "Durch Richtlinie blockiert: Host nicht freigegeben",
             "Politika nedeniyle engellendi: ana bilgisayar izin listesinde değil",
+            "Bị chặn bởi chính sách: máy chủ không nằm trong danh sách cho phép",
         ],
         PolicyActionNotAllowed => [
             "Blocked by policy: action is not allowed",
@@ -4265,6 +4656,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: действие запрещено",
             "Durch Richtlinie blockiert: Aktion nicht erlaubt",
             "Politika nedeniyle engellendi: bu işleme izin verilmiyor",
+            "Bị chặn bởi chính sách: thao tác không được phép",
         ],
         PolicyIdentityUnavailable => [
             "Blocked by policy: target identity could not be verified",
@@ -4276,6 +4668,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: не удалось проверить цель",
             "Durch Richtlinie blockiert: Zielidentität nicht prüfbar",
             "Politika nedeniyle engellendi: hedef kimliği doğrulanamadı",
+            "Bị chặn bởi chính sách: không thể xác minh danh tính đích",
         ],
         PolicyProtectedEntry => [
             "Blocked by policy: protected input field is active",
@@ -4287,6 +4680,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: активно защищенное поле ввода",
             "Durch Richtlinie blockiert: geschütztes Eingabefeld aktiv",
             "Politika nedeniyle engellendi: korunan giriş alanı etkin",
+            "Bị chặn bởi chính sách: ô nhập được bảo vệ đang hoạt động",
         ],
         PolicyEntryEvidenceRequired => [
             "Blocked by policy: input field safety check is unavailable",
@@ -4298,6 +4692,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: нет подтверждения безопасности поля ввода",
             "Durch Richtlinie blockiert: Eingabefeld nicht verifiziert",
             "Politika nedeniyle engellendi: giriş alanı güvenlik kontrolü kullanılamıyor",
+            "Bị chặn bởi chính sách: kiểm tra an toàn ô nhập không khả dụng",
         ],
         PolicyExternalDenied => [
             "Blocked by external policy evaluator",
@@ -4309,6 +4704,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено внешней проверкой политики",
             "Durch externen Richtlinienprüfer blockiert",
             "Harici politika değerlendiricisi tarafından engellendi",
+            "Bị chặn bởi bộ đánh giá chính sách bên ngoài",
         ],
         PolicyEvaluatorUnavailable => [
             "Blocked by policy: external evaluator is unavailable",
@@ -4320,6 +4716,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: внешняя проверка недоступна",
             "Durch Richtlinie blockiert: externer Prüfer nicht verfügbar",
             "Politika nedeniyle engellendi: harici değerlendirici kullanılamıyor",
+            "Bị chặn bởi chính sách: bộ đánh giá bên ngoài không khả dụng",
         ],
         PolicyExpired => [
             "Blocked by policy: decision expired before dispatch",
@@ -4331,6 +4728,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено политикой: решение устарело до выполнения",
             "Durch Richtlinie blockiert: Entscheidung vor Ausführung abgelaufen",
             "Politika nedeniyle engellendi: karar gönderilmeden önce süresi doldu",
+            "Bị chặn bởi chính sách: quyết định đã hết hạn trước khi gửi đi",
         ],
         PolicyReviewActionRestricted => [
             "Review required: action restricted by policy",
@@ -4342,6 +4740,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нужна проверка: действие ограничено политикой",
             "Prüfung nötig: Aktion durch Richtlinie eingeschränkt",
             "İnceleme gerekli: işlem politika tarafından kısıtlandı",
+            "Cần xem xét: thao tác bị chính sách hạn chế",
         ],
         PolicyReviewEvaluatorRequested => [
             "Review required: requested by external evaluator",
@@ -4353,6 +4752,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нужна проверка: запрошено внешней проверкой",
             "Prüfung nötig: vom externen Prüfer angefordert",
             "İnceleme gerekli: harici değerlendirici inceleme istedi",
+            "Cần xem xét: bộ đánh giá bên ngoài yêu cầu",
         ],
         LogClientOverrideNotice => [
             "Logging settings apply to this client. The running daemon keeps its current settings.",
@@ -4364,6 +4764,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Параметры журнала действуют только для этого клиента. Работающий демон сохраняет текущие настройки.",
             "Die Protokolleinstellungen gelten nur für diesen Client. Der laufende Daemon behält seine bisherigen Einstellungen.",
             "Günlük ayarları bu istemciye uygulanır. Çalışan arka plan servisi mevcut ayarlarını korur.",
+            "Cài đặt ghi nhật ký áp dụng cho client này. Daemon đang chạy giữ nguyên cài đặt hiện tại của nó.",
         ],
         StatusPausedError => [
             "Paused after runtime error",
@@ -4375,6 +4776,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза после ошибки выполнения",
             "Nach Laufzeitfehler pausiert",
             "Çalışma zamanı hatasından sonra duraklatıldı",
+            "Đã tạm dừng sau lỗi thời gian chạy",
         ],
         StatusPausedErrorShort => [
             "Error pause",
@@ -4386,6 +4788,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза ошибки",
             "Fehlerpause",
             "Hata duraklaması",
+            "Tạm dừng do lỗi",
         ],
         DoctorCheckRoutedReachability => [
             "Routed reachability",
@@ -4397,6 +4800,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Доступность маршрута",
             "Routen-Erreichbarkeit",
             "Yönlendirilmiş erişilebilirlik",
+            "Khả năng tiếp cận qua route",
         ],
         DoctorCheckHttpAuth => [
             "HTTP authentication",
@@ -4408,6 +4812,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Аутентификация HTTP",
             "HTTP-Authentifizierung",
             "HTTP kimlik doğrulaması",
+            "Xác thực HTTP",
         ],
         DoctorCheckCatalog => [
             "Model catalog",
@@ -4419,6 +4824,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Каталог моделей",
             "Modellkatalog",
             "Model kataloğu",
+            "Danh mục model",
         ],
         DoctorCheckModelCapability => [
             "Model capability",
@@ -4430,6 +4836,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Возможности модели",
             "Modellfähigkeit",
             "Model yeteneği",
+            "Khả năng của model",
         ],
         DoctorDetailAuthenticated => [
             "Authenticated",
@@ -4441,6 +4848,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Аутентифицировано",
             "Authentifiziert",
             "Doğrulandı",
+            "Đã xác thực",
         ],
         DoctorDetailRejected => [
             "Rejected",
@@ -4452,6 +4860,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Отклонено",
             "Abgelehnt",
             "Reddedildi",
+            "Đã bị từ chối",
         ],
         DoctorDetailKeyless => [
             "No credential required",
@@ -4463,6 +4872,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Учётные данные не требуются",
             "Keine Zugangsdaten nötig",
             "Kimlik bilgisi gerekmiyor",
+            "Không cần thông tin xác thực",
         ],
         DoctorDetailUnknown => [
             "Unknown",
@@ -4474,6 +4884,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Неизвестно",
             "Unbekannt",
             "Bilinmiyor",
+            "Không rõ",
         ],
         DoctorDetailNotApplicable => [
             "Not applicable",
@@ -4485,6 +4896,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Неприменимо",
             "Nicht zutreffend",
             "Uygulanamaz",
+            "Không áp dụng",
         ],
         DoctorDetailListed => [
             "Listed",
@@ -4496,6 +4908,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "В списке",
             "Aufgeführt",
             "Listelendi",
+            "Có trong danh mục",
         ],
         DoctorDetailNotListed => [
             "Not listed",
@@ -4507,6 +4920,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Нет в списке",
             "Nicht aufgeführt",
             "Listelenmedi",
+            "Không có trong danh mục",
         ],
         DoctorDetailSessionAccepted => [
             "Session accepted",
@@ -4518,6 +4932,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Сеанс принят",
             "Sitzung akzeptiert",
             "Oturum kabul edildi",
+            "Phiên đã được chấp nhận",
         ],
         DoctorDetailSessionFailed => [
             "Session failed",
@@ -4529,6 +4944,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ошибка сеанса",
             "Sitzung fehlgeschlagen",
             "Oturum başarısız",
+            "Phiên thất bại",
         ],
         CliLabelMicrophones => [
             "Microphones",
@@ -4540,6 +4956,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Микрофоны",
             "Mikrofone",
             "Mikrofonlar",
+            "Micro",
         ],
         CliLabelDevice => [
             "Device",
@@ -4551,6 +4968,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Устройство",
             "Gerät",
             "Aygıt",
+            "Thiết bị",
         ],
         CliLabelDeviceId => [
             "Device ID",
@@ -4562,6 +4980,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "ID устройства",
             "Geräte-ID",
             "Aygıt kimliği",
+            "ID thiết bị",
         ],
         CliLabelSampleRateHz => [
             "Sample rate (Hz)",
@@ -4573,6 +4992,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Частота (Гц)",
             "Abtastrate (Hz)",
             "Örnekleme hızı (Hz)",
+            "Tần số lấy mẫu (Hz)",
         ],
         CliLabelPackets => [
             "Packets",
@@ -4584,6 +5004,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пакеты",
             "Pakete",
             "Paketler",
+            "Gói tin",
         ],
         CliLabelPeak => [
             "Peak",
@@ -4595,6 +5016,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пик",
             "Spitzenwert",
             "Tepe",
+            "Đỉnh",
         ],
         AppScopeUnrestricted => [
             "Unrestricted apps",
@@ -4606,6 +5028,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Без ограничения приложений",
             "Apps unbegrenzt",
             "Kısıtsız uygulamalar",
+            "Ứng dụng không giới hạn",
         ],
         AppScopeDenylist => [
             "Denylist",
@@ -4617,6 +5040,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Список запретов",
             "Sperrliste",
             "Yasak listesi",
+            "Danh sách chặn",
         ],
         AppScopeAllowlist => [
             "Allowlist",
@@ -4628,6 +5052,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Список разрешений",
             "Freigabeliste",
             "İzin listesi",
+            "Danh sách cho phép",
         ],
         AppScopeAllowlistAndDenylist => [
             "Allow and deny lists",
@@ -4639,6 +5064,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Списки разрешений и запретов",
             "Freigabe- und Sperrliste",
             "İzin ve yasak listeleri",
+            "Danh sách cho phép và chặn",
         ],
         ReviewLocalResumeRequired => [
             "Paused after unattended run or protected entry. Resume on the Owner local UI or console.",
@@ -4650,6 +5076,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Пауза. Возобновите работу в локальном окне или консоли основного процесса.",
             "Pausiert. Setze die Sitzung auf der lokalen Oberfläche oder Konsole des Hauptprozesses fort.",
             "Gözetimsiz çalışma veya korunan giriş sonrasında duraklatıldı. Sahip yerel arayüzünden veya konsolundan sürdürün.",
+            "Đã tạm dừng sau lần chạy không giám sát hoặc ô nhập được bảo vệ. Hãy tiếp tục trên giao diện cục bộ hoặc console của Owner.",
         ],
         HandoffPendingNotice => [
             "Protected input detected. Automation paused. Stopping screen sharing and recording, wait before typing credentials.",
@@ -4661,6 +5088,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Обнаружено защищенное поле ввода. Автоматизация приостановлена. Останавливаются трансляция и запись экрана, подождите перед вводом данных.",
             "Geschütztes Eingabefeld erkannt. Automatisierung pausiert. Bildschirmfreigabe und Aufnahme werden gestoppt, bitte kurz warten.",
             "Korunan giriş algılandı. Otomasyon duraklatıldı. Ekran paylaşımı ve kayıt durduruluyor; kimlik bilgilerini yazmadan önce bekleyin.",
+            "Đã phát hiện ô nhập được bảo vệ. Tự động hóa đã tạm dừng. Đang dừng chia sẻ màn hình và ghi hình, hãy chờ trước khi nhập thông tin xác thực.",
         ],
         HandoffReadyNotice => [
             "Automated input is blocked and sharing and recording are stopped. Enter credentials directly in the target app, then resume locally after leaving the sensitive screen.",
@@ -4672,6 +5100,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Автоматический ввод заблокирован, трансляция и запись остановлены. Введите данные в целевом приложении, затем возобновите работу локально после выхода с экрана ввода.",
             "Automatische Eingabe ist blockiert, Freigabe und Aufnahme sind gestoppt. Zugangsdaten direkt in der Ziel-App eingeben und danach lokal fortsetzen.",
             "Otomatik girdi engellendi; paylaşım ve kayıt durduruldu. Kimlik bilgilerini doğrudan hedef uygulamaya girin, hassas ekrandan ayrıldıktan sonra yerel olarak sürdürün.",
+            "Thao tác nhập tự động đã bị chặn; chia sẻ và ghi hình đã dừng.",
         ],
         HandoffStopFailedNotice => [
             "Automation paused, but not all screen capture could be confirmed stopped. Stop recording or sharing manually before entering credentials.",
@@ -4683,6 +5112,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Автоматизация приостановлена, но не подтверждена остановка всех каналов захвата. Отключите запись или трансляцию вручную перед вводом данных.",
             "Automatisierung pausiert, jedoch konnte nicht jede Bildschirmaufnahme sicher gestoppt werden. Aufnahme oder Freigabe vor der Eingabe manuell beenden.",
             "Otomasyon duraklatıldı, ancak tüm ekran yakalama akışlarının durduğu doğrulanamadı. Kimlik bilgilerini girmeden önce kaydı veya paylaşımı elle durdurun.",
+            "Tự động hóa đã tạm dừng, nhưng chưa xác nhận được mọi hình chụp màn hình đã dừng. Hãy dừng ghi hình hoặc chia sẻ thủ công trước khi nhập thông tin xác thực.",
         ],
         TuiClientConfigPath => [
             "Client config",
@@ -4694,6 +5124,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Конфигурация клиента",
             "Client-Konfiguration",
             "İstemci yapılandırması",
+            "Cấu hình client",
         ],
         ShellDestination => [
             "Destination",
@@ -4705,6 +5136,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Назначение",
             "Ziel",
             "Hedef",
+            "Đích đến",
         ],
         ShellLocalBrain => [
             "Local brain",
@@ -4716,6 +5148,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Локальный мозг",
             "Lokales Modell",
             "Yerel beyin",
+            "Bộ não cục bộ",
         ],
         ShellAgentShell => [
             "Agent shell",
@@ -4727,6 +5160,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Оболочка агента",
             "Agenten-Shell",
             "Ajan kabuğu",
+            "Shell của agent",
         ],
         ShellAssistant => [
             "Assistant",
@@ -4738,6 +5172,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Ассистент",
             "Assistent",
             "Asistan",
+            "Trợ lý",
         ],
         ShellRelayUnsupported => [
             "This shell does not support model relay.",
@@ -4749,6 +5184,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Эта оболочка не поддерживает ретрансляцию запросов.",
             "Diese Shell unterstützt keine Modellweiterleitung.",
             "Bu kabuk model aktarımını desteklemiyor.",
+            "Shell này không hỗ trợ chuyển tiếp model.",
         ],
         ShellRelayUnconfigured => [
             "Choose a model profile for shell relay.",
@@ -4760,6 +5196,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Выберите профиль модели для ретрансляции.",
             "Modellprofil für die Shell-Weiterleitung wählen.",
             "Aktarım için bir model profili seçin.",
+            "Hãy chọn một hồ sơ model cho chuyển tiếp shell.",
         ],
         ShellRelayRequiresTurnHttp => [
             "Shell relay needs a turn-based HTTP model.",
@@ -4771,6 +5208,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Для ретрансляции нужна пошаговая модель HTTP.",
             "Die Shell benötigt ein rundenbasiertes HTTP-Modell.",
             "Aktarım için tur tabanlı bir HTTP modeli gerekir.",
+            "Chuyển tiếp shell cần model HTTP theo lượt.",
         ],
         ShellRelayUnsupportedDialect => [
             "This shell and model profile use incompatible request formats.",
@@ -4782,6 +5220,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Форматы запросов оболочки и модели несовместимы.",
             "Anfrageformate von Shell und Modell sind inkompatibel.",
             "Kabuk ve modelin istek biçimleri uyumsuz.",
+            "Shell này và hồ sơ model dùng định dạng yêu cầu không tương thích.",
         ],
         ShellRelayMissingCredential => [
             "Set up the credentials for the shell relay model profile.",
@@ -4793,6 +5232,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Укажите учётные данные модели для ретрансляции.",
             "Zugangsdaten für das Weiterleitungsprofil einrichten.",
             "Aktarım modeli için kimlik bilgilerini ayarlayın.",
+            "Hãy thiết lập thông tin xác thực cho hồ sơ model dùng cho chuyển tiếp shell.",
         ],
         ShellContinuousBackend => [
             "This backend runs a continuous realtime session. Run it directly in DeskDive's native mode, or choose a turn-based HTTP model profile for shell relay.",
@@ -4804,6 +5244,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Этот сервер поддерживает непрерывный сеанс в реальном времени. Используйте его в нативном режиме DeskDive или выберите пошаговый профиль HTTP для ретрансляции.",
             "Dieses System hält eine Echtzeitsitzung offen. Nutzen Sie es direkt im nativen Modus von DeskDive oder wählen Sie ein rundenbasiertes HTTP-Profil für die Shell.",
             "Bu hizmet sürekli bir gerçek zamanlı oturum yürütür. DeskDive yerel modunda kullanın veya aktarım için tur tabanlı bir HTTP profili seçin.",
+            "Backend này chạy một phiên thời gian thực liên tục. Hãy chạy trực tiếp ở chế độ gốc của DeskDive, hoặc chọn hồ sơ model HTTP theo lượt cho chuyển tiếp shell.",
         ],
         PromptChecking => [
             "Start unconfirmed. Checking the original request.",
@@ -4815,6 +5256,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Запуск не подтверждён. Проверяем исходный запрос.",
             "Start unbestätigt. Ursprüngliche Anfrage wird geprüft.",
             "Başlangıç onaylanmadı. İlk istek denetleniyor.",
+            "Chưa xác nhận đã bắt đầu. Đang kiểm tra yêu cầu gốc.",
         ],
         ShellScopeDisclosure => [
             "DeskDive reviews and interrupts desktop actions sent through its MCP tools. The agent's own shell, files and other tools follow its own permissions.",
@@ -4826,6 +5268,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "DeskDive проверяет и прерывает только действия на рабочем столе через свои инструменты MCP. Оболочка, файлы и прочие инструменты агента используют его собственные разрешения.",
             "DeskDive prüft und unterbricht nur Desktop-Aktionen über seine MCP-Werkzeuge. Shell, Dateien und andere Werkzeuge des Agenten folgen dessen eigenen Berechtigungen.",
             "DeskDive, MCP araçları üzerinden gönderilen masaüstü işlemlerini inceler ve keser. Ajanın kendi kabuğu, dosyaları ve diğer araçları kendi izinlerini izler.",
+            "DeskDive xem xét và ngắt các thao tác desktop gửi qua công cụ MCP của nó. Shell, tệp và công cụ khác của agent tuân theo quyền riêng của agent.",
         ],
         SpeechNotAddressed => [
             "Not addressed to DeskDive",
@@ -4837,6 +5280,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Не обращено к DeskDive",
             "Nicht an DeskDive gerichtet",
             "DeskDive ile ilgili değil",
+            "Không nói với DeskDive",
         ],
         DoctorCheckSupervisedActions => [
             "Supervised actions",
@@ -4848,6 +5292,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Контролируемые действия",
             "Überwachte Aktionen",
             "Denetimli eylemler",
+            "Thao tác có giám sát",
         ],
         McpMotionExemptActive => [
             "Pure pointer motion exempt during MCP Grant",
@@ -4859,6 +5304,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Чистое движение курсора исключено на время разрешения MCP",
             "Reine Zeigerbewegung während MCP-Freigabe ausgenommen",
             "MCP izni sırasında yalnızca işaretçi hareketi muaf",
+            "Chuyển động con trỏ thuần được miễn trong thời gian cấp quyền MCP",
         ],
         ObservationAllowlistActive => [
             "Observation allowlist active (desktop and taskbar default off)",
@@ -4870,6 +5316,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Список наблюдения активен (рабочий стол и панель задач выключены)",
             "Beobachtungs-Positivliste aktiv (Desktop und Taskleiste standardmäßig aus)",
             "Gözlem izin listesi etkin (masaüstü ve görev çubuğu varsayılan kapalı)",
+            "Danh sách cho phép quan sát đang hoạt động (desktop và thanh tác vụ mặc định tắt)",
         ],
         ObservationCoverageIncomplete => [
             "Observation coverage incomplete on this platform. Capture withheld.",
@@ -4881,6 +5328,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Покрытие наблюдения неполно на этой платформе. Захват приостановлен.",
             "Beobachtungsabdeckung auf dieser Plattform unvollständig. Aufnahme zurückgehalten.",
             "Bu platformda gözlem kapsamı eksik. Yakalama bekletildi.",
+            "Phạm vi quan sát không đầy đủ trên nền tảng này. Đã giữ lại hình chụp.",
         ],
         DisplaySwitchedNotice => [
             "Display changed. Refresh observations before acting.",
@@ -4892,6 +5340,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Дисплей изменился. Обновите наблюдение перед действием.",
             "Bildschirm gewechselt. Vor dem Handeln neu beobachten.",
             "Ekran değişti. Eylemden önce yeniden gözlemleyin.",
+            "Màn hình đã thay đổi. Hãy làm mới quan sát trước khi thao tác.",
         ],
         AudioTopologyIsolated => [
             "Audio topology verified isolated. Energy echo check bypassed.",
@@ -4903,6 +5352,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Аудиотопология подтверждена как изолированная. Подавление эха по энергии отключено.",
             "Audiotopologie als isoliert bestätigt. Energie-Echounterdrückung umgangen.",
             "Ses topolojisi izole doğrulandı. Enerji yankı bastırması atlandı.",
+            "Đã xác minh cấu trúc âm thanh tách biệt. Đã bỏ qua kiểm tra tiếng vọng theo năng lượng.",
         ],
         AudioTopologyConservative => [
             "Audio topology unverified. Conservative echo suppression active.",
@@ -4914,6 +5364,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Аудиотопология не подтверждена. Включено консервативное подавление эха.",
             "Audiotopologie unbestätigt. Konservative Echounterdrückung aktiv.",
             "Ses topolojisi doğrulanmadı. Korumalı yankı bastırması etkin.",
+            "Đang bật khử tiếng vọng ở chế độ thận trọng.",
         ],
         SpeechEotFallbackNotice => [
             "End-of-turn detector fell back to silence timer.",
@@ -4925,6 +5376,7 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
             "Детектор конца фразы переключился на таймер тишины.",
             "Sprechende-Erkennung auf Stille-Timer zurückgefallen.",
             "Konuşma sonu algılama sessizlik zamanlayıcısına düştü.",
+            "Bộ phát hiện kết thúc lượt nói đã chuyển sang bộ hẹn giờ im lặng.",
         ],
     };
     rows[col(locale)]
@@ -4932,9 +5384,10 @@ pub fn lookup(locale: Locale, key: MsgKey) -> &'static str {
 
 pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
     use MsgKey::*;
-    let rows: [&'static str; 9] = match key {
+    let rows: [&'static str; 10] = match key {
         Ready | StatusReady => [
             "Ready", "Jiuxu", "Taiki", "Junbi", "Listo", "Pronto", "Gotovo", "Bereit", "Hazir",
+            "San sang",
         ],
         StatusListening => [
             "Listening",
@@ -4946,6 +5399,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Slushayu",
             "Hoert zu",
             "Dinliyor",
+            "Dang nghe",
         ],
         StatusRunning => [
             "Running",
@@ -4957,6 +5411,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vypolnyaetsya",
             "Laeuft",
             "Calisiyor",
+            "Dang chay",
         ],
         StatusPaused => [
             "Paused (you have control)",
@@ -4968,6 +5423,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza (upravlenie u vas)",
             "Pausiert (Steuerung bei Ihnen)",
             "Duraklatildi (kontrol sizde)",
+            "Da tam dung (ban dang dieu khien)",
         ],
         StatusStopped => [
             "Stopped",
@@ -4979,6 +5435,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ostanovleno",
             "Gestoppt",
             "Durduruldu",
+            "Da dung",
         ],
         Cancel => [
             "Cancel",
@@ -4990,9 +5447,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otmena",
             "Abbrechen",
             "Iptal",
+            "Huy",
         ],
         BtnStop => [
             "Stop", "Tingzhi", "Teishi", "Jungji", "Detener", "Parar", "Stop", "Stopp", "Durdur",
+            "Dung",
         ],
         BtnPause => [
             "Pause",
@@ -5004,6 +5463,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza",
             "Pause",
             "Duraklat",
+            "Tam dung",
         ],
         BtnResume => [
             "Resume",
@@ -5015,6 +5475,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Prodolzhit",
             "Fortsetzen",
             "Surdur",
+            "Tiep tuc",
         ],
         HintDoubleEsc => [
             "Double-Esc to stop",
@@ -5026,6 +5487,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dvazhdy Esc dlya ostanovki",
             "Doppel-Esc zum Stoppen",
             "Durdurmak icin Esc tusuna iki kez basin",
+            "Nhan Esc hai lan de dung",
         ],
         ModeGuide => [
             "Guide",
@@ -5037,6 +5499,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Podskazki",
             "Hinweis",
             "Rehber",
+            "Chi dan",
         ],
         ModeStandard => [
             "Standard",
@@ -5048,6 +5511,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Standartnyy",
             "Standard",
             "Standart",
+            "Tieu chuan",
         ],
         ModeGuideDesc => [
             "Highlights targets without mouse or keyboard input.",
@@ -5059,6 +5523,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Podsvechivaet tseli bez vvoda myshyu i klaviaturoy.",
             "Hebt Ziele ohne Maus- oder Tastatureingaben hervor.",
             "Fare veya klavye girdisi gondermeden hedefleri vurgular.",
+            "Lam noi bat muc tieu, khong gui thao tac chuot hay ban phim.",
         ],
         ModeDryRunDesc => [
             "Plans steps and shows numbered previews with zero input.",
@@ -5070,6 +5535,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Planiruet shagi i pokazyvaet predprosmotr bez vvoda.",
             "Plant Schritte und zeigt nummerierte Vorschauen ohne Eingaben.",
             "Adimlari planlar ve sifir girdiyle numarali onizleme gosterir.",
+            "Lap ke hoach cac buoc va hien ban xem truoc danh so, khong gui thao tac nao.",
         ],
         PacingCalm => [
             "Calm",
@@ -5081,14 +5547,17 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Spokoynyy",
             "Ruhig",
             "Sakin",
+            "Thong tha",
         ],
         PacingStandard => [
             "Standard", "Biaozhun", "Hyoujun", "Pyojun", "Estandar", "Padrao", "Obychnyy",
             "Standard", "Standart",
+            "Tieu chuan",
         ],
         PacingFast => [
             "Fast", "Jisu", "Kousoku", "Ppareuge", "Rapido", "Rapido", "Bystryy", "Schnell",
             "Hizli",
+            "Nhanh",
         ],
         PanelResetSession => [
             "Reset session",
@@ -5100,6 +5569,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sbrosit seans",
             "Sitzung zuruecksetzen",
             "Oturumu sifirla",
+            "Dat lai phien",
         ],
         PanelSkin => [
             "Companion skin",
@@ -5111,9 +5581,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oblik pomoshchnika",
             "Begleiter-Design",
             "Eslikci gorunumu",
+            "Skin ban dong hanh",
         ],
         PanelLanguage => [
             "Language", "Yuyan", "Gengo", "Eoneo", "Idioma", "Idioma", "Yazyk", "Sprache", "Dil",
+            "Ngon ngu",
         ],
         PanelOpenConsole => [
             "Open console",
@@ -5125,9 +5597,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkryt konsol",
             "Konsole oeffnen",
             "Konsolu ac",
+            "Mo console",
         ],
         TabLive => [
             "Live", "Shishi", "Raibu", "Silsigan", "En vivo", "Ao vivo", "Seans", "Live", "Canli",
+            "Truc tiep",
         ],
         SelfCheckBtn => [
             "Run local HUD check",
@@ -5139,6 +5613,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Lokalnaya proverka HUD",
             "Lokalen HUD-Test starten",
             "Yerel HUD kontrolunu calistir",
+            "Chay kiem tra HUD cuc bo",
         ],
         PlaceholderInput => [
             "Type a command...",
@@ -5150,6 +5625,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vvedite komandu...",
             "Befehl eingeben...",
             "Bir komut yazin...",
+            "Nhap mot lenh...",
         ],
         PhaseThinking => [
             "Thinking",
@@ -5161,6 +5637,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dumayu",
             "Denkt nach",
             "Dusunuyor",
+            "Dang suy nghi",
         ],
         PhaseLocating => [
             "Locating",
@@ -5172,6 +5649,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ishchu tsel",
             "Sucht Ziel",
             "Konumlandiriyor",
+            "Dang dinh vi",
         ],
         PhaseMoving => [
             "Moving",
@@ -5183,6 +5661,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peremeshchayu",
             "Bewegt Zeiger",
             "Tasiyor",
+            "Dang di chuyen",
         ],
         PhaseClicking => [
             "Clicking",
@@ -5194,6 +5673,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nazhimayu",
             "Klickt",
             "Tikliyor",
+            "Dang nhap",
         ],
         PhaseDragging => [
             "Dragging",
@@ -5205,6 +5685,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peretaskivayu",
             "Zieht",
             "Surukluyor",
+            "Dang keo",
         ],
         PhaseScrolling => [
             "Scrolling",
@@ -5216,6 +5697,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Prokruchivayu",
             "Scrollt",
             "Kaydiriyor",
+            "Dang cuon",
         ],
         PhaseTyping => [
             "Typing",
@@ -5227,6 +5709,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vvozhu tekst",
             "Tippt",
             "Yaziyor",
+            "Dang go",
         ],
         PhaseChecking => [
             "Checking",
@@ -5238,6 +5721,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proveryayu",
             "Prueft",
             "Kontrol ediyor",
+            "Dang kiem tra",
         ],
         PhaseWaiting => [
             "Waiting for model",
@@ -5249,6 +5733,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ozhidanie modeli",
             "Warte auf Modell",
             "Model bekleniyor",
+            "Dang cho model",
         ],
         PhaseBackground => [
             "Background action",
@@ -5260,6 +5745,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Fonovoe deystvie",
             "Hintergrundaktion",
             "Arka plan islemi",
+            "Thao tac nen",
         ],
         TuiMemoryAdd => [
             "Add memory",
@@ -5271,6 +5757,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dobavit pamyat",
             "Notiz hinzufuegen",
             "Bellek ekle",
+            "Them bo nho",
         ],
         TuiMemoryForget => [
             "Delete memory",
@@ -5282,6 +5769,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Udalit pamyat",
             "Notiz loeschen",
             "Bellek sil",
+            "Xoa bo nho",
         ],
         TuiMemoryReload => [
             "Reload memory",
@@ -5293,6 +5781,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Obnovit pamyat",
             "Speicher neu laden",
             "Bellegi yenile",
+            "Tai lai bo nho",
         ],
 
         StatusEditing => [
@@ -5305,6 +5794,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Redaktirovanie",
             "Eingabe",
             "Duzenleniyor",
+            "Dang chinh sua",
         ],
         PanelMicMute => [
             "Mute mic",
@@ -5316,6 +5806,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vykl. mikrofon",
             "Mikro stummschalten",
             "Mikrofonu kapat",
+            "Tat tieng micro",
         ],
         PanelSkinDefault => [
             "Vermilion helmet",
@@ -5327,9 +5818,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Kinovarnyy shlem",
             "Zinnober-Helm",
             "Kirmizi kask",
+            "Mu bao hiem do son",
         ],
         PanelQuit => [
             "Quit", "Tuichu", "Shuuryou", "Jongryo", "Salir", "Sair", "Vykhod", "Beenden", "Cikis",
+            "Thoat",
         ],
         BtnReplay => [
             "Replay last trace",
@@ -5341,6 +5834,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Povtorit posledniy sled",
             "Letzte Spur abspielen",
             "Son izi tekrar oynat",
+            "Phat lai ban ghi gan nhat",
         ],
         ReplayHint => [
             "Visual replay only. Zero input sent.",
@@ -5352,6 +5846,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tolko vizualnyy povtor. Vvod ne vypolnyaetsya.",
             "Nur visuelle Wiedergabe. Keine Eingaben.",
             "Yalnizca gorsel tekrar. Sifir girdi gonderilir.",
+            "Chi phat lai hinh anh. Khong gui thao tac nao.",
         ],
         ModeDryRun => [
             "Dry run",
@@ -5363,6 +5858,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Probnyy zapusk",
             "Testlauf",
             "Deneme calismasi",
+            "Chay thu",
         ],
         ModeStdDesc => [
             "Runs routine actions directly and asks before risky steps.",
@@ -5374,6 +5870,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vypolnyaet obychnye deystviya srazu i sprashivaet pered riskovannymi.",
             "Fuehrt Routineaktionen direkt aus und fragt bei heiklen Schritten.",
             "Olagan islemleri dogrudan calistirir, riskli adimlardan once sorar.",
+            "Chay truc tiep cac thao tac thuong le va hoi truoc buoc rui ro.",
         ],
         SetupTitle => [
             "DeskDive Setup",
@@ -5385,6 +5882,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nastroyka DeskDive",
             "DeskDive-Einrichtung",
             "DeskDive Kurulumu",
+            "Thiet lap DeskDive",
         ],
         SetupStep1 => [
             "Choose display language",
@@ -5396,6 +5894,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vyberite yazyk interfeysa",
             "Anzeigesprache waehlen",
             "Goruntu dilini secin",
+            "Chon ngon ngu hien thi",
         ],
         SetupStep2 => [
             "Connect a model or skip",
@@ -5407,6 +5906,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Podklyuchite model ili propustite",
             "Modell verbinden oder ueberspringen",
             "Bir model baglayin veya atlayin",
+            "Ket noi model hoac bo qua",
         ],
         SetupStep2Skip => [
             "Skip for now",
@@ -5418,6 +5918,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Propustit poka",
             "Vorerst ueberspringen",
             "Simdilik atla",
+            "Bo qua luc nay",
         ],
         SetupStep3 => [
             "Select starting execution mode",
@@ -5429,6 +5930,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vyberite nachalnyy rezhim",
             "Startmodus waehlen",
             "Baslangic yurutme modunu secin",
+            "Chon che do thuc thi ban dau",
         ],
         SetupDashscopeRegion => [
             "DashScope region",
@@ -5440,10 +5942,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Region DashScope",
             "DashScope-Region",
             "DashScope bolgesi",
+            "Khu vuc DashScope",
         ],
         SetupRegionBeijing => [
             "Beijing", "Beijing", "Beijing", "Beijing", "Pekin", "Pequim", "Pekin", "Peking",
             "Pekin",
+            "Bac Kinh",
         ],
         SetupRegionSg => [
             "Singapore",
@@ -5455,6 +5959,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Singapur",
             "Singapur",
             "Singapur",
+            "Singapore",
         ],
         SelfCheckOk => [
             "Capture, HUD, exclusion, and monitor passed.",
@@ -5466,6 +5971,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zakhvat, HUD, isklyuchenie i monitor v norme.",
             "Aufnahme, HUD, Ausschluss und Ueberwachung bestanden.",
             "Yakalama, HUD, dislama ve izleyici gecti.",
+            "Kiem tra chup, HUD, loai tru va man hinh deu dat.",
         ],
         TuiConfiguredEnv => [
             "Env",
@@ -5477,6 +5983,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sreda",
             "Umgebung",
             "Ortam",
+            "Bien moi truong",
         ],
         TuiConfiguredFile => [
             "File",
@@ -5488,6 +5995,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Fayl",
             "Datei",
             "Dosya",
+            "Tep",
         ],
         TuiMissing => [
             "Missing",
@@ -5499,6 +6007,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Net",
             "Fehlt",
             "Eksik",
+            "Thieu",
         ],
         TuiDoctorAuth => [
             "Check active route auth",
@@ -5510,6 +6019,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverit avtorizatsiyu marshrutov",
             "Anmeldung aktiver Routen pruefen",
             "Etkin rota kimlik dogrulamasini kontrol et",
+            "Kiem tra xac thuc route dang dung",
         ],
         TuiCostUnknown => [
             "Unknown",
@@ -5521,9 +6031,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Neizvestno",
             "Unbekannt",
             "Bilinmiyor",
+            "Khong ro",
         ],
         TabLiveCompact => [
             "Live", "Shishi", "Raibu", "Silsigan", "Vivo", "Ao vivo", "Seans", "Live", "Canli",
+            "Truc tiep",
         ],
         TabSettings => [
             "Preferences",
@@ -5535,6 +6047,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Parametry",
             "Einstellungen",
             "Tercihler",
+            "Cai dat",
         ],
         TabUsage => [
             "Usage",
@@ -5546,6 +6059,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Raskhod",
             "Nutzung",
             "Kullanim",
+            "Muc dung",
         ],
         TabHistory => [
             "History",
@@ -5557,6 +6071,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Istoriya",
             "Verlauf",
             "Gecmis",
+            "Lich su",
         ],
         TabDiagnostics => [
             "Diagnostics",
@@ -5568,10 +6083,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Diagnostika",
             "Diagnose",
             "Tanilama",
+            "Chan doan",
         ],
         TabMemory => [
             "Memory", "Jiyi", "Memori", "Memori", "Memoria", "Memoria", "Pamyat", "Speicher",
             "Bellek",
+            "Bo nho",
         ],
 
         StatusPausedShort => [
@@ -5584,6 +6101,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza",
             "Pausiert",
             "Duraklatildi",
+            "Da tam dung",
         ],
         StatusMicMuted => [
             "Mic muted",
@@ -5595,6 +6113,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Mikrofon vykl.",
             "Mikro stumm",
             "Mikrofon kapali",
+            "Micro da tat tieng",
         ],
         PanelTitle => [
             "Quick controls",
@@ -5606,6 +6125,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bystroe upravlenie",
             "Schnellsteuerung",
             "Hizli kontroller",
+            "Dieu khien nhanh",
         ],
         PanelMode => [
             "Execution mode",
@@ -5617,6 +6137,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Rezhim raboty",
             "Ausfuehrungsmodus",
             "Yurutme modu",
+            "Che do thuc thi",
         ],
         PanelPacing => [
             "Pacing",
@@ -5628,6 +6149,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Temp",
             "Tempo",
             "Tempo",
+            "Nhip",
         ],
         PanelMicOn => [
             "Mic on",
@@ -5639,6 +6161,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Mikr. vkl.",
             "Mikro an",
             "Mikrofon acik",
+            "Micro dang bat",
         ],
         PanelMicOff => [
             "Mic off",
@@ -5650,6 +6173,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Mikr. vykl.",
             "Mikro aus",
             "Mikrofon kapali",
+            "Micro dang tat",
         ],
         PanelMicUnmute => [
             "Unmute mic",
@@ -5661,6 +6185,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vkl. mikrofon",
             "Mikro aktivieren",
             "Mikrofonu ac",
+            "Bat tieng micro",
         ],
         PanelTrayOnly => [
             "Tray only",
@@ -5672,6 +6197,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tolko trey",
             "Nur Symbolleiste",
             "Yalnizca tepsi",
+            "Chi khay he thong",
         ],
         PanelShowHud => [
             "Show HUD",
@@ -5683,6 +6209,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pokazat HUD",
             "HUD zeigen",
             "HUD goster",
+            "Hien HUD",
         ],
         PanelRouteNone => [
             "No model bound",
@@ -5694,6 +6221,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Model ne vybrana",
             "Kein Modell gebunden",
             "Bagli model yok",
+            "Chua gan model",
         ],
         PanelReplayBusy => [
             "Finish current work first",
@@ -5705,6 +6233,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snachala zavershite tekushchuyu zadachu",
             "Laufende Aufgabe zuerst beenden",
             "Once mevcut isi bitirin",
+            "Hay hoan thanh cong viec hien tai truoc",
         ],
         PanelNoTrace => [
             "No trace yet",
@@ -5716,6 +6245,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sledov poka net",
             "Noch keine Spur",
             "Henuz iz yok",
+            "Chua co ban ghi nao",
         ],
         HudStyle => [
             "Desktop appearance",
@@ -5727,10 +6257,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vid na ekrane",
             "Desktop-Darstellung",
             "Masaustu gorunumu",
+            "Giao dien tren man hinh",
         ],
         HudPill => [
             "Pill", "Jiaonang", "Piru", "Kaepsyul", "Pildora", "Capsula", "Kapsula", "Kapsel",
             "Hap",
+            "Vien nang",
         ],
         HudCompanion => [
             "Companion",
@@ -5742,6 +6274,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pomoshchnik",
             "Begleiter",
             "Eslikci",
+            "Ban dong hanh",
         ],
         HudAnchor => [
             "Companion position",
@@ -5753,6 +6286,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pozitsiya pomoshchnika",
             "Position des Begleiters",
             "Eslikci konumu",
+            "Vi tri ban dong hanh",
         ],
         HudTopLeft => [
             "Top left",
@@ -5764,6 +6298,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sverkhu sleva",
             "Oben links",
             "Sol ust",
+            "Tren ben trai",
         ],
         HudTopRight => [
             "Top right",
@@ -5775,6 +6310,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sverkhu sprava",
             "Oben rechts",
             "Sag ust",
+            "Tren ben phai",
         ],
         HudMiddleLeft => [
             "Center left",
@@ -5786,6 +6322,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Po tsentru sleva",
             "Mitte links",
             "Orta sol",
+            "Giua ben trai",
         ],
         HudMiddleRight => [
             "Center right",
@@ -5797,6 +6334,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Po tsentru sprava",
             "Mitte rechts",
             "Orta sag",
+            "Giua ben phai",
         ],
         HudBottomLeft => [
             "Bottom left",
@@ -5808,6 +6346,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snizu sleva",
             "Unten links",
             "Sol alt",
+            "Duoi ben trai",
         ],
         HudBottomRight => [
             "Bottom right",
@@ -5819,6 +6358,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snizu sprava",
             "Unten rechts",
             "Sag alt",
+            "Duoi ben phai",
         ],
         SkinUnavailable => [
             "Built-in helmet in use",
@@ -5830,6 +6370,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ispolzuetsya vstroennyy shlem",
             "Standard-Helm aktiv",
             "Yerlesik kask kullanimda",
+            "Dang dung mu bao hiem tich hop",
         ],
         SkinDiscoveryFailed => [
             "Could not scan local skins",
@@ -5841,6 +6382,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udalos prochitat lokalnye obliki",
             "Lokale Designs konnten nicht gelesen werden",
             "Yerel gorunumler taranamadi",
+            "Khong quet duoc skin cuc bo",
         ],
 
         ReviewMove => [
@@ -5853,6 +6395,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peremestit ukazatel",
             "Zeiger bewegen",
             "Isaretciyi tasi",
+            "Di chuyen con tro",
         ],
         ReviewDrag => [
             "Drag target",
@@ -5864,6 +6407,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peretashchit tsel",
             "Ziel ziehen",
             "Hedefi surukle",
+            "Keo muc tieu",
         ],
         ReviewFocusWindow => [
             "Focus window",
@@ -5875,6 +6419,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Aktivirovat okno",
             "Fenster fokussieren",
             "Pencereye odaklan",
+            "Chuyen tieu diem toi cua so",
         ],
         ReviewDisplay => [
             "Display {number}",
@@ -5886,15 +6431,18 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ekran {number}",
             "Bildschirm {number}",
             "Ekran {number}",
+            "Man hinh {number}",
         ],
 
         TabModels => [
             "Models", "Moxing", "Moderu", "Model", "Modelos", "Modelos", "Modeli", "Modelle",
             "Modeller",
+            "Model",
         ],
         TabModelsCompact => [
             "Models", "Moxing", "Moderu", "Model", "Modelos", "Modelos", "Modeli", "Modelle",
             "Modeller",
+            "Model",
         ],
         TabActivity => [
             "Activity",
@@ -5906,6 +6454,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zhurnal",
             "Aktivitaet",
             "Etkinlik",
+            "Hoat dong",
         ],
         TabActivityCompact => [
             "Activity",
@@ -5917,6 +6466,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zhurnal",
             "Aktivitaet",
             "Etkinlik",
+            "Hoat dong",
         ],
         TabSystem => [
             "System",
@@ -5928,6 +6478,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sistema",
             "System",
             "Sistem",
+            "He thong",
         ],
         TabSystemCompact => [
             "System",
@@ -5939,6 +6490,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sistema",
             "System",
             "Sistem",
+            "He thong",
         ],
         TuiNextView => [
             "Next view",
@@ -5950,6 +6502,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sleduyushchiy vid",
             "Naechste Ansicht",
             "Sonraki gorunum",
+            "Man tiep theo",
         ],
         TuiSelect => [
             "Select",
@@ -5961,9 +6514,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vybrat",
             "Auswaehlen",
             "Sec",
+            "Chon",
         ],
         TuiMove => [
             "Move", "Yidong", "Idou", "Idong", "Mover", "Mover", "Dvigat", "Bewegen", "Tasi",
+            "Di chuyen",
         ],
         TuiDetails => [
             "Details",
@@ -5975,9 +6530,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Podrobno",
             "Details",
             "Ayrintilar",
+            "Chi tiet",
         ],
         TuiBack => [
             "Back", "Fanhui", "Modoru", "Dwiro", "Volver", "Voltar", "Nazad", "Zurueck", "Geri",
+            "Quay lai",
         ],
         TuiClose => [
             "Close",
@@ -5989,6 +6546,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zakryt",
             "Schliessen",
             "Kapat",
+            "Dong",
         ],
         TuiSave => [
             "Save changes",
@@ -6000,6 +6558,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sokhranit",
             "Aenderungen speichern",
             "Degisiklikleri kaydet",
+            "Luu thay doi",
         ],
         TuiSaved => [
             "Changes saved.",
@@ -6011,6 +6570,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Izmeneniya sokhraneny.",
             "Aenderungen gespeichert.",
             "Degisiklikler kaydedildi.",
+            "Da luu thay doi.",
         ],
         TuiDiscard => [
             "Discard",
@@ -6022,6 +6582,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sbrosit",
             "Verwerfen",
             "Vazgec",
+            "Bo thay doi",
         ],
         TuiKeepEditing => [
             "Keep editing",
@@ -6033,6 +6594,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Prodolzhit pravku",
             "Weiter bearbeiten",
             "Duzenlemeye devam et",
+            "Tiep tuc chinh sua",
         ],
         TuiUnsaved => [
             "Unsaved changes",
@@ -6044,6 +6606,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nesokhranennye izmeneniya",
             "Ungespeicherte Aenderungen",
             "Kaydedilmemis degisiklikler",
+            "Thay doi chua luu",
         ],
         TuiApplyField => [
             "Apply",
@@ -6055,6 +6618,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Primenit",
             "Uebernehmen",
             "Uygula",
+            "Ap dung",
         ],
         TuiRetry => [
             "Retry",
@@ -6066,12 +6630,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Povtor",
             "Erneut versuchen",
             "Yeniden dene",
+            "Thu lai",
         ],
         TuiOn => [
             "On", "Kai", "On", "Kyeom", "Activo", "Ativo", "Vkl.", "Ein", "Acik",
+            "Bat",
         ],
         TuiOff => [
             "Off", "Guan", "Ofu", "Kkeum", "Inactivo", "Inativo", "Vykl.", "Aus", "Kapali",
+            "Tat",
         ],
         TuiDefault => [
             "Default",
@@ -6083,6 +6650,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Po umolchaniyu",
             "Standard",
             "Varsayilan",
+            "Mac dinh",
         ],
         TuiBusy => [
             "Another task owns control.",
@@ -6094,6 +6662,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Upravlenie zanyato drugoy zadachey.",
             "Eine andere Aufgabe haelt die Steuerung.",
             "Kontrol baska bir gorevde.",
+            "Tac vu khac dang giu quyen dieu khien.",
         ],
         TuiUnavailable => [
             "Daemon unavailable right now.",
@@ -6105,6 +6674,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Fonovaya sluzhba seychas nedostupna.",
             "Dienst derzeit nicht erreichbar.",
             "Arka plan servisi su anda kullanilamiyor.",
+            "Daemon hien khong kha dung.",
         ],
         TuiPermissionDenied => [
             "Local access denied.",
@@ -6116,6 +6686,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dostup otklonen.",
             "Lokaler Zugriff verweigert.",
             "Yerel erisim reddedildi.",
+            "Quyen truy cap cuc bo bi tu choi.",
         ],
         TuiTimedOut => [
             "Request timed out.",
@@ -6127,6 +6698,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vremya ozhidaniya isteklo.",
             "Anfrage abgelaufen.",
             "Istek zaman asimina ugradi.",
+            "Yeu cau da het thoi gian cho.",
         ],
         TuiInvalidConfig => [
             "Invalid configuration in {path}. File left unchanged.",
@@ -6138,6 +6710,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nevernyy fayl {path}. On ne izmenen.",
             "Ungueltige Konfiguration in {path}. Datei unveraendert.",
             "{path} icinde gecersiz yapilandirma. Dosya degistirilmedi.",
+            "Cau hinh trong {path} khong hop le. Tep duoc giu nguyen.",
         ],
         TuiConfigUnreadable => [
             "Cannot read {path}.",
@@ -6149,6 +6722,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udaetsya prochitat {path}.",
             "{path} kann nicht gelesen werden.",
             "{path} okunamiyor.",
+            "Khong doc duoc {path}.",
         ],
         TuiConfigConflict => [
             "Config file changed on disk. Reloaded latest state.",
@@ -6160,6 +6734,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Fayl konfiguratsii izmenilsya. Zagruzhena svezhaya kopiya.",
             "Konfigurationsdatei wurde extern geaendert. Stand neu geladen.",
             "Yapilandirma dosyasi diskte degisti. En guncel durum yuklendi.",
+            "Tep cau hinh tren dia da thay doi. Da tai lai trang thai moi nhat.",
         ],
         TuiMigrationRequired => [
             "Preview legacy config migration before saving edits.",
@@ -6171,6 +6746,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snachala posmotrite predprosmotr perenosa staroy konfiguratsii.",
             "Alte Konfiguration zuerst in der Vorschau migrieren.",
             "Duzenlemeleri kaydetmeden once eski yapilandirma gecisini onizleyin.",
+            "Xem truoc viec chuyen doi cau hinh cu truoc khi luu chinh sua.",
         ],
         TuiSaveFailed => [
             "Could not save changes.",
@@ -6182,6 +6758,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udalos sokhranit izmeneniya.",
             "Aenderungen konnten nicht gespeichert werden.",
             "Degisiklikler kaydedilemedi.",
+            "Khong luu duoc thay doi.",
         ],
         TuiModeLocalOnly => [
             "Switching to a looser mode must be done from the desktop HUD.",
@@ -6193,6 +6770,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oslabit rezhim mozhno tolko s rabochego stola.",
             "Ein lockerer Modus laesst sich nur ueber das Desktop-HUD waehlen.",
             "Daha gevsek bir moda gecis yalnizca masaustu HUD uzerinden yapilabilir.",
+            "Viec chuyen sang che do it han che hon phai thuc hien tu HUD tren man hinh.",
         ],
         TuiResetDone => [
             "Session context reset.",
@@ -6204,6 +6782,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Kontekst seansa sbroshen.",
             "Sitzungskontext zurueckgesetzt.",
             "Oturum baglami sifirlandi.",
+            "Da dat lai ngu canh phien.",
         ],
         TuiResetBlocked => [
             "Finish or cancel the pending card on screen first.",
@@ -6215,6 +6794,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snachala zavershite aktivnuyu kartochku na ekrane.",
             "Offene Karte auf dem Bildschirm zuerst beenden oder abbrechen.",
             "Once ekrandaki bekleyen karti tamamlayin veya iptal edin.",
+            "Hoan thanh hoac huy the dang cho tren man hinh truoc.",
         ],
         TuiMemoryEmpty => [
             "No saved memory entries yet.",
@@ -6226,6 +6806,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapisey pamyati poka net.",
             "Noch keine gespeicherten Notizen.",
             "Henuz kayitli bellek girdisi yok.",
+            "Chua co muc bo nho nao da luu.",
         ],
         TuiMemoryConflict => [
             "Memory changed on disk. Reload and try again.",
@@ -6237,6 +6818,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pamyat izmenilas na diske. Obnovite i povtorite.",
             "Speicherdatei geaendert. Neu laden und erneut versuchen.",
             "Bellek diskte degisti. Yenileyip tekrar deneyin.",
+            "Bo nho tren dia da thay doi. Tai lai va thu lai.",
         ],
         TuiMemoryRejected => [
             "Entry looks sensitive or invalid and was not saved.",
@@ -6248,6 +6830,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis vyglyadit chuvstvitelnoy ili nevernoy i ne sokhranena.",
             "Eintrag wirkt vertraulich oder ungueltig und wurde nicht gespeichert.",
             "Girdi hassas veya gecersiz gorunuyor, kaydedilmedi.",
+            "Muc nay co ve nhay cam hoac khong hop le nen chua duoc luu.",
         ],
         TuiMemoryProfile => [
             "Profile",
@@ -6259,11 +6842,13 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Profil",
             "Profil",
             "Profil",
+            "Ho so",
         ],
 
         LiveSession => [
             "Session", "Huihua", "Sesshon", "Sesyeon", "Sesion", "Sessao", "Seans", "Sitzung",
             "Oturum",
+            "Phien",
         ],
         LiveChecking => [
             "Checking daemon...",
@@ -6275,6 +6860,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverka sluzhby...",
             "Pruefe Dienst...",
             "Arka plan servisi kontrol ediliyor...",
+            "Dang kiem tra daemon...",
         ],
         LiveStopped => [
             "Daemon stopped",
@@ -6286,6 +6872,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sluzhba ostanovlena",
             "Dienst gestoppt",
             "Arka plan servisi durduruldu",
+            "Daemon da dung",
         ],
         LiveStart => [
             "Start daemon",
@@ -6297,6 +6884,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapustit sluzhbu",
             "Dienst starten",
             "Arka plan servisini baslat",
+            "Khoi dong daemon",
         ],
         LiveStarting => [
             "Starting daemon...",
@@ -6308,6 +6896,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapusk sluzhby...",
             "Dienst startet...",
             "Arka plan servisi baslatiliyor...",
+            "Dang khoi dong daemon...",
         ],
         LiveStartFailed => [
             "Daemon did not start.",
@@ -6319,6 +6908,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udalos zapustit sluzhbu.",
             "Dienst konnte nicht starten.",
             "Arka plan servisi baslatilamadi.",
+            "Daemon khong khoi dong duoc.",
         ],
         LiveOfflineHint => [
             "You can edit models, read history, and run local checks offline.",
@@ -6330,6 +6920,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bez sluzhby dostupny modeli, istoriya i lokalnye proverki.",
             "Modelle bearbeiten, Verlauf lesen und lokale Tests laufen auch offline.",
             "Cevrimdisiyken modelleri duzenleyebilir, gecmisi okuyabilir ve yerel kontrolleri calistirabilirsiniz.",
+            "Ban co the chinh sua model, doc lich su va chay kiem tra cuc bo khi ngoai tuyen.",
         ],
         LiveNeedsDaemon => [
             "Start the daemon first for this action.",
@@ -6341,6 +6932,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dlya etogo deystviya snachala zapustite sluzhbu.",
             "Fuer diese Aktion zuerst den Dienst starten.",
             "Bu islem icin once arka plan servisini baslatin.",
+            "Khoi dong daemon truoc de thuc hien thao tac nay.",
         ],
         LiveNeedsModel => [
             "Bind a model provider in Models first.",
@@ -6352,6 +6944,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snachala podklyuchite model v razdele Modeli.",
             "Zuerst unter Modelle einen Anbieter binden.",
             "Once Modeller bolumunde bir model saglayicisi baglayin.",
+            "Gan nha cung cap model trong muc Model truoc.",
         ],
         LiveStartingSettings => [
             "Startup settings",
@@ -6363,6 +6956,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nachalnye parametry",
             "Starteinstellungen",
             "Baslangic ayarlari",
+            "Cai dat khoi dong",
         ],
         LiveSavedRoute => [
             "Saved route",
@@ -6374,6 +6968,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sokhranennyy marshrut",
             "Gespeicherte Route",
             "Kayitli rota",
+            "Route da luu",
         ],
         LiveActiveRoute => [
             "Active route",
@@ -6385,6 +6980,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Aktivnyy marshrut",
             "Aktive Route",
             "Etkin rota",
+            "Route dang dung",
         ],
         LiveLastRun => [
             "Last run",
@@ -6396,6 +6992,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Posledniy zapusk",
             "Letzter Lauf",
             "Son calisma",
+            "Lan chay gan nhat",
         ],
         LiveStale => [
             "Stale",
@@ -6407,6 +7004,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ustarelo",
             "Veraltet",
             "Guncel degil",
+            "Du lieu da cu",
         ],
         SetupCustom => [
             "Custom provider",
@@ -6418,6 +7016,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Svoy provayder",
             "Eigener Anbieter",
             "Ozel saglayici",
+            "Nha cung cap tuy chinh",
         ],
         SetupFinish => [
             "Finish setup",
@@ -6429,6 +7028,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zavershit nastroyku",
             "Einrichtung abschliessen",
             "Kurulumu tamamla",
+            "Hoan tat thiet lap",
         ],
         SetupExistingKey => [
             "Existing key found",
@@ -6440,6 +7040,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nayden sokhranennyy klyuch",
             "Vorhandener Schluessel gefunden",
             "Mevcut anahtar bulundu",
+            "Da tim thay khoa hien co",
         ],
         SetupConflict => [
             "Existing config or key preserved.",
@@ -6451,6 +7052,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sushchestvuyushchiy fayl ili klyuch sokhranen.",
             "Bestehende Konfiguration oder Schluessel erhalten.",
             "Mevcut yapilandirma veya anahtar korundu.",
+            "Cau hinh hoac khoa hien co duoc giu nguyen.",
         ],
         SetupModelLater => [
             "Open Models anytime to add or switch providers.",
@@ -6462,6 +7064,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dobavit ili smenit model mozhno v razdele Modeli.",
             "Anbieter lassen sich jederzeit unter Modelle hinzufuegen.",
             "Saglayici eklemek veya degistirmek icin istediginiz zaman Modeller bolumunu acin.",
+            "Mo Model bat cu luc nao de them hoac doi nha cung cap.",
         ],
 
         ModelsProviders => [
@@ -6474,10 +7077,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Provaydery",
             "Anbieter",
             "Saglayicilar",
+            "Nha cung cap",
         ],
         ModelsRoles => [
             "Roles", "Jiaose", "Yakuwari", "Yeokhal", "Roles", "Funcoes", "Roli", "Rollen",
             "Roller",
+            "Vai tro",
         ],
         ModelsAdd => [
             "Add provider",
@@ -6489,6 +7094,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dobavit provayder",
             "Anbieter hinzufuegen",
             "Saglayici ekle",
+            "Them nha cung cap",
         ],
         ModelsEdit => [
             "Edit provider",
@@ -6500,6 +7106,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Izmenit provayder",
             "Anbieter bearbeiten",
             "Saglayiciyi duzenle",
+            "Sua nha cung cap",
         ],
         ModelsDelete => [
             "Delete provider",
@@ -6511,6 +7118,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Udalit provayder",
             "Anbieter loeschen",
             "Saglayiciyi sil",
+            "Xoa nha cung cap",
         ],
         ModelsDeletePrompt => [
             "Delete provider {name}?",
@@ -6522,6 +7130,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Udalit provayder {name}?",
             "Anbieter {name} loeschen?",
             "{name} saglayicisi silinsin mi?",
+            "Xoa nha cung cap {name}?",
         ],
         ModelsInUse => [
             "Rebind affected roles before deleting.",
@@ -6533,6 +7142,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snachala perenaznachte zavisimye roli.",
             "Betroffene Rollen vor dem Loeschen neu zuweisen.",
             "Silmeden once etkilenen rolleri yeniden baglayin.",
+            "Gan lai cac vai tro lien quan truoc khi xoa.",
         ],
         ModelsUsedBy => [
             "Used by",
@@ -6544,6 +7154,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ispolzuetsya v",
             "Genutzt von",
             "Kullanan",
+            "Dang dung boi",
         ],
         ModelsName => [
             "Name",
@@ -6555,6 +7166,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Imya",
             "Name",
             "Ad",
+            "Ten",
         ],
         ModelsProtocol => [
             "Protocol",
@@ -6566,6 +7178,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Protokol",
             "Protokoll",
             "Protokol",
+            "Giao thuc",
         ],
         ModelsEndpoint => [
             "Endpoint",
@@ -6577,6 +7190,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Adres",
             "Endpunkt",
             "Uc nokta",
+            "Endpoint",
         ],
         ModelsModelId => [
             "Model ID",
@@ -6588,6 +7202,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "ID modeli",
             "Modell-ID",
             "Model kimligi",
+            "ID model",
         ],
         ModelsThinking => [
             "Thinking",
@@ -6599,6 +7214,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Razmyshleniya",
             "Denken",
             "Dusunme",
+            "Suy luan",
         ],
         ModelsWorkspace => [
             "Workspace ID",
@@ -6610,6 +7226,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "ID prostranstva",
             "Arbeitsbereich-ID",
             "Calisma alani kimligi",
+            "ID cua workspace",
         ],
         ModelsApiKey => [
             "API key",
@@ -6621,6 +7238,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Klyuch API",
             "API-Schluessel",
             "API anahtari",
+            "Khoa API",
         ],
         ModelsBind => [
             "Bind role",
@@ -6632,6 +7250,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Naznachit rol",
             "Rolle binden",
             "Rolu bagla",
+            "Gan vai tro",
         ],
         ModelsOverride => [
             "Model override",
@@ -6643,6 +7262,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Svoya model",
             "Modell ueberschreiben",
             "Model gecersiz kilma",
+            "Model ghi de",
         ],
         ModelsInherit => [
             "Use provider model",
@@ -6654,6 +7274,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Model provaydera",
             "Anbietermodell verwenden",
             "Saglayici modelini kullan",
+            "Dung model cua nha cung cap",
         ],
         ModelsNextStart => [
             "Saved for the next daemon start.",
@@ -6665,6 +7286,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sokhraneno dlya sleduyushchego zapuska sluzhby.",
             "Fuer den naechsten Dienststart gespeichert.",
             "Sonraki arka plan servisi baslangici icin kaydedildi.",
+            "Da luu cho lan khoi dong daemon tiep theo.",
         ],
         ModelsRequired => [
             "Value required.",
@@ -6676,6 +7298,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Trebuetsya znachenie.",
             "Wert erforderlich.",
             "Deger gerekli.",
+            "Can nhap gia tri.",
         ],
         ModelsNameTaken => [
             "A provider with this name already exists.",
@@ -6687,6 +7310,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Provayder s takim imenem uzhe est.",
             "Ein Anbieter mit diesem Namen existiert bereits.",
             "Bu adda bir saglayici zaten var.",
+            "Da co nha cung cap trung ten nay.",
         ],
         ModelsInvalidEndpoint => [
             "Invalid endpoint address for this protocol.",
@@ -6698,6 +7322,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nevernyy adres dlya etogo protokola.",
             "Ungueltige Adresse fuer dieses Protokoll.",
             "Bu protokol icin gecersiz uc nokta adresi.",
+            "Dia chi endpoint khong hop le voi giao thuc nay.",
         ],
         ModelsInvalidWorkspace => [
             "Workspace ID or custom endpoint required for Qwen 3.8.",
@@ -6709,6 +7334,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dlya Qwen 3.8 nuzhen ID prostranstva ili svoy adres.",
             "Fuer Qwen 3.8 sind Arbeitsbereich-ID oder eigener Endpunkt noetig.",
             "Qwen 3.8 icin calisma alani kimligi veya ozel uc nokta gereklidir.",
+            "Can ID workspace hoac endpoint tuy chinh cho Qwen 3.8.",
         ],
         ModelsInvalidRoute => [
             "This protocol does not support the selected role or model.",
@@ -6720,6 +7346,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Protokol ne podderzhivaet etu rol ili model.",
             "Dieses Protokoll unterstuetzt die gewaehlte Rolle oder das Modell nicht.",
             "Bu protokol secilen rolu veya modeli desteklemiyor.",
+            "Giao thuc nay khong ho tro vai tro hoac model da chon.",
         ],
         ModelsKeyless => [
             "No key required",
@@ -6731,6 +7358,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Klyuch ne nuzhen",
             "Kein Schluessel noetig",
             "Anahtar gerekmiyor",
+            "Khong can khoa",
         ],
         ModelsKeySet => [
             "Set key",
@@ -6742,6 +7370,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zadat klyuch",
             "Schluessel setzen",
             "Anahtar belirle",
+            "Dat khoa",
         ],
         ModelsKeyReplace => [
             "Replace key",
@@ -6753,6 +7382,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zamenit klyuch",
             "Schluessel ersetzen",
             "Anahtari degistir",
+            "Thay khoa",
         ],
         ModelsKeyRemove => [
             "Remove stored key",
@@ -6764,6 +7394,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Udalit klyuch",
             "Gespeicherten Schluessel entfernen",
             "Kayitli anahtari sil",
+            "Xoa khoa da luu",
         ],
         ModelsKeyShared => [
             "Shared by another provider.",
@@ -6775,6 +7406,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ispolzuetsya drugim provayderom.",
             "Von einem anderen Anbieter mitgenutzt.",
             "Baska bir saglayiciyla paylasiliyor.",
+            "Dang dung chung voi nha cung cap khac.",
         ],
         ModelsKeyOverride => [
             "Process environment variable still takes precedence.",
@@ -6786,6 +7418,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peremennaya sredy imeet prioritet.",
             "Umgebungsvariable hat weiterhin Vorrang.",
             "Islem ortam degiskeni onceligini korur.",
+            "Bien moi truong cua tien trinh van duoc uu tien.",
         ],
         ModelsKeyInvalid => [
             "Enter a single non-empty key line.",
@@ -6797,6 +7430,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vvedite odnu nepustuyu stroku klyucha.",
             "Eine einzelne nicht leere Zeile eingeben.",
             "Tek satirlik bos olmayan bir anahtar girin.",
+            "Nhap mot dong khoa duy nhat, khong de trong.",
         ],
         ModelsKeyError => [
             "Private key store unavailable.",
@@ -6808,6 +7442,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Lichnoe khranilishche klyuchey nedostupno.",
             "Privater Schluesselspeicher nicht verfuegbar.",
             "Ozel anahtar deposu kullanilamiyor.",
+            "Khong dung duoc kho khoa rieng.",
         ],
         ModelsKeyRemoved => [
             "Stored key removed.",
@@ -6819,6 +7454,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sokhranennyy klyuch udalen.",
             "Gespeicherter Schluessel entfernt.",
             "Kayitli anahtar silindi.",
+            "Da xoa khoa da luu.",
         ],
         ModelsKeyPartial => [
             "Provider saved, but the key could not be stored. Press k to retry.",
@@ -6830,10 +7466,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Provayder sokhranen, no klyuch ne zapisan. Nazhmite k dlya povtora.",
             "Anbieter gespeichert, Schluessel jedoch nicht. k druecken zum Wiederholen.",
             "Saglayici kaydedildi, ancak anahtar saklanamadi. Yeniden denemek icin k tusuna basin.",
+            "Da luu nha cung cap nhung khong luu duoc khoa. Nhan k de thu lai.",
         ],
         RoleBrain => [
             "Brain", "Danao", "Burein", "Beurein", "Cerebro", "Cerebro", "Model", "Planung",
             "Beyin",
+            "Bo nao",
         ],
         RoleDecide => [
             "Decide",
@@ -6845,6 +7483,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Reshenie",
             "Entscheidung",
             "Karar",
+            "Quyet dinh",
         ],
         RoleMotor => [
             "Motor",
@@ -6856,6 +7495,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Deystvie",
             "Steuerung",
             "Motor",
+            "Dieu khien",
         ],
         RoleVerify => [
             "Verify",
@@ -6867,9 +7507,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverka",
             "Pruefung",
             "Dogrula",
+            "Kiem chung",
         ],
         RoleSpeech => [
             "Speech", "Yuyin", "Onsei", "Eumseong", "Voz", "Voz", "Rech", "Sprache", "Ses",
+            "Giong noi",
         ],
         RouteDisabled => [
             "Disabled",
@@ -6881,6 +7523,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vyklyucheno",
             "Deaktiviert",
             "Devre disi",
+            "Da tat",
         ],
         RouteLocal => [
             "Local rules",
@@ -6892,6 +7535,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Lokalnye pravila",
             "Lokale Regeln",
             "Yerel kurallar",
+            "Quy tac cuc bo",
         ],
         RouteDirect => [
             "Direct coords",
@@ -6903,6 +7547,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pryamye koordinaty",
             "Direkte Koordinaten",
             "Dogrudan koordinatlar",
+            "Toa do truc tiep",
         ],
         RouteOs => [
             "Screen diff",
@@ -6914,6 +7559,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Izmenenie ekrana",
             "Bildvergleich",
             "Ekran farki",
+            "So sanh man hinh",
         ],
         RoutePassthrough => [
             "Pass audio to Brain",
@@ -6925,6 +7571,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peredavat zvuk v model",
             "Audio an Planung senden",
             "Sesi Beyin rolune aktar",
+            "Chuyen am thanh cho Bo nao",
         ],
 
         ProtocolOpenAiCompat => [
@@ -6937,8 +7584,10 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sovmestimyy s OpenAI",
             "OpenAI-kompatibel",
             "OpenAI uyumlu",
+            "Tuong thich OpenAI",
         ],
         ProtocolOpenAiResponses => [
+            "OpenAI Responses",
             "OpenAI Responses",
             "OpenAI Responses",
             "OpenAI Responses",
@@ -6959,8 +7608,10 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Anthropic",
             "Anthropic",
             "Anthropic",
+            "Anthropic",
         ],
         ProtocolDeepSeekChat => [
+            "DeepSeek Chat",
             "DeepSeek Chat",
             "DeepSeek Chat",
             "DeepSeek Chat",
@@ -6981,8 +7632,10 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Gemini Live",
             "Gemini Live",
             "Gemini Live",
+            "Gemini Live",
         ],
         ProtocolGeminiHttp => [
+            "Gemini HTTP",
             "Gemini HTTP",
             "Gemini HTTP",
             "Gemini HTTP",
@@ -7003,12 +7656,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Qwen Omni Realtime",
             "Qwen Omni Realtime",
             "Qwen Omni Realtime",
+            "Qwen Omni Realtime",
         ],
         ProtocolOllama => [
             "Ollama", "Ollama", "Ollama", "Ollama", "Ollama", "Ollama", "Ollama", "Ollama",
             "Ollama",
+            "Ollama",
         ],
         ProtocolSglangOmni => [
+            "SGLang Omni",
             "SGLang Omni",
             "SGLang Omni",
             "SGLang Omni",
@@ -7029,6 +7685,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "SystemOne",
             "SystemOne",
             "SystemOne",
+            "SystemOne",
         ],
         ProtocolOpenAiDecisions => [
             "OpenAI decisions",
@@ -7040,6 +7697,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Resheniya OpenAI",
             "OpenAI Decisions",
             "OpenAI kararlari",
+            "OpenAI Decisions",
         ],
         ProtocolOpenAiTranscribe => [
             "OpenAI transcription",
@@ -7051,6 +7709,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Raspoznavanie OpenAI",
             "OpenAI-Transkription",
             "OpenAI dokum",
+            "Phien am OpenAI",
         ],
         ProtocolOpenAiGrounding => [
             "OpenAI grounding",
@@ -7062,8 +7721,10 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Navedenie OpenAI",
             "OpenAI-Grounding",
             "OpenAI konumlandirma",
+            "Dinh vi OpenAI",
         ],
         ProtocolVlaMsgpack => [
+            "VLA MessagePack",
             "VLA MessagePack",
             "VLA MessagePack",
             "VLA MessagePack",
@@ -7084,12 +7745,14 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Agregator",
             "Sammel-Gateway",
             "Toplayici ag gecidi",
+            "Cong tong hop",
         ],
         ProtocolOpenAiRealtime => [
             "OpenAI Realtime",
             "OpenAI shishi xieyi",
             "OpenAI riarutaimu",
             "OpenAI silsigan",
+            "OpenAI Realtime",
             "OpenAI Realtime",
             "OpenAI Realtime",
             "OpenAI Realtime",
@@ -7107,6 +7770,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverit svyaz",
             "Verbindung testen",
             "Baglantiyi test et",
+            "Kiem tra ket noi",
         ],
         ProbeRunning => [
             "Testing endpoint...",
@@ -7118,6 +7782,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverka adresa...",
             "Teste Endpunkt...",
             "Uc nokta test ediliyor...",
+            "Dang kiem tra endpoint...",
         ],
         ProbeScope => [
             "Endpoint reachability only",
@@ -7129,6 +7794,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tolko dostupnost adresa",
             "Nur Erreichbarkeit des Endpunkts",
             "Yalnizca uc nokta erisilebilirligi",
+            "Chi kiem tra endpoint co toi duoc khong",
         ],
         ProbeReachable => [
             "Reachable in {ms} ms",
@@ -7140,6 +7806,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dostupen za {ms} ms",
             "Erreichbar in {ms} ms",
             "{ms} ms icinde erisildi",
+            "Toi duoc trong {ms} ms",
         ],
         ProbeLatency => [
             "Elapsed {ms} ms",
@@ -7151,6 +7818,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vremya {ms} ms",
             "Dauer {ms} ms",
             "Gecen sure {ms} ms",
+            "Da qua {ms} ms",
         ],
         ProbeAuthRequired => [
             "Reached endpoint; authentication required.",
@@ -7162,6 +7830,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Adres otvechaet; nuzhna avtorizatsiya.",
             "Endpunkt erreicht, Anmeldung erforderlich.",
             "Uc noktaya ulasildi; kimlik dogrulamasi gerekiyor.",
+            "Da toi endpoint; can xac thuc.",
         ],
         ProbeDns => [
             "DNS lookup failed.",
@@ -7173,6 +7842,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka poiska DNS.",
             "DNS-Aufloesung fehlgeschlagen.",
             "DNS sorgusu basarisiz oldu.",
+            "Tra cuu DNS that bai.",
         ],
         ProbeTcp => [
             "TCP connection refused or unreachable.",
@@ -7184,6 +7854,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udalos podklyuchitsya po TCP.",
             "TCP-Verbindung abgelehnt oder nicht erreichbar.",
             "TCP baglantisi reddedildi veya erisilemiyor.",
+            "Ket noi TCP bi tu choi hoac khong toi duoc.",
         ],
         ProbeTls => [
             "TLS certificate verification failed.",
@@ -7195,6 +7866,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka proverki sertifikata TLS.",
             "TLS-Zertifikatspruefung fehlgeschlagen.",
             "TLS sertifika dogrulamasi basarisiz oldu.",
+            "Xac minh chung chi TLS that bai.",
         ],
         ProbeHttp => [
             "HTTP request failed.",
@@ -7206,6 +7878,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka zaprosa HTTP.",
             "HTTP-Anfrage fehlgeschlagen.",
             "HTTP istegi basarisiz oldu.",
+            "Yeu cau HTTP that bai.",
         ],
         ProbeStatus => [
             "Endpoint returned HTTP {status}.",
@@ -7217,6 +7890,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otvet servera HTTP {status}.",
             "Endpunkt antwortete mit HTTP {status}.",
             "Uc nokta HTTP {status} dondurdu.",
+            "Endpoint tra ve HTTP {status}.",
         ],
         ProbeWebSocket => [
             "WebSocket upgrade failed.",
@@ -7228,6 +7902,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka perekhoda na WebSocket.",
             "WebSocket-Aufbau fehlgeschlagen.",
             "WebSocket yukseltmesi basarisiz oldu.",
+            "Nang cap WebSocket that bai.",
         ],
         ProbeUnsupported => [
             "Protocol probe not supported here.",
@@ -7239,6 +7914,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverka protokola zdes nedostupna.",
             "Protokollpruefung hier nicht verfuegbar.",
             "Protokol testi burada desteklenmiyor.",
+            "Giao thuc nay khong ho tro kiem tra tai day.",
         ],
         CheckCapture => [
             "Screen capture",
@@ -7250,6 +7926,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zakhvat ekrana",
             "Bildschirmaufnahme",
             "Ekran yakalama",
+            "Chup man hinh",
         ],
         CheckHud => [
             "Native overlay",
@@ -7261,6 +7938,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nativnyy HUD",
             "Natives Overlay",
             "Yerel katman",
+            "Lop phu goc",
         ],
         CheckExclusion => [
             "Capture excludes overlay",
@@ -7272,6 +7950,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zakhvat bez HUD",
             "Aufnahme blendet Overlay aus",
             "Yakalama katmani dislar",
+            "Chup man hinh loai tru lop phu",
         ],
         CheckMonitor => [
             "Physical input monitor",
@@ -7283,6 +7962,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otslezhivanie vvoda",
             "Physische Eingabeueberwachung",
             "Fiziksel girdi izleyicisi",
+            "Theo doi nhap lieu vat ly",
         ],
         CheckPassed => [
             "Passed",
@@ -7294,6 +7974,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proydeno",
             "Bestanden",
             "Gecti",
+            "Dat",
         ],
         CheckFailed => [
             "Failed",
@@ -7305,6 +7986,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka",
             "Fehlgeschlagen",
             "Basarisiz",
+            "Khong dat",
         ],
         CheckUnavailable => [
             "Unsupported here",
@@ -7316,6 +7998,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne podderzhivaetsya",
             "Hier nicht unterstuetzt",
             "Burada desteklenmiyor",
+            "Khong duoc ho tro o day",
         ],
         CheckRunning => [
             "Checking this computer...",
@@ -7327,6 +8010,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Proverka sistemy...",
             "Pruefe diesen Rechner...",
             "Bu bilgisayar kontrol ediliyor...",
+            "Dang kiem tra may nay...",
         ],
         CheckDisplayMissing => [
             "Configured display not connected.",
@@ -7338,6 +8022,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vybrannyy ekran ne podklyuchen.",
             "Gewaehlter Bildschirm nicht verbunden.",
             "Yapilandirilan ekran bagli degil.",
+            "Man hinh da cau hinh chua ket noi.",
         ],
         CheckGnomeLimited => [
             "Portal capture and terminal mode available on GNOME.",
@@ -7349,6 +8034,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Na GNOME dostupen zakhvat Portal i rezhim terminala.",
             "Portal-Aufnahme und Terminalmodus unter GNOME verfuegbar.",
             "GNOME uzerinde portal yakalama ve terminal modu kullanilabilir.",
+            "Tren GNOME co chup qua portal va che do terminal.",
         ],
         CheckDesktopAccess => [
             "Grant screen recording and accessibility access in system settings.",
@@ -7360,6 +8046,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Razreshite zapis ekrana i dostup k upravleniyu v nastroykakh.",
             "Bildschirmaufnahme und Bedienungshilfen in den Systemeinstellungen erlauben.",
             "Sistem ayarlarindan ekran kaydi ve erisilebilirlik izni verin.",
+            "Cap quyen ghi man hinh va tro nang trong cai dat he thong.",
         ],
         CheckAuthPassed => [
             "Authenticated {count} route(s).",
@@ -7371,6 +8058,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Avtorizovano marshrutov: {count}.",
             "{count} Route(n) angemeldet.",
             "{count} rota dogrulandi.",
+            "Da xac thuc {count} route.",
         ],
         CheckAuthFailed => [
             "Authentication failed for {name}.",
@@ -7382,6 +8070,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka avtorizatsii dlya {name}.",
             "Anmeldung fuer {name} fehlgeschlagen.",
             "{name} icin kimlik dogrulamasi basarisiz oldu.",
+            "Xac thuc {name} that bai.",
         ],
         CliConfiguration => [
             "Configuration",
@@ -7393,6 +8082,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Konfiguratsiya",
             "Konfiguration",
             "Yapilandirma",
+            "Cau hinh",
         ],
         CliMigrationPreview => [
             "Configuration migration preview",
@@ -7404,6 +8094,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Predprosmotr perenosa konfiguratsii",
             "Vorschau der Konfigurationsmigration",
             "Yapilandirma gecis onizlemesi",
+            "Xem truoc chuyen doi cau hinh",
         ],
         CliMigrationApplied => [
             "Configuration migrated with backup.",
@@ -7415,6 +8106,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Konfiguratsiya perenesena s rezervnoy kopiey.",
             "Konfiguration mit Sicherung migriert.",
             "Yapilandirma yedeklenerek tasindi.",
+            "Da chuyen doi cau hinh, co ban sao luu.",
         ],
         CliCredentials => [
             "Credentials",
@@ -7426,6 +8118,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Klyuchi",
             "Zugangsdaten",
             "Kimlik bilgileri",
+            "Thong tin xac thuc",
         ],
         CliStatus => [
             "Status",
@@ -7437,6 +8130,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Status",
             "Status",
             "Durum",
+            "Trang thai",
         ],
         CliProvider => [
             "Provider",
@@ -7448,12 +8142,15 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Provayder",
             "Anbieter",
             "Saglayici",
+            "Nha cung cap",
         ],
         CliModel => [
             "Model", "Moxing", "Moderu", "Model", "Modelo", "Modelo", "Model", "Modell", "Model",
+            "Model",
         ],
         CliRole => [
             "Role", "Jiaose", "Yakuwari", "Yeokhal", "Rol", "Funcao", "Rol", "Rolle", "Rol",
+            "Vai tro",
         ],
         CliResult => [
             "Result",
@@ -7465,6 +8162,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Rezultat",
             "Ergebnis",
             "Sonuc",
+            "Ket qua",
         ],
         CliBlocked => [
             "Blocked",
@@ -7476,6 +8174,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zablokirovano",
             "Blockiert",
             "Engellendi",
+            "Bi chan",
         ],
         CliUsageError => [
             "Invalid arguments. Check command usage.",
@@ -7487,6 +8186,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nevernye argumenty komandy.",
             "Ungueltige Argumente. Befehlsaufruf pruefen.",
             "Gecersiz argumanlar. Komut kullanimini kontrol edin.",
+            "Doi so khong hop le. Kiem tra cach dung lenh.",
         ],
         CliRuntimeError => [
             "Operation failed.",
@@ -7498,6 +8198,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Operatsiya ne vypolnena.",
             "Vorgang fehlgeschlagen.",
             "Islem basarisiz oldu.",
+            "Thao tac that bai.",
         ],
 
         ActivityToday => [
@@ -7510,6 +8211,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Segodnya, UTC",
             "Heute, UTC",
             "Bugun, UTC",
+            "Hom nay, UTC",
         ],
         ActivityRecent => [
             "Recent 7 days, UTC",
@@ -7521,6 +8223,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Za 7 dney, UTC",
             "Letzte 7 Tage, UTC",
             "Son 7 gun, UTC",
+            "7 ngay gan day, UTC",
         ],
         ActivityNoHistory => [
             "No recorded runs in the past 7 days.",
@@ -7532,6 +8235,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Za poslednie 7 dney zapuskov net.",
             "Keine gespeicherten Laeufe in den letzten 7 Tagen.",
             "Son 7 gunde kayitli calisma yok.",
+            "Khong co lan chay nao duoc ghi trong 7 ngay qua.",
         ],
         ActivityNoUsage => [
             "No token usage recorded today.",
@@ -7543,6 +8247,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Segodnya raskhod tokenov ne zapisan.",
             "Heute kein Token-Verbrauch erfasst.",
             "Bugun token kullanimi kaydedilmedi.",
+            "Hom nay chua ghi nhan luong token su dung nao.",
         ],
         ActivityLedgerError => [
             "Cannot read local activity files.",
@@ -7554,6 +8259,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udaetsya prochitat lokalnyy zhurnal.",
             "Lokale Aktivitaetsdateien nicht lesbar.",
             "Yerel etkinlik dosyalari okunamiyor.",
+            "Khong doc duoc tep hoat dong cuc bo.",
         ],
         ActivityElapsed => [
             "Elapsed",
@@ -7565,6 +8271,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vremya",
             "Dauer",
             "Gecen sure",
+            "Thoi gian da qua",
         ],
         ActivitySteps => [
             "{count} steps",
@@ -7576,6 +8283,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "{count} shag.",
             "{count} Schritte",
             "{count} adim",
+            "{count} buoc",
         ],
         ActivityConfirmed => [
             "Physically confirmed",
@@ -7587,6 +8295,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Podtverzhdeno vruchnuyu",
             "Physisch bestaetigt",
             "Fiziksel olarak onaylandi",
+            "Da xac nhan bang thao tac vat ly",
         ],
         ActivityPlanned => [
             "Planned",
@@ -7598,6 +8307,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zaplanirovano",
             "Geplant",
             "Planlandi",
+            "Da len ke hoach",
         ],
         ActivityExecuted => [
             "Executed",
@@ -7609,6 +8319,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vypolneno",
             "Ausgefuehrt",
             "Yurutuldu",
+            "Da thuc thi",
         ],
         ActivityVerified => [
             "Verified",
@@ -7620,6 +8331,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Provereno",
             "Geprueft",
             "Dogrulandi",
+            "Da kiem chung",
         ],
         ActivityUnverified => [
             "Applied, unverified",
@@ -7631,6 +8343,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Primenenno bez proverki",
             "Angewendet, ungeprueft",
             "Uygulandi, dogrulanmadi",
+            "Da ap dung, chua kiem chung",
         ],
         ActivityBlocked => [
             "Blocked",
@@ -7642,6 +8355,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zablokirovano",
             "Blockiert",
             "Engellendi",
+            "Bi chan",
         ],
         ActivityCancelled => [
             "Cancelled",
@@ -7653,6 +8367,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otmeneno",
             "Abgebrochen",
             "Iptal edildi",
+            "Da huy",
         ],
         ActivityFailed => [
             "Failed",
@@ -7664,6 +8379,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sboy",
             "Fehlgeschlagen",
             "Basarisiz",
+            "That bai",
         ],
         ActivityKey => [
             "Key press",
@@ -7675,6 +8391,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nazhatie klavishi",
             "Tastendruck",
             "Tus basimi",
+            "Nhan phim",
         ],
         ActivityText => [
             "Text entry",
@@ -7686,9 +8403,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vvod teksta",
             "Texteingabe",
             "Metin girisi",
+            "Nhap van ban",
         ],
         ActivityClick => [
             "Click", "Dianji", "Kurikku", "Keullik", "Clic", "Clique", "Klik", "Klick", "Tiklama",
+            "Nhap chuot",
         ],
         ActivityScroll => [
             "Scroll",
@@ -7700,6 +8419,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Prokrutka",
             "Scrollen",
             "Kaydirma",
+            "Cuon",
         ],
         ActivityWait => [
             "Wait",
@@ -7711,6 +8431,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ozhidanie",
             "Warten",
             "Bekleme",
+            "Cho",
         ],
         ActivityInspect => [
             "Inspect",
@@ -7722,6 +8443,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Osmotr",
             "Pruefen",
             "Inceleme",
+            "Kiem tra",
         ],
         ActivityLaunch => [
             "Open target",
@@ -7733,6 +8455,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkryt tsel",
             "Ziel oeffnen",
             "Hedefi ac",
+            "Mo dich",
         ],
         ActivityReplay => [
             "Replay trace",
@@ -7744,6 +8467,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Povtorit sled",
             "Spur abspielen",
             "Izi tekrar oynat",
+            "Phat lai ban ghi",
         ],
         ActivityNoGeometry => [
             "This run has no spatial steps to draw.",
@@ -7755,6 +8479,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "V etom zapuske net koordinatnykh shagov.",
             "Dieser Lauf enthaelt keine raeumlichen Schritte.",
             "Bu calismada cizilecek uzamsal adim yok.",
+            "Lan chay nay khong co buoc khong gian de ve.",
         ],
         ActivityTraceMissing => [
             "That trace is no longer available.",
@@ -7766,6 +8491,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Etot sled bolshe nedostupen.",
             "Diese Spur ist nicht mehr verfuegbar.",
             "Bu iz artik kullanilamiyor.",
+            "Ban ghi do khong con nua.",
         ],
         ActivityReplayUnavailable => [
             "Visual replay is unavailable on this screen.",
@@ -7777,9 +8503,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vizualnyy povtor nedvostupen na etom ekrane.",
             "Visuelle Wiedergabe auf diesem Bildschirm nicht verfuegbar.",
             "Gorsel tekrar bu ekranda kullanilamiyor.",
+            "Khong the phat lai hinh anh tren man hinh nay.",
         ],
         UsageCost => [
             "Cost", "Feiyong", "Hiyou", "Biyong", "Costo", "Custo", "Stoimost", "Kosten", "Maliyet",
+            "Chi phi",
         ],
         UsageSubtotal => [
             "{amount} plus unknown",
@@ -7791,6 +8519,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "{amount} i neizvestno",
             "{amount} plus unbekannt",
             "{amount} arti bilinmeyen",
+            "{amount} cong phan chua ro",
         ],
         UsageRecords => [
             "Records",
@@ -7802,6 +8531,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapisi",
             "Eintraege",
             "Kayitlar",
+            "Ban ghi",
         ],
         UsageInput => [
             "Input tokens",
@@ -7813,6 +8543,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vkhodnye tokeny",
             "Eingabe-Tokens",
             "Girdi tokenlari",
+            "Token dau vao",
         ],
         UsageOutput => [
             "Output tokens",
@@ -7824,6 +8555,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vykhodnye tokeny",
             "Ausgabe-Tokens",
             "Cikti tokenlari",
+            "Token dau ra",
         ],
         UsageTextIn => [
             "Text input",
@@ -7835,6 +8567,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tekst, vkhod",
             "Texteingabe",
             "Metin girdisi",
+            "Van ban vao",
         ],
         UsageImageIn => [
             "Image input",
@@ -7846,6 +8579,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Izobrazheniya, vkhod",
             "Bildeingabe",
             "Gorsel girdisi",
+            "Hinh anh vao",
         ],
         UsageAudioIn => [
             "Audio input",
@@ -7857,6 +8591,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Audio, vkhod",
             "Audioeingabe",
             "Ses girdisi",
+            "Am thanh vao",
         ],
         UsageTextOut => [
             "Text output",
@@ -7868,6 +8603,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tekst, vykhod",
             "Textausgabe",
             "Metin ciktisi",
+            "Van ban ra",
         ],
         UsageAudioOut => [
             "Audio output",
@@ -7879,6 +8615,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Audio, vykhod",
             "Audioausgabe",
             "Ses ciktisi",
+            "Am thanh ra",
         ],
         UsageCached => [
             "Cached tokens",
@@ -7890,6 +8627,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Iz kesha",
             "Zwischengespeicherte Tokens",
             "Onbelleklenen tokenlar",
+            "Token trong bo nho dem",
         ],
         UsageImagesSent => [
             "Images sent",
@@ -7901,6 +8639,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otpravleno kadrov",
             "Gesendete Bilder",
             "Gonderilen gorseller",
+            "Hinh anh da gui",
         ],
         UsageFramesSkipped => [
             "Frames skipped",
@@ -7912,6 +8651,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Propushcheno kadrov",
             "Uebersprungene Bilder",
             "Atlanan kareler",
+            "Khung hinh da bo qua",
         ],
         UsageBytesAvoided => [
             "Bytes saved",
@@ -7923,6 +8663,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sekonomleno bayt",
             "Gesparte Bytes",
             "Tasarruf edilen bayt",
+            "Byte da tiet kiem",
         ],
         UsageDecisionsSaved => [
             "Decisions saved",
@@ -7934,6 +8675,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sekonomleno proverok",
             "Gesparte Entscheidungen",
             "Tasarruf edilen kararlar",
+            "Quyet dinh da tiet kiem",
         ],
         RecRow => [
             "Screen recording",
@@ -7945,6 +8687,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis ekrana",
             "Bildschirmaufnahme",
             "Ekran kaydi",
+            "Ghi man hinh",
         ],
         RecStart => [
             "Start recording",
@@ -7956,6 +8699,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nachat zapis",
             "Aufnahme starten",
             "Kaydi baslat",
+            "Bat dau ghi",
         ],
         RecStop => [
             "Stop recording",
@@ -7967,6 +8711,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ostanovit zapis",
             "Aufnahme stoppen",
             "Kaydi durdur",
+            "Dung ghi",
         ],
         RecActive => [
             "REC {elapsed}",
@@ -7978,6 +8723,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "REC {elapsed}",
             "AUFN {elapsed}",
             "KAYIT {elapsed}",
+            "REC {elapsed}",
         ],
         RecOff => [
             "Off",
@@ -7989,6 +8735,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vykl.",
             "Aus",
             "Kapali",
+            "Tat",
         ],
         RecUnavailable => [
             "Unavailable",
@@ -8000,6 +8747,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nedostupno",
             "Nicht verfuegbar",
             "Kullanilamiyor",
+            "Khong kha dung",
         ],
         RecIncludeHud => [
             "Include HUD",
@@ -8011,6 +8759,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vklyuchat HUD",
             "HUD einbeziehen",
             "HUD dahil",
+            "Kem HUD",
         ],
         RecDir => [
             "Recordings folder",
@@ -8022,6 +8771,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Papka zapisey",
             "Aufnahmeordner",
             "Kayit klasoru",
+            "Thu muc ban ghi",
         ],
         RecDiskLimit => [
             "Disk limit (MB)",
@@ -8033,6 +8783,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Limit diska (MB)",
             "Speicherlimit (MB)",
             "Disk siniri (MB)",
+            "Gioi han dia (MB)",
         ],
         RecDiskLimitOff => [
             "Unlimited (never auto-deletes)",
@@ -8044,6 +8795,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bez limita (bez avtoudaleniya)",
             "Unbegrenzt (loescht nie automatisch)",
             "Sinirsiz (eski dosyalar silinmez)",
+            "Khong gioi han (khong bao gio tu xoa)",
         ],
         RecDiskFull => [
             "Recording limit reached. Old files kept.",
@@ -8055,6 +8807,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dostignut limit. Starye fayly sokhraneny.",
             "Speicherlimit erreicht. Alte Dateien behalten.",
             "Kayit siniri doldu. Eski dosyalar korundu.",
+            "Da cham gioi han ghi. Giu lai tep cu.",
         ],
         RecNoFfmpeg => [
             "Install system ffmpeg to record on Linux.",
@@ -8066,6 +8819,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dlya zapisi na Linux ustanovite ffmpeg.",
             "Fuer Aufnahmen unter Linux System-ffmpeg installieren.",
             "Linux uzerinde kayit icin sistem ffmpeg paketini kurun.",
+            "Cai ffmpeg cua he thong de ghi hinh tren Linux.",
         ],
         RecProtectedPaused => [
             "Paused for protected input",
@@ -8077,6 +8831,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza pri zashchishchennom vvode",
             "Fuer geschuetzte Eingabe pausiert",
             "Korunan giris nedeniyle duraklatildi",
+            "Da tam dung vi o nhap duoc bao ve",
         ],
         RecCleanUnsupported => [
             "Clean HUD-free recording is unsupported here.",
@@ -8088,6 +8843,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis bez HUD zdes ne podderzhivaetsya.",
             "Aufnahme ohne HUD wird hier nicht unterstuetzt.",
             "HUD icermeyen temiz kayit burada desteklenmiyor.",
+            "Ghi hinh sach khong co HUD khong duoc ho tro tai day.",
         ],
         RecNoticeStarted => [
             "Recording started.",
@@ -8099,6 +8855,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis nachata.",
             "Aufnahme gestartet.",
             "Kayit basladi.",
+            "Da bat dau ghi hinh.",
         ],
         RecNoticeStopped => [
             "Recording saved.",
@@ -8110,6 +8867,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis sokhranena.",
             "Aufnahme gespeichert.",
             "Kayit kaydedildi.",
+            "Da luu ban ghi.",
         ],
         RecNoticeFailed => [
             "Recording failed.",
@@ -8121,6 +8879,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka zapisi.",
             "Aufnahme fehlgeschlagen.",
             "Kayit basarisiz oldu.",
+            "Ghi hinh that bai.",
         ],
         WatchRow => [
             "Watcher",
@@ -8132,6 +8891,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nablyudatel",
             "Beobachter",
             "Izleyici",
+            "Bo theo doi",
         ],
         WatchIdle => [
             "Idle",
@@ -8143,6 +8903,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ozhidanie",
             "Bereit",
             "Bosta",
+            "Dang cho",
         ],
         WatchActive => [
             "Watching",
@@ -8154,6 +8915,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nablyudaet",
             "Beobachtet",
             "Izliyor",
+            "Dang theo doi",
         ],
         WatchMatched => [
             "Matched",
@@ -8165,6 +8927,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sovpadenie",
             "Treffer",
             "Eslesti",
+            "Da khop",
         ],
         WatchLocalOnly => [
             "Local route only",
@@ -8176,6 +8939,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tolko lokalnyy marshrut",
             "Nur lokale Route",
             "Yalnizca yerel rota",
+            "Chi route cuc bo",
         ],
         WatchUnavailable => [
             "Unavailable",
@@ -8187,6 +8951,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nedostupno",
             "Nicht verfuegbar",
             "Kullanilamiyor",
+            "Khong kha dung",
         ],
         DoctorTitle => [
             "DeskDive diagnostics",
@@ -8198,10 +8963,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Diagnostika DeskDive",
             "DeskDive-Diagnose",
             "DeskDive tanilama",
+            "Chan doan DeskDive",
         ],
-        DoctorStatusOk => ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "tamam"],
+        DoctorStatusOk => ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok", "tamam", "ok",],
         DoctorStatusMissing => [
             "missing", "queshi", "fusoku", "nurak", "falta", "ausente", "net", "fehlt", "eksik",
+            "thieu",
         ],
         DoctorFixPrefix => [
             "Fix: {fix}",
@@ -8213,6 +8980,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ispravlenie: {fix}",
             "Loesung: {fix}",
             "Cozum: {fix}",
+            "Khac phuc: {fix}",
         ],
         DoctorCheckDesktop => [
             "Desktop",
@@ -8224,6 +8992,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Rabochiy stol",
             "Desktop",
             "Masaustu",
+            "Desktop",
         ],
         DoctorCheckDisplay => [
             "Display session",
@@ -8235,6 +9004,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Seans displeya",
             "Anzeigesitzung",
             "Ekran oturumu",
+            "Phien hien thi",
         ],
         DoctorCheckDisplayControl => [
             "Display control",
@@ -8246,6 +9016,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Upravlenie displeem",
             "Anzeigesteuerung",
             "Ekran kontrolu",
+            "Dieu khien hien thi",
         ],
         DoctorCheckInputMonitor => [
             "Physical input monitoring",
@@ -8257,6 +9028,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otslezhivanie vvoda",
             "Physische Eingabeueberwachung",
             "Fiziksel girdi izleme",
+            "Theo doi nhap lieu vat ly",
         ],
         DoctorCheckInputInjection => [
             "Input injection",
@@ -8268,6 +9040,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otpravka vvoda",
             "Eingabesteuerung",
             "Girdi enjeksiyonu",
+            "Tiem dau vao",
         ],
         DoctorCheckCaptureExclusion => [
             "Capture exclusion",
@@ -8279,6 +9052,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Isklyuchenie HUD",
             "Aufnahmeausschluss",
             "Yakalama dislamasi",
+            "Loai tru khi chup man hinh",
         ],
         DoctorCheckHudScale => [
             "HUD scale",
@@ -8290,6 +9064,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Masshtab HUD",
             "HUD-Skalierung",
             "HUD olcegi",
+            "Ty le HUD",
         ],
         DoctorCheckMonitor => [
             "Monitor {id}",
@@ -8301,6 +9076,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Monitor {id}",
             "Monitor {id}",
             "Ekran {id}",
+            "Man hinh {id}",
         ],
         DoctorCheckCredentials => [
             "Credentials",
@@ -8312,6 +9088,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Klyuchi dostupa",
             "Zugangsdaten",
             "Kimlik bilgileri",
+            "Thong tin xac thuc",
         ],
         DoctorCheckEndpoint => [
             "Provider endpoint",
@@ -8323,6 +9100,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Adres provaydera",
             "Anbieter-Endpunkt",
             "Saglayici uc noktasi",
+            "Endpoint cua nha cung cap",
         ],
         DoctorCheckRealtimeAuth => [
             "Realtime auth",
@@ -8334,6 +9112,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Avtorizatsiya v realnom vremeni",
             "Echtzeit-Anmeldung",
             "Gercek zamanli dogrulama",
+            "Xac thuc thoi gian thuc",
         ],
         DoctorCheckRecording => [
             "Screen recording",
@@ -8345,6 +9124,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis ekrana",
             "Bildschirmaufnahme",
             "Ekran kaydi",
+            "Ghi man hinh",
         ],
         DoctorDetailAvailable => [
             "available",
@@ -8356,6 +9136,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "dostupno",
             "verfuegbar",
             "kullanilabilir",
+            "kha dung",
         ],
         DoctorDetailUnavailable => [
             "unavailable",
@@ -8367,6 +9148,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "nedostupno",
             "nicht verfuegbar",
             "kullanilamiyor",
+            "khong kha dung",
         ],
         DoctorDetailActive => [
             "active",
@@ -8378,6 +9160,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "aktivno",
             "aktiv",
             "etkin",
+            "dang hoat dong",
         ],
         DoctorDetailPresent => [
             "present",
@@ -8389,6 +9172,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "est",
             "vorhanden",
             "mevcut",
+            "da co",
         ],
         DoctorDetailMissing => [
             "missing",
@@ -8400,6 +9184,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "otsutstvuet",
             "fehlt",
             "eksik",
+            "thieu",
         ],
         DoctorDetailConnected => [
             "connected",
@@ -8411,6 +9196,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "podklyucheno",
             "verbunden",
             "bagli",
+            "da ket noi",
         ],
         CliLabelState => [
             "State",
@@ -8422,10 +9208,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sostoyanie",
             "Status",
             "Durum",
+            "Trang thai",
         ],
         CliLabelPid => [
             "PID",
             "Jinchenghao",
+            "PID",
             "PID",
             "PID",
             "PID",
@@ -8444,6 +9232,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zhurnal",
             "Protokolle",
             "Gunlukler",
+            "Nhat ky",
         ],
         CliLabelHost => [
             "Host",
@@ -8455,9 +9244,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Khost",
             "Host",
             "Ana makine",
+            "May chu",
         ],
         CliLabelPath => [
             "Path", "Lujing", "Pasu", "Gyeongno", "Ruta", "Caminho", "Put", "Pfad", "Yol",
+            "Duong dan",
         ],
         CliLabelChanged => [
             "Changed",
@@ -8469,6 +9260,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Izmeneno",
             "Geaendert",
             "Degisti",
+            "Da thay doi",
         ],
         CliLabelBackup => [
             "Backup",
@@ -8480,6 +9272,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Kopiya",
             "Sicherung",
             "Yedek",
+            "Ban sao luu",
         ],
         CliLabelProfile => [
             "Profile",
@@ -8491,6 +9284,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Profil",
             "Profil",
             "Profil",
+            "Ho so",
         ],
         CliLabelEntries => [
             "Entries",
@@ -8502,9 +9296,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapisi",
             "Eintraege",
             "Girdiler",
+            "Muc",
         ],
         CliLabelRoute => [
             "Route", "Luyou", "Keiro", "Gyeongno", "Ruta", "Rota", "Marshrut", "Route", "Rota",
+            "Route",
         ],
         CliLabelRecording => [
             "Recording",
@@ -8516,6 +9312,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapis",
             "Aufnahme",
             "Kayit",
+            "Ghi hinh",
         ],
         CliLabelElapsed => [
             "Elapsed",
@@ -8527,9 +9324,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dlitelnost",
             "Dauer",
             "Gecen sure",
+            "Da troi qua",
         ],
         CliLabelFile => [
             "File", "Wenjian", "Fairu", "Pail", "Archivo", "Arquivo", "Fayl", "Datei", "Dosya",
+            "Tep",
         ],
         CliLabelDirectory => [
             "Directory",
@@ -8541,9 +9340,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Katalog",
             "Ordner",
             "Dizin",
+            "Thu muc",
         ],
         CliLabelError => [
             "Error", "Cuowu", "Eraa", "Oryu", "Error", "Erro", "Oshibka", "Fehler", "Hata",
+            "Loi",
         ],
         CliLabelDetail => [
             "Detail",
@@ -8555,10 +9356,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Podrobno",
             "Details",
             "Ayrinti",
+            "Chi tiet",
         ],
-        CliLabelYes => ["yes", "shi", "hai", "ye", "si", "sim", "da", "ja", "evet"],
+        CliLabelYes => ["yes", "shi", "hai", "ye", "si", "sim", "da", "ja", "evet", "co",],
         CliLabelNo => [
             "no", "fou", "iie", "aniyo", "no", "nao", "net", "nein", "hayir",
+            "khong",
         ],
         // v0.4.2 (24)
         PausePhysicalInput => [
@@ -8571,6 +9374,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Fizicheskii vvod postavil avtomatizatsiyu na pauzu.",
             "Physische Eingabe hat die Automatisierung pausiert.",
             "Fiziksel girdi otomasyonu duraklatti.",
+            "Dau vao vat ly da tam dung tu dong hoa.",
         ],
         PauseExternalInput => [
             "External input paused automation under opt-in.",
@@ -8582,6 +9386,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vneshnii vvod postavil avtomatizatsiyu na pauzu po nastroike.",
             "Externe Eingabe hat die Automatisierung laut Einstellung pausiert.",
             "Istege bagli ayar kapsaminda harici girdi otomasyonu duraklatti.",
+            "Dau vao ben ngoai da tam dung tu dong hoa theo tuy chon da bat.",
         ],
         PauseMonitorLost => [
             "Physical monitor failed; restore it before resuming.",
@@ -8593,6 +9398,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Monitoring vvoda prervan. Vosstanovite ego pered prodolzheniem.",
             "Eingabeueberwachung unterbrochen. Vor dem Fortsetzen wiederherstellen.",
             "Fiziksel izleyici basarisiz oldu; surdurmeden once geri yukleyin.",
+            "Bo theo doi vat ly bi loi; hay khoi phuc truoc khi tiep tuc.",
         ],
         PauseNoProgress => [
             "Stopped advancing after three ineffective actions.",
@@ -8604,6 +9410,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tri deistviya podryad ne dali rezultata; rabota na pauze.",
             "Nach drei wirkungslosen Aktionen pausiert.",
             "Etkisiz uc islemden sonra ilerleme durduruldu.",
+            "Khong tien trien them sau ba thao tac khong hieu qua.",
         ],
         ReviewFocusChanged => [
             "Active app or focused window changed.",
@@ -8615,6 +9422,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Aktivnoe prilozhenie ili okno izmenilos.",
             "Aktive App oder fokussiertes Fenster hat sich geaendert.",
             "Etkin uygulama veya odaklanan pencere degisti.",
+            "Ung dung dang hoat dong hoac cua so dang focus da thay doi.",
         ],
         ReviewDisplayChanged => [
             "Display geometry, scale, or layout changed.",
@@ -8626,6 +9434,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Parametry, masshtab ili raspolozhenie ekranov izmenilis.",
             "Anzeigegeometrie, Skalierung oder Anordnung geaendert.",
             "Ekran geometrisi, olcegi veya duzeni degisti.",
+            "Hinh hoc, ty le hoac bo cuc hien thi da thay doi.",
         ],
         ReviewTargetChanged => [
             "Target area or drag endpoint changed.",
@@ -8637,6 +9446,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Tselevaya oblast ili tochka peretaskivaniya izmenilas.",
             "Zielbereich oder Zieh-Endpunkt hat sich geaendert.",
             "Hedef alani veya surukleme bitis noktasi degisti.",
+            "Vung dich hoac diem cuoi keo da thay doi.",
         ],
         ReviewEvidenceUnavailable => [
             "Clean baseline or fresh screen frame unavailable.",
@@ -8648,6 +9458,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Chistyi iskhodnyi ili svezhii kadr nedostupen.",
             "Sauberes Referenzbild oder aktueller Frame nicht verfuegbar.",
             "Temiz temel goruntu veya guncel ekran karesi kullanilamiyor.",
+            "Khong co hinh nen sach hoac khung hinh man hinh moi.",
         ],
         ReviewExpired => [
             "This confirmation card expired.",
@@ -8659,6 +9470,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Srok deistviya kartochki podtverzhdeniya istek.",
             "Diese Bestaetigungskarte ist abgelaufen.",
             "Bu onay kartinin suresi doldu.",
+            "The xac nhan nay da het han.",
         ],
         ReviewWithdrawn => [
             "Pending action proposal was withdrawn.",
@@ -8670,6 +9482,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ozhidayushchee predlozhenie deistviya otozvano.",
             "Ausstehender Aktionsvorschlag wurde zurueckgezogen.",
             "Bekleyen islem onerisi geri cekildi.",
+            "De xuat thao tac dang cho da bi rut lai.",
         ],
         ReviewAuthorityLost => [
             "Original grant, epoch, or card is no longer valid.",
@@ -8681,6 +9494,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Iskhodnoe razreshenie, epokha ili kartochka bolshe nedeistvitelny.",
             "Urspruengliche Freigabe, Epoche oder Karte ist nicht mehr gueltig.",
             "Ozgun yetki, donem veya kart artik gecerli degil.",
+            "Quyen duoc cap, epoch hoac the goc khong con hop le.",
         ],
         ReviewEntryBlocked => [
             "Protected or untrusted text entry was blocked.",
@@ -8692,6 +9506,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zashchishchennyi ili nedoverennyi vvod teksta zablokirovan.",
             "Geschuetzte oder nicht vertrauenswuerdige Texteingabe blockiert.",
             "Korunan veya guvenilmeyen metin girisi engellendi.",
+            "Da chan nhap van ban duoc bao ve hoac khong dang tin.",
         ],
         PointingActive => [
             "Pointing (F8 held)",
@@ -8703,6 +9518,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ukazanie (F8 nazhata)",
             "Zeigen (F8 gedrueckt)",
             "Isaret ediliyor (F8 basili)",
+            "Dang chi (giu F8)",
         ],
         ReviewUnknownFocus => [
             "Text target unclear in {application}.",
@@ -8714,6 +9530,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udalos opredelit pole vvoda v {application}.",
             "Textziel in {application} nicht eindeutig erkennbar.",
             "{application} icinde metin hedefi belirsiz.",
+            "Chua ro dich nhap van ban trong {application}.",
         ],
         ShareAnnotationsActive => [
             "Passive annotations shared",
@@ -8725,6 +9542,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vidny tolko passivnye pometki",
             "Passive Markierungen freigegeben",
             "Pasif aciklamalar paylasiliyor",
+            "Da chia se chu thich thu dong",
         ],
         ShareAnnotationsUnavailable => [
             "Cannot isolate passive marks from protected controls.",
@@ -8736,6 +9554,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nelzya otdelit pometki ot zashchishchennykh elementov.",
             "Markierungen lassen sich nicht von geschuetzten Elementen trennen.",
             "Pasif isaretler korunan kontrollerden ayrilamiyor.",
+            "Khong the tach dau thu dong khoi cac dieu khien duoc bao ve.",
         ],
         ReviewStillExport => [
             "Save the displayed source image locally.",
@@ -8747,6 +9566,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sokhranit pokazannyi iskhodnyi snimok lokalno.",
             "Angezeigtes Quellbild lokal speichern.",
             "Goruntulenen kaynak gorseli yerel olarak kaydet.",
+            "Luu hinh nguon dang hien thi tai may nay.",
         ],
         StillExportSaving => [
             "Saving image locally...",
@@ -8758,6 +9578,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sokhranenie snimka...",
             "Bild wird lokal gespeichert...",
             "Gorsel yerel olarak kaydediliyor...",
+            "Dang luu hinh tai may nay...",
         ],
         StillExportSaved => [
             "Image saved locally.",
@@ -8769,6 +9590,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Snimok sokhranen lokalno.",
             "Bild lokal gespeichert.",
             "Gorsel yerel olarak kaydedildi.",
+            "Da luu hinh tai may nay.",
         ],
         StillExportFailed => [
             "Local image save failed.",
@@ -8780,6 +9602,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne udalos sokhranit snimok lokalno.",
             "Lokales Speichern des Bildes fehlgeschlagen.",
             "Yerel gorsel kaydi basarisiz oldu.",
+            "Luu hinh tai may nay that bai.",
         ],
         StillExportUnavailable => [
             "Export folder or visible local notice is unavailable.",
@@ -8791,6 +9614,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Papka sokhraneniya ili vidimoe lokalnoe uvedomlenie nedostupny.",
             "Zielordner oder sichtbarer lokaler Hinweis nicht verfuegbar.",
             "Disa aktarma klasoru veya gorunur yerel bildirim kullanilamiyor.",
+            "Thu muc xuat hoac thong bao cuc bo dang hien thi khong kha dung.",
         ],
         BrainUnavailable => [
             "This request requires a configured Brain model.",
@@ -8802,6 +9626,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dlya etogo zaprosa trebuetsya nastroennaya osnovnaya model.",
             "Diese Anfrage erfordert ein konfiguriertes Brain-Modell.",
             "Bu istek icin yapilandirilmis bir Beyin modeli gereklidir.",
+            "Yeu cau nay can mot model Bo nao da duoc cau hinh.",
         ],
         DoctorCheckRemoteDesktop => [
             "Remote desktop devices",
@@ -8813,6 +9638,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ustroistva udalennogo rabochego stola",
             "Remote-Desktop-Geraete",
             "Uzak masaustu aygitlari",
+            "Thiet bi desktop tu xa",
         ],
         DoctorDetailDeviceTypes => [
             "advertised devices: {devices} (passive query only)",
@@ -8824,9 +9650,11 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "dostupnye ustroistva: {devices} (tolko chtenie)",
             "gemeldete Geraete: {devices} (nur lesende Abfrage)",
             "duyurulan aygitlar: {devices} (yalnizca pasif sorgu)",
+            "thiet bi duoc thong bao: {devices} (chi truy van thu dong)",
         ],
         FrameTapLiveBadge => [
             "LIVE", "Shishi", "Kyouyu", "Gongyu", "VIVO", "VIVO", "EFIR", "LIVE", "CANLI",
+            "LIVE",
         ],
         FrameTapSharing => [
             "Sharing clean frames locally",
@@ -8838,6 +9666,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Lokalnyi obmen chistymi kadrami",
             "Lokale Freigabe sauberer Bilder",
             "Temiz kareler yerel olarak paylasiliyor",
+            "Dang chia se khung hinh sach tai may nay",
         ],
         FrameTapRevoked => [
             "Local frame sharing stopped",
@@ -8849,6 +9678,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Lokalnyi obmen kadrami ostanovlen",
             "Lokale Bildfreigabe gestoppt",
             "Yerel kare paylasimi durduruldu",
+            "Da dung chia se khung hinh cuc bo",
         ],
         ExternalWorking => [
             "External client working",
@@ -8860,6 +9690,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vneshnii klient rabotaet",
             "Externer Client arbeitet",
             "Harici istemci calisiyor",
+            "Client ben ngoai dang lam viec",
         ],
         ExternalHeld => [
             "Input held",
@@ -8871,6 +9702,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vvod uderzhivaetsya",
             "Eingabe gehalten",
             "Girdi basili tutuluyor",
+            "Dau vao dang bi giu",
         ],
         ExternalReleasePending => [
             "Waiting for input release",
@@ -8882,6 +9714,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ozhidanie osvobozhdeniya vvoda",
             "Warten auf Eingabefreigabe",
             "Girdinin birakilmasi bekleniyor",
+            "Dang cho tha dau vao",
         ],
         HudAutoHidden => [
             "Overlay hidden; trusted confirmation unavailable",
@@ -8893,6 +9726,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Sloi skryt; lokalnoe podtverzhdenie nedostupno",
             "Overlay ausgeblendet; lokale Bestaetigung nicht verfuegbar",
             "Katman gizlendi; guvenilir onay kullanilamiyor",
+            "Lop phu dang an; xac nhan tin cay khong kha dung",
         ],
         CompanionConnected => [
             "Companion connected",
@@ -8904,6 +9738,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Kompanon podklyuchen",
             "Begleitdienst verbunden",
             "Eslikci baglandi",
+            "Ban dong hanh da ket noi",
         ],
         CompanionDisconnected => [
             "Companion disconnected",
@@ -8915,6 +9750,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Kompanon otklyuchen",
             "Begleitdienst getrennt",
             "Eslikci baglantisi kesildi",
+            "Ban dong hanh da ngat ket noi",
         ],
         SpeechGateOpen => [
             "Voice forwarding open",
@@ -8926,6 +9762,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peredacha rechi otkryta",
             "Sprachweiterleitung offen",
             "Ses aktarimi acik",
+            "Chuyen tiep giong noi dang mo",
         ],
         SpeechGateClosed => [
             "Voice forwarding closed",
@@ -8937,6 +9774,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peredacha rechi zakryta",
             "Sprachweiterleitung geschlossen",
             "Ses aktarimi kapali",
+            "Chuyen tiep giong noi dang dong",
         ],
         SpeechGateStale => [
             "Voice forwarding paused (signal expired)",
@@ -8948,6 +9786,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Peredacha rechi priostanovlena (signal ustarel)",
             "Sprachweiterleitung pausiert (Signal abgelaufen)",
             "Ses aktarimi duraklatildi (sinyal suresi doldu)",
+            "Chuyen tiep giong noi da tam dung (tin hieu da het han)",
         ],
         PolicyAppNotAllowed => [
             "Blocked by policy: app is not on the allowlist",
@@ -8959,6 +9798,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: prilozhenie ne v spiske razreshennykh",
             "Durch Richtlinie blockiert: App nicht freigegeben",
             "Politika nedeniyle engellendi: uygulama izin listesinde degil",
+            "Bi chan boi chinh sach: ung dung khong nam trong danh sach cho phep",
         ],
         PolicyUrlHostNotAllowed => [
             "Blocked by policy: host is not on the allowlist",
@@ -8970,6 +9810,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: khost ne v spiske razreshennykh",
             "Durch Richtlinie blockiert: Host nicht freigegeben",
             "Politika nedeniyle engellendi: ana bilgisayar izin listesinde degil",
+            "Bi chan boi chinh sach: may chu khong nam trong danh sach cho phep",
         ],
         PolicyActionNotAllowed => [
             "Blocked by policy: action is not allowed",
@@ -8981,6 +9822,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: deistvie zapreshcheno",
             "Durch Richtlinie blockiert: Aktion nicht erlaubt",
             "Politika nedeniyle engellendi: bu isleme izin verilmiyor",
+            "Bi chan boi chinh sach: thao tac khong duoc phep",
         ],
         PolicyIdentityUnavailable => [
             "Blocked by policy: target identity could not be verified",
@@ -8992,6 +9834,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: ne udalos proverit tsel",
             "Durch Richtlinie blockiert: Zielidentitaet nicht pruefbar",
             "Politika nedeniyle engellendi: hedef kimligi dogrulanamadi",
+            "Bi chan boi chinh sach: khong the xac minh danh tinh dich",
         ],
         PolicyProtectedEntry => [
             "Blocked by policy: protected input field is active",
@@ -9003,6 +9846,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: aktivno zashchishchennoe pole vvoda",
             "Durch Richtlinie blockiert: geschuetztes Eingabefeld aktiv",
             "Politika nedeniyle engellendi: korunan giris alani etkin",
+            "Bi chan boi chinh sach: o nhap duoc bao ve dang hoat dong",
         ],
         PolicyEntryEvidenceRequired => [
             "Blocked by policy: input field safety check is unavailable",
@@ -9014,6 +9858,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: net podtverzhdeniya bezopasnosti polya vvoda",
             "Durch Richtlinie blockiert: Eingabefeld nicht verifiziert",
             "Politika nedeniyle engellendi: giris alani guvenlik kontrolu kullanilamiyor",
+            "Bi chan boi chinh sach: kiem tra an toan o nhap khong kha dung",
         ],
         PolicyExternalDenied => [
             "Blocked by external policy evaluator",
@@ -9025,6 +9870,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno vneshnei proverkoi politiki",
             "Durch externen Richtlinienpruefer blockiert",
             "Harici politika degerlendiricisi tarafindan engellendi",
+            "Bi chan boi bo danh gia chinh sach ben ngoai",
         ],
         PolicyEvaluatorUnavailable => [
             "Blocked by policy: external evaluator is unavailable",
@@ -9036,6 +9882,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: vneshnyaya proverka nedostupna",
             "Durch Richtlinie blockiert: externer Pruefer nicht verfuegbar",
             "Politika nedeniyle engellendi: harici degerlendirici kullanilamiyor",
+            "Bi chan boi chinh sach: bo danh gia ben ngoai khong kha dung",
         ],
         PolicyExpired => [
             "Blocked by policy: decision expired before dispatch",
@@ -9047,6 +9894,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno politikoi: reshenie ustarelo do vypolneniya",
             "Durch Richtlinie blockiert: Entscheidung vor Ausfuehrung abgelaufen",
             "Politika nedeniyle engellendi: karar gonderilmeden once suresi doldu",
+            "Bi chan boi chinh sach: quyet dinh da het han truoc khi gui di",
         ],
         PolicyReviewActionRestricted => [
             "Review required: action restricted by policy",
@@ -9058,6 +9906,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nuzhna proverka: deistvie ogranicheno politikoi",
             "Pruefung noetig: Aktion durch Richtlinie eingeschraenkt",
             "Inceleme gerekli: islem politika tarafindan kisitlandi",
+            "Can xem xet: thao tac bi chinh sach han che",
         ],
         PolicyReviewEvaluatorRequested => [
             "Review required: requested by external evaluator",
@@ -9069,6 +9918,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Nuzhna proverka: zaprosheno vneshnei proverkoi",
             "Pruefung noetig: vom externen Pruefer angefordert",
             "Inceleme gerekli: harici degerlendirici inceleme istedi",
+            "Can xem xet: bo danh gia ben ngoai yeu cau",
         ],
         LogClientOverrideNotice => [
             "Logging settings apply to this client. The running daemon keeps its current settings.",
@@ -9080,6 +9930,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Parametry zhurnala deistvuyut tolko dlya etogo klienta. Rabotayushchii demon sokhranyaet tekushchie nastroiki.",
             "Die Protokolleinstellungen gelten nur fuer diesen Client. Der laufende Daemon behaelt seine bisherigen Einstellungen.",
             "Gunluk ayarlari bu istemciye uygulanir. Calisan arka plan servisi mevcut ayarlarini korur.",
+            "Cai dat ghi nhat ky ap dung cho client nay. Daemon dang chay giu nguyen cai dat hien tai cua no.",
         ],
         StatusPausedError => [
             "Paused after runtime error",
@@ -9091,6 +9942,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza posle oshibki vypolneniya",
             "Nach Laufzeitfehler pausiert",
             "Calisma zamani hatasindan sonra duraklatildi",
+            "Da tam dung sau loi thoi gian chay",
         ],
         StatusPausedErrorShort => [
             "Error pause",
@@ -9102,6 +9954,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza oshibki",
             "Fehlerpause",
             "Hata duraklamasi",
+            "Tam dung do loi",
         ],
         DoctorCheckRoutedReachability => [
             "Routed reachability",
@@ -9113,6 +9966,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dostupnost marshruta",
             "Routen-Erreichbarkeit",
             "Yonlendirilmis erisilebilirlik",
+            "Kha nang tiep can qua route",
         ],
         DoctorCheckHttpAuth => [
             "HTTP authentication",
@@ -9124,6 +9978,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Autentifikatsiya HTTP",
             "HTTP-Authentifizierung",
             "HTTP kimlik dogrulamasi",
+            "Xac thuc HTTP",
         ],
         DoctorCheckCatalog => [
             "Model catalog",
@@ -9135,6 +9990,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Katalog modelei",
             "Modellkatalog",
             "Model katalogu",
+            "Danh muc model",
         ],
         DoctorCheckModelCapability => [
             "Model capability",
@@ -9146,6 +10002,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vozmozhnosti modeli",
             "Modellfaehigkeit",
             "Model yetenegi",
+            "Kha nang cua model",
         ],
         DoctorDetailAuthenticated => [
             "Authenticated",
@@ -9157,6 +10014,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Autentifitsirovano",
             "Authentifiziert",
             "Dogrulandi",
+            "Da xac thuc",
         ],
         DoctorDetailRejected => [
             "Rejected",
@@ -9168,6 +10026,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Otkloneno",
             "Abgelehnt",
             "Reddedildi",
+            "Da bi tu choi",
         ],
         DoctorDetailKeyless => [
             "No credential required",
@@ -9179,6 +10038,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Uchetnye dannye ne trebuyutsya",
             "Keine Zugangsdaten noetig",
             "Kimlik bilgisi gerekmiyor",
+            "Khong can thong tin xac thuc",
         ],
         DoctorDetailUnknown => [
             "Unknown",
@@ -9190,6 +10050,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Neizvestno",
             "Unbekannt",
             "Bilinmiyor",
+            "Khong ro",
         ],
         DoctorDetailNotApplicable => [
             "Not applicable",
@@ -9201,6 +10062,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Neprimenimo",
             "Nicht zutreffend",
             "Uygulanamaz",
+            "Khong ap dung",
         ],
         DoctorDetailListed => [
             "Listed",
@@ -9212,6 +10074,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "V spiske",
             "Aufgefuehrt",
             "Listelendi",
+            "Co trong danh muc",
         ],
         DoctorDetailNotListed => [
             "Not listed",
@@ -9223,6 +10086,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Net v spiske",
             "Nicht aufgefuehrt",
             "Listelenmedi",
+            "Khong co trong danh muc",
         ],
         DoctorDetailSessionAccepted => [
             "Session accepted",
@@ -9234,6 +10098,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Seans prinyat",
             "Sitzung akzeptiert",
             "Oturum kabul edildi",
+            "Phien da duoc chap nhan",
         ],
         DoctorDetailSessionFailed => [
             "Session failed",
@@ -9245,6 +10110,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Oshibka seansa",
             "Sitzung fehlgeschlagen",
             "Oturum basarisiz",
+            "Phien that bai",
         ],
         CliLabelMicrophones => [
             "Microphones",
@@ -9256,6 +10122,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Mikrofony",
             "Mikrofone",
             "Mikrofonlar",
+            "Micro",
         ],
         CliLabelDevice => [
             "Device",
@@ -9267,6 +10134,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ustroistvo",
             "Geraet",
             "Aygit",
+            "Thiet bi",
         ],
         CliLabelDeviceId => [
             "Device ID",
@@ -9278,6 +10146,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "ID ustroistva",
             "Geraete-ID",
             "Aygit kimligi",
+            "ID thiet bi",
         ],
         CliLabelSampleRateHz => [
             "Sample rate (Hz)",
@@ -9289,10 +10158,12 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Chastota (Hz)",
             "Abtastrate (Hz)",
             "Ornekleme hizi (Hz)",
+            "Tan so lay mau (Hz)",
         ],
         CliLabelPackets => [
             "Packets", "Shujubao", "Paketto", "Paekit", "Paquetes", "Pacotes", "Pakety", "Pakete",
             "Paketler",
+            "Goi tin",
         ],
         CliLabelPeak => [
             "Peak",
@@ -9304,6 +10175,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pik",
             "Spitzenwert",
             "Tepe",
+            "Dinh",
         ],
         AppScopeUnrestricted => [
             "Unrestricted apps",
@@ -9315,6 +10187,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Bez ogranicheniya",
             "Apps unbegrenzt",
             "Kisitsiz uygulamalar",
+            "Ung dung khong gioi han",
         ],
         AppScopeDenylist => [
             "Denylist",
@@ -9326,6 +10199,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Spisok zapretov",
             "Sperrliste",
             "Yasak listesi",
+            "Danh sach chan",
         ],
         AppScopeAllowlist => [
             "Allowlist",
@@ -9337,6 +10211,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Spisok razreshenii",
             "Freigabeliste",
             "Izin listesi",
+            "Danh sach cho phep",
         ],
         AppScopeAllowlistAndDenylist => [
             "Allow and deny lists",
@@ -9348,6 +10223,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Razresheniya i zaprety",
             "Freigabe und Sperre",
             "Izin ve yasak listeleri",
+            "Danh sach cho phep va chan",
         ],
         ReviewLocalResumeRequired => [
             "Paused after unattended run or protected entry. Resume on the Owner local UI or console.",
@@ -9359,6 +10235,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza. Vozobnovite v lokalnom okne ili konsoli osnovnogo processa.",
             "Pausiert. Lokal auf Oberflaeche oder Konsole des Hauptprozesses fortsetzen.",
             "Gozetimsiz calisma veya korunan giris sonrasinda duraklatildi. Sahip yerel arayuzunden veya konsolundan surdurun.",
+            "Da tam dung sau lan chay khong giam sat hoac o nhap duoc bao ve. Hay tiep tuc tren giao dien cuc bo hoac console cua Owner.",
         ],
         HandoffPendingNotice => [
             "Protected input detected. Automation paused. Stopping screen sharing and recording, wait before typing credentials.",
@@ -9370,6 +10247,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zashchishchennoe pole. Pauza. Ostanavlivaetsya translyaciya i zapis, podozhdite pered vvodom.",
             "Geschuetztes Feld erkannt. Pausiert. Freigabe und Aufnahme stoppen, bitte kurz warten.",
             "Korunan giris algilandi. Otomasyon duraklatildi. Ekran paylasimi ve kayit durduruluyor; kimlik bilgilerini yazmadan once bekleyin.",
+            "Da phat hien o nhap duoc bao ve. Tu dong hoa da tam dung. Dang dung chia se man hinh va ghi hinh, hay cho truoc khi nhap thong tin xac thuc.",
         ],
         HandoffReadyNotice => [
             "Automated input is blocked and sharing and recording are stopped. Enter credentials directly in the target app, then resume locally after leaving the sensitive screen.",
@@ -9381,6 +10259,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vvod zablokirovan, translyaciya i zapis ostanovleny. Vvedite dannye v prilozhenii i vozobnovite lokalno.",
             "Eingabe blockiert, Freigabe und Aufnahme gestoppt. In der App eingeben und danach lokal fortsetzen.",
             "Otomatik girdi engellendi; paylasim ve kayit durduruldu. Kimlik bilgilerini dogrudan hedef uygulamaya girin, hassas ekrandan ayrildiktan sonra yerel olarak surdurun.",
+            "Thao tac nhap tu dong da bi chan; chia se va ghi hinh da dung.",
         ],
         HandoffStopFailedNotice => [
             "Automation paused, but not all screen capture could be confirmed stopped. Stop recording or sharing manually before entering credentials.",
@@ -9392,6 +10271,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pauza, no ne podtverzhdena ostanovka vseh kanalov zahvata. Ostanovite zapis i translyaciyu vruchnuyu.",
             "Pausiert, aber nicht jede Aufnahme wurde sicher gestoppt. Vor der Eingabe manuell beenden.",
             "Otomasyon duraklatildi, ancak tum ekran yakalama akislarinin durdugu dogrulanamadi. Kimlik bilgilerini girmeden once kaydi veya paylasimi elle durdurun.",
+            "Tu dong hoa da tam dung, nhung chua xac nhan duoc moi hinh chup man hinh da dung. Hay dung ghi hinh hoac chia se thu cong truoc khi nhap thong tin xac thuc.",
         ],
         TuiClientConfigPath => [
             "Client config",
@@ -9403,6 +10283,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Konfiguraciya klienta",
             "Client-Konfiguration",
             "Istemci yapilandirmasi",
+            "Cau hinh client",
         ],
         ShellDestination => [
             "Destination",
@@ -9414,6 +10295,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Naznachenie",
             "Ziel",
             "Hedef",
+            "Dich den",
         ],
         ShellLocalBrain => [
             "Local brain",
@@ -9425,6 +10307,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Lokalniy mozg",
             "Lokales Modell",
             "Yerel beyin",
+            "Bo nao cuc bo",
         ],
         ShellAgentShell => [
             "Agent shell",
@@ -9436,6 +10319,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Obolochka agenta",
             "Agenten-Shell",
             "Ajan kabugu",
+            "Shell cua agent",
         ],
         ShellAssistant => [
             "Assistant",
@@ -9447,6 +10331,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Assistent",
             "Assistent",
             "Asistan",
+            "Tro ly",
         ],
         ShellRelayUnsupported => [
             "This shell does not support model relay.",
@@ -9458,6 +10343,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Obolochka ne podderzhivaet retranslyatsiyu zaprosov.",
             "Diese Shell unterstuetzt keine Modellweiterleitung.",
             "Bu kabuk model aktarimini desteklemiyor.",
+            "Shell nay khong ho tro chuyen tiep model.",
         ],
         ShellRelayUnconfigured => [
             "Choose a model profile for shell relay.",
@@ -9469,6 +10355,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Vyberite profil modeli dlya retranslyatsii.",
             "Modellprofil fuer die Shell-Weiterleitung waehlen.",
             "Aktarim icin bir model profili secin.",
+            "Hay chon mot ho so model cho chuyen tiep shell.",
         ],
         ShellRelayRequiresTurnHttp => [
             "Shell relay needs a turn-based HTTP model.",
@@ -9480,6 +10367,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Dlya retranslyatsii nuzhna poshagovaya model HTTP.",
             "Die Shell benoetigt ein rundenbasiertes HTTP-Modell.",
             "Aktarim icin tur tabanli bir HTTP modeli gerekir.",
+            "Chuyen tiep shell can model HTTP theo luot.",
         ],
         ShellRelayUnsupportedDialect => [
             "This shell and model profile use incompatible request formats.",
@@ -9491,6 +10379,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Formaty zaprosov obolochki i modeli nesovmestimy.",
             "Anfrageformate von Shell und Modell sind inkompatibel.",
             "Kabuk ve modelin istek bicimleri uyumsuz.",
+            "Shell nay va ho so model dung dinh dang yeu cau khong tuong thich.",
         ],
         ShellRelayMissingCredential => [
             "Set up the credentials for the shell relay model profile.",
@@ -9502,6 +10391,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ukazhite uchetnye dannye modeli dlya retranslyatsii.",
             "Zugangsdaten fuer das Weiterleitungsprofil einrichten.",
             "Aktarim modeli icin kimlik bilgilerini ayarlayin.",
+            "Hay thiet lap thong tin xac thuc cho ho so model dung cho chuyen tiep shell.",
         ],
         ShellContinuousBackend => [
             "This backend runs a continuous realtime session. Run it directly in DeskDive's native mode, or choose a turn-based HTTP model profile for shell relay.",
@@ -9513,6 +10403,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Server podderzhivaet nepreryvnyy seans. Ispolzuyte nativnyy rezhim DeskDive ili poshagovyy profil HTTP dlya retranslyatsii.",
             "Dieses System haelt eine Echtzeitsitzung offen. Nutzen Sie es direkt im nativen Modus von DeskDive oder waehlen Sie ein rundenbasiertes HTTP-Profil fuer die Shell.",
             "Bu hizmet surekli bir gercek zamanli oturum yurutur. DeskDive yerel modunda kullanin veya aktarim icin tur tabanli bir HTTP profili secin.",
+            "Backend nay chay mot phien thoi gian thuc lien tuc. Hay chay truc tiep o che do goc cua DeskDive, hoac chon ho so model HTTP theo luot cho chuyen tiep shell.",
         ],
         PromptChecking => [
             "Start unconfirmed. Checking the original request.",
@@ -9524,6 +10415,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Zapusk ne podtverzhden. Proveryaem iskhodnyy zapros.",
             "Start unbestaetigt. Urspruengliche Anfrage wird geprueft.",
             "Baslangic onaylanmadi. Ilk istek denetleniyor.",
+            "Chua xac nhan da bat dau. Dang kiem tra yeu cau goc.",
         ],
         ShellScopeDisclosure => [
             "DeskDive reviews and interrupts desktop actions sent through its MCP tools. The agent's own shell, files and other tools follow its own permissions.",
@@ -9535,6 +10427,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "DeskDive proveryayet i preryvayet tolko deystviya na rabochem stole cherez svoi instrumenty MCP. Obolochka, fayly i prochie instrumenty agenta ispolzuyut ego sobstvennye razresheniya.",
             "DeskDive prueft und unterbricht nur Desktop-Aktionen ueber seine MCP-Werkzeuge. Shell, Dateien und andere Werkzeuge des Agenten folgen dessen eigenen Berechtigungen.",
             "DeskDive, MCP araclari uzerinden gonderilen masaustu islemlerini inceler ve keser. Ajanin kendi kabugu, dosyalari ve diger araclari kendi izinlerini izler.",
+            "DeskDive xem xet va ngat cac thao tac desktop gui qua cong cu MCP cua no. Shell, tep va cong cu khac cua agent tuan theo quyen rieng cua agent.",
         ],
         SpeechNotAddressed => [
             "Not addressed to DeskDive",
@@ -9546,6 +10439,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Ne obrashcheno k DeskDive",
             "Nicht an DeskDive gerichtet",
             "DeskDive ile ilgili degil",
+            "Khong noi voi DeskDive",
         ],
         DoctorCheckSupervisedActions => [
             "Supervised actions",
@@ -9557,6 +10451,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Kontroliruemye deystviya",
             "Ueberwachte Aktionen",
             "Denetimli eylemler",
+            "Thao tac co giam sat",
         ],
         McpMotionExemptActive => [
             "Pure pointer motion exempt during MCP Grant",
@@ -9568,6 +10463,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Chistoe dvizhenie kursora isklyucheno na vremya razresheniya MCP",
             "Reine Zeigerbewegung waehrend MCP-Freigabe ausgenommen",
             "MCP izni sirasinda yalnizca isaretci hareketi muaf",
+            "Chuyen dong con tro thuan duoc mien trong thoi gian cap quyen MCP",
         ],
         ObservationAllowlistActive => [
             "Observation allowlist active (desktop and taskbar default off)",
@@ -9579,6 +10475,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Spisok nablyudeniya aktiven (rabochiy stol i panel zadach vyklyucheny)",
             "Beobachtungs-Positivliste aktiv (Desktop und Taskleiste aus)",
             "Gozlem izin listesi etkin (masaustu ve gorev cubugu kapali)",
+            "Danh sach cho phep quan sat dang hoat dong (desktop va thanh tac vu mac dinh tat)",
         ],
         ObservationCoverageIncomplete => [
             "Observation coverage incomplete on this platform. Capture withheld.",
@@ -9590,6 +10487,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Pokrytie nablyudeniya nepolno na etoy platforme. Zakhvat priostanovlen.",
             "Beobachtungsabdeckung unvollstaendig. Aufnahme zurueckgehalten.",
             "Bu platformda gozlem kapsami eksik. Yakalama bekletildi.",
+            "Pham vi quan sat khong day du tren nen tang nay. Da giu lai hinh chup.",
         ],
         DisplaySwitchedNotice => [
             "Display changed. Refresh observations before acting.",
@@ -9601,6 +10499,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Displey izmenilsya. Obnovite nablyudenie pered deystviem.",
             "Bildschirm gewechselt. Vor dem Handeln neu beobachten.",
             "Ekran degisti. Eylemden once yeniden gozlemleyin.",
+            "Man hinh da thay doi. Hay lam moi quan sat truoc khi thao tac.",
         ],
         AudioTopologyIsolated => [
             "Audio topology verified isolated. Energy echo check bypassed.",
@@ -9612,6 +10511,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Audiotopologiya izolirovana. Podavlenie eha po energii otklyucheno.",
             "Audiotopologie als isoliert bestaetigt. Energie-Echounterdrueckung aus.",
             "Ses topolojisi izole dogrulandi. Enerji yanki bastirmasi atlandi.",
+            "Da xac minh cau truc am thanh tach biet. Da bo qua kiem tra tieng vong theo nang luong.",
         ],
         AudioTopologyConservative => [
             "Audio topology unverified. Conservative echo suppression active.",
@@ -9623,6 +10523,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Audiotopologiya ne podtverzhdena. Konservativnoe podavlenie eha aktivno.",
             "Audiotopologie unbestaetigt. Konservative Echounterdrueckung aktiv.",
             "Ses topolojisi dogrulanmadi. Korumali yanki bastirmasi etkin.",
+            "Dang bat khu tieng vong o che do than trong.",
         ],
         SpeechEotFallbackNotice => [
             "End-of-turn detector fell back to silence timer.",
@@ -9634,6 +10535,7 @@ pub fn lookup_ascii(locale: Locale, key: MsgKey) -> &'static str {
             "Detektor kontsa frazy pereklyuchilsya na taymer tishiny.",
             "Sprechende-Erkennung auf Stille-Timer zurueckgefallen.",
             "Konusma sonu algilama sessizlik zamanlayicisina dustu.",
+            "Bo phat hien ket thuc luot noi da chuyen sang bo hen gio im lang.",
         ],
     };
     rows[col(locale)]

@@ -12,7 +12,7 @@ DeskDive aims to remain usable across keyboard-only terminals, assistive environ
 
 ## Languages, contrast, and text rendering
 
-- DeskDive supports 9 UI locales: English (`en`), Simplified Chinese (`zh-CN`), Japanese (`ja`), Korean (`ko`), Spanish (`es`), Brazilian Portuguese (`pt-BR`), Russian (`ru`), German (`de`), and Turkish (`tr`).
+- DeskDive supports 10 UI locales: English (`en`), Simplified Chinese (`zh-CN`), Japanese (`ja`), Korean (`ko`), Spanish (`es`), Brazilian Portuguese (`pt-BR`), Russian (`ru`), German (`de`), Turkish (`tr`), and Vietnamese (`vi`).
 - The terminal console respects `NO_COLOR`, provides printable ASCII fallbacks for limited consoles (such as Windows `conhost`), and reflows cleanly at narrow widths (including 79 columns).
 - Desktop HUD scaling honors display DPI and user scale settings (`[ui] hud_scale` from `0.5` to `3.0`).
 - HUD chrome provides high-contrast visual states on both light and dark wallpapers, and `Stop` stays at a fixed position during voice-preview updates.

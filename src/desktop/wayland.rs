@@ -1776,26 +1776,19 @@ impl DesktopBackend for WaylandDesktop {
             }))
     }
 
-    // Hyprland can attest focus and pointer hit with read-only hyprctl
-    // queries. Other compositors stay fail-closed. This does not inject input.
-    fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
-        let target = target.clone();
-        Box::pin(async move {
-            tokio::task::spawn_blocking(move || hyprland::preflight(&target))
-                .await
-                .unwrap_or(CheckResult::Unavailable)
-        })
+    // Focused-window metadata is for observations only. A guarded workflow
+    // must not query hyprctl per step, so Hyprland stays fail-closed here.
+    // `deskdive doctor` still runs the one-shot read-only probe.
+    fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(std::future::ready(CheckResult::Unavailable))
     }
 
     fn wayland_evidence(&self) -> Option<WaylandEvidence> {
-        let mut proof = self
-            .input_driver()
-            .map(|input| input.supervised_evidence())
-            .unwrap_or_default();
-        if hyprland::detected() && hyprland::snapshot_ready() {
-            proof.focus_and_hit_ownership = true;
-        }
-        Some(proof)
+        Some(
+            self.input_driver()
+                .map(|input| input.supervised_evidence())
+                .unwrap_or_default(),
+        )
     }
 
     fn capabilities(&self) -> Capabilities {

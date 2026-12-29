@@ -1,7 +1,9 @@
 //! Read-only compositor metadata. No dispatchers, pointer probes or X11 state.
+#[cfg(test)]
+use super::{CheckResult, TargetBinding};
 use super::{
-    CheckResult, LogicalOutput, Rect, TargetBinding, VisibleWindow, WaylandMonitor, WindowIdentity,
-    WindowInfo, is_password_manager, output_within, place_monitors,
+    LogicalOutput, Rect, VisibleWindow, WaylandMonitor, WindowIdentity, WindowInfo,
+    is_password_manager, output_within, place_monitors,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{collections::HashMap, process::Command, time::Duration};
@@ -235,6 +237,7 @@ struct LayerMonitor {
 }
 
 struct Snapshot {
+    #[cfg(test)]
     monitors: Vec<WaylandMonitor>,
     clients: Vec<Client>,
     active: ActiveWindow,
@@ -393,6 +396,7 @@ fn window_hit(clients: &[Client], monitors: &[Monitor], x: i32, y: i32) -> Hit {
     }
 }
 
+#[cfg(test)]
 fn physical_to_logical(monitors: &[WaylandMonitor], x: i32, y: i32) -> Option<(i32, i32)> {
     let monitor = monitors
         .iter()
@@ -411,6 +415,7 @@ fn physical_to_logical(monitors: &[WaylandMonitor], x: i32, y: i32) -> Option<(i
     Some((lx, ly))
 }
 
+#[cfg(test)]
 fn identities_match(expected: &WindowIdentity, live: &WindowIdentity) -> CheckResult {
     if expected.id.trim().is_empty() || live.id.trim().is_empty() {
         return CheckResult::Unavailable;
@@ -435,6 +440,7 @@ fn identities_match(expected: &WindowIdentity, live: &WindowIdentity) -> CheckRe
     CheckResult::Matched
 }
 
+#[cfg(test)]
 fn evaluate(snapshot: &Snapshot, raw_monitors: &[Monitor], target: &TargetBinding) -> CheckResult {
     if snapshot
         .layers
@@ -490,37 +496,28 @@ fn evaluate(snapshot: &Snapshot, raw_monitors: &[Monitor], target: &TargetBindin
 
 fn snapshot() -> Option<(Snapshot, Vec<Monitor>)> {
     let raw_monitors: Vec<Monitor> = query("monitors")?;
-    let outputs = raw_monitors
-        .iter()
-        .filter(|monitor| monitor.disabled != Some(true))
-        .cloned()
-        .map(Monitor::output)
-        .collect::<Option<Vec<_>>>()?;
-    let mut monitors = place_monitors(outputs).ok()?;
-    for monitor in &mut monitors {
-        monitor.info.primary = false;
-    }
     Some((
         Snapshot {
-            monitors,
+            #[cfg(test)]
+            monitors: {
+                let outputs = raw_monitors
+                    .iter()
+                    .filter(|monitor| monitor.disabled != Some(true))
+                    .cloned()
+                    .map(Monitor::output)
+                    .collect::<Option<Vec<_>>>()?;
+                let mut monitors = place_monitors(outputs).ok()?;
+                for monitor in &mut monitors {
+                    monitor.info.primary = false;
+                }
+                monitors
+            },
             clients: query("clients")?,
             active: query("activewindow")?,
             layers: query("layers")?,
         },
         raw_monitors,
     ))
-}
-
-/// Read-only Hyprland preflight. Timeouts, partial JSON and unknown occlusion
-/// fail closed. This does not inject input.
-pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
-    if !detected() {
-        return CheckResult::Unavailable;
-    }
-    let Some((snapshot, raw_monitors)) = snapshot() else {
-        return CheckResult::Unavailable;
-    };
-    evaluate(&snapshot, &raw_monitors, target)
 }
 
 /// Doctor probe: confirm a live Hyprland snapshot can name focus and the
@@ -565,19 +562,6 @@ pub(super) fn probe() -> Result<&'static str, &'static str> {
         Hit::Window(_) => Err("pointer hit does not match the focused window"),
         Hit::Occluded | Hit::Unknown => Err("pointer hit cannot be verified"),
     }
-}
-
-pub(super) fn snapshot_ready() -> bool {
-    snapshot().is_some_and(|(snapshot, raw)| {
-        identity(
-            &snapshot.active.address,
-            snapshot.active.client.class.as_deref(),
-            snapshot.active.client.pid,
-        )
-        .is_some()
-            && client_visible(&snapshot.active.client, &raw)
-            && query::<CursorPos>("cursorpos").is_some()
-    })
 }
 
 #[cfg(test)]

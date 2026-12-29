@@ -945,10 +945,64 @@ fn lazy_portal() -> WaylandDesktop {
     WaylandDesktop {
         tool: CaptureTool::Portal,
         monitor: tokio::sync::watch::channel(MonitorHealth::Starting).0,
-        purpose: PortalPurpose::RemoteDesktop,
+        purpose: PortalPurpose::RemoteDesktop {
+            restore_token: false,
+            unverified_input: false,
+        },
         core: Arc::default(),
         current: Arc::default(),
     }
+}
+
+#[test]
+fn unverified_input_keeps_portal_capabilities_with_observation_preflight() {
+    let proof = WaylandEvidence {
+        live_takeover: Some(InterventionCapability {
+            source: InterventionSource::Evdev,
+            relinquishment_bound: Duration::from_millis(100),
+        }),
+        compositor_authorized: true,
+        pointer_verified: true,
+        keyboard_verified: true,
+        release_verified: true,
+        ..Default::default()
+    };
+    let (_health, health) = tokio::sync::watch::channel(MonitorHealth::Live);
+    let (remote, _worker) = remote::Remote::new(health, proof);
+    remote.set_monitor(Some(MonitorInfo {
+        id: "monitor".into(),
+        bounds: Rect {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+        },
+        work_area: None,
+        primary: true,
+        scale_factor: 1.0,
+    }));
+    let compat = remote::InputDriver {
+        core: Arc::default(),
+        remote: remote.clone(),
+        compat: true,
+    };
+    let evidence = compat.supervised_evidence();
+    assert!(evidence.supports_pointer(true));
+    assert!(evidence.supports_keyboard(true));
+    assert!(evidence.observation_preflight);
+    assert!(!evidence.focus_and_hit_ownership);
+    assert!(!compat.requires_identified_foreground());
+
+    let strict = remote::InputDriver {
+        core: Arc::default(),
+        remote,
+        compat: false,
+    };
+    let evidence = strict.supervised_evidence();
+    assert!(!evidence.supports_pointer(true));
+    assert!(!evidence.supports_keyboard(true));
+    assert!(!evidence.observation_preflight);
+    assert!(strict.requires_identified_foreground());
 }
 
 #[tokio::test]

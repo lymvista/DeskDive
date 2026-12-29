@@ -280,6 +280,10 @@ pub(super) trait Driver: Clone + Send + Sync + 'static {
     fn native_captures_idle(&self) -> bool {
         true
     }
+    /// Native Wayland portal injection cannot attest a foreground window identity.
+    fn requires_identified_foreground(&self) -> bool {
+        true
+    }
     /// Use native window enumeration when available. An unidentified app
     /// alone is not evidence of a visible password manager.
     fn password_manager_visible(&self, _source: Rect) -> bool {
@@ -1377,7 +1381,7 @@ impl<D: Driver> Action<'_, D> {
             Self::check_path(&monitors, point, point)?;
         }
         let (bounds, identified) = self.driver.core().resolve(id, &monitors)?;
-        if !identified {
+        if !identified && self.driver.requires_identified_foreground() {
             return Err(DesktopError::Unavailable(
                 "Foreground window unavailable".into(),
             ));

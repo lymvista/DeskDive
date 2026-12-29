@@ -75,9 +75,10 @@ On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `err
 
 ## Opt-in ScreenCast restore token and evdev monitoring
 
-- `[control] wayland_restore_token = true` (default `false`) stores only the ScreenCast selection token in private user storage so repeated captures can skip re-selecting the screen. Turning it off performs zero token file I/O. Restoring a selection grants zero input or approval authority.
+- `[control] wayland_restore_token = true` (default `false`) stores the ScreenCast selection token in private user storage so repeated captures can skip re-selecting the screen; only together with `wayland_unverified_input = true` does it also store the combined RemoteDesktop approval. Turning it off performs zero token file I/O. Without compatibility mode, restoring a selection grants zero input or approval authority.
 - `[control] wayland_monitor = true` (default `false`) enables opt-in read-only evdev monitoring for physical interruption detection and deduplication. Without verified hardware `/dev/input/event*` monitoring on a live native compositor, Wayland stays strictly capture-only.
 - `[control] wayland_input = true` (default `false`) enables opt-in RemoteDesktop portal input experiments; hold-release and confirmation stay gated unless the compositor verifies both input injection and physical origin.
+- `[control] wayland_unverified_input = true` (default `false`) enables an explicit GNOME/portal compatibility mode when the compositor cannot attest foreground window identity or hit ownership. Actions preflight against the observation binding and source revision, and with `wayland_restore_token = true` the combined RemoteDesktop grant can be persisted. Hold, trusted confirmation and focus/hit ownership remain unavailable; this mode trades foreground-window verification for compatibility and should only be enabled deliberately.
 
 ## KDE Plasma registration
 

@@ -120,7 +120,10 @@ fn cached_geometry_and_live_health_are_independent_of_the_capture_lock() {
     let desktop = WaylandDesktop {
         tool: CaptureTool::Portal,
         monitor: watch::channel(MonitorHealth::Starting).0,
-        purpose: PortalPurpose::RemoteDesktop,
+        purpose: PortalPurpose::RemoteDesktop {
+            restore_token: false,
+            unverified_input: false,
+        },
         core: Arc::default(),
         current: Arc::default(),
     };
@@ -128,6 +131,7 @@ fn cached_geometry_and_live_health_are_independent_of_the_capture_lock() {
     let input = InputDriver {
         core: desktop.core.clone(),
         remote: remote.clone(),
+        compat: false,
     };
     let mut driver = CaptureDriver::new(
         desktop.core.clone(),

@@ -598,6 +598,8 @@ fn key(name: &str) -> Result<RemoteHeld, DesktopError> {
 pub(super) struct InputDriver {
     pub core: Arc<DesktopCore>,
     pub remote: Remote,
+    /// Explicit opt-in to portal input without compositor focus/hit proof.
+    pub compat: bool,
 }
 
 impl Driver for InputDriver {
@@ -652,6 +654,27 @@ impl Driver for InputDriver {
     fn button_needs_release(&self, button: MouseButton) -> bool {
         self.remote.state.is_held(RemoteHeld::Button(button))
     }
+    fn requires_identified_foreground(&self) -> bool {
+        !self.compat
+    }
+    fn preflight_target<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            if !self.compat {
+                return CheckResult::Unavailable;
+            }
+            let id = target.observation.observation_id.get();
+            if self
+                .core
+                .metadata()
+                .iter()
+                .any(|meta| meta.observation_id == id)
+            {
+                CheckResult::Matched
+            } else {
+                CheckResult::Unavailable
+            }
+        })
+    }
     fn key(&self, name: &str, pressed: bool) -> Outcome {
         let held = key(name)?;
         self.remote.send(if pressed {
@@ -676,7 +699,9 @@ impl Driver for InputDriver {
         if !self.remote.evidence().supports_keyboard(true) {
             return Err(unavailable());
         }
-        edge.text_window()?;
+        if !self.compat {
+            edge.text_window()?;
+        }
         self.remote.type_text(text, edge).await
     }
     fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {

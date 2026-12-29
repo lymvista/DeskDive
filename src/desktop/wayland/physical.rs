@@ -55,6 +55,7 @@ fn source(input: &Path, bus: &str, name: &str) -> Option<InterventionSource> {
             "0005" => part == "bluetooth",
             "0011" => part == "i8042",
             "0018" => numbered("i2c-"),
+            "0019" => part.starts_with("MSHW"),
             "001c" => numbered("spi"),
             _ => return None,
         };
@@ -845,6 +846,15 @@ mod tests {
         ] {
             assert_eq!(feed(ty, code, value), None);
         }
+    }
+
+    #[test]
+    fn surface_platform_hid_is_a_physical_host_device() {
+        let path = Path::new("/sys/devices/platform/MSHW0001:00/input/input4");
+        assert!(source(path, "0019", "Microsoft Surface Keyboard").is_some());
+        assert!(source(path, "0019", "uinput-fake").is_none());
+        let other = Path::new("/sys/devices/platform/OTHER/input/input4");
+        assert!(source(other, "0019", "Keyboard").is_none());
     }
 
     #[test]

@@ -385,7 +385,8 @@ The [options reference](#options-reference) covers task kinds and boundaries. Ot
 - `pacing` defaults to `"standard"` for human-readable motion. `"fast"` minimizes the pre-click pause. `"calm"` adds a 300 ms guard before clicking. After the guard, DeskDive cancels the click if it cannot read the pointer position or the pointer is at least 3 pixels from the target.
 - `wayland_monitor` defaults to `false`. It enables read-only evdev monitoring for physical interruption tracking on Linux Wayland.
 - `wayland_input` defaults to `false`. Opt-in gate for Wayland RemoteDesktop portal input experiments; remains hardware-gated without verified Hold release on the target compositor.
-- `wayland_restore_token` defaults to `false`. It permits storing only the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen. It grants no input rights.
+- `wayland_unverified_input` defaults to `false`. Explicit compatibility mode for portal-only compositors (for example GNOME) that cannot attest foreground window identity or pointer hit. It lets the RemoteDesktop portal drive the observed desktop using observation binding/revision preflight, and with `wayland_restore_token = true` also persists the combined RemoteDesktop grant. Hold, trusted confirmation, and focus/hit ownership proofs stay unavailable. Only enable it when you accept that injected input follows the captured display instead of a verified foreground-window identity.
+- `wayland_restore_token` defaults to `false`. It permits storing the ScreenCast selection token privately so repeated Wayland captures can reuse the chosen screen; only with `wayland_unverified_input = true` does it also persist the combined RemoteDesktop approval. Alone it grants no input rights.
 
 ### Voice capture timing and wake words
 

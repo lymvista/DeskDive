@@ -492,6 +492,7 @@ mod tests {
             let driver = remote::InputDriver {
                 core: Arc::default(),
                 remote: remote.clone(),
+                compat: true,
             };
             let moving = tokio::task::spawn_blocking(move || {
                 driver.move_to(-100, 50)?;

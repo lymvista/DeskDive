@@ -169,7 +169,7 @@ impl Remote {
                 proof.supports_pointer(eligible),
                 proof.supports_keyboard(eligible),
                 proof.supports_hold(hold),
-                proof.focus_and_hit_ownership,
+                proof.focus_and_hit_ownership || proof.observation_preflight,
             ),
             None => (eligible, eligible, hold, eligible),
         };

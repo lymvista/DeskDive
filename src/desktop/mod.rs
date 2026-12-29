@@ -885,6 +885,9 @@ pub struct WaylandEvidence {
     pub trusted_presentation: bool,
     pub physical_approval: bool,
     pub focus_and_hit_ownership: bool,
+    /// Observation-binding preflight is available even though the compositor
+    /// cannot attest foreground window identity (explicit compatibility mode).
+    pub observation_preflight: bool,
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]

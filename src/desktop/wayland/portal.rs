@@ -25,8 +25,15 @@ type Properties = HashMap<String, OwnedVariant>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PortalPurpose {
-    CaptureOnly { restore_token: bool },
-    RemoteDesktop,
+    CaptureOnly {
+        restore_token: bool,
+    },
+    RemoteDesktop {
+        restore_token: bool,
+        /// Explicit compatibility mode: allow portal input without
+        /// compositor focus/hit ownership evidence.
+        unverified_input: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -248,12 +255,15 @@ async fn authorize(
 ) -> Result<Grant, DesktopError> {
     let interface = match purpose {
         PortalPurpose::CaptureOnly { .. } => CAST,
-        PortalPurpose::RemoteDesktop => REMOTE,
+        PortalPurpose::RemoteDesktop { .. } => REMOTE,
     };
     let dir = if matches!(
         purpose,
         PortalPurpose::CaptureOnly {
             restore_token: true
+        } | PortalPurpose::RemoteDesktop {
+            restore_token: true,
+            ..
         }
     ) {
         Some(
@@ -279,11 +289,20 @@ async fn authorize(
     let path =
         OwnedObjectPath::try_from(String::try_from(value).map_err(failed)?).map_err(failed)?;
     *session = Some(path.clone());
-    if purpose == PortalPurpose::RemoteDesktop {
-        let options = HashMap::from([
+    if let PortalPurpose::RemoteDesktop { .. } = purpose {
+        let mut options = HashMap::from([
             ("handle_token", token()),
             ("types", Variant::from(KEYBOARD_POINTER)),
         ]);
+        // The combined RemoteDesktop grant persists devices, screen and user
+        // approval through the same private token store when opted in.
+        if let Some(store) = &store
+            && store.select_sources(&mut options).unwrap_or(false)
+        {
+            store
+                .replace(None)
+                .map_err(|_| failed("cannot retire RemoteDesktop selection"))?;
+        }
         request(
             bus,
             &mut responses,
@@ -300,7 +319,8 @@ async fn authorize(
     ]);
     // Selection tokens are single-use. Consume before sending, including
     // timeout/cancellation, then install only a validated Start replacement.
-    if let Some(store) = &store
+    if !matches!(purpose, PortalPurpose::RemoteDesktop { .. })
+        && let Some(store) = &store
         && store.select_sources(&mut options).unwrap_or(false)
     {
         store
@@ -325,7 +345,7 @@ async fn authorize(
     )
     .await?;
     // A shared monitor remains useful when the user grants only some devices.
-    let devices = if purpose == PortalPurpose::RemoteDesktop {
+    let devices = if matches!(purpose, PortalPurpose::RemoteDesktop { .. }) {
         result
             .remove("devices")
             .and_then(|v| u32::try_from(v).ok())
@@ -800,6 +820,7 @@ async fn produce(
 
 pub(super) struct Session {
     pub input: Option<Remote>,
+    pub unverified_input: bool,
     source: Source,
     tracked: Option<(Box<kwin::OutputWatcher>, String)>,
     latest: Arc<Latest>,
@@ -809,6 +830,13 @@ pub(super) struct Session {
 impl Session {
     pub(super) fn open(init: Init) -> Result<Self, DesktopError> {
         init.check()?;
+        let unverified_input = matches!(
+            init.purpose,
+            PortalPurpose::RemoteDesktop {
+                unverified_input: true,
+                ..
+            }
+        );
         let latest = Arc::new(Latest::new());
         let shared = latest.clone();
         let stop = init.stop.clone();
@@ -833,6 +861,7 @@ impl Session {
         }
         Ok(Self {
             input,
+            unverified_input,
             tracked: source.track(),
             source,
             latest,

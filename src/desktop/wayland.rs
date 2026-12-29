@@ -1550,6 +1550,7 @@ impl WaylandDesktop {
                     virtual_input::launch(monitor.subscribe()).map(|remote| remote::InputDriver {
                         core: core.clone(),
                         remote,
+                        compat: settings.wayland_unverified_input,
                     });
             }
             Some(driver)
@@ -1560,7 +1561,11 @@ impl WaylandDesktop {
                 && settings.wayland_monitor
                 && matches!(tool, CaptureTool::Portal | CaptureTool::KWin)
             {
-                PortalPurpose::RemoteDesktop
+                PortalPurpose::RemoteDesktop {
+                    restore_token: settings.wayland_restore_token
+                        && settings.wayland_unverified_input,
+                    unverified_input: settings.wayland_unverified_input,
+                }
             } else {
                 PortalPurpose::CaptureOnly {
                     restore_token: settings.wayland_restore_token,
@@ -1665,8 +1670,12 @@ impl remote::InputDriver {
     fn supervised_evidence(&self) -> WaylandEvidence {
         let mut proof = self.remote.evidence();
         if !proof.focus_and_hit_ownership {
-            proof.pointer_verified = false;
-            proof.keyboard_verified = false;
+            if self.compat {
+                proof.observation_preflight = true;
+            } else {
+                proof.pointer_verified = false;
+                proof.keyboard_verified = false;
+            }
         }
         proof
     }
@@ -1761,15 +1770,48 @@ impl DesktopBackend for WaylandDesktop {
             .get()
             .and_then(Driver::capture_backend)
             .or(Some(match self.purpose {
-                PortalPurpose::RemoteDesktop => CaptureTool::Portal.name(),
+                PortalPurpose::RemoteDesktop { .. } => CaptureTool::Portal.name(),
                 PortalPurpose::CaptureOnly { .. } => self.tool.name(),
             }))
     }
 
     // Focused window metadata is for observations only. No per-step
     // compositor query can attest foreground lifetime and pointer hit.
-    fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
-        Box::pin(std::future::ready(CheckResult::Unavailable))
+    // Compatibility mode checks the observation binding and revision instead.
+    fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        Box::pin(async move {
+            if !matches!(
+                self.purpose,
+                PortalPurpose::RemoteDesktop {
+                    unverified_input: true,
+                    ..
+                }
+            ) {
+                return CheckResult::Unavailable;
+            }
+            let id = target.observation.observation_id.get();
+            let epoch = self.epoch();
+            let Some(driver) = epoch.driver.get() else {
+                return CheckResult::Unavailable;
+            };
+            if driver.input.is_none() {
+                return CheckResult::Unavailable;
+            }
+            if target.evidence.binding != self.binding().reference
+                || target.evidence.source_revision != self.source_revision(id)
+            {
+                return CheckResult::Changed;
+            }
+            if !driver
+                .core
+                .metadata()
+                .iter()
+                .any(|meta| meta.observation_id == id)
+            {
+                return CheckResult::Unavailable;
+            }
+            CheckResult::Matched
+        })
     }
 
     fn wayland_evidence(&self) -> Option<WaylandEvidence> {
@@ -1880,6 +1922,7 @@ impl CaptureDriver {
                 session.input.clone().map(|remote| remote::InputDriver {
                     core: core.clone(),
                     remote,
+                    compat: session.unverified_input,
                 })
             }
             _ => None,
@@ -1901,7 +1944,7 @@ impl CaptureDriver {
         init.check()?;
         let retirement = (init.stop.clone(), init.workers.clone());
         let session = match tool {
-            CaptureTool::KWin if init.purpose == PortalPurpose::RemoteDesktop => {
+            CaptureTool::KWin if matches!(init.purpose, PortalPurpose::RemoteDesktop { .. }) => {
                 match portal::Session::open(init.clone()) {
                     Ok(session) => CaptureSession::Portal(session),
                     // Only a missing service or capture prerequisite permits

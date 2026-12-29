@@ -13,7 +13,7 @@ description: Нативная open-source альтернатива OpenAI Skydiv
 
 <p><strong>Нативная open-source альтернатива OpenAI Skydive на Rust. Один бинарник до 25 MiB даёт любой ИИ-модели или coding-агенту нативное управление рабочим столом.</strong></p>
 
-<p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <strong>Русский</strong></p>
+<p><a href="../../README.md">English</a> | <a href="../../README.zh-CN.md">简体中文</a> | <a href="../../docs/i18n/README.de.md">Deutsch</a> | <a href="../../docs/i18n/README.ja.md">日本語</a> | <a href="../../docs/i18n/README.ko.md">한국어</a> | <a href="../../docs/i18n/README.es.md">Español</a> | <a href="../../docs/i18n/README.pt-BR.md">Português</a> | <strong>Русский</strong> | <a href="../../docs/i18n/README.vi.md">Tiếng Việt</a></p>
 
 <p>
   <a href="https://github.com/lymvista/DeskDive/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/lymvista/DeskDive?style=flat-square&amp;color=D94E28"></a>

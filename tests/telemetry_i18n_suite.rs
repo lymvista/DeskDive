@@ -191,7 +191,7 @@ kind='whisper'
         assert_eq!(app.status.as_ref().unwrap().session.pause_cause, None);
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     }
-    assert_eq!(open().settings.locale, Locale::Tr);
+    assert_eq!(open().settings.locale, Locale::Vi);
 }
 
 #[test]

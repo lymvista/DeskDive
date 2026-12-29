@@ -102,6 +102,6 @@ The HUD receives a destination selector and only its own bounded terminal replie
 | Fix semantic snapshot providers | `src/desktop/semantic/atspi.rs`, `src/desktop/semantic/ax.rs`, `src/desktop/semantic/uia.rs` |
 | Fix platform desktop or overlay backends | `src/desktop/{x11,wayland,macos,win32}/`, `src/overlay/` |
 | Adjust CLI, TUI, or host config registration | `src/cli/`, `src/tui/`, `src/connect/` |
-| Update 9-locale UI copy | `src/i18n/catalog.rs`, `src/ui_copy.rs` |
+| Update 10-locale UI copy | `src/i18n/catalog.rs`, `src/ui_copy.rs` |
 
 See also [`host-protocol.md`](./host-protocol.md), [`realtime.md`](./realtime.md), [`session-events.md`](./session-events.md), [`windows.md`](./windows.md), [`macos.md`](./macos.md), and [`wayland.md`](./wayland.md).

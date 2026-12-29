@@ -1516,6 +1516,16 @@ pub fn probe_evdev_monitor() -> std::io::Result<usize> {
     physical::probe()
 }
 
+/// Read-only Hyprland focus and pointer-hit probe for `deskdive doctor`.
+pub fn probe_hyprland_preflight() -> Result<&'static str, &'static str> {
+    hyprland::probe()
+}
+
+/// True when the current Wayland session is Hyprland.
+pub fn hyprland_session() -> bool {
+    hyprland::detected()
+}
+
 impl WaylandDesktop {
     const INCOMPLETE: VisibilityOutcome = VisibilityOutcome::IncompleteCoverage {
         platform: "wayland",
@@ -1766,8 +1776,9 @@ impl DesktopBackend for WaylandDesktop {
             }))
     }
 
-    // Focused window metadata is for observations only. No per-step
-    // compositor query can attest foreground lifetime and pointer hit.
+    // Focused-window metadata is for observations only. A guarded workflow
+    // must not query hyprctl per step, so Hyprland stays fail-closed here.
+    // `deskdive doctor` still runs the one-shot read-only probe.
     fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
         Box::pin(std::future::ready(CheckResult::Unavailable))
     }

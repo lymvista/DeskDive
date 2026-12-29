@@ -641,6 +641,21 @@ fn wayland_input_checks(report: &mut Report, enabled: bool) {
         "focused-window metadata cannot verify keyboard ownership",
         fix,
     );
+    #[cfg(feature = "wayland")]
+    if deskdive::desktop::wayland::hyprland_session() {
+        match deskdive::desktop::wayland::probe_hyprland_preflight() {
+            Ok(detail) => report.check("Wayland preflight", true, detail, ""),
+            Err(detail) => report.check("Wayland preflight", false, detail, fix),
+        }
+    } else {
+        report.check(
+            "Wayland preflight",
+            false,
+            "foreground lifetime and pointer hit cannot be verified",
+            fix,
+        );
+    }
+    #[cfg(not(feature = "wayland"))]
     report.check(
         "Wayland preflight",
         false,

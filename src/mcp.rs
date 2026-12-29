@@ -3603,6 +3603,27 @@ mod tests {
     }
 
     #[test]
+    fn skill_workflow_example_passes_desktop_act_validation() {
+        let skill = include_str!("../skills/deskdive/SKILL.md");
+        let section = skill
+            .split("Example `desktop_act` workflow arguments")
+            .nth(1)
+            .expect("workflow example section in skills/deskdive/SKILL.md");
+        let body = section
+            .split("```json\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n```").next())
+            .expect("fenced json workflow example in skills/deskdive/SKILL.md");
+        let args: Value = serde_json::from_str(body).expect("valid workflow example JSON");
+        let act = act_params(args).expect("workflow example passes act_params");
+        assert!(act.request_id.is_some());
+        let workflow = act.workflow.expect("workflow payload");
+        assert_eq!(workflow.steps.len(), 2);
+        control::ControlValidation::workflow(&workflow)
+            .expect("workflow example passes ControlValidation::workflow");
+    }
+
+    #[test]
     fn tool_schemas_require_one_submission_and_keep_action_wire_compatibility() {
         let list = tools();
         assert!(contains_key(list, "oneOf"));

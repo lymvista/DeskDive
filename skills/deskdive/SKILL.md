@@ -126,6 +126,20 @@ DeskDive uses `deskdive.toml` (`version = 1`) with 5 swappable roles (`speech`, 
 
 Check `session_status` before using `desktop_act.workflow`. With `workflow_v1` (1 to 12 steps, max 3 checkpoints, max 4 images up to `786,432 B` JPEG each), start from a full observation and send a decimal-string `request_id`. Keep all steps in the bound foreground window. Do not replay the request after a lost reply. Check its result by ID. `action_block_enabled = false` gates legacy 3-step blocks independently.
 
+Example `desktop_act` workflow arguments (click a visible list row, then press Down; increment `request_id` and replace the normalized `target.point` with the observed row center):
+
+```json
+{
+  "request_id": "1",
+  "workflow": {
+    "steps": [
+      {"click": {"target": {"point": {"x": 0.5, "y": 0.4}}, "button": "left", "count": 1}},
+      {"press_key": {"chord": ["ArrowDown"]}}
+    ]
+  }
+}
+```
+
 Use `return_observation` for moves, clicks, scrolls, drags, text, keys or actuating sequences when supported. Request `client_managed` only for point moves, clicks and scrolls. After a crop, obtain a fresh full observation first.
 
 ## 5. Safety behavior

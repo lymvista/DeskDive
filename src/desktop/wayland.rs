@@ -1516,6 +1516,16 @@ pub fn probe_evdev_monitor() -> std::io::Result<usize> {
     physical::probe()
 }
 
+/// Read-only Hyprland focus and pointer-hit probe for `deskdive doctor`.
+pub fn probe_hyprland_preflight() -> Result<&'static str, &'static str> {
+    hyprland::probe()
+}
+
+/// True when the current Wayland session is Hyprland.
+pub fn hyprland_session() -> bool {
+    hyprland::detected()
+}
+
 impl WaylandDesktop {
     const INCOMPLETE: VisibilityOutcome = VisibilityOutcome::IncompleteCoverage {
         platform: "wayland",
@@ -1766,18 +1776,26 @@ impl DesktopBackend for WaylandDesktop {
             }))
     }
 
-    // Focused window metadata is for observations only. No per-step
-    // compositor query can attest foreground lifetime and pointer hit.
-    fn preflight<'a>(&'a self, _: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
-        Box::pin(std::future::ready(CheckResult::Unavailable))
+    // Hyprland can attest focus and pointer hit with read-only hyprctl
+    // queries. Other compositors stay fail-closed. This does not inject input.
+    fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
+        let target = target.clone();
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || hyprland::preflight(&target))
+                .await
+                .unwrap_or(CheckResult::Unavailable)
+        })
     }
 
     fn wayland_evidence(&self) -> Option<WaylandEvidence> {
-        Some(
-            self.input_driver()
-                .map(|input| input.supervised_evidence())
-                .unwrap_or_default(),
-        )
+        let mut proof = self
+            .input_driver()
+            .map(|input| input.supervised_evidence())
+            .unwrap_or_default();
+        if hyprland::detected() && hyprland::snapshot_ready() {
+            proof.focus_and_hit_ownership = true;
+        }
+        Some(proof)
     }
 
     fn capabilities(&self) -> Capabilities {

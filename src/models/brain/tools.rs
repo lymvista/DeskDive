@@ -603,19 +603,20 @@ pub(in crate::models) fn checked(
 ) -> Result<Update, ToolError> {
     let name = canonical_name(name);
     let mut args = args;
-    normalize_tool_args(name, &mut args).map_err(|error| {
-        if motor == super::MotorMode::Grounded
-            && matches!(name, "move" | "click" | "scroll" | "inspect")
-        {
-            ToolError {
-                error: invalid(TARGET_ERROR),
-                code: TARGET_MODE_MISMATCH,
+    let field_count = args.as_object().map_or(0, |a| a.len());
+    let mut validate = || -> Result<_, ToolError> {
+        normalize_tool_args(name, &mut args).map_err(|error| {
+            if motor == super::MotorMode::Grounded
+                && matches!(name, "move" | "click" | "scroll" | "inspect")
+            {
+                ToolError {
+                    error: invalid(TARGET_ERROR),
+                    code: TARGET_MODE_MISMATCH,
+                }
+            } else {
+                error.into()
             }
-        } else {
-            error.into()
-        }
-    })?;
-    let validate = || -> Result<_, ToolError> {
+        })?;
         if name == "save_screenshot" {
             if !args.as_object().is_some_and(|obj| obj.is_empty()) {
                 return Err(invalid("save_screenshot requires an empty object").into());
@@ -630,10 +631,11 @@ pub(in crate::models) fn checked(
         }
         Ok(validated(update)?)
     };
-    validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
+    validate().inspect_err(|failure| warn_rejected(name, field_count, failure))
 }
 
-fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
+/// Rejection messages name declared fields only. Never quote argument values in them.
+fn warn_rejected(name: &str, field_count: usize, failure: &ToolError) {
     let category = if schema(name).is_some() {
         "desktop"
     } else {
@@ -641,8 +643,9 @@ fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
     };
     tracing::warn!(
         category,
-        tool_code,
-        field_count = args.as_object().map_or(0, |a| a.len()),
+        tool_code = failure.code,
+        reason = failure.error.to_string().as_str(),
+        field_count,
         "tool_rejected"
     );
 }

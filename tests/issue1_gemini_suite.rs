@@ -725,16 +725,33 @@ async fn rejected_tool_warnings_include_field_diagnostics_without_private_payloa
         "button",
     )
     .await;
+    // Rejected while normalizing, before field validation.
+    live.rejected(
+        "click",
+        json!({
+            "x":0.5,
+            "y":0.5,
+            "query":"PRIVATE query",
+            "button":"PRIVATE value"
+        }),
+        "Conflicting tool arguments",
+    )
+    .await;
 
     let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
     assert!(!output.contains("PRIVATE") && !output.contains("QUJD"));
-    for count in ["field_count=3", "field_count=2"] {
+    for (reason, count) in [
+        ("Unexpected tool argument", "field_count=3"),
+        ("button must be left, middle or right", "field_count=2"),
+        ("Conflicting tool arguments", "field_count=4"),
+    ] {
         assert!(
             output.lines().any(|line| {
                 line.contains("WARN")
                     && line.contains("tool_rejected")
                     && line.contains("category=\"desktop\"")
                     && line.contains("tool_code=\"INVALID_TOOL_ARGUMENTS\"")
+                    && line.contains(reason)
                     && line.ends_with(count)
             }),
             "{output:?}"

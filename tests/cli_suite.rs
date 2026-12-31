@@ -3623,6 +3623,8 @@ mod terminal_contracts {
             "connect copilot",
             "disconnect github-copilot",
             "disconnect copilot",
+            "connect devin",
+            "disconnect devin",
             "disconnect cursor",
             "disconnect agy",
             "bench --output local",
@@ -3701,6 +3703,7 @@ mod terminal_contracts {
             HostKind::OpenCode,
             HostKind::Antigravity,
             HostKind::GithubCopilot,
+            HostKind::Devin,
         ] {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("config");
@@ -5452,6 +5455,180 @@ fn blank_copilot_home_falls_back_to_the_default_under_home() {
         assert_eq!(out.status.code(), Some(0), "{blank:?} {out:?}");
         assert!(copilot_entry_of(&file).is_null(), "{blank:?}");
         assert!(is_empty_dir(cwd.path()), "{blank:?}");
+    }
+}
+
+fn devin(home: &std::path::Path, appdata: &std::ffi::OsStr, args: &[&str]) -> std::process::Output {
+    let mut cmd = management(home, args);
+    cmd.env("APPDATA", appdata);
+    cmd.output().unwrap()
+}
+
+/// Devin reads `%APPDATA%\devin` on Windows and `~/.config/devin` elsewhere.
+#[test]
+fn devin_round_trip_edits_only_its_own_entry_in_the_user_config() {
+    let (home, appdata) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = if cfg!(windows) {
+        appdata.path().join("devin")
+    } else {
+        home.path().join(".config").join("devin")
+    };
+    let file = dir.join("mcp_config.json");
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap()
+    };
+    let run = |verb: &str| {
+        let out = devin(home.path(), appdata.path().as_os_str(), &[verb, "devin"]);
+        assert_eq!(out.status.code(), Some(0), "{verb} {out:?}");
+        serde_json::from_slice::<String>(&out.stdout).unwrap()
+    };
+
+    // The file and its directory do not exist before the first connect.
+    assert_eq!(run("connect"), "added");
+    let entry = read()["mcpServers"]["deskdive"].clone();
+    assert_eq!(entry["args"], serde_json::json!(["mcp"]));
+    assert_eq!(entry.as_object().unwrap().len(), 2);
+    assert!(std::path::Path::new(entry["command"].as_str().unwrap()).is_absolute());
+    assert_eq!(run("connect"), "already_connected");
+    assert_eq!(run("disconnect"), "removed");
+    assert_eq!(run("disconnect"), "already_disconnected");
+
+    let other = serde_json::json!({"mcpServers":{"other":{"url":"https://example.invalid/mcp"}}});
+    std::fs::write(&file, other.to_string()).unwrap();
+    assert_eq!(run("connect"), "added");
+    assert_eq!(read()["mcpServers"]["deskdive"], entry);
+    assert_eq!(run("disconnect"), "removed");
+    assert_eq!(read(), other);
+
+    // `devin mcp disable` adds a field, so the entry is no longer ours.
+    let mut disabled = entry.clone();
+    disabled["disabled"] = serde_json::json!(true);
+    let custom = serde_json::json!({"mcpServers":{"deskdive":disabled}});
+    std::fs::write(&file, custom.to_string()).unwrap();
+    assert_eq!(run("connect"), "already_connected");
+    assert_eq!(run("disconnect"), "already_disconnected");
+    assert_eq!(read(), custom);
+
+    assert!(cfg!(windows) || is_empty_dir(appdata.path()));
+}
+
+/// Devin loads `~/.claude.json` by default, so removing its own entry is not
+/// enough to hide DeskDive while Claude Code is still connected.
+#[test]
+fn devin_disconnect_says_when_claude_code_still_provides_deskdive() {
+    let (home, appdata) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let devin_dir = if cfg!(windows) {
+        appdata.path().join("devin")
+    } else {
+        home.path().join(".config").join("devin")
+    };
+    let run = |verb: &str, host: &str| {
+        let out = management(home.path(), &[verb, host])
+            .env("APPDATA", appdata.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{verb} {host} {out:?}");
+        let outcome: String = serde_json::from_slice(&out.stdout).unwrap();
+        let noted = String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("deskdive disconnect claude-code");
+        (outcome, noted)
+    };
+    let result = |outcome: &str, noted| (outcome.to_owned(), noted);
+
+    assert_eq!(run("connect", "devin"), result("added", false));
+    assert_eq!(run("disconnect", "devin"), result("removed", false));
+
+    assert_eq!(run("connect", "claude-code"), result("added", false));
+    assert_eq!(run("connect", "devin"), result("added", false));
+    assert_eq!(run("disconnect", "devin"), result("removed", true));
+    assert_eq!(
+        run("disconnect", "devin"),
+        result("already_disconnected", true)
+    );
+    assert_eq!(
+        run("disconnect", "cursor"),
+        result("already_disconnected", false)
+    );
+
+    // Devin's own setting can turn the import off.
+    let config = devin_dir.join("config.json");
+    for (raw, noted) in [
+        (r#"{"read_config_from":{"claude":false}}"#, false),
+        (r#"{"read_config_from":{"claude":true}}"#, true),
+        ("// comments are valid here\n{}", true),
+        (
+            "{ // off\n\"url\":\"https://a.invalid/*\", /* \" */ \"read_config_from\":{\"claude\":false}}",
+            false,
+        ),
+    ] {
+        std::fs::write(&config, raw).unwrap();
+        assert_eq!(run("disconnect", "devin").1, noted, "{raw}");
+    }
+
+    assert_eq!(run("disconnect", "claude-code"), result("removed", false));
+    assert_eq!(
+        run("disconnect", "devin"),
+        result("already_disconnected", false)
+    );
+}
+
+/// `disconnect claude-code` leaves these entries alone, so suggesting it would
+/// send the user in a circle.
+#[test]
+fn devin_disconnect_explains_a_claude_code_entry_deskdive_does_not_own() {
+    let (home, appdata) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], claude_dir: Option<&std::path::Path>| {
+        let mut cmd = management(home.path(), args);
+        cmd.env("APPDATA", appdata.path())
+            .env_remove("CLAUDE_CONFIG_DIR");
+        if let Some(dir) = claude_dir {
+            cmd.env("CLAUDE_CONFIG_DIR", dir);
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?} {out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let manual = |note: &str| {
+        note.contains("mcpServers.deskdive")
+            && note.contains("~/.claude.json")
+            && !note.contains("deskdive disconnect claude-code")
+    };
+
+    let file = home.path().join(".claude.json");
+    let custom = serde_json::json!({"mcpServers":{"deskdive":
+        {"type":"stdio","command":"deskdive","args":["mcp"],"env":{}}}});
+    std::fs::write(&file, custom.to_string()).unwrap();
+    let note = run(&["disconnect", "devin"], None);
+    assert!(manual(&note), "{note}");
+
+    // Our own entry, but `disconnect claude-code` would edit another file.
+    std::fs::remove_file(&file).unwrap();
+    run(&["connect", "claude-code"], None);
+    let note = run(&["disconnect", "devin"], Some(elsewhere.path()));
+    assert!(manual(&note), "{note}");
+}
+
+#[cfg(windows)]
+#[test]
+fn devin_blank_appdata_uses_the_home_folder_and_relative_is_rejected() {
+    for blank in ["", "  "] {
+        let home = tempfile::tempdir().unwrap();
+        let out = devin(home.path(), blank.as_ref(), &["connect", "devin"]);
+        assert_eq!(out.status.code(), Some(0), "{blank:?} {out:?}");
+        assert!(
+            home.path()
+                .join("AppData/Roaming/devin/mcp_config.json")
+                .is_file()
+        );
+    }
+    let home = tempfile::tempdir().unwrap();
+    for verb in ["connect", "disconnect"] {
+        let out = devin(home.path(), "relative/dir".as_ref(), &[verb, "devin"]);
+        assert!(!out.status.success(), "{verb} {out:?}");
+        assert!(!home.path().join("AppData").exists(), "{verb}");
     }
 }
 

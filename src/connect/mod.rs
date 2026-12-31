@@ -39,6 +39,7 @@ pub enum HostKind {
     Antigravity,
     #[value(name = "github-copilot", alias = "copilot")]
     GithubCopilot,
+    Devin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -68,6 +69,80 @@ pub fn disconnect(
 ) -> io::Result<ConnectOutcome> {
     update(host, None, config_path_override)
 }
+
+/// How Devin can still reach DeskDive through Claude Code's user config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeCodeImport {
+    /// `deskdive disconnect claude-code` removes the entry.
+    Removable,
+    /// That command would leave the entry in place.
+    Manual,
+}
+
+/// Devin imports Claude Code's user config unless its own
+/// `read_config_from.claude` is false.
+pub fn devin_claude_code_import() -> Option<ClaudeCodeImport> {
+    let read = |path: &Path| -> Option<Value> {
+        let raw = fs::read_to_string(path).ok()?;
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        serde_json::from_str(&strip_json_comments(raw)).ok()
+    };
+    // Devin ignores CLAUDE_CONFIG_DIR and always reads the file under home.
+    let claude =
+        std::env::home_dir()?.join(descriptor::host_descriptor(HostKind::ClaudeCode).relative_path);
+    let config = read(&claude)?;
+    let entry = config
+        .pointer("/mcpServers/deskdive")
+        .filter(|entry| entry.is_object())?;
+    let disabled = HostKind::Devin
+        .default_path()
+        .ok()
+        .and_then(|path| read(&path.with_file_name("config.json")))
+        .is_some_and(|config| config["read_config_from"]["claude"] == false);
+    if disabled {
+        return None;
+    }
+    let ours = is_managed_standard(entry)
+        && HostKind::ClaudeCode
+            .default_path()
+            .is_ok_and(|path| path == claude);
+    Some(if ours {
+        ClaudeCodeImport::Removable
+    } else {
+        ClaudeCodeImport::Manual
+    })
+}
+
+/// Devin accepts `//` and `/* */` comments. Text inside strings is kept.
+fn strip_json_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let (mut in_string, mut escaped) = (false, false);
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            in_string = escaped || c != '"';
+            escaped = !escaped && c == '\\';
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.next_if(|&c| c != '\n').is_some() {}
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut previous = ' ';
+            for c in chars.by_ref() {
+                if previous == '*' && c == '/' {
+                    break;
+                }
+                previous = c;
+            }
+            out.push(' ');
+        } else {
+            in_string = c == '"';
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn is_link_metadata(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {

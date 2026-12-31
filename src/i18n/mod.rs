@@ -543,6 +543,8 @@ msg_keys! {
     PolicyReviewActionRestricted,
     PolicyReviewEvaluatorRequested,
     LogClientOverrideNotice,
+    DevinStillLoadsClaudeCode,
+    DevinStillLoadsClaudeCodeManual,
     StatusPausedError,
     StatusPausedErrorShort,
     // Doctor routed checks & local microphone labels (19)
@@ -659,7 +661,7 @@ mod tests {
     #[test]
     fn all_keys_have_clean_translations_and_ascii_fallbacks() {
         assert_eq!(Locale::ALL.len(), 9);
-        assert_eq!(MsgKey::ALL.len(), 453);
+        assert_eq!(MsgKey::ALL.len(), 455);
         for &key in MsgKey::ALL {
             let expected_slots = slots(I18nCatalog::new(Locale::En).text(key));
             for locale in Locale::ALL {

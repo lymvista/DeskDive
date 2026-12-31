@@ -32,7 +32,7 @@ description: OpenAI Skydive 的原生 Rust 开源替代方案，支持 Linux、m
 </div>
 
 - **原生 Rust 速度，零浏览器壳体。** 单个不到 `25 MiB` 的精简二进制直接调用 Linux、macOS 与 Windows 原生接口（Linux X11 1080p 截图 `<6 ms`，停止响应约 `11 ms`，无 Electron 体积负担，默认不依赖显卡）。
-- **直接接入现有编程 Agent 与任意模型。** 通过 stdio MCP 一键接入 `Claude Code`、`Codex`、`OpenCode`、`Cursor`、`Antigravity` 与 `GitHub Copilot CLI`（共 6 款宿主），也可拉起本机 CLI，或搭配本地 `Ollama`、`DeepSeek` 与 `Gemini Live` 运行。
+- **直接接入现有编程 Agent 与任意模型。** 通过 stdio MCP 一键接入 `Claude Code`、`Codex`、`OpenCode`、`Cursor`、`Antigravity`、`GitHub Copilot CLI` 与 `Devin`（共 7 款宿主），也可拉起本机 CLI，或搭配本地 `Ollama`、`DeepSeek` 与 `Gemini Live` 运行。
 - **控制权始终在你手里。** 移动物理鼠标或按键会立即暂停并释放按住的键位；高风险操作停在本机 `Confirm` 确认框，外部 MCP 工具无法代点或绕过。
 
 ---
@@ -41,10 +41,10 @@ description: OpenAI Skydive 的原生 Rust 开源替代方案，支持 Linux、m
 
 ### 通过编程 Agent 一键配置（推荐）
 
-把下面这段话直接发给 Claude Code、Codex、OpenCode、Cursor、Antigravity 或 GitHub Copilot CLI（也可运行 `npx skills add lymvista/DeskDive`）：
+把下面这段话直接发给 Claude Code、Codex、OpenCode、Cursor、Antigravity、GitHub Copilot CLI 或 Devin（也可运行 `npx skills add lymvista/DeskDive`）：
 
 ```text
-请阅读 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 并帮我配置 DeskDive。安装二进制文件，依次运行 `deskdive self-check` 和 `deskdive doctor --json`，再通过 `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` 完成注册，不要修改我现有的模型服务商或环境变量。
+请阅读 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 并帮我配置 DeskDive。安装二进制文件，依次运行 `deskdive self-check` 和 `deskdive doctor --json`，再通过 `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>` 完成注册，不要修改我现有的模型服务商或环境变量。
 ```
 
 #### 试试这样问你的 Agent
@@ -102,7 +102,7 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ![DeskDive 双向接入编程 Agent 示意图：外部宿主经 stdio MCP 调用 vs DeskDive 拉起本机前景 CLI](assets/deskdive-agent-flow.png)
 
-1. **给现有编程 Agent 加上桌面工具（MCP）**：`deskdive connect claude-code`（也支持 `codex`、`opencode`、`cursor`、`antigravity`、`github-copilot`；共 6 个 stdio 工具，`workflow_v1` 最多 12 步且逐步准入）。
+1. **给现有编程 Agent 加上桌面工具（MCP）**：`deskdive connect claude-code`（也支持 `codex`、`opencode`、`cursor`、`antigravity`、`github-copilot`、`devin`；共 6 个 stdio 工具，`workflow_v1` 最多 12 步且逐步准入）。
 2. **由 DeskDive 拉起本机前景 Agent CLI**：在 `agent_shell` 配置 14 款命名预设或 `custom`（各 CLI 保留自身账号与权限；单个 CLI 兼容说明见 [docs/host-protocol.md](docs/host-protocol.md#host-and-preset-compatibility-notes)）。
 3. **本地 Ollama 离线零成本运行**：把 `brain` 指向 `http://127.0.0.1:11434`，设 `max_session_micro_usd = 0` 禁止计费云端请求，保持默认本地 `motor`/`verify`（[离线配置](https://deskdive.dev/local-first/) · [成本与预算上限](https://deskdive.dev/skydive-cost-math/)）。
 4. **实时语音、标注或 Guide 引导模式**：只在屏幕上高亮提示，绝不自动点击（切换模式前不会执行输入）。

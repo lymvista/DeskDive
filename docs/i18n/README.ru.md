@@ -32,7 +32,7 @@ description: Нативная open-source альтернатива OpenAI Skydiv
 </div>
 
 - **Нативная скорость Rust без Electron.** Один компактный бинарник до `25 MiB` работает напрямую с Linux, macOS и Windows (захват 1080p X11 `<6 ms`, отклик Stop `~11 ms`, без обязательного GPU).
-- **Для вашего coding-агента и любой модели.** Подключайте `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity` или `GitHub Copilot CLI` по stdio MCP (`6` хостов), запускайте локальные CLI или работайте с `Ollama`, `DeepSeek` и `Gemini Live`.
+- **Для вашего coding-агента и любой модели.** Подключайте `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, `GitHub Copilot CLI` или `Devin` по stdio MCP (`7` хостов), запускайте локальные CLI или работайте с `Ollama`, `DeepSeek` и `Gemini Live`.
 - **Контроль остаётся у вас.** Движение мыши или нажатие клавиши мгновенно ставит работу на паузу и отпускает зажатые клавиши. Рискованные действия ждут локального клика в `Confirm` вне MCP.
 
 ---
@@ -41,10 +41,10 @@ description: Нативная open-source альтернатива OpenAI Skydiv
 
 ### Настройка через coding-агент (рекомендуется)
 
-Вставьте этот запрос в Claude Code, Codex, OpenCode, Cursor, Antigravity или GitHub Copilot CLI (или выполните `npx skills add lymvista/DeskDive`):
+Вставьте этот запрос в Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI или Devin (или выполните `npx skills add lymvista/DeskDive`):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>` without changing existing providers or environment variables.
 ```
 
 #### Что можно попросить у агента
@@ -102,7 +102,7 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ![Два способа подключения coding-агентов к DeskDive: входящий stdio MCP и запуск локальных CLI](../../assets/deskdive-agent-flow.png)
 
-1. **Инструменты рабочего стола для агента по MCP**: `deskdive connect claude-code` (также `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 инструментов, `workflow_v1` до 12 шагов).
+1. **Инструменты рабочего стола для агента по MCP**: `deskdive connect claude-code` (также `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `devin`; 6 инструментов, `workflow_v1` до 12 шагов).
 2. **Запуск установленного CLI из DeskDive**: `agent_shell` поддерживает 14 пресетов и `custom` (авторизация сохраняется; детали по CLI см. в [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes)).
 3. **Локальная работа с Ollama**: направьте `brain` на `http://127.0.0.1:11434`, задайте `max_session_micro_usd = 0` для блокировки платных облачных запросов и оставьте локальные `motor`/`verify` ([локальный режим](https://deskdive.dev/local-first/) · [лимиты бюджета](https://deskdive.dev/skydive-cost-math/)).
 4. **Голос, аннотации или режим Guide**: подсветка элементов без единого клика до смены режима.

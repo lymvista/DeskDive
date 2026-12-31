@@ -113,10 +113,10 @@
           </div>
           <div class="install-panel install-panel-prompt" role="tabpanel" id="ko-hero-agent" aria-labelledby="ko-hero-tab-agent">
             <div class="install-panel-head">
-              <span class="install-panel-caption">Claude Code, Codex, OpenCode, Cursor, Antigravity, Copilot CLI에 붙여넣기 (또는 <code>npx skills add lymvista/DeskDive</code>)</span>
+              <span class="install-panel-caption">Claude Code, Codex, OpenCode, Cursor, Antigravity, Copilot CLI, Devin에 붙여넣기 (또는 <code>npx skills add lymvista/DeskDive</code>)</span>
               <button class="copy-btn" type="button" data-copy-target="ko-hero-cmd-agent" data-copied-label="복사됨">복사</button>
             </div>
-            <pre class="install-prompt-text" id="ko-hero-cmd-agent">https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 를 읽고 DeskDive를 설치해 주세요. 바이너리 설치 후 `deskdive doctor --json`을 실행하고, 기존 프로바이더나 환경 변수는 건드리지 말고 `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;`으로 등록해 주세요.</pre>
+            <pre class="install-prompt-text" id="ko-hero-cmd-agent">https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 를 읽고 DeskDive를 설치해 주세요. 바이너리 설치 후 `deskdive doctor --json`을 실행하고, 기존 프로바이더나 환경 변수는 건드리지 말고 `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;`으로 등록해 주세요.</pre>
           </div>
           <div class="install-panel" role="tabpanel" id="ko-hero-unix" aria-labelledby="ko-hero-tab-unix" hidden>
             <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="ko-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
@@ -208,7 +208,7 @@
 
           <article class="mode-card">
             <h3>코딩 에이전트의 눈과 손</h3>
-            <p><code>deskdive connect</code>로 Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI에 6개 stdio MCP 도구를 등록합니다. Confirm 게이트는 외부에서 접근할 수 없습니다.</p>
+            <p><code>deskdive connect</code>로 Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, Devin에 6개 stdio MCP 도구를 등록합니다. Confirm 게이트는 외부에서 접근할 수 없습니다.</p>
             <div class="mcp-flow" aria-label="MCP isolation flow diagram">
               <span class="flow-node">코딩 에이전트</span>
               <span class="flow-sep" aria-hidden="true">&#8594;</span>

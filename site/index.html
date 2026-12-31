@@ -115,10 +115,10 @@
           </div>
           <div class="install-panel install-panel-prompt" role="tabpanel" id="en-hero-agent" aria-labelledby="en-hero-tab-agent">
             <div class="install-panel-head">
-              <span class="install-panel-caption">Paste into Claude Code, Codex, OpenCode, Cursor, Antigravity, or Copilot CLI (or run <code>npx skills add lymvista/DeskDive</code>)</span>
+              <span class="install-panel-caption">Paste into Claude Code, Codex, OpenCode, Cursor, Antigravity, Copilot CLI, or Devin (or run <code>npx skills add lymvista/DeskDive</code>)</span>
               <button class="copy-btn" type="button" data-copy-target="en-hero-cmd-agent" data-copied-label="Copied">Copy</button>
             </div>
-            <pre class="install-prompt-text" id="en-hero-cmd-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` without changing existing providers or environment variables.</pre>
+            <pre class="install-prompt-text" id="en-hero-cmd-agent">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;` without changing existing providers or environment variables.</pre>
           </div>
           <div class="install-panel" role="tabpanel" id="en-hero-unix" aria-labelledby="en-hero-tab-unix" hidden>
             <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="en-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
@@ -210,7 +210,7 @@
 
           <article class="mode-card">
             <h3>Hands and eyes for your coding agent</h3>
-            <p>Run <code>deskdive connect</code> for Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI to expose 6 stdio MCP tools while local Confirm stays isolated.</p>
+            <p>Run <code>deskdive connect</code> for Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, or Devin to expose 6 stdio MCP tools while local Confirm stays isolated.</p>
             <div class="mcp-flow" aria-label="MCP isolation flow diagram">
               <span class="flow-node">Coding Agents</span>
               <span class="flow-sep" aria-hidden="true">&#8594;</span>

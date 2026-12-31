@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Desktop Control MCP Server for Claude Code, Cursor, Codex & OpenCode | DeskDive</title>
-  <meta name="description" content="Connect DeskDive's 6 stdio MCP tools to Claude Code, Codex, OpenCode, Cursor, Antigravity, and GitHub Copilot CLI with local-only Confirm gating.">
+  <meta name="description" content="Connect DeskDive's 6 stdio MCP tools to Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, and Devin with local-only Confirm gating.">
   <link rel="canonical" href="https://deskdive.dev/mcp-coding-agents/">
   <link rel="icon" type="image/png" href="../assets/favicon.png">
   <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../styles.css">
   <meta property="og:title" content="Desktop Control MCP Server for Claude Code, Cursor, Codex & OpenCode | DeskDive">
-  <meta property="og:description" content="Connect DeskDive's 6 stdio MCP tools to Claude Code, Codex, OpenCode, Cursor, Antigravity, and GitHub Copilot CLI with local-only Confirm gating.">
+  <meta property="og:description" content="Connect DeskDive's 6 stdio MCP tools to Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, and Devin with local-only Confirm gating.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://deskdive.dev/mcp-coding-agents/">
   <meta property="og:image" content="https://deskdive.dev/assets/og.png">
@@ -20,7 +20,7 @@
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Desktop Control MCP Server for Claude Code, Cursor, Codex & OpenCode | DeskDive">
-  <meta name="twitter:description" content="Connect DeskDive's 6 stdio MCP tools to Claude Code, Codex, OpenCode, Cursor, Antigravity, and GitHub Copilot CLI with local-only Confirm gating.">
+  <meta name="twitter:description" content="Connect DeskDive's 6 stdio MCP tools to Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, and Devin with local-only Confirm gating.">
   <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
   <link rel="alternate" hreflang="en" href="https://deskdive.dev/mcp-coding-agents/">
   <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/mcp-coding-agents/">
@@ -34,7 +34,7 @@
     {
       "@type": "Article",
       "headline": "Desktop Control MCP Server for Claude Code, Cursor, Codex, and OpenCode",
-      "description": "Register DeskDive with six coding agent hosts while preserving local-only Confirm isolation.",
+      "description": "Register DeskDive with seven coding agent hosts while preserving local-only Confirm isolation.",
       "datePublished": "2026-12-26",
       "dateModified": "2026-12-26",
       "mainEntityOfPage": "https://deskdive.dev/mcp-coding-agents/",
@@ -96,7 +96,7 @@
       <div class="wrap">
         <div class="breadcrumb"><a href="../">DeskDive</a> / MCP Coding Agents</div>
         <h1 class="page-title">Desktop control MCP server for Claude Code, Cursor, Codex, and OpenCode</h1>
-        <p class="page-lead">Connect Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI in one command while keeping destructive confirmation strictly local.</p>
+        <p class="page-lead">Connect Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, or Devin in one command while keeping destructive confirmation strictly local.</p>
       </div>
     </section>
 
@@ -117,12 +117,13 @@
                 <tr><td><strong>Cursor</strong></td><td><code>deskdive connect cursor</code></td><td><code>~/.cursor/mcp.json</code></td></tr>
                 <tr><td><strong>Antigravity</strong></td><td><code>deskdive connect antigravity</code></td><td><code>~/.gemini/config/mcp_config.json</code></td></tr>
                 <tr><td><strong>GitHub Copilot CLI</strong></td><td><code>deskdive connect github-copilot</code> (alias <code>copilot</code>)</td><td><code>~/.copilot/mcp-config.json</code></td></tr>
+                <tr><td><strong>Devin</strong></td><td><code>deskdive connect devin</code></td><td><code>%APPDATA%\devin\mcp_config.json</code> (Windows), <code>~/.config/devin/mcp_config.json</code> (macOS, Linux)</td></tr>
               </tbody>
             </table>
           </div>
           <div class="code-panel">
             <div class="code-panel-head"><span>Prompt your agent with SKILL.md</span><button class="copy-btn" type="button" data-copy-target="mcp-skill-prompt">Copy</button></div>
-            <pre id="mcp-skill-prompt" class="prompt-wrap"><code>Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` without changing existing providers or environment variables.</code></pre>
+            <pre id="mcp-skill-prompt" class="prompt-wrap"><code>Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;` without changing existing providers or environment variables.</code></pre>
           </div>
         </div>
 
@@ -159,6 +160,7 @@
                 <tr id="cursor"><td><strong>Cursor</strong></td><td><code>deskdive connect cursor</code></td><td><code>deskdive disconnect cursor</code></td><td>Reload Cursor MCP tools and confirm all 6 tools appear.</td></tr>
                 <tr id="antigravity"><td><strong>Antigravity</strong></td><td><code>deskdive connect antigravity</code></td><td><code>deskdive disconnect antigravity</code></td><td>Reload MCP servers from <code>~/.gemini/config/mcp_config.json</code>.</td></tr>
                 <tr id="github-copilot"><td><strong>GitHub Copilot CLI</strong></td><td><code>deskdive connect github-copilot</code></td><td><code>deskdive disconnect github-copilot</code></td><td>Verify <code>~/.copilot/mcp-config.json</code> and invoke <code>session_status</code>.</td></tr>
+                <tr id="devin"><td><strong>Devin</strong></td><td><code>deskdive connect devin</code></td><td><code>deskdive disconnect devin</code></td><td>Run <code>devin mcp get deskdive</code>, then invoke <code>session_status</code>. Devin also imports Claude Code servers by default.</td></tr>
               </tbody>
             </table>
           </div>
@@ -171,7 +173,7 @@
           </ul>
           <div class="media-card">
             <img src="../assets/deskdive-agent-flow.png" alt="Two ways to connect coding agents to DeskDive" width="1200" height="560">
-            <div class="media-caption">Inbound MCP: 6 coding agents drive DeskDive over stdio MCP (6 tools, no Confirm approval tool). Outbound Agent Shell: DeskDive launches 14 named foreground CLIs plus custom over ACP/NDJSON with shared PolicyGate and Stop safety.</div>
+            <div class="media-caption">Inbound MCP: 7 coding agents drive DeskDive over stdio MCP (6 tools, no Confirm approval tool). Outbound Agent Shell: DeskDive launches 14 named foreground CLIs plus custom over ACP/NDJSON with shared PolicyGate and Stop safety.</div>
           </div>
           <div class="media-card">
             <img src="../assets/deskdive-tui-models.png" alt="DeskDive Models view in the terminal console" width="1104" height="632">

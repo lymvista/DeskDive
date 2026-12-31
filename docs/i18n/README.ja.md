@@ -32,7 +32,7 @@ description: OpenAI Skydive のネイティブ Rust オープンソース代替�
 </div>
 
 - **Electron 不要のネイティブ Rust 速度。** `25 MiB` 未満の単一バイナリが Linux・macOS・Windows の OS API に直接接続（Linux X11 1080p キャプチャ `<6 ms`、Stop 応答約 `11 ms`、標準で GPU 不要）。
-- **コーディング Agent にも任意モデルにも対応。** `Claude Code`、`Codex`、`OpenCode`、`Cursor`、`Antigravity`、`GitHub Copilot CLI` の 6 ホストに stdio MCP で接続し、導入済み CLI 起動や `Ollama`・`DeepSeek`・`Gemini Live` 実行にも対応します。
+- **コーディング Agent にも任意モデルにも対応。** `Claude Code`、`Codex`、`OpenCode`、`Cursor`、`Antigravity`、`GitHub Copilot CLI`、`Devin` の 7 ホストに stdio MCP で接続し、導入済み CLI 起動や `Ollama`・`DeepSeek`・`Gemini Live` 実行にも対応します。
 - **主導権は常にユーザーにあります。** マウスやキーボードに触れると即座に一時停止して押下中のキーを解放します。`Confirm` はローカル操作のみ有効で MCP からは承認できません。
 
 ---
@@ -41,10 +41,10 @@ description: OpenAI Skydive のネイティブ Rust オープンソース代替�
 
 ### コーディング Agent でセットアップ（推奨）
 
-以下を Claude Code、Codex、OpenCode、Cursor、Antigravity、または GitHub Copilot CLI に貼り付けます（`npx skills add lymvista/DeskDive` も可）：
+以下を Claude Code、Codex、OpenCode、Cursor、Antigravity、GitHub Copilot CLI、または Devin に貼り付けます（`npx skills add lymvista/DeskDive` も可）：
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>` without changing existing providers or environment variables.
 ```
 
 #### Agent にこう頼んでみてください
@@ -102,7 +102,7 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ![コーディング Agent と DeskDive を接続する 2 つの方向：stdio MCP と前景 CLI 起動](../../assets/deskdive-agent-flow.png)
 
-1. **既存コーディング Agent に MCP でデスクトップ操作を追加**：`deskdive connect claude-code`（ほか `codex`、`opencode`、`cursor`、`antigravity`、`github-copilot`；6 ツール、最大 12 ステップの `workflow_v1`）。
+1. **既存コーディング Agent に MCP でデスクトップ操作を追加**：`deskdive connect claude-code`（ほか `codex`、`opencode`、`cursor`、`antigravity`、`github-copilot`、`devin`；6 ツール、最大 12 ステップの `workflow_v1`）。
 2. **DeskDive から導入済み前景 Agent を起動**：`agent_shell` で 14 種のプリセットと `custom` を利用可能（各 CLI の認証を保持。個別互換性は [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes) を参照）。
 3. **ローカル Ollama でオフライン実行**：`brain` を `http://127.0.0.1:11434` に向け、`max_session_micro_usd = 0` で従量課金の外部呼び出しを遮断し、既定のローカル `motor`/`verify` を維持（[ローカル設定](https://deskdive.dev/local-first/) · [コスト上限](https://deskdive.dev/skydive-cost-math/)）。
 4. **音声・注釈・Guide モード**：画面上で対象を強調表示するだけでクリックは行いません（モード切替前は入力を注入しません）。

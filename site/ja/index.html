@@ -113,10 +113,10 @@
           </div>
           <div class="install-panel install-panel-prompt" role="tabpanel" id="ja-hero-agent" aria-labelledby="ja-hero-tab-agent">
             <div class="install-panel-head">
-              <span class="install-panel-caption">Claude Code / Codex / OpenCode / Cursor / Antigravity / Copilot CLI に貼り付け（または <code>npx skills add lymvista/DeskDive</code>）</span>
+              <span class="install-panel-caption">Claude Code / Codex / OpenCode / Cursor / Antigravity / Copilot CLI / Devin に貼り付け（または <code>npx skills add lymvista/DeskDive</code>）</span>
               <button class="copy-btn" type="button" data-copy-target="ja-hero-cmd-agent" data-copied-label="コピー済み">コピー</button>
             </div>
-            <pre class="install-prompt-text" id="ja-hero-cmd-agent">https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md を読んで DeskDive をセットアップしてください。バイナリを導入し、`deskdive doctor --json` を実行した上で、既存のプロバイダーや環境変数を変更せずに `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` で登録してください。</pre>
+            <pre class="install-prompt-text" id="ja-hero-cmd-agent">https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md を読んで DeskDive をセットアップしてください。バイナリを導入し、`deskdive doctor --json` を実行した上で、既存のプロバイダーや環境変数を変更せずに `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;` で登録してください。</pre>
           </div>
           <div class="install-panel" role="tabpanel" id="ja-hero-unix" aria-labelledby="ja-hero-tab-unix" hidden>
             <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="ja-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
@@ -208,7 +208,7 @@
 
           <article class="mode-card">
             <h3>コーディングエージェントの手と目</h3>
-            <p><code>deskdive connect</code> で Claude Code、Codex、OpenCode、Cursor、Antigravity、GitHub Copilot CLI に 6 つの stdio MCP ツールを追加します。Confirm は常にローカルに隔離されます。</p>
+            <p><code>deskdive connect</code> で Claude Code、Codex、OpenCode、Cursor、Antigravity、GitHub Copilot CLI、Devin に 6 つの stdio MCP ツールを追加します。Confirm は常にローカルに隔離されます。</p>
             <div class="mcp-flow" aria-label="MCP isolation flow diagram">
               <span class="flow-node">エージェント</span>
               <span class="flow-sep" aria-hidden="true">&#8594;</span>

@@ -15,11 +15,11 @@ DeskDive is a single-binary native Rust desktop control engine for Linux (X11 an
 - Cold CLI overhead: 1.05 ms wall time / 6.2 MiB peak RSS vs multi-process Chromium startup.
 - Capture and takeover path: direct OS APIs (5.74 ms X11 capture, 5.57-10.63 ms macOS M4 takeover, 2.57 ms Win10 QMP Esc).
 - Local confirmation boundary: OS overlay gate unreachable from any MCP tool or model call.
-- Coding agent workflow: non-destructive `deskdive connect` / `disconnect` across 6 hosts without replacing existing chat or editor tools.
+- Coding agent workflow: non-destructive `deskdive connect` / `disconnect` across 7 hosts without replacing existing chat or editor tools.
 
 ## Quick Install
 Paste into your coding agent (or run `npx skills add lymvista/DeskDive`):
-`Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run \`deskdive doctor --json\`, and register it with \`deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>\` without changing existing providers or environment variables.`
+`Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run \`deskdive doctor --json\`, and register it with \`deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>\` without changing existing providers or environment variables.`
 
 Or install directly:
 - Linux / macOS: `curl -fsSL https://deskdive.dev/install.sh | sh`
@@ -28,7 +28,7 @@ Or install directly:
 
 ## Two Primary Modes
 1. Standalone voice and terminal console (`deskdive ui`): 4-view TUI (`Live`, `Models`, `Activity`, `System`), full-duplex voice, click-through HUD annotations, 9 UI languages (en, zh-cn, ja, ko, es, pt-br, ru, de).
-2. Hands and eyes for coding agents (`deskdive mcp`): 6 stdio JSON-RPC tools (`desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). Register cleanly via `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>`. No MCP confirmation tool exists.
+2. Hands and eyes for coding agents (`deskdive mcp`): 6 stdio JSON-RPC tools (`desktop_observe`, `desktop_act`, `overlay_annotate`, `session_status`, `session_resume`, `session_stop`). Register cleanly via `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>`. No MCP confirmation tool exists.
 
 ## Routing and Models
 5 independent roles with ordinary defaults: `speech = disabled`, `brain = disabled`, `decide = local`, `motor = direct`, `verify = os`. Zero CUDA required by default. Supported providers include DeepSeek, Google Gemini (`gemini-http`, `gemini-live`), Qwen Omni Realtime, Anthropic, OpenAI-compatible HTTP/Responses/Realtime/Decisions/Transcribe, Ollama, vLLM, SGLang, Seppia, Strata, llama.cpp, opencode SystemOne, local Whisper, optional CUDA workers (`Dexter-1-0.8B`, `VLX-Decide-1.0-2B`, `strands-decider-E2B`), and aggregate gateway.

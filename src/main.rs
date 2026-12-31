@@ -16,6 +16,7 @@ use deskdive::{
     config::{
         AppConfig, CredentialsStore, EnvFileStore, MemoryStore, RoleRoutes, default_config_dir,
     },
+    connect::{self, ClaudeCodeImport, HostKind},
     control::{self, ControlHandle, ControlRuntime, DesktopClaim, TaskKind},
     daemon::{
         DaemonIpc, DaemonServer, IpcRequest, IpcResponse, LocalIpcClient, spawn_ipc_listeners,
@@ -1341,9 +1342,23 @@ async fn execute(mut cli: Cli, bootstrap: &mut Bootstrap, stderr: &Stderr) -> Re
                 Err(e) => return Err(e),
             }
         }
+        let disconnects_devin = matches!(
+            cli.command,
+            Some(Command::Disconnect {
+                host: HostKind::Devin,
+                ..
+            })
+        );
         match dispatch_management(&mut cli, &app, &ipc, &process, &ledger, &memory_store).await {
             Ok(Some(value)) => {
                 print_result_localized(&value, cli.json, hud_locale)?;
+                if disconnects_devin && let Some(import) = connect::devin_claude_code_import() {
+                    let note = match import {
+                        ClaudeCodeImport::Removable => MsgKey::DevinStillLoadsClaudeCode,
+                        ClaudeCodeImport::Manual => MsgKey::DevinStillLoadsClaudeCodeManual,
+                    };
+                    stderr.line(I18nCatalog::new(hud_locale).text(note));
+                }
                 return Ok(());
             }
             Ok(None) => {}

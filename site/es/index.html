@@ -113,10 +113,10 @@
           </div>
           <div class="install-panel install-panel-prompt" role="tabpanel" id="es-hero-agent" aria-labelledby="es-hero-tab-agent">
             <div class="install-panel-head">
-              <span class="install-panel-caption">Pega en Claude Code, Codex, OpenCode, Cursor, Antigravity o Copilot CLI (o ejecuta <code>npx skills add lymvista/DeskDive</code>)</span>
+              <span class="install-panel-caption">Pega en Claude Code, Codex, OpenCode, Cursor, Antigravity, Copilot CLI o Devin (o ejecuta <code>npx skills add lymvista/DeskDive</code>)</span>
               <button class="copy-btn" type="button" data-copy-target="es-hero-cmd-agent" data-copied-label="Copiado">Copiar</button>
             </div>
-            <pre class="install-prompt-text" id="es-hero-cmd-agent">Lee https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md y configura DeskDive por mí. Instala el binario, ejecuta `deskdive doctor --json` y regístralo con `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` sin cambiar los proveedores ni las variables de entorno existentes.</pre>
+            <pre class="install-prompt-text" id="es-hero-cmd-agent">Lee https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md y configura DeskDive por mí. Instala el binario, ejecuta `deskdive doctor --json` y regístralo con `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;` sin cambiar los proveedores ni las variables de entorno existentes.</pre>
           </div>
           <div class="install-panel" role="tabpanel" id="es-hero-unix" aria-labelledby="es-hero-tab-unix" hidden>
             <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="es-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
@@ -208,7 +208,7 @@
 
           <article class="mode-card">
             <h3>Ojos y manos para tu agente de código</h3>
-            <p>Ejecuta <code>deskdive connect</code> para Claude Code, Codex, OpenCode, Cursor, Antigravity o GitHub Copilot CLI con 6 herramientas stdio MCP y Confirm aislado localmente.</p>
+            <p>Ejecuta <code>deskdive connect</code> para Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI o Devin con 6 herramientas stdio MCP y Confirm aislado localmente.</p>
             <div class="mcp-flow" aria-label="MCP isolation flow diagram">
               <span class="flow-node">Agentes</span>
               <span class="flow-sep" aria-hidden="true">&#8594;</span>

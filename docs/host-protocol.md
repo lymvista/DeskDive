@@ -122,7 +122,7 @@ A definitive refusal ends the request without `Read`. The following relay errors
 
 #### Host and preset compatibility notes
 
-- `deskdive connect <host>` configures the 7 supported MCP hosts (`claude-code`, `codex`, `gemini-cli`, `opencode`, `cursor`, `antigravity`, `github-copilot`).
+- `deskdive connect <host>` configures the 8 supported MCP hosts (`claude-code`, `codex`, `gemini-cli`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `devin`).
 - `dsh` has no `deskdive connect dsh` command; use it via the `agent_shell` preset or manual stdio MCP configuration.
 - `cline` does not accept MCP desktop delivery in `agent_shell` and requires `desktop = "off"`.
 

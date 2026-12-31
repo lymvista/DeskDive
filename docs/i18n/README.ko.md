@@ -32,7 +32,7 @@ description: Linux, macOS, Windows용 OpenAI Skydive 네이티브 Rust 오픈소
 </div>
 
 - **Electron 없는 네이티브 Rust 속도.** `25 MiB` 미만 단일 바이너리가 Linux, macOS, Windows OS API와 직접 통신합니다(Linux X11 1080p 캡처 `<6 ms`, Stop 응답 약 `11 ms`, 기본 GPU 불필요).
-- **코딩 에이전트와 모든 모델에 바로 연결.** `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, `GitHub Copilot CLI`(6개 호스트)를 stdio MCP로 연결하거나 로컬 CLI를 실행하고 `Ollama`, `DeepSeek`, `Gemini Live`와 함께 사용합니다.
+- **코딩 에이전트와 모든 모델에 바로 연결.** `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, `GitHub Copilot CLI`, `Devin`(7개 호스트)를 stdio MCP로 연결하거나 로컬 CLI를 실행하고 `Ollama`, `DeepSeek`, `Gemini Live`와 함께 사용합니다.
 - **제어권은 항상 사용자에게 있습니다.** 마우스나 키보드를 움직이면 즉시 일시 정지하고 눌린 키를 해제합니다. `Confirm` 창은 로컬 클릭만 허용되며 MCP로 우회할 수 없습니다.
 
 ---
@@ -41,10 +41,10 @@ description: Linux, macOS, Windows용 OpenAI Skydive 네이티브 Rust 오픈소
 
 ### 코딩 Agent로 설정(권장)
 
-아래 프롬프트를 Claude Code, Codex, OpenCode, Cursor, Antigravity 또는 GitHub Copilot CLI에 붙여 넣으세요(`npx skills add lymvista/DeskDive` 가능):
+아래 프롬프트를 Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI 또는 Devin에 붙여 넣으세요(`npx skills add lymvista/DeskDive` 가능):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>` without changing existing providers or environment variables.
 ```
 
 #### Agent에게 이렇게 요청해 보세요
@@ -102,7 +102,7 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ![코딩 Agent와 DeskDive를 연결하는 두 가지 방향: 인바운드 stdio MCP와 아웃바운드 포그라운드 CLI](../../assets/deskdive-agent-flow.png)
 
-1. **코딩 Agent에 MCP 데스크톱 도구 연결**: `deskdive connect claude-code`(`codex`, `opencode`, `cursor`, `antigravity`, `github-copilot` 지원; 도구 6개, 최대 12단계 `workflow_v1`).
+1. **코딩 Agent에 MCP 데스크톱 도구 연결**: `deskdive connect claude-code`(`codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `devin` 지원; 도구 6개, 최대 12단계 `workflow_v1`).
 2. **설치된 포그라운드 Agent 실행**: `agent_shell`에서 14개 프리셋과 `custom` 제공(기존 인증 유지. CLI별 호환 정보는 [docs/host-protocol.md](../../docs/host-protocol.md#host-and-preset-compatibility-notes) 참고).
 3. **로컬 Ollama 오프라인 실행**: `brain`을 `http://127.0.0.1:11434`로 지정하고 `max_session_micro_usd = 0`으로 과금 클라우드 호출을 차단하며 기본 로컬 `motor`/`verify` 유지([로컬 설정](https://deskdive.dev/local-first/) · [비용 한도](https://deskdive.dev/skydive-cost-math/)).
 4. **실시간 음성, 주석, Guide 모드**: 화면을 강조 표시만 하고 클릭하지 않습니다(모드 변경 전 입력 없음).

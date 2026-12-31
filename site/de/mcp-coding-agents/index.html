@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Desktop-Steuerung MCP für Claude Code, Cursor & Codex | DeskDive</title>
-  <meta name="description" content="DeskDive per deskdive connect in 6 Coding-Agent-Hosts einbinden: 6 stdio MCP-Werkzeuge, lokale Confirm-Grenze, Rückbau und Diagnose.">
+  <meta name="description" content="DeskDive per deskdive connect in 7 Coding-Agent-Hosts einbinden: 6 stdio MCP-Werkzeuge, lokale Confirm-Grenze, Rückbau und Diagnose.">
   <link rel="canonical" href="https://deskdive.dev/de/mcp-coding-agents/">
   <link rel="icon" type="image/png" href="../../assets/favicon.png">
   <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="../../assets/fonts/fonts.css">
   <link rel="stylesheet" href="../../styles.css">
   <meta property="og:title" content="Desktop-Steuerung MCP für Claude Code, Cursor & Codex | DeskDive">
-  <meta property="og:description" content="DeskDive per deskdive connect in 6 Coding-Agent-Hosts einbinden: 6 stdio MCP-Werkzeuge, lokale Confirm-Grenze, Rückbau und Diagnose.">
+  <meta property="og:description" content="DeskDive per deskdive connect in 7 Coding-Agent-Hosts einbinden: 6 stdio MCP-Werkzeuge, lokale Confirm-Grenze, Rückbau und Diagnose.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://deskdive.dev/de/mcp-coding-agents/">
   <meta property="og:image" content="https://deskdive.dev/assets/og.png">
@@ -20,7 +20,7 @@
   <meta property="og:image:height" content="640">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Desktop-Steuerung MCP für Claude Code, Cursor & Codex | DeskDive">
-  <meta name="twitter:description" content="DeskDive per deskdive connect in 6 Coding-Agent-Hosts einbinden: 6 stdio MCP-Werkzeuge, lokale Confirm-Grenze, Rückbau und Diagnose.">
+  <meta name="twitter:description" content="DeskDive per deskdive connect in 7 Coding-Agent-Hosts einbinden: 6 stdio MCP-Werkzeuge, lokale Confirm-Grenze, Rückbau und Diagnose.">
   <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
   <link rel="alternate" hreflang="en" href="https://deskdive.dev/mcp-coding-agents/">
   <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/mcp-coding-agents/">
@@ -34,7 +34,7 @@
     {
       "@type": "Article",
       "headline": "Desktop-Steuerung per MCP für Claude Code, Cursor, Codex und OpenCode",
-      "description": "Einrichtung, Rückbau, Sicherheitsgrenzen und Diagnose für sechs Coding-Agent-Hosts.",
+      "description": "Einrichtung, Rückbau, Sicherheitsgrenzen und Diagnose für sieben Coding-Agent-Hosts.",
       "datePublished": "2026-12-26",
       "dateModified": "2026-12-26",
       "mainEntityOfPage": "https://deskdive.dev/de/mcp-coding-agents/",
@@ -116,9 +116,11 @@
                 <tr><td><strong>Cursor</strong></td><td><code>deskdive connect cursor</code></td><td><code>~/.cursor/mcp.json</code></td><td><code>deskdive disconnect cursor</code></td></tr>
                 <tr><td><strong>Antigravity</strong></td><td><code>deskdive connect antigravity</code></td><td><code>~/.gemini/config/mcp_config.json</code></td><td><code>deskdive disconnect antigravity</code></td></tr>
                 <tr><td><strong>GitHub Copilot CLI</strong></td><td><code>deskdive connect github-copilot</code></td><td><code>~/.copilot/mcp-config.json</code></td><td><code>deskdive disconnect github-copilot</code></td></tr>
+                <tr><td><strong>Devin</strong></td><td><code>deskdive connect devin</code></td><td><code>%APPDATA%\devin\mcp_config.json</code> (Windows), <code>~/.config/devin/mcp_config.json</code> (macOS, Linux)</td><td><code>deskdive disconnect devin</code></td></tr>
               </tbody>
             </table>
           </div>
+          <p>Devin importiert standardmäßig auch die MCP-Server von Claude Code: Solange <code>claude-code</code> verbunden ist, bleibt DeskDive in Devin auch nach <code>deskdive disconnect devin</code> verfügbar.</p>
           <p>DeskDive aktualisiert ausschließlich den eigenen MCP-Eintrag atomar und bewahrt UTF-8-BOM-Bytes in Windows-JSON-Dateien unverändert.</p>
         </div>
 

@@ -32,7 +32,7 @@ description: Native Rust open-source alternative to OpenAI Skydive for Linux, ma
 </div>
 
 - **Native Rust speed, zero Electron bloat.** One stripped binary under `25 MiB` talks directly to Linux, macOS, and Windows APIs (`<6 ms` 1080p X11 capture, `~11 ms` Stop ack, no GPU required by default).
-- **Built for your coding agent and any model.** Connect `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, or `GitHub Copilot CLI` over stdio MCP (`6` hosts), launch installed CLIs from DeskDive, or run locally with `Ollama`, `DeepSeek`, or `Gemini Live`.
+- **Built for your coding agent and any model.** Connect `Claude Code`, `Codex`, `OpenCode`, `Cursor`, `Antigravity`, `GitHub Copilot CLI`, or `Devin` over stdio MCP (`7` hosts), launch installed CLIs from DeskDive, or run locally with `Ollama`, `DeepSeek`, or `Gemini Live`.
 - **Control stays with you.** Moving your mouse or pressing a key pauses automation and releases held keys immediately. High-risk actions pause at a local `Confirm` dialog that MCP tools cannot click or bypass.
 
 ---
@@ -41,10 +41,10 @@ description: Native Rust open-source alternative to OpenAI Skydive for Linux, ma
 
 ### Set up with your coding agent (recommended)
 
-Paste this into Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI (or run `npx skills add lymvista/DeskDive`):
+Paste this into Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, or Devin (or run `npx skills add lymvista/DeskDive`):
 
 ```text
-Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot>` without changing existing providers or environment variables.
+Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect <claude-code|codex|opencode|cursor|antigravity|github-copilot|devin>` without changing existing providers or environment variables.
 ```
 
 #### Try asking your agent
@@ -102,7 +102,7 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ![Two ways to connect coding agents to DeskDive: inbound stdio MCP vs outbound foreground agent_shell CLIs](assets/deskdive-agent-flow.png)
 
-1. **Give your coding agent desktop tools over MCP**: `deskdive connect claude-code` (also `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`; 6 stdio tools and `workflow_v1` up to 12 steps with per-step admission).
+1. **Give your coding agent desktop tools over MCP**: `deskdive connect claude-code` (also `codex`, `opencode`, `cursor`, `antigravity`, `github-copilot`, `devin`; 6 stdio tools and `workflow_v1` up to 12 steps with per-step admission).
 2. **Launch an installed foreground agent from DeskDive**: configure `agent_shell` across 14 named CLIs + `custom` (each CLI keeps its own auth and permissions; see [docs/host-protocol.md](docs/host-protocol.md#host-and-preset-compatibility-notes) for per-CLI notes).
 3. **Run locally with Ollama**: route `brain` to `http://127.0.0.1:11434`, set `max_session_micro_usd = 0` to block metered cloud calls, and keep default local `motor`/`verify` ([local-first](https://deskdive.dev/local-first/) · [cost caps](https://deskdive.dev/skydive-cost-math/)).
 4. **Live voice, annotations, or Guide mode**: highlight targets on screen without clicking a thing (`Guide` never clicks unless you switch modes).

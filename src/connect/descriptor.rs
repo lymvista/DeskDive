@@ -24,6 +24,13 @@ pub struct HostDescriptor {
     pub relative_path: &'static str,
 }
 
+/// Devin follows the platform's config directory only on Windows.
+const DEVIN_CONFIG: &str = if cfg!(windows) {
+    "AppData/Roaming/devin/mcp_config.json"
+} else {
+    ".config/devin/mcp_config.json"
+};
+
 pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
     HostDescriptor {
         host: HostKind::ClaudeCode,
@@ -59,6 +66,11 @@ pub(crate) static HOST_DESCRIPTORS: &[HostDescriptor] = &[
         host: HostKind::GithubCopilot,
         format: HostFormat::CopilotJson,
         relative_path: ".copilot/mcp-config.json",
+    },
+    HostDescriptor {
+        host: HostKind::Devin,
+        format: HostFormat::StandardJson,
+        relative_path: DEVIN_CONFIG,
     },
 ];
 
@@ -103,6 +115,7 @@ impl HostKind {
         let variable = match self {
             HostKind::Codex => Some("CODEX_HOME"),
             HostKind::ClaudeCode => Some("CLAUDE_CONFIG_DIR"),
+            HostKind::Devin if cfg!(windows) => Some("APPDATA"),
             _ => None,
         };
         if let Some(dir) = variable
@@ -116,6 +129,12 @@ impl HostKind {
                     "Expected an absolute host configuration directory",
                 ));
             }
+            // APPDATA is shared by every application, so Devin keeps its folder.
+            let dir = if self == HostKind::Devin {
+                dir.join("devin")
+            } else {
+                dir
+            };
             return Ok(dir.join(Path::new(descriptor.relative_path).file_name().unwrap()));
         }
         Ok(home
@@ -163,6 +182,10 @@ fn every_cli_host_has_one_descriptor_with_its_original_format_and_path() {
             HostKind::Cursor => (StandardJson, ".cursor/mcp.json"),
             HostKind::Antigravity => (StandardJson, ".gemini/config/mcp_config.json"),
             HostKind::GithubCopilot => (CopilotJson, ".copilot/mcp-config.json"),
+            HostKind::Devin if cfg!(windows) => {
+                (StandardJson, "AppData/Roaming/devin/mcp_config.json")
+            }
+            HostKind::Devin => (StandardJson, ".config/devin/mcp_config.json"),
         };
         let descriptor = host_descriptor(host);
         assert_eq!((descriptor.format, descriptor.relative_path), expected);

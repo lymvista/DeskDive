@@ -113,10 +113,10 @@
           </div>
           <div class="install-panel install-panel-prompt" role="tabpanel" id="ru-hero-agent" aria-labelledby="ru-hero-tab-agent">
             <div class="install-panel-head">
-              <span class="install-panel-caption">Вставьте в Claude Code, Codex, OpenCode, Cursor, Antigravity или Copilot CLI (или <code>npx skills add lymvista/DeskDive</code>)</span>
+              <span class="install-panel-caption">Вставьте в Claude Code, Codex, OpenCode, Cursor, Antigravity, Copilot CLI или Devin (или <code>npx skills add lymvista/DeskDive</code>)</span>
               <button class="copy-btn" type="button" data-copy-target="ru-hero-cmd-agent" data-copied-label="Скопировано">Копировать</button>
             </div>
-            <pre class="install-prompt-text" id="ru-hero-cmd-agent">Прочитай https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md и настрой DeskDive для меня: установи бинарный файл, выполни `deskdive doctor --json` для проверки окружения и подключи его через `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;`, не изменяя существующих провайдеров и переменные окружения.</pre>
+            <pre class="install-prompt-text" id="ru-hero-cmd-agent">Прочитай https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md и настрой DeskDive для меня: установи бинарный файл, выполни `deskdive doctor --json` для проверки окружения и подключи его через `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;`, не изменяя существующих провайдеров и переменные окружения.</pre>
           </div>
           <div class="install-panel" role="tabpanel" id="ru-hero-unix" aria-labelledby="ru-hero-tab-unix" hidden>
             <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="ru-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
@@ -208,7 +208,7 @@
 
           <article class="mode-card">
             <h3>Глаза и руки для агента кода</h3>
-            <p>Команда <code>deskdive connect</code> подключает Claude Code, Codex, OpenCode, Cursor, Antigravity и GitHub Copilot CLI к 6 инструментам stdio MCP без обхода локального Confirm.</p>
+            <p>Команда <code>deskdive connect</code> подключает Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI и Devin к 6 инструментам stdio MCP без обхода локального Confirm.</p>
             <div class="mcp-flow" aria-label="MCP isolation flow diagram">
               <span class="flow-node">Агенты</span>
               <span class="flow-sep" aria-hidden="true">&#8594;</span>

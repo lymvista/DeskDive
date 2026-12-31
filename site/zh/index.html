@@ -113,10 +113,10 @@
           </div>
           <div class="install-panel install-panel-prompt" role="tabpanel" id="zh-hero-agent" aria-labelledby="zh-hero-tab-agent">
             <div class="install-panel-head">
-              <span class="install-panel-caption">复制发给 Claude Code / Codex / OpenCode / Cursor / Antigravity / Copilot CLI（也可运行 <code>npx skills add lymvista/DeskDive</code>）</span>
+              <span class="install-panel-caption">复制发给 Claude Code / Codex / OpenCode / Cursor / Antigravity / Copilot CLI / Devin（也可运行 <code>npx skills add lymvista/DeskDive</code>）</span>
               <button class="copy-btn" type="button" data-copy-target="zh-hero-cmd-agent" data-copied-label="已复制">复制</button>
             </div>
-            <pre class="install-prompt-text" id="zh-hero-cmd-agent">请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 `deskdive doctor --json` 检查环境，再用 `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot&gt;` 把 DeskDive 接入当前宿主，不要改动现有任何模型供应商或环境变量。</pre>
+            <pre class="install-prompt-text" id="zh-hero-cmd-agent">请读取 https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md 帮我安装 DeskDive：完成二进制安装后运行 `deskdive doctor --json` 检查环境，再用 `deskdive connect &lt;claude-code|codex|opencode|cursor|antigravity|github-copilot|devin&gt;` 把 DeskDive 接入当前宿主，不要改动现有任何模型供应商或环境变量。</pre>
           </div>
           <div class="install-panel" role="tabpanel" id="zh-hero-unix" aria-labelledby="zh-hero-tab-unix" hidden>
             <div class="install-cmd"><span class="install-prompt" aria-hidden="true">$</span><span id="zh-hero-cmd-unix">curl -fsSL https://deskdive.dev/install.sh | sh</span></div>
@@ -208,7 +208,7 @@
 
           <article class="mode-card">
             <h3>编程代理的本机手眼</h3>
-            <p>运行 <code>deskdive connect</code> 接入 Claude Code、Codex、OpenCode、Cursor、Antigravity 与 GitHub Copilot CLI，暴露 6 个 stdio MCP 工具，本机确认不可被远程调用。</p>
+            <p>运行 <code>deskdive connect</code> 接入 Claude Code、Codex、OpenCode、Cursor、Antigravity、GitHub Copilot CLI 与 Devin，暴露 6 个 stdio MCP 工具，本机确认不可被远程调用。</p>
             <div class="mcp-flow" aria-label="MCP isolation flow diagram">
               <span class="flow-node">编程代理</span>
               <span class="flow-sep" aria-hidden="true">&#8594;</span>

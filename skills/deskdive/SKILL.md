@@ -1,6 +1,6 @@
 ---
 name: deskdive
-description: Install DeskDive from checksum-verified release archives, run readiness checks with doctor --json, connect MCP tools into Claude Code, Codex, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI after user confirmation, and configure model providers without modifying existing host settings.
+description: Install DeskDive from checksum-verified release archives, run readiness checks with doctor --json, connect MCP tools into Claude Code, Codex, OpenCode, Cursor, Antigravity, GitHub Copilot CLI, or Devin after user confirmation, and configure model providers without modifying existing host settings.
 ---
 
 # DeskDive Setup and Integration
@@ -77,7 +77,7 @@ Check `Supervised actions` separately from raw input injection. Use the same dis
 
 ## 3. Connect DeskDive to a coding agent (non-destructive)
 
-Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`~/.claude.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.copilot/mcp-config.json`, `~/.codex/config.toml`, or OpenCode config). Project-level `.mcp.json` is separate and manual.
+Always ask the user for confirmation and show the planned configuration entry before running `deskdive connect <host>` or modifying any host configuration file (`~/.claude.json`, `.cursor/mcp.json`, `~/.gemini/config/mcp_config.json`, `~/.copilot/mcp-config.json`, `~/.codex/config.toml`, Devin `mcp_config.json`, or OpenCode config). Project-level `.mcp.json` is separate and manual.
 
 When the user wants to review the configuration first or apply it manually, print the read-only stdio snippet:
 
@@ -88,13 +88,14 @@ deskdive mcp --print-config
 After user confirmation, run the built-in `connect` command so DeskDive writes only its own entry:
 
 ```sh
-deskdive connect claude-code   # or: codex | opencode | cursor | antigravity | github-copilot
+deskdive connect claude-code   # or: codex | opencode | cursor | antigravity | github-copilot | devin
 ```
 
 Manual config targets:
 - **OpenCode**: add the printed `deskdive` block under `"mcp": { "servers": ... }`
 - **Claude Code (`~/.claude.json`) / Cursor (`~/.cursor/mcp.json`) / Antigravity (`~/.gemini/config/mcp_config.json`)**: `"mcpServers": { "deskdive": { "command": "<printed_binary_path>", "args": ["mcp"] } }` (project-level `.mcp.json` is manual and separate from `deskdive connect claude-code`; UTF-8 BOM is preserved when present)
 - **GitHub Copilot CLI (`~/.copilot/mcp-config.json`, or `$COPILOT_HOME/mcp-config.json` when `COPILOT_HOME` is an absolute directory)**: `"mcpServers": { "deskdive": { "type": "local", "command": "<printed_binary_path>", "args": ["mcp"], "tools": ["*"] } }`. `deskdive connect github-copilot` (alias `copilot`) writes this; `--host-config` overrides the path. VS Code `.vscode/mcp.json` is not covered.
+- **Devin CLI (`%APPDATA%\devin\mcp_config.json` on Windows, `~/.config/devin/mcp_config.json` on macOS and Linux)**: the same `"mcpServers"` entry as Claude Code. Devin also imports Claude Code's servers by default, so `deskdive disconnect devin` does not hide DeskDive from Devin while `claude-code` is connected.
 - **Codex (`~/.codex/config.toml`)**: `[mcp_servers.deskdive]` with `command = "<printed_binary_path>"` and `args = ["mcp"]`. On Linux also add `env_vars = ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS", "DESKDIVE_SESSION"]`. Codex does not pass these to MCP servers by default, and DeskDive cannot reach the display without them. List names only, never values. `deskdive connect codex` writes this and adds the list to an older entry it wrote.
 - **DeepSeek Harness (`dsh`)**: no `deskdive connect dsh` subcommand exists; use the `dsh` foreground shell preset in `deskdive.toml` or register `deskdive mcp` manually over stdio. For foreground `agent_shell`, `cline` requires `desktop = "off"` because it ignores `session/new.mcpServers`.
 

@@ -12,7 +12,7 @@
 `run`, `plan`, `guide`, `agent`, `mcp`, `connect`, `disconnect`, `stop`, `doctor`, `self-check`, `record`.
 
 ## Active release archives
-- Tag: `v0.5.2`
-- Checksums: https://github.com/lymvista/DeskDive/releases/download/v0.5.2/SHA256SUMS
+- Tag: `v0.6.0-rc1`
+- Checksums: https://github.com/lymvista/DeskDive/releases/download/v0.6.0-rc1/SHA256SUMS
 - Install (Linux/macOS): `curl -fsSL https://deskdive.dev/install.sh | sh`
 - Install (Windows): `irm https://deskdive.dev/install.ps1 | iex`

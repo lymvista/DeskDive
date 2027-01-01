@@ -147,6 +147,7 @@ unsafe extern "C" {
 struct Stroke {
     code: u16,
     modifier: Flags,
+    implicit: Flags,
 }
 
 #[derive(Default)]
@@ -159,13 +160,14 @@ struct Input {
 impl Input {
     fn prepare_key(&mut self, key: &str, pressed: bool) -> Result<Option<Stroke>, DesktopError> {
         if pressed {
-            let code = keycode(key)?;
+            let (code, implicit) = keycode(key)?;
             if self.keys.strokes().any(|s| s.code == code) {
                 return Err(DesktopError::InvalidInput("duplicate Quartz key".into()));
             }
             Ok(Some(Stroke {
                 code,
                 modifier: modifier(code),
+                implicit,
             }))
         } else {
             // One Quartz stroke per logical key. Preview the retained up without
@@ -181,11 +183,16 @@ impl Input {
         pressed: bool,
         mut send: impl FnMut(Flags) -> Result<(), DesktopError>,
     ) -> Result<(), DesktopError> {
-        let mut flags = self
+        let held = self
             .keys
             .strokes()
-            .fold(Flags::empty(), |f, s| f | s.modifier);
-        flags.set(stroke.modifier, pressed);
+            .filter(|s| s.code != stroke.code)
+            .fold(Flags::empty(), |f, s| f | s.modifier | s.implicit);
+        let flags = if pressed {
+            held | stroke.modifier | stroke.implicit
+        } else {
+            held
+        };
         if pressed {
             self.keys.press(key, [stroke], |_, _| send(flags))
         } else {
@@ -633,18 +640,42 @@ fn modifier(code: u16) -> Flags {
     }
 }
 
-fn keycode(key: &str) -> Result<u16, DesktopError> {
+fn keycode(key: &str) -> Result<(u16, Flags), DesktopError> {
     use KeyCode as K;
-    let name = key.to_ascii_lowercase();
+    let lower = key.to_ascii_lowercase();
+    let (name, implicit) = match lower.as_str() {
+        "~" => ("`", Flags::CGEventFlagShift),
+        "!" => ("1", Flags::CGEventFlagShift),
+        "@" => ("2", Flags::CGEventFlagShift),
+        "#" => ("3", Flags::CGEventFlagShift),
+        "$" => ("4", Flags::CGEventFlagShift),
+        "%" => ("5", Flags::CGEventFlagShift),
+        "^" => ("6", Flags::CGEventFlagShift),
+        "&" => ("7", Flags::CGEventFlagShift),
+        "*" => ("8", Flags::CGEventFlagShift),
+        "(" => ("9", Flags::CGEventFlagShift),
+        ")" => ("0", Flags::CGEventFlagShift),
+        "_" => ("-", Flags::CGEventFlagShift),
+        "+" => ("=", Flags::CGEventFlagShift),
+        "{" => ("[", Flags::CGEventFlagShift),
+        "}" => ("]", Flags::CGEventFlagShift),
+        "|" => ("\\", Flags::CGEventFlagShift),
+        ":" => (";", Flags::CGEventFlagShift),
+        "\"" => ("'", Flags::CGEventFlagShift),
+        "<" => (",", Flags::CGEventFlagShift),
+        ">" => (".", Flags::CGEventFlagShift),
+        "?" => ("/", Flags::CGEventFlagShift),
+        _ => (lower.as_str(), Flags::empty()),
+    };
     // ANSI positions from Carbon Events.h. Text uses Unicode events below.
     const ANSI: &str = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.";
     if name.len() == 1
-        && key != "\0"
-        && let Some(code) = ANSI.find(&name)
+        && name != "\0"
+        && let Some(code) = ANSI.find(name)
     {
-        return Ok(code as u16);
+        return Ok((code as u16, implicit));
     }
-    Ok(match name.as_str() {
+    let code = match name {
         key if protected::is_command(key) => K::COMMAND,
         "shift" => K::SHIFT,
         "option" | "alt" => K::OPTION,
@@ -688,7 +719,8 @@ fn keycode(key: &str) -> Result<u16, DesktopError> {
                 .copied()
             })
             .ok_or_else(|| DesktopError::InvalidInput(format!("key {key}")))?,
-    })
+    };
+    Ok((code, implicit))
 }
 
 impl MacDesktop {
@@ -1026,17 +1058,40 @@ impl Driver for MacDesktop {
         let Some(stroke) = self.input.lock().unwrap().prepare_key(key, pressed)? else {
             return Ok(());
         };
-        let event = CGEvent::new_keyboard_event(source(pressed)?, stroke.code, pressed)
+        let source = source(pressed)?;
+        let event = CGEvent::new_keyboard_event(source.clone(), stroke.code, pressed)
             .map_err(event_error)?;
         if !stroke.modifier.is_empty() {
             event.set_type(Event::FlagsChanged);
         }
+        let shift = if stroke.implicit.is_empty() {
+            None
+        } else {
+            let shift = CGEvent::new_keyboard_event(source, KeyCode::SHIFT, pressed)
+                .map_err(event_error)?;
+            shift.set_type(Event::FlagsChanged);
+            Some(shift)
+        };
         self.input
             .lock()
             .unwrap()
             .send_key(key, stroke, pressed, |flags| {
-                event.set_flags(flags);
-                post(&event);
+                if pressed {
+                    if let Some(shift) = &shift {
+                        shift.set_flags(flags);
+                        post(shift);
+                    }
+                    event.set_flags(flags);
+                    post(&event);
+                } else if let Some(shift) = &shift {
+                    event.set_flags(flags | stroke.implicit);
+                    post(&event);
+                    shift.set_flags(flags);
+                    post(shift);
+                } else {
+                    event.set_flags(flags);
+                    post(&event);
+                }
                 Ok(())
             })
     }
@@ -1118,6 +1173,7 @@ mod tests {
         let key = Stroke {
             code: KeyCode::ANSI_C,
             modifier: Flags::empty(),
+            implicit: Flags::empty(),
         };
         input
             .send_key("old layout", key, true, |flags| {
@@ -1306,12 +1362,78 @@ mod tests {
 
     #[test]
     fn command_chords_distinguish_backspace_from_forward_delete() {
-        assert_eq!(keycode("Cmd").unwrap(), KeyCode::COMMAND);
-        assert_eq!(keycode("C").unwrap(), KeyCode::ANSI_C);
-        assert_eq!(keycode("Backspace").unwrap(), KeyCode::DELETE);
-        assert_eq!(keycode("Delete").unwrap(), KeyCode::FORWARD_DELETE);
-        assert_eq!(keycode("F12").unwrap(), KeyCode::F12);
+        assert_eq!(keycode("Cmd").unwrap(), (KeyCode::COMMAND, Flags::empty()));
+        assert_eq!(keycode("C").unwrap(), (KeyCode::ANSI_C, Flags::empty()));
+        assert_eq!(
+            keycode("Backspace").unwrap(),
+            (KeyCode::DELETE, Flags::empty())
+        );
+        assert_eq!(
+            keycode("Delete").unwrap(),
+            (KeyCode::FORWARD_DELETE, Flags::empty())
+        );
+        assert_eq!(keycode("F12").unwrap(), (KeyCode::F12, Flags::empty()));
         assert!(keycode("F0").is_err());
         assert!(keycode("unknown").is_err());
+    }
+
+    #[test]
+    fn shifted_ascii_symbols_map_to_base_key_with_shift() {
+        let cases = [
+            ("~", KeyCode::ANSI_GRAVE),
+            ("!", KeyCode::ANSI_1),
+            ("@", KeyCode::ANSI_2),
+            ("#", KeyCode::ANSI_3),
+            ("$", KeyCode::ANSI_4),
+            ("%", KeyCode::ANSI_5),
+            ("^", KeyCode::ANSI_6),
+            ("&", KeyCode::ANSI_7),
+            ("*", KeyCode::ANSI_8),
+            ("(", KeyCode::ANSI_9),
+            (")", KeyCode::ANSI_0),
+            ("_", KeyCode::ANSI_MINUS),
+            ("+", KeyCode::ANSI_EQUAL),
+            ("{", KeyCode::ANSI_LEFT_BRACKET),
+            ("}", KeyCode::ANSI_RIGHT_BRACKET),
+            ("|", KeyCode::ANSI_BACKSLASH),
+            (":", KeyCode::ANSI_SEMICOLON),
+            ("\"", KeyCode::ANSI_QUOTE),
+            ("<", KeyCode::ANSI_COMMA),
+            (">", KeyCode::ANSI_PERIOD),
+            ("?", KeyCode::ANSI_SLASH),
+        ];
+        for (symbol, code) in cases {
+            assert_eq!(
+                keycode(symbol).unwrap(),
+                (code, Flags::CGEventFlagShift),
+                "{symbol}"
+            );
+        }
+        assert_eq!(keycode("=").unwrap(), (KeyCode::ANSI_EQUAL, Flags::empty()));
+    }
+
+    #[test]
+    fn shifted_symbol_holds_shift_until_release() {
+        let mut input = Input::default();
+        let star = input.prepare_key("*", true).unwrap().unwrap();
+        assert_eq!(star.code, KeyCode::ANSI_8);
+        assert_eq!(star.implicit, Flags::CGEventFlagShift);
+        input
+            .send_key("*", star, true, |flags| {
+                assert_eq!(flags, Flags::CGEventFlagShift);
+                Ok(())
+            })
+            .unwrap();
+        assert!(input.keys.held("*"));
+        assert!(input.prepare_key("8", true).is_err());
+        let release = input.prepare_key("*", false).unwrap().unwrap();
+        assert_eq!(release, star);
+        input
+            .send_key("*", release, false, |flags| {
+                assert!(flags.is_empty());
+                Ok(())
+            })
+            .unwrap();
+        assert!(!input.keys.held("*"));
     }
 }

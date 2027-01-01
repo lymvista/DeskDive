@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## Gelistiriciler neden DeskDive tercih ediyor
+
+- **Odediginiz aboneligi koruyun.** Tek komutla Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity veya GitHub Copilot CLI ile baglanin. Girisiniz, izinleriniz ve planiniz bozulmaz; ikinci bir API faturasi cikmaz.
+- **Motor bagimliligi olmadan ses ve gorsel modeller.** Cift yonlu sesli modellere ve standart HTTP gorsel modellere (yerel veya bulut) dogrudan baglanir. Cikarim motorlari disarida kalir; model guncellemeleri DeskDive surumunu beklemez.
+- **Isletim sistemi duzeyinde insan onceligi.** Eski onay pencereleri kaldirildi. Yerel giris kancalari fare veya klavye hareketini yakalayip basili tuslari aninda birakir, HUD ekran goruntulerinde gizlenir ve `[boundaries]` ozel uygulamalari ve bolgeleri ayirir.
+- **Her masaya sigacak kadar kucuk.** Tum surum dosyalari Windows, macOS (Apple Silicon ve Intel) ve Linux (X11 ve Wayland tek dosyada) icin 25 MiB altinda kalir. Electron veya gomulu tarayici yoktur; her indirme `SHA256SUMS` icerir.
+- **Kucuk yeniden insa ve %100 kara kutu test.** Acik kod 320.573 satirdan 34.422 satira indi ve dort odakli crate yapisina ayrildi. `crates/` icinde kirilgan birim testleri yoktur; `tests/blackbox/` derlenen gercek dosyayi Linux, macOS ve Windows CI uzerinde uctan uca calistirir.
+
+---
+
 ## Yapi
 
 ![DeskDive architecture](../../assets/deskdive-how-it-works.png)
 
 See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](../../docs/benchmarks.md).
+
+| Dizin | Sorumluluk |
+| --- | --- |
+| `crates/deskdive-core` | Oturum durumu, saat, zaman cizelgesi, yonlendirme topolojisi ve acik `[boundaries]`. |
+| `crates/deskdive-platform` | Linux (X11/Wayland), macOS (14.2+) ve Windows yerel yakalama, ses, giris ve fiziksel durdurma kancalari. |
+| `crates/deskdive-adapters` | Model protokolleri, arac ayristirma, SQLite bellek, stdio MCP, yerel IPC, yapilandirma, kimlik bilgileri ve istege bagli kayit. |
+| `crates/deskdive` | CLI komutlari, yuzen HUD ve calisma zamani baglantisi. |
+| `tests/blackbox/` | Derlenen `deskdive` dosyasini 3 isletim sisteminde uctan uca dogrulayan bagimsiz testler. |
 
 ![DeskDive binary footprint](../../assets/deskdive-benchmarks.png)
 
@@ -127,7 +145,22 @@ See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](
 | Modeller ve ucretlendirme | Ajan abonelikleri, yerel modeller veya uyumlu uclar | Yalnizca OpenAI modelleri |
 | Platformlar | Linux (X11 ve Wayland), macOS, Windows | macOS ve Windows (Linux yok) |
 | Arayuzler | CLI, 7 host icin MCP, CLI baslatici, ekran kaydi | Masaustu uygulama arayuzu |
+| Kontrol devri ve sinirlar | OS kancalari aninda durdurur, HUD gizli, acik `[boundaries]` | Uygulama ici oturum kontrolleri |
+| Dogrulama ve test | 3 isletim sisteminde gercek dosyaya karsi %100 kara kutu test | Kapali kaynak |
 | Dagitim | Tek Rust dosyasi (`<= 25 MiB`) | Kapali masaustu uygulamasi |
+
+---
+
+## Katki ve isbirligi
+
+DeskDive iki net aliskanlik sayesinde bakimi kolay kalir:
+
+1. **Gercek dosya uzerinde kara kutu testleri.** `crates/` icine birim testi koymuyoruz. Her hata duzeltmesi, once kalan ve sonra gecen bir `tests/blackbox/` testiyle gelir.
+2. **Rebase yukunu azaltan iki hatli PR akisi.**
+   - **Kucuk duzeltmeler (dogrudan birlestirme):** odakli hata duzeltmeleri, yerel OS veya protokol duzeltmeleri, kara kutu testleri, host entegrasyonlari ve belgeler (kisi basina en fazla 3 acik PR).
+   - **Buyuk degisiklikler (`queued-for-consolidation`):** yeni ozellikler, bagimliliklar, cekirdek sozlesmeleri veya CI degisiklikleri once bir Issue ile hizalanir; ardindan `Co-authored-by` ve Release Notes kredisiyle sonraki surume eklenir.
+
+**Gercek cihaz raporlarinin en cok yardim ettigi alanlar:** macOS 14.2+, Linux Wayland (Hyprland, KDE, GNOME, Sway), Windows coklu ekran DPI/UIA ve canli WebSocket / yerel gorsel sunucu gecikmesi. Ayrintilar: [CONTRIBUTING.md](../../CONTRIBUTING.md) ve [GOVERNANCE.md](../../GOVERNANCE.md).
 
 ---
 

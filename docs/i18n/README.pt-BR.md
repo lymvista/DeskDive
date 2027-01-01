@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## Por que engenheiros migram para o DeskDive
+
+- **Mantenha a assinatura que voce ja paga.** Conecte Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity ou GitHub Copilot CLI com um comando. Login, permissoes e plano ficam intactos, sem segunda conta de API.
+- **Voz em tempo real e visao sem ficar preso a um motor.** Conversa direto com modelos de voz bidirecionais e modelos HTTP de visao, locais ou na nuvem. Motores de inferencia ficam fora do binario, entao atualizar modelo nao espera release do DeskDive.
+- **Prioridade humana no nivel do sistema.** Sem popups antigos de confirmacao. Hooks nativos detectam mouse ou teclado fisico e soltam todas as teclas na hora, o HUD nao aparece em capturas e `[boundaries]` isola apps e regioes privadas.
+- **Pequeno o bastante para qualquer maquina.** Todo binario final fica abaixo de 25 MiB em Windows, macOS (Apple Silicon e Intel) e Linux (X11 e Wayland juntos). Sem Electron nem navegador embutido, com `SHA256SUMS`.
+- **Reescrito pequeno e 100% testado em caixa-preta.** O codigo caiu de 320.573 para 34.422 linhas publicas em quatro crates. Nao ha testes unitarios frageis dentro de `crates/`: `tests/blackbox/` dirige o binario real de ponta a ponta no CI de Linux, macOS e Windows.
+
+---
+
 ## Arquitetura
 
 ![DeskDive architecture](../../assets/deskdive-how-it-works.png)
 
 See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](../../docs/benchmarks.md).
+
+| Diretorio | Responsabilidade |
+| --- | --- |
+| `crates/deskdive-core` | Estado de sessao, relogio, linha do tempo, topologia de rotas e `[boundaries]` explicitos. |
+| `crates/deskdive-platform` | Captura, audio, entrada e hooks nativos de parada fisica em Linux (X11/Wayland), macOS (14.2+) e Windows. |
+| `crates/deskdive-adapters` | Protocolos de modelos, parsing de ferramentas, memoria SQLite, stdio MCP, IPC local, config, credenciais e gravacao opcional. |
+| `crates/deskdive` | Comandos CLI, HUD flutuante e montagem do runtime. |
+| `tests/blackbox/` | Testes independentes ponta a ponta contra o binario `deskdive` compilado nos 3 sistemas. |
 
 ![DeskDive binary footprint](../../assets/deskdive-benchmarks.png)
 
@@ -127,7 +145,22 @@ See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](
 | Modelos e cobranca | Assinaturas de agentes, modelos locais ou endpoints compativeis | Apenas modelos OpenAI |
 | Plataformas | Linux (X11 e Wayland), macOS, Windows | macOS e Windows (sem Linux) |
 | Interfaces | CLI, MCP para 7 hosts, lancador CLI, gravacao | App desktop |
+| Retomada e limites | Hooks nativos param na hora, HUD oculto nas capturas, `[boundaries]` explicitos | Controles geridos pelo app |
+| Verificacao e testes | 100% testes de caixa-preta contra o binario real em 3 SO | Codigo fechado |
 | Distribuicao | Unico binario Rust (`<= 25 MiB`) | App proprietario |
+
+---
+
+## Contribuicao e colaboracao
+
+O DeskDive continua facil de manter porque toda mudanca segue dois habitos claros:
+
+1. **Testes de caixa-preta no binario real.** Nao colocamos testes unitarios em `crates/`. Cada correcao traz um teste em `tests/blackbox/` que falha antes da mudanca e passa depois.
+2. **PRs em duas vias (sem rebase repetitivo).**
+   - **Mudancas pequenas (merge direto):** correcoes pontuais, ajustes de SO ou protocolo, testes caixa-preta, integracoes de host e docs (ate 3 PRs abertos por pessoa).
+   - **Mudancas grandes (`queued-for-consolidation`):** recursos novos, dependencias, contratos do core ou workflows; abra uma Issue antes e integramos em lote com `Co-authored-by` e credito nas Release Notes.
+
+**Onde relatos reais mais ajudam:** macOS 14.2+, Linux Wayland (Hyprland, KDE, GNOME, Sway), Windows multi-monitor DPI e UIA, e latencia de servidores WebSocket ou visao local. Veja [CONTRIBUTING.md](../../CONTRIBUTING.md) e [GOVERNANCE.md](../../GOVERNANCE.md).
 
 ---
 

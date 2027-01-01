@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## DeskDive が選ばれる理由
+
+- **契約中のサブスクをそのまま活用。** Claude Code、Codex、Gemini CLI、OpenCode、Cursor、Antigravity、GitHub Copilot CLI に 1 コマンドで接続できます。ログインと権限はそのまま、二重の API 課金もありません。
+- **エンジン非依存のリアルタイム音声と視覚モデル。** 双方向の音声ストリームと標準 HTTP 視覚モデルへ直接接続します（ローカル／クラウド対応）。推論エンジンは外部にあるため、モデルの更新で DeskDive のリリースを待つ必要がありません。
+- **OS レベルで人間を最優先。** 確認ポップアップは廃止しました。物理的なマウスやキー操作を検知すると押下中のキーを即時解放し、HUD はスクリーンショットに写りません。`[boundaries]` で除外アプリや領域も明示できます。
+- **どの環境にも入れやすい軽量バイナリ。** Windows、macOS（Apple Silicon / Intel）、Linux（X11 と Wayland 統合）のすべてで 25 MiB 以下に抑えています。Electron やブラウザランタイムは不要で、`SHA256SUMS` を同梱します。
+- **最小構成に再構築し、100% ブラックボックステスト。** 公開コードは 320,573 行から 34,422 行へ整理し、4 つの crate に分けました。`crates/` 内にモック単体テストは置かず、`tests/blackbox/` から実バイナリを Linux / macOS / Windows CI 上で検証します。
+
+---
+
 ## 構成
 
 ![DeskDive architecture](../../assets/deskdive-how-it-works.png)
 
 See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](../../docs/benchmarks.md).
+
+| ディレクトリ | 担当範囲 |
+| --- | --- |
+| `crates/deskdive-core` | セッション状態、クロック、タイムライン、ルーティング構成、明示的 `[boundaries]`。 |
+| `crates/deskdive-platform` | Linux（X11 / Wayland）、macOS（14.2+）、Windows の画面取得、音声、入力、物理停止フック。 |
+| `crates/deskdive-adapters` | モデルプロトコル、ツール解析、SQLite 記憶、stdio MCP、ローカル IPC、設定、認証情報、任意録画。 |
+| `crates/deskdive` | CLI コマンド、フローティング HUD、ランタイム統合。 |
+| `tests/blackbox/` | ビルド済み `deskdive` バイナリを 3 OS で直接検証する独立 E2E テスト。 |
 
 ![DeskDive binary footprint](../../assets/deskdive-benchmarks.png)
 
@@ -127,7 +145,22 @@ See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](
 | モデルと課金 | Agent サブスク再利用、ローカルモデル、互換エンドポイント | OpenAI モデルのみ |
 | 対応 OS | Linux（X11 / Wayland）、macOS、Windows | macOS / Windows（Linux 非対応） |
 | インターフェース | CLI、7 ホスト対応 MCP、CLI 起動、録画 | デスクトップアプリ UI |
+| 手動停止と境界 | OS フックで即時停止、HUD は撮影除外、`[boundaries]` 明示 | アプリ内セッション制御 |
+| テストと検証 | 3 OS で実バイナリを検証する 100% ブラックボックステスト | クローズドソース |
 | 配布サイズ | 単一 Rust バイナリ（`<= 25 MiB`） | プロプライエタリなアプリ |
+
+---
+
+## コントリビュートと協業方針
+
+保守性を保つため、すべての変更は次の 2 つの習慣に沿います。
+
+1. **実バイナリに対するブラックボックステスト。** `crates/` 内に単体テストは置きません。バグ修正ごとに、修正前に失敗し修正後に通るテストを `tests/blackbox/` に追加します。
+2. **リベース負担を減らす 2 トラック PR。**
+   - **小規模修正（直接マージ）：** 限定的なバグ修正、OS バックエンド修正、プロトコル調整、ブラックボックステスト、ホスト連携、ドキュメント（同時オープン PR は 3 件まで）。
+   - **大規模変更（`queued-for-consolidation`）：** 新機能、依存関係追加、コア契約、ワークフロー変更は先に Issue で方向性を合わせます。承認後は `Co-authored-by` とリリースノート記載付きで次版にまとめて取り込みます。
+
+**特に歓迎する実機レポート：** macOS 14.2+、Linux Wayland（Hyprland / KDE / GNOME / Sway）、Windows マルチモニター DPI / UIA、実 WebSocket / ローカル視覚サーバーのレイテンシ。詳細は [CONTRIBUTING.md](../../CONTRIBUTING.md) と [GOVERNANCE.md](../../GOVERNANCE.md) を参照してください。
 
 ---
 

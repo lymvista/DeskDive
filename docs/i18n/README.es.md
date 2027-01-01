@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## Por que los ingenieros cambian a DeskDive
+
+- **Conserva la suscripcion que ya pagas.** Conecta Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity o GitHub Copilot CLI con un solo comando. Tu sesion, permisos y plan siguen intactos, sin pagar otra factura API.
+- **Voz en tiempo real y vision sin atarte a un motor.** Se comunica con modelos de voz bidireccional y modelos HTTP de vision, locales o en la nube. Los motores de inferencia viven fuera del binario, asi que cambiar de modelo no espera un lanzamiento de DeskDive.
+- **Prioridad humana a nivel de sistema.** Sin ventanas emergentes de confirmacion. Los hooks nativos detectan tu raton o teclado fisico y sueltan todas las teclas al instante; el HUD no sale en capturas y `[boundaries]` excluye apps y regiones privadas.
+- **Suficientemente pequeno para cualquier equipo.** Cada binario limpio se mantiene por debajo de 25 MiB en Windows, macOS (Apple Silicon e Intel) y Linux (X11 y Wayland juntos). Sin Electron ni navegador integrado, con `SHA256SUMS` en cada descarga.
+- **Reconstruido en pequeno y 100% probado en caja negra.** El codigo bajo de 320.573 a 34.422 lineas publicas en cuatro crates. No hay pruebas unitarias internas fragiles en `crates/`: `tests/blackbox/` ejecuta el binario real de extremo a extremo en Linux, macOS y Windows CI.
+
+---
+
 ## Arquitectura
 
 ![DeskDive architecture](../../assets/deskdive-how-it-works.png)
 
 See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](../../docs/benchmarks.md).
+
+| Directorio | Responsabilidad |
+| --- | --- |
+| `crates/deskdive-core` | Estado de sesion, reloj, linea temporal, topologia de rutas y `[boundaries]` explicitos. |
+| `crates/deskdive-platform` | Captura, audio, entrada y hooks de parada fisica nativos en Linux (X11/Wayland), macOS (14.2+) y Windows. |
+| `crates/deskdive-adapters` | Protocolos de modelos, lectura de herramientas, memoria SQLite, stdio MCP, IPC local, config, credenciales y grabacion opcional. |
+| `crates/deskdive` | Comandos CLI, HUD flotante y cableado en ejecucion. |
+| `tests/blackbox/` | Pruebas independientes de extremo a extremo contra el binario `deskdive` compilado en 3 SO. |
 
 ![DeskDive binary footprint](../../assets/deskdive-benchmarks.png)
 
@@ -127,7 +145,22 @@ See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](
 | Modelos y coste | Suscripciones de agentes, modelos locales o endpoints compatibles | Solo modelos de OpenAI |
 | Plataformas | Linux (X11 y Wayland), macOS, Windows | macOS y Windows (sin Linux) |
 | Interfaces | CLI, MCP para 7 hosts, lanzador CLI, grabacion | App de escritorio |
+| Control humano y limites | Hooks del SO detienen al instante, HUD oculto en capturas, `[boundaries]` explicitos | Controles gestionados por la app |
+| Verificacion y pruebas | 100% pruebas de caja negra contra el binario real en 3 SO | Codigo cerrado |
 | Distribucion | Un binario Rust (`<= 25 MiB`) | App propietaria |
+
+---
+
+## Contribuciones y colaboracion
+
+DeskDive se mantiene facil de leer porque cada cambio sigue dos reglas simples:
+
+1. **Pruebas de caja negra sobre el binario real.** No ponemos tests unitarios dentro de `crates/`. Cada correccion incluye un test en `tests/blackbox/` que falla antes del cambio y pasa despues.
+2. **Pull requests en dos vias (sin rebase innecesario).**
+   - **Cambios pequenos (merge directo):** arreglos puntuales, ajustes por SO o protocolo, tests de caja negra, integraciones de host y docs (maximo 3 PR abiertos por persona).
+   - **Cambios grandes (`queued-for-consolidation`):** funciones nuevas, dependencias, contratos del nucleo o workflows; abre primero un Issue y lo integramos por lotes con `Co-authored-by` y credito en Release Notes.
+
+**Donde mas ayudan los reportes reales:** macOS 14.2+, Linux Wayland (Hyprland, KDE, GNOME, Sway), Windows multi-monitor DPI y UIA, y latencia real de servidores WebSocket o vision local. Consulta [CONTRIBUTING.md](../../CONTRIBUTING.md) y [GOVERNANCE.md](../../GOVERNANCE.md).
 
 ---
 

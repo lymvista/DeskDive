@@ -23,7 +23,7 @@ description: OpenAI Skydive 的原生 Rust 开源替代方案，支持 Linux、m
   <a href="https://deskdive.dev/zh/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
-<p><a href="#快速开始">快速开始</a> · <a href="#三种用法">三种用法</a> · <a href="#deskdive-与-openai-skydive-对比">对比 Skydive</a> · <a href="#常见问题">常见问题</a></p>
+<p><a href="#快速开始">快速开始</a> · <a href="#三种用法">三种用法</a> · <a href="#deskdive-与-openai-skydive-对比">对比 Skydive</a> · <a href="#参与共建与协作方式">参与共建</a> · <a href="#常见问题">常见问题</a></p>
 
 <img alt="DeskDive 操控 Google Chrome 与 Excalidraw 的桌面演示：悬浮 HUD 自动排除截屏，随时可物理接管" src="assets/deskdive-demo.gif" width="880">
 
@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## 为什么用起来完全不一样
+
+- **继续用你已经在付钱的订阅。** 一条命令接入 Claude Code、Codex、Gemini CLI、OpenCode、Cursor、Antigravity 或 GitHub Copilot CLI，原来的登录、权限和额度完全不动，也不用再额外买一份 API Key。
+- **实时语音与常规视觉都能接，不被单一引擎绑死。** 直接走双向实时语音流和标准 HTTP 视觉协议，本地云端都行。推理引擎留在外部进程，换模型不用等 DeskDive 发版。
+- **人永远比 Agent 优先。** 取消了烦人的确认弹窗，系统原生输入钩子一旦检测到你动鼠标或敲键盘，立刻松开所有按住的键。悬浮 HUD 不进截图，还能通过 `[boundaries]` 显式划出禁止触碰的应用和屏幕区域。
+- **足够小，跨三端都敢装。** 五个平台剥离后的二进制全部小于 25 MiB，Linux X11 和 Wayland 合在同一个包里。不带 Electron，不捆绑浏览器内核，每个包都附 `SHA256SUMS` 校验。
+- **重写到极简，且 100% 走黑盒测试。** 公开代码从 320,573 行压到 34,422 行，拆成四个职责清晰的 crate。`crates/` 里不塞脆弱的内部模拟单元测试，`tests/blackbox/` 直接驱动编译出来的真实可执行文件，在 Linux、macOS 和 Windows CI 上跑完端到端验证。
+
+---
+
 ## 整体结构
 
 ![DeskDive 四 crate 架构示意图](assets/deskdive-how-it-works.png)
 
 四个 Rust crate 编译为单个二进制，直接调用系统原生接口，提供显式应用与区域边界配置，物理输入可随时接管。详见 [docs/architecture.md](docs/architecture.md) 与 [docs/benchmarks.md](docs/benchmarks.md)。
+
+| 目录 | 负责什么 |
+| --- | --- |
+| `crates/deskdive-core` | 会话状态、时钟、时间线、路由拓扑与显式 `[boundaries]`。 |
+| `crates/deskdive-platform` | Linux（X11 与 Wayland）、macOS（14.2+）、Windows 原生截屏、音频、输入与物理接管钩子。 |
+| `crates/deskdive-adapters` | 模型协议适配、工具解析、SQLite 记忆、stdio MCP、本地 IPC、配置、凭据与可选录屏。 |
+| `crates/deskdive` | 命令行入口、悬浮 HUD 与运行时装配。 |
+| `tests/blackbox/` | 面向真实编译产物的独立端到端黑盒测试，覆盖三大系统 CI。 |
 
 ![DeskDive 剥离后二进制体积对比 25 MiB 上限及真机验证摘要](assets/deskdive-benchmarks.png)
 
@@ -127,9 +145,24 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 | 模型与计费 | 复用编程 Agent 订阅、本地模型或任意兼容的云端/本地端点 | 仅限 OpenAI 模型 |
 | 支持平台 | Linux（X11 与 Wayland）、macOS、Windows | macOS 与 Windows 应用（无 Linux） |
 | 使用入口 | 命令行、7 款编程 Agent 的 MCP、本机 CLI 启动、录屏 | 桌面应用界面 |
+| 人工接管与边界 | 系统原生钩子立刻停手，HUD 不进截图，支持显式 `[boundaries]` | 应用内会话控制 |
+| 测试与验证 | 100% 独立黑盒测试，直接驱动三端真实可执行文件 | 闭源 |
 | 分发体积 | 单个 Rust 二进制（`<= 25 MiB`） | 闭源桌面客户端 |
 
 更多对比：[deskdive.dev/zh/openai-skydive-alternative/](https://deskdive.dev/zh/openai-skydive-alternative/) · [成本估算](https://deskdive.dev/skydive-cost-math/)。
+
+---
+
+## 参与共建与协作方式
+
+为了让代码库长期好读好改，所有改动遵循两条约定：
+
+1. **只写面向真实二进制的黑盒测试。** `crates/` 目录内不放单元测试。修 bug 时只需在 `tests/blackbox/` 补一条针对真实 `deskdive` 可执行文件的用例，保证修前必挂、修后必过。
+2. **双轨 PR，免得大家反复 rebase。**
+   - **窄改动直合：** 单点 bug 修复、单一平台修复、协议适配修复、黑盒测试、宿主接入和文档（每人同时最多 3 个 open PR）。
+   - **大改动入整合队列（`queued-for-consolidation`）：** 新功能、新增依赖、核心状态契约或 CI 改动请先开 Issue 讨论方向。定下来后会在下一版统一整合，合并时完整保留 `Co-authored-by` 与 Release Notes 署名。
+
+**目前最缺真机验证的方向：** macOS 14.2+（ScreenCaptureKit、辅助功能、`CGEventTap`）、Linux Wayland（Hyprland / KDE / GNOME / Sway）、Windows 多屏 DPI 与 UIA，以及各类 WebSocket 实时语音/本地视觉服务的实测延迟。提 PR 前先看 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [GOVERNANCE.md](GOVERNANCE.md)。
 
 ---
 

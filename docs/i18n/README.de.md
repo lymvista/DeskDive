@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## Warum Entwickler zu DeskDive wechseln
+
+- **Vorhandenes Abo behalten.** Verbinde Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity oder GitHub Copilot CLI mit einem Befehl. Login, Rechte und Abo bleiben unberuehrt, ohne doppelte API-Kosten.
+- **Echtzeit-Sprache und Vision ohne Engine-Bindung.** Spricht direkt mit bidirektionalen Sprachmodellen und HTTP-Vision-Modellen, lokal oder in der Cloud. Inferenz-Engines bleiben ausserhalb, sodass Modell-Updates nicht auf DeskDive warten.
+- **Menschliche Prioritaet auf Betriebssystemebene.** Alte Bestaetigungs-Popups sind weg. Native Eingabe-Hooks stoppen sofort bei Maus- oder Tastatureingabe, das HUD bleibt in Screenshots unsichtbar und `[boundaries]` sperrt private Apps und Bereiche explizit.
+- **Klein genug fuer jeden Arbeitsplatz.** Jede bereinigte Release-Datei bleibt unter 25 MiB fuer Windows, macOS (Apple Silicon und Intel) und Linux (X11 und Wayland vereint). Kein Electron, kein gebuendelter Browser, jedes Archiv mit `SHA256SUMS`.
+- **Kompakt neu gebaut und vollstaendig per Black-Box getestet.** Von 320.573 auf 34.422 oeffentliche Zeilen in vier fokussierten Crates reduziert. Keine fragilen Mock-Unit-Tests in `crates/`: `tests/blackbox/` prueft das echte kompilierte Binary Ende-zu-Ende unter Linux, macOS und Windows CI.
+
+---
+
 ## Aufbau
 
 ![DeskDive architecture](../../assets/deskdive-how-it-works.png)
 
 See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](../../docs/benchmarks.md).
+
+| Verzeichnis | Zustaendigkeit |
+| --- | --- |
+| `crates/deskdive-core` | Sitzungszustand, Uhr, Zeitachse, Routing-Topologie und explizite `[boundaries]`. |
+| `crates/deskdive-platform` | Native Aufnahme, Audio, Eingabe und Stop-Hooks fuer Linux (X11/Wayland), macOS (14.2+) und Windows. |
+| `crates/deskdive-adapters` | Modellprotokolle, Tool-Parsing, SQLite-Speicher, stdio MCP, lokales IPC, Konfiguration, Zugangsdaten und optionale Aufnahme. |
+| `crates/deskdive` | CLI-Befehle, schwebendes HUD und Laufzeitverdrahtung. |
+| `tests/blackbox/` | Eigenstaendige Ende-zu-Ende-Tests gegen das kompilierte `deskdive`-Binary auf drei Betriebssystemen. |
 
 ![DeskDive binary footprint](../../assets/deskdive-benchmarks.png)
 
@@ -127,7 +145,22 @@ See [docs/architecture.md](../../docs/architecture.md) and [docs/benchmarks.md](
 | Modelle und Kosten | Coding-Agent-Abos, lokale Modelle oder kompatible Endpunkte | Nur OpenAI-Modelle |
 | Plattformen | Linux (X11 und Wayland), macOS, Windows | macOS und Windows (kein Linux) |
 | Schnittstellen | CLI, MCP fuer 7 Hosts, CLI-Starter, Aufnahme | Desktop-App |
+| Uebernahme und Grenzen | Native Hooks stoppen sofort, HUD unsichtbar in Screenshots, explizite `[boundaries]` | App-verwaltete Sitzungssteuerung |
+| Tests und Nachweis | 100% eigenstaendige Black-Box-Tests gegen das echte Binary auf 3 OS | Geschlossener Quellcode |
 | Groesse | Einzelne Rust-Datei (`<= 25 MiB`) | Proprietaere Desktop-App |
+
+---
+
+## Mitwirken und Zusammenarbeit
+
+DeskDive bleibt wartbar, weil jede Aenderung zwei klaren Regeln folgt:
+
+1. **Echte Black-Box-Tests gegen das Binary.** In `crates/` liegen keine Unit-Tests. Jeder Bugfix enthaelt einen Test in `tests/blackbox/`, der vor dem Fix fehlschlaegt und danach besteht.
+2. **Zwei-Spuren-PRs ohne staendiges Rebase.**
+   - **Kleine Fixes direkt:** gezielte Bugfixes, lokale OS- oder Protokoll-Fixes, Black-Box-Tests, Host-Integrationen und Doku (max. 3 offene PRs je Autor).
+   - **Groessere Aenderungen (`queued-for-consolidation`):** neue Features, Abhaengigkeiten, Core-Vertraege oder Workflows zuerst per Issue abstimmen; angenommene Beitraege werden im naechsten Release mit `Co-authored-by` und Release-Notes-Nennung gebuendelt.
+
+**Besonders hilfreiche Hardware-Berichte:** macOS 14.2+, Linux Wayland (Hyprland, KDE, GNOME, Sway), Windows Multi-Monitor-DPI/UIA sowie Latenzen echter WebSocket- und lokaler Vision-Server. Details in [CONTRIBUTING.md](../../CONTRIBUTING.md) und [GOVERNANCE.md](../../GOVERNANCE.md).
 
 ---
 

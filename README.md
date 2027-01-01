@@ -23,7 +23,7 @@ description: Native Rust open-source alternative to OpenAI Skydive for Linux, ma
   <a href="https://deskdive.dev/"><img alt="deskdive.dev" src="https://img.shields.io/badge/deskdive.dev-D94E28?style=flat-square"></a>
 </p>
 
-<p><a href="#quick-start">Quick start</a> · <a href="#three-ways-to-use-deskdive">How to use</a> · <a href="#deskdive-vs-openai-skydive">DeskDive vs Skydive</a> · <a href="#faq">FAQ</a></p>
+<p><a href="#quick-start">Quick start</a> · <a href="#three-ways-to-use-deskdive">How to use</a> · <a href="#deskdive-vs-openai-skydive">DeskDive vs Skydive</a> · <a href="#contributing-and-collaboration">Contributing</a> · <a href="#faq">FAQ</a></p>
 
 <img alt="DeskDive driving Google Chrome and Excalidraw with a floating HUD excluded from screenshots and instant physical takeover" src="assets/deskdive-demo.gif" width="880">
 
@@ -109,11 +109,29 @@ cargo install --locked --git https://github.com/lymvista/DeskDive
 
 ---
 
+## Why engineers switch to DeskDive
+
+- **Keep the subscription you already pay for.** Connect DeskDive to Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity, or GitHub Copilot CLI in one command. Your existing login, permissions, and plan stay right where they are, with no duplicate API bill.
+- **Real-time voice and vision without engine lock-in.** DeskDive talks directly to live bidirectional voice models and standard HTTP vision models, local or cloud. Inference engines stay outside the binary, so upgrading your model never waits on a DeskDive release.
+- **Hardware-level human priority.** Legacy confirmation popups are gone. OS input hooks detect your physical mouse or keyboard and release every held key immediately, the floating HUD stays hidden from screenshots, and explicit `[boundaries]` let you keep private apps and regions off limits.
+- **Small enough to trust on any desk.** Every stripped release binary stays under 25 MiB across Windows, macOS (Apple Silicon and Intel), and Linux (X11 and Wayland in one binary). No Electron, no bundled browser runtime, and every download ships with `SHA256SUMS`.
+- **Rebuilt small and 100% black-box tested.** The codebase dropped from 320,573 public lines to 34,422 lines across four focused crates and standalone black-box tests. There are no fragile internal mock unit tests inside `crates/`: `tests/blackbox/` drives the real compiled executable end-to-end on Linux, macOS, and Windows CI.
+
+---
+
 ## How it fits together
 
 ![DeskDive four-crate architecture diagram](assets/deskdive-how-it-works.png)
 
 Four Rust crates compile into one binary with direct OS APIs, explicit boundaries for private apps and screen regions, and instant physical takeover. See [docs/architecture.md](docs/architecture.md) and [docs/benchmarks.md](docs/benchmarks.md).
+
+| Directory | What it owns |
+| --- | --- |
+| `crates/deskdive-core` | Session state, clock, timeline, routing topology, and explicit `[boundaries]`. |
+| `crates/deskdive-platform` | Native Linux (X11 and Wayland), macOS (14.2+), and Windows capture, audio, input, and physical takeover hooks. |
+| `crates/deskdive-adapters` | Model wire protocols, tool parsing, SQLite memory, stdio MCP, local IPC, config, credentials, and optional recording. |
+| `crates/deskdive` | CLI commands, floating HUD, and runtime wiring. |
+| `tests/blackbox/` | Standalone end-to-end tests driving the compiled `deskdive` binary across all three OSes. |
 
 ![DeskDive stripped binary sizes against the 25 MiB ceiling and real-environment verification summary](assets/deskdive-benchmarks.png)
 
@@ -127,9 +145,24 @@ Four Rust crates compile into one binary with direct OS APIs, explicit boundarie
 | Models and billing | Reuse coding-agent subscriptions, local models, or any compatible cloud/local endpoint | OpenAI models only |
 | Platforms | Linux (X11 and Wayland), macOS, Windows | macOS and Windows app (no Linux) |
 | Interfaces | CLI, MCP for 7 coding agents, local CLI launcher, screen recording | Desktop app UI |
+| Human takeover & boundaries | OS input hooks stop immediately, HUD hidden from screenshots, explicit `[boundaries]` | App-managed session controls |
+| Verification & tests | 100% standalone black-box tests against the shipped binary across 3 OSes | Closed source |
 | Distribution | Single Rust binary (`<= 25 MiB`) | Proprietary desktop app |
 
 More comparisons: [deskdive.dev/openai-skydive-alternative/](https://deskdive.dev/openai-skydive-alternative/) · [cost calculator](https://deskdive.dev/skydive-cost-math/).
+
+---
+
+## Contributing and collaboration
+
+DeskDive stays maintainable because every change goes through two clear habits:
+
+1. **Real binary black-box tests.** We do not put unit tests inside `crates/`. Every bug fix ships with a standalone test in `tests/blackbox/` that runs the compiled `deskdive` binary end-to-end, fails before the fix, and passes after.
+2. **Two-track pull requests (no rebase churn).**
+   - **Track 1 (direct merge):** focused bug fixes, localized OS backend fixes, protocol adapter fixes, black-box tests, host integrations, and docs (up to 3 open PRs per contributor).
+   - **Track 2 (`queued-for-consolidation`):** large features, new dependencies, core-contract changes, or workflow edits. Open an Issue first so scope is aligned; accepted work batches cleanly into the next release with full `Co-authored-by` and Release Notes credit.
+
+**Where real-machine reports help most:** macOS 14.2+ (ScreenCaptureKit, Accessibility, `CGEventTap`), Linux Wayland (Hyprland, KDE, GNOME, Sway), Windows multi-monitor DPI and UIA, and live WebSocket / local vision server latency. Read [CONTRIBUTING.md](CONTRIBUTING.md) and [GOVERNANCE.md](GOVERNANCE.md) before sending a PR.
 
 ---
 

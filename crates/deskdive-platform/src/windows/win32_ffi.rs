@@ -59,7 +59,19 @@ pub const VK_DELETE: u16 = 0x2E;
 pub const VK_LWIN: u16 = 0x5B;
 pub const VK_RWIN: u16 = 0x5C;
 
-pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4445_534B_4449_5645;
+/// 32-bit-safe sentinel ("DIVE") for `SendInput` `dwExtraInfo`; low-level
+/// Windows hooks can truncate `dwExtraInfo` to its low 32 bits.
+pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4449_5645;
+const _: () = assert!(DESKDIVE_WIN_EXTRA_INFO != 0 && DESKDIVE_WIN_EXTRA_INFO <= u32::MAX as usize);
+
+pub const LLMHF_INJECTED: u32 = 0x0000_0001;
+pub const LLKHF_INJECTED: u32 = 0x0000_0010;
+
+/// True only when a low-level hook event is marked injected and carries DeskDive's tag.
+#[inline]
+pub const fn is_self_injected_extra_info(injected: bool, dw_extra_info: usize) -> bool {
+    injected && dw_extra_info == DESKDIVE_WIN_EXTRA_INFO
+}
 
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 

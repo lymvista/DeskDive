@@ -349,6 +349,22 @@ impl Drop for Win32Input {
     }
 }
 
+#[inline]
+fn is_self_injected_mouse(ms: &win32_ffi::MSLLHOOKSTRUCT) -> bool {
+    win32_ffi::is_self_injected_extra_info(
+        (ms.flags & win32_ffi::LLMHF_INJECTED) != 0,
+        ms.dwExtraInfo,
+    )
+}
+
+#[inline]
+fn is_self_injected_keyboard(kb: &win32_ffi::KBDLLHOOKSTRUCT) -> bool {
+    win32_ffi::is_self_injected_extra_info(
+        (kb.flags & win32_ffi::LLKHF_INJECTED) != 0,
+        kb.dwExtraInfo,
+    )
+}
+
 unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
     if n_code >= 0
         && l_param != 0
@@ -357,7 +373,7 @@ unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: usize, l_param: is
     {
         let ms = unsafe { *(l_param as *const win32_ffi::MSLLHOOKSTRUCT) };
         let msg = w_param as u32;
-        if ms.dwExtraInfo == win32_ffi::DESKDIVE_WIN_EXTRA_INFO {
+        if is_self_injected_mouse(&ms) {
             if msg == win32_ffi::WM_MOUSEMOVE {
                 state.filter.reseed_abs_origin(ms.pt.x, ms.pt.y);
             }
@@ -386,7 +402,7 @@ unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: usize, l_param:
     if n_code >= 0 && l_param != 0 {
         let kb = unsafe { *(l_param as *const win32_ffi::KBDLLHOOKSTRUCT) };
         let msg = w_param as u32;
-        if kb.dwExtraInfo != win32_ffi::DESKDIVE_WIN_EXTRA_INFO
+        if !is_self_injected_keyboard(&kb)
             && (msg == win32_ffi::WM_KEYDOWN || msg == win32_ffi::WM_SYSKEYDOWN)
             && let Ok(mut guard) = HOOK_STATE.lock()
             && let Some(state) = guard.as_mut()

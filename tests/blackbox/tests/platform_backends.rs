@@ -10,6 +10,7 @@ use common::{
     FakeHttpServer, FakeResponse, JsonVal, TempSandbox, find_rolling_log_file, run_cmd,
     sample_observation_json,
 };
+use deskdive_blackbox_tests::workspace_root;
 use std::fs;
 
 fn write_brain_only_config(sb: &TempSandbox, name: &str, base_url: &str) -> std::path::PathBuf {
@@ -648,4 +649,87 @@ fn text_and_shifted_symbol_wire_parsing() {
         .expect("chord");
     assert_eq!(chord.len(), 1);
     assert_eq!(chord[0].as_str(), Some("*"));
+}
+
+fn parse_const_u64(src: &str, name: &str) -> u64 {
+    let prefix = format!("pub const {name}:");
+    let line = src
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("missing `{prefix}` declaration"));
+    let rhs = line.split_once('=').expect("const `=`").1.trim();
+    let cleaned = rhs.trim_end_matches(';').trim().replace('_', "");
+    match cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        Some(hex) => u64::from_str_radix(hex, 16).expect("valid hex const"),
+        None => cleaned.parse::<u64>().expect("valid integer const"),
+    }
+}
+
+#[test]
+fn windows_extra_info_sentinel_is_32bit_safe_and_hook_filtered() {
+    let root = workspace_root();
+    let ffi_src =
+        fs::read_to_string(root.join("crates/deskdive-platform/src/windows/win32_ffi.rs"))
+            .expect("read win32_ffi.rs");
+    let input_src = fs::read_to_string(root.join("crates/deskdive-platform/src/windows/input.rs"))
+        .expect("read windows/input.rs");
+
+    let tag = parse_const_u64(&ffi_src, "DESKDIVE_WIN_EXTRA_INFO");
+    let truncated_32 = u64::from(tag as u32);
+    assert_ne!(tag, 0, "DESKDIVE_WIN_EXTRA_INFO must be non-zero");
+    assert!(
+        tag <= u64::from(u32::MAX) && tag <= i32::MAX as u64,
+        "DESKDIVE_WIN_EXTRA_INFO ({tag:#x}) must survive 32-bit truncation and sign-extension"
+    );
+    assert_eq!(truncated_32, tag, "32-bit truncation must preserve tag");
+    let compact_ffi: String = ffi_src.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact_ffi.contains("const_:()=assert!(")
+            && compact_ffi.contains("DESKDIVE_WIN_EXTRA_INFO<=u32::MAXasusize"),
+        "win32_ffi.rs must include a compile-time 32-bit bound guard"
+    );
+
+    let llmhf_injected = parse_const_u64(&ffi_src, "LLMHF_INJECTED") as u32;
+    let llkhf_injected = parse_const_u64(&ffi_src, "LLKHF_INJECTED") as u32;
+    assert_eq!((llmhf_injected, llkhf_injected), (0x0000_0001, 0x0000_0010));
+
+    assert_eq!(
+        input_src
+            .matches("dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO")
+            .count(),
+        2,
+        "both mouse_input and keybd_input must tag dwExtraInfo"
+    );
+    assert!(
+        ffi_src.contains("pub const fn is_self_injected_extra_info(")
+            && ffi_src.contains("injected && dw_extra_info == DESKDIVE_WIN_EXTRA_INFO")
+            && input_src.contains("is_self_injected_mouse(&ms)")
+            && input_src.contains("is_self_injected_keyboard(&kb)")
+            && input_src.contains("win32_ffi::LLMHF_INJECTED")
+            && input_src.contains("win32_ffi::LLKHF_INJECTED"),
+        "both LL hooks must gate self-injection on injected flag + sentinel"
+    );
+
+    let matches_self = |flags: u32, bit: u32, extra: u64| (flags & bit) != 0 && extra == tag;
+    for (flags, bit, extra, expected) in [
+        (llmhf_injected, llmhf_injected, tag, true),
+        (llmhf_injected, llmhf_injected, truncated_32, true),
+        (llmhf_injected | 0x2, llmhf_injected, truncated_32, true),
+        (llkhf_injected, llkhf_injected, tag, true),
+        (llkhf_injected, llkhf_injected, truncated_32, true),
+        (llkhf_injected | 0x2, llkhf_injected, truncated_32, true),
+        (0, llmhf_injected, tag, false),
+        (llmhf_injected, llmhf_injected, 0, false),
+        (llmhf_injected, llmhf_injected, 0xDEAD_BEEF, false),
+        (0, llkhf_injected, tag, false),
+        (0x0000_0001, llkhf_injected, tag, false),
+        (llkhf_injected, llkhf_injected, 0, false),
+        (llkhf_injected, llkhf_injected, 0xDEAD_BEEF, false),
+    ] {
+        assert_eq!(matches_self(flags, bit, extra), expected);
+    }
 }

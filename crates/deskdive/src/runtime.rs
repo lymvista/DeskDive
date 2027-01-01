@@ -2401,20 +2401,23 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
     })
     .ok();
 
-    let ctx_for_takeover = Arc::clone(&ctx);
-    let cancel_for_takeover = cancel_tx.clone();
-    let takeover_handle = tokio::spawn(async move {
-        if let Ok(ev) = takeover_rx.recv().await {
-            let rel = ctx_for_takeover.request_stop_externally();
-            if let Ok(mut owner) = ctx_for_takeover.owner.lock() {
-                let _ = owner.handle(OwnerEvent::PhysicalTakeover {
-                    mono_us: ev.mono_us,
-                    source: ev.source,
-                });
-                let _ = owner.handle(OwnerEvent::EmergencyReleaseComplete(rel));
+    let is_fixture_mode = mcp_args.observation_json.is_some();
+    let takeover_handle = (!is_fixture_mode).then(|| {
+        let ctx_for_takeover = Arc::clone(&ctx);
+        let cancel_for_takeover = cancel_tx.clone();
+        tokio::spawn(async move {
+            if let Ok(ev) = takeover_rx.recv().await {
+                let rel = ctx_for_takeover.request_stop_externally();
+                if let Ok(mut owner) = ctx_for_takeover.owner.lock() {
+                    let _ = owner.handle(OwnerEvent::PhysicalTakeover {
+                        mono_us: ev.mono_us,
+                        source: ev.source,
+                    });
+                    let _ = owner.handle(OwnerEvent::EmergencyReleaseComplete(rel));
+                }
+                let _ = cancel_for_takeover.send(true);
             }
-            let _ = cancel_for_takeover.send(true);
-        }
+        })
     });
 
     let ctx_for_sig = Arc::clone(&ctx);
@@ -2427,7 +2430,9 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
     });
 
     let res = serve_stdio_mcp(Arc::clone(&ctx), cancel_rx).await;
-    takeover_handle.abort();
+    if let Some(h) = takeover_handle {
+        h.abort();
+    }
     sig_handle.abort();
     let _ = ctx.input.emergency_release();
     hud_handle.clear();

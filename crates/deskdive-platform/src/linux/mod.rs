@@ -80,11 +80,31 @@ impl DesktopInput for LinuxDesktopInput {
         }
     }
 
+    fn release_owned_holds(&self) -> ReleaseOutcome {
+        match &self.backend {
+            InputBackend::X11(x) => x.release_owned_holds(),
+            InputBackend::Wayland(w) => w.release_owned_holds(),
+            InputBackend::Headless => ReleaseOutcome {
+                held_after: 0,
+                elapsed_ms: 0,
+                error: None,
+            },
+        }
+    }
+
     fn subscribe_takeover(&self) -> TakeoverReceiver {
         match &self.backend {
             InputBackend::X11(x) => x.subscribe_takeover(),
             InputBackend::Wayland(w) => w.subscribe_takeover(),
             InputBackend::Headless => self.takeover_tx.subscribe(),
+        }
+    }
+
+    fn set_takeover_armed(&self, armed: bool) {
+        match &self.backend {
+            InputBackend::X11(x) => x.set_takeover_armed(armed),
+            InputBackend::Wayland(w) => w.set_takeover_armed(armed),
+            InputBackend::Headless => {}
         }
     }
 }

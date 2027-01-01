@@ -32,7 +32,7 @@ Launches `<cli>` with inherited stdio so the CLI keeps its own auth, flags, tran
 - `desktop_act`: execute single actions, semantic intents, or bounded action workflows with `request_id` idempotency.
 - `overlay_annotate`: draw click-through visual highlights or labels without moving the pointer.
 - `session_status`: report current session phase, display backend, and active holds.
-- `session_resume`: clear pause state explicitly when ready to continue.
+- `session_resume`: read-only status check returning local recovery guidance (`deskdive resume` or HUD) so remote MCP calls cannot bypass physical takeover.
 - `session_stop`: halt the session and release held inputs immediately.
 
 Operational logs stay strictly on `stderr`; `stdout` carries MCP JSON-RPC traffic only.

@@ -1014,14 +1014,57 @@ fn cli_stop_terminates_active_http_and_duplex_sessions() {
         panic!("child did not exit within {timeout:?} after `deskdive stop`");
     }
 
+    fn wait_ready(rx: &std::sync::mpsc::Receiver<()>, label: &str, timeout: Duration) {
+        rx.recv_timeout(timeout)
+            .unwrap_or_else(|e| panic!("timed out waiting for {label} within {timeout:?}: {e}"));
+    }
+
+    fn stop_session_via_ipc_and_wait(
+        sb: &TempSandbox,
+        sock: &str,
+        child: &mut std::process::Child,
+        label: &str,
+    ) {
+        common::wait_for_ipc_ready(sock, Duration::from_secs(2));
+        let mut stop_cmd = sb.command();
+        stop_cmd
+            .env("DESKDIVE_IPC_SOCKET", sock)
+            .arg("--json")
+            .arg("stop");
+        let stop_out = run_cmd(stop_cmd);
+        assert!(
+            stop_out.status.success(),
+            "{label} stop failed: {}",
+            String::from_utf8_lossy(&stop_out.stderr)
+        );
+        let stop_json =
+            JsonVal::parse(&String::from_utf8_lossy(&stop_out.stdout)).expect("stop JSON");
+        assert_eq!(stop_json.get("ok").and_then(JsonVal::as_bool), Some(true));
+        assert_eq!(
+            stop_json.get("held_after").and_then(JsonVal::as_f64),
+            Some(0.0)
+        );
+        assert!(
+            stop_json.get("ipc_connected").is_none(),
+            "expected live IPC listener response, got: {stop_json:?}"
+        );
+        let status = wait_child_exit(child, Duration::from_secs(3));
+        assert!(
+            status.success(),
+            "{label} session must exit cleanly after IPC stop, got: {status}"
+        );
+    }
+
     let sb = TempSandbox::new("ipc_stop_sessions");
     let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
 
     // Subtest A: active HTTP `plan` session blocked waiting for model response.
+    let (http_tx, http_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let http_release = Arc::new(AtomicBool::new(false));
     let _http_guard = ReleaseOnDrop(Arc::clone(&http_release));
     let http_release_srv = Arc::clone(&http_release);
     let http_srv = FakeHttpServer::start(move |_idx, _req| {
+        let _ = http_tx.try_send(());
         let deadline = Instant::now() + Duration::from_secs(6);
         while !http_release_srv.load(Ordering::Acquire) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -1059,44 +1102,16 @@ brain = {{ provider = "slow_http" }}
         .arg("--task")
         .arg("Wait for IPC stop in HTTP plan");
     let mut http_child = http_cmd.spawn().expect("spawn HTTP plan");
-    common::wait_for_ipc_ready(&http_sock, Duration::from_secs(2));
-
-    let mut http_stop_cmd = sb.command();
-    http_stop_cmd
-        .env("DESKDIVE_IPC_SOCKET", &http_sock)
-        .arg("--json")
-        .arg("stop");
-    let http_stop_out = run_cmd(http_stop_cmd);
-    assert!(
-        http_stop_out.status.success(),
-        "HTTP stop failed: {}",
-        String::from_utf8_lossy(&http_stop_out.stderr)
-    );
-    let http_stop_json =
-        JsonVal::parse(&String::from_utf8_lossy(&http_stop_out.stdout)).expect("HTTP stop JSON");
-    assert_eq!(
-        http_stop_json.get("ok").and_then(JsonVal::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        http_stop_json.get("held_after").and_then(JsonVal::as_f64),
-        Some(0.0)
-    );
-    assert!(
-        http_stop_json.get("ipc_connected").is_none(),
-        "expected live IPC listener response, got: {http_stop_json:?}"
-    );
-    let http_status = wait_child_exit(&mut http_child, Duration::from_secs(3));
-    assert!(
-        http_status.success(),
-        "HTTP plan session must exit cleanly after IPC stop, got: {http_status}"
-    );
+    wait_ready(&http_rx, "HTTP request arrival", Duration::from_secs(5));
+    stop_session_via_ipc_and_wait(&sb, &http_sock, &mut http_child, "HTTP plan");
     http_release.store(true, Ordering::Release);
 
     // Subtest B: active Full-Duplex `run` session connected to WS server.
+    let (ws_tx, ws_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let ws_srv = FakeWsServer::start(
         |_hs| WsHandshakeDecision::Accept { subprotocol: None },
-        |_hs, mut conn| {
+        move |_hs, mut conn| {
+            let _ = ws_tx.try_send(());
             let _ = conn.send_text(r#"{"type":"session.created"}"#);
             while let Some(frame) = conn.recv_frame() {
                 if matches!(frame, WsFrame::Close) {
@@ -1135,36 +1150,86 @@ duplex = {{ provider = "open_duplex" }}
         .arg("--task")
         .arg("Wait for IPC stop in Duplex run");
     let mut duplex_child = duplex_cmd.spawn().expect("spawn Duplex run");
-    common::wait_for_ipc_ready(&duplex_sock, Duration::from_secs(2));
+    wait_ready(&ws_rx, "WS session entry", Duration::from_secs(5));
+    stop_session_via_ipc_and_wait(&sb, &duplex_sock, &mut duplex_child, "Duplex run");
+}
 
-    let mut duplex_stop_cmd = sb.command();
-    duplex_stop_cmd
-        .env("DESKDIVE_IPC_SOCKET", &duplex_sock)
-        .arg("--json")
-        .arg("stop");
-    let duplex_stop_out = run_cmd(duplex_stop_cmd);
-    assert!(
-        duplex_stop_out.status.success(),
-        "Duplex stop failed: {}",
-        String::from_utf8_lossy(&duplex_stop_out.stderr)
+#[test]
+fn cli_doctor_auth_probes_configured_endpoints() {
+    let sb = TempSandbox::new("doctor_auth_probe");
+    let secret = "dd-secret-probe-token";
+    let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(401));
+    let status_bg = std::sync::Arc::clone(&status);
+    let srv = FakeHttpServer::start(move |_idx, _req| {
+        let code = status_bg.load(std::sync::atomic::Ordering::Acquire);
+        if code == 200 {
+            FakeResponse::json_error(200, r#"{"data":[]}"#)
+        } else {
+            FakeResponse::json_error(401, r#"{"error":"unauthorized"}"#)
+        }
+    });
+    let cfg = sb.write(
+        "probe.toml",
+        &format!(
+            r#"
+version = 3
+[providers.ds]
+kind = "openai-compat"
+endpoint = "{}"
+model = "m"
+api_key_env = "TEST_AUTH_KEY"
+[routing]
+topology = "brain_only"
+brain = {{ provider = "ds" }}
+"#,
+            srv.base_url()
+        ),
     );
-    let duplex_stop_json = JsonVal::parse(&String::from_utf8_lossy(&duplex_stop_out.stdout))
-        .expect("Duplex stop JSON");
-    assert_eq!(
-        duplex_stop_json.get("ok").and_then(JsonVal::as_bool),
-        Some(true)
-    );
-    assert_eq!(
-        duplex_stop_json.get("held_after").and_then(JsonVal::as_f64),
-        Some(0.0)
-    );
-    assert!(
-        duplex_stop_json.get("ipc_connected").is_none(),
-        "expected live IPC listener response, got: {duplex_stop_json:?}"
-    );
-    let duplex_status = wait_child_exit(&mut duplex_child, Duration::from_secs(3));
-    assert!(
-        duplex_status.success(),
-        "Duplex run session must exit cleanly after IPC stop, got: {duplex_status}"
-    );
+    for (code, expect_ok, prev_reqs) in [(401u16, false, 0usize), (200u16, true, 1usize)] {
+        status.store(code, std::sync::atomic::Ordering::Release);
+        let mut cmd = sb.command();
+        cmd.env("TEST_AUTH_KEY", secret)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--json")
+            .arg("doctor")
+            .arg("--auth");
+        let out = run_cmd(cmd);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.success(),
+            expect_ok,
+            "stdout={stdout} stderr={stderr}"
+        );
+        assert!(!stdout.contains(secret) && !stderr.contains(secret));
+        let reqs = srv.requests();
+        assert_eq!(reqs.len(), prev_reqs + 1);
+        let last = reqs.last().expect("captured probe request");
+        assert_eq!(last.method, "GET");
+        assert_eq!(last.target, "/v1/models");
+        assert_eq!(
+            last.headers.get("authorization").map(String::as_str),
+            Some("Bearer dd-secret-probe-token")
+        );
+        let doc = JsonVal::parse(&stdout).expect("doctor JSON");
+        assert_eq!(
+            doc.get("auth_checked").and_then(JsonVal::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            doc.get("credentials_ok").and_then(JsonVal::as_bool),
+            Some(expect_ok)
+        );
+        let probe = doc
+            .get("auth_probes")
+            .and_then(JsonVal::as_array)
+            .and_then(|a| a.first())
+            .expect("auth_probes[0]");
+        assert_eq!(probe.get("ok").and_then(JsonVal::as_bool), Some(expect_ok));
+        assert_eq!(
+            probe.get("status_code").and_then(JsonVal::as_f64),
+            Some(f64::from(code))
+        );
+    }
 }

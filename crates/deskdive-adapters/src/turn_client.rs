@@ -1260,3 +1260,196 @@ fn build_genai_request(request: &TurnRequest) -> ChatRequest {
     }
     req
 }
+
+/// Bounded authentication/connectivity probe result for `deskdive doctor --auth`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ProviderAuthProbe {
+    pub name: String,
+    pub kind: String,
+    pub ok: bool,
+    pub status_code: Option<u16>,
+    pub detail: String,
+}
+
+fn provider_kind_label(kind: crate::config::ProviderKind) -> &'static str {
+    use crate::config::ProviderKind as K;
+    match kind {
+        K::MiniCpmORealtime => "minicpm-o-realtime",
+        K::OpenAiRealtime => "openai-realtime",
+        K::GeminiLive => "gemini-live",
+        K::QwenOmniRealtime => "qwen-omni-realtime",
+        K::LocalDuplex => "local-duplex",
+        K::OpenAiCompat => "openai-compat",
+        K::Anthropic => "anthropic",
+        K::Gemini => "gemini",
+        K::OpenAiResponses => "openai-responses",
+    }
+}
+
+fn build_http_probe_url(provider: &crate::config::ResolvedProvider) -> String {
+    use crate::config::ProviderKind as K;
+    let trimmed = provider.endpoint.trim().trim_end_matches('/');
+    let base = match provider.kind {
+        K::OpenAiCompat | K::OpenAiResponses => {
+            let root = trimmed
+                .strip_suffix("/chat/completions")
+                .or_else(|| trimmed.strip_suffix("/responses"))
+                .unwrap_or(trimmed);
+            if root.ends_with("/v1") {
+                format!("{root}/models")
+            } else {
+                format!("{root}/v1/models")
+            }
+        }
+        K::Anthropic => {
+            let root = trimmed.strip_suffix("/messages").unwrap_or(trimmed);
+            if root.ends_with("/v1") {
+                format!("{root}/models")
+            } else {
+                format!("{root}/v1/models")
+            }
+        }
+        K::Gemini => {
+            if trimmed.ends_with("/models") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}/models")
+            }
+        }
+        _ => trimmed.to_string(),
+    };
+    append_query_params(&base, &provider.query_params)
+}
+
+/// Probes a configured provider endpoint with a bounded timeout without billing tokens.
+pub async fn probe_provider_auth(
+    provider: &crate::config::ResolvedProvider,
+    timeout: Duration,
+) -> ProviderAuthProbe {
+    let kind_label = provider_kind_label(provider.kind).to_string();
+    let make_res = |ok: bool, status_code: Option<u16>, detail: String| ProviderAuthProbe {
+        name: provider.name.clone(),
+        kind: kind_label.clone(),
+        ok,
+        status_code,
+        detail,
+    };
+    if provider
+        .api_key
+        .as_ref()
+        .is_some_and(|s| s.expose().trim().is_empty())
+    {
+        return make_res(false, None, "configured api_key is empty".to_string());
+    }
+    let secret_refs: Vec<&ResolvedSecret> = provider.api_key.iter().collect();
+    let header_vals: Vec<&str> = provider.headers.values().map(String::as_str).collect();
+    let has_hdr = |name: &str| {
+        provider
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(name))
+    };
+
+    if provider.kind.is_duplex() {
+        let url = append_query_params(&provider.endpoint, &provider.query_params);
+        let uri: tokio_tungstenite::tungstenite::http::Uri = match url.parse() {
+            Ok(u) => u,
+            Err(e) => return make_res(false, None, format!("invalid WS URI: {e}")),
+        };
+        let mut req = tokio_tungstenite::tungstenite::client::ClientRequestBuilder::new(uri);
+        for (k, v) in &provider.headers {
+            req = req.with_header(k.as_str(), v.as_str());
+        }
+        if let Some(secret) = &provider.api_key {
+            let (hdr_name, hdr_val) =
+                if matches!(provider.kind, crate::config::ProviderKind::GeminiLive) {
+                    ("x-goog-api-key", secret.expose().to_string())
+                } else {
+                    ("Authorization", format!("Bearer {}", secret.expose()))
+                };
+            if !has_hdr(hdr_name) {
+                req = req.with_header(hdr_name, hdr_val);
+            }
+        }
+        if let Some(sub) = provider.subprotocol.as_deref() {
+            req = req.with_sub_protocol(sub);
+        }
+        return match tokio::time::timeout(timeout, tokio_tungstenite::connect_async(req)).await {
+            Ok(Ok((mut ws, resp))) => {
+                let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                let code = resp.status().as_u16();
+                make_res(true, Some(code), format!("WS HTTP {code}"))
+            }
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+                let code = resp.status().as_u16();
+                make_res(false, Some(code), format!("WS HTTP {code} rejected"))
+            }
+            Ok(Err(err)) => {
+                let msg = redact_secrets_with_values(
+                    &err.to_string(),
+                    &secret_refs,
+                    header_vals.iter().copied(),
+                );
+                make_res(false, None, msg)
+            }
+            Err(_) => make_res(false, None, "WS probe timed out".to_string()),
+        };
+    }
+
+    let url = build_http_probe_url(provider);
+    let client = match reqwest::Client::builder().timeout(timeout).build() {
+        Ok(c) => c,
+        Err(err) => return make_res(false, None, format!("HTTP client init failed: {err}")),
+    };
+    let mut req = client.get(&url);
+    for (k, v) in &provider.headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(secret) = &provider.api_key {
+        match provider.kind {
+            crate::config::ProviderKind::OpenAiCompat
+            | crate::config::ProviderKind::OpenAiResponses => {
+                if !has_hdr("authorization") {
+                    req = req.bearer_auth(secret.expose());
+                }
+            }
+            crate::config::ProviderKind::Anthropic => {
+                if !has_hdr("x-api-key") {
+                    req = req.header("x-api-key", secret.expose());
+                }
+                if !has_hdr("anthropic-version") {
+                    req = req.header("anthropic-version", "2023-06-01");
+                }
+            }
+            crate::config::ProviderKind::Gemini if !has_hdr("x-goog-api-key") => {
+                req = req.header("x-goog-api-key", secret.expose());
+            }
+            _ => {}
+        }
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let code = status.as_u16();
+            if status.is_success() {
+                make_res(true, Some(code), format!("HTTP {code}"))
+            } else if matches!(code, 401 | 403) {
+                make_res(
+                    false,
+                    Some(code),
+                    format!("HTTP {code} authentication rejected"),
+                )
+            } else {
+                make_res(false, Some(code), format!("HTTP {code}"))
+            }
+        }
+        Err(err) => {
+            let msg = redact_secrets_with_values(
+                &err.to_string(),
+                &secret_refs,
+                header_vals.iter().copied(),
+            );
+            make_res(false, None, msg)
+        }
+    }
+}

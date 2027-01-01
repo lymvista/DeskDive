@@ -22,9 +22,7 @@ use windows_capture::settings::{
 
 struct WgcSink {
     latest: Arc<Mutex<Option<RawFrame>>>,
-    monitor_id: String,
-    monitor_w: u32,
-    monitor_h: u32,
+    transform: ViewportTransform,
     clock: SessionClock,
     qpc_offset_signed: i128,
 }
@@ -73,14 +71,9 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         let data = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
         let (title, _pid) = win32_ffi::foreground_window_title_pid();
 
-        let transform = ViewportTransform {
-            monitor_id: self.sink.monitor_id.clone(),
-            virtual_x: 0,
-            virtual_y: 0,
-            width: self.sink.monitor_w.max(w),
-            height: self.sink.monitor_h.max(h),
-            scale_factor: 1.0,
-        };
+        let mut transform = self.sink.transform.clone();
+        transform.width = transform.width.max(w);
+        transform.height = transform.height.max(h);
 
         if let Ok(mut guard) = self.sink.latest.lock() {
             *guard = Some(RawFrame {
@@ -112,7 +105,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 }
 
 struct ActiveWgc {
-    monitor_id: String,
+    transform: ViewportTransform,
     latest: Arc<Mutex<Option<RawFrame>>>,
     control: Option<CaptureControl<WgcHandler, String>>,
 }
@@ -130,8 +123,79 @@ pub struct WindowsCapture {
     wgc: Mutex<Option<ActiveWgc>>,
 }
 
+fn resolve_windows_monitor(
+    wanted: Option<&str>,
+    allow_virtual_fallback: bool,
+) -> Result<(Option<Monitor>, ViewportTransform), String> {
+    let monitors = Monitor::enumerate().unwrap_or_default();
+    if let Some(name) = wanted {
+        for m in monitors {
+            let Some(vt) = win32_ffi::monitor_info_from_handle(m.as_raw_hmonitor() as isize) else {
+                continue;
+            };
+            if win32_ffi::device_name_matches(&vt.monitor_id, name) {
+                return Ok((Some(m), vt));
+            }
+        }
+        return Err(format!("requested Windows monitor '{name}' not found"));
+    }
+    if let Some((hmon, vt)) = win32_ffi::foreground_monitor_handle_and_transform() {
+        return Ok((Some(Monitor::from_raw_hmonitor(hmon as *mut c_void)), vt));
+    }
+    if let Some(m) = Monitor::primary()
+        .ok()
+        .or_else(|| monitors.first().copied())
+    {
+        let vt = win32_ffi::monitor_info_from_handle(m.as_raw_hmonitor() as isize).unwrap_or_else(
+            || ViewportTransform {
+                monitor_id: m.device_name().unwrap_or_else(|_| "DISPLAY1".to_string()),
+                virtual_x: 0,
+                virtual_y: 0,
+                width: m.width().unwrap_or(1920),
+                height: m.height().unwrap_or(1080),
+                scale_factor: 1.0,
+            },
+        );
+        return Ok((Some(m), vt));
+    }
+    if !allow_virtual_fallback {
+        return Err("no active Windows monitor".to_string());
+    }
+    let (vx, vy, vw, vh) = unsafe {
+        let cx_virt = win32_ffi::GetSystemMetrics(win32_ffi::SM_CXVIRTUALSCREEN);
+        let cy_virt = win32_ffi::GetSystemMetrics(win32_ffi::SM_CYVIRTUALSCREEN);
+        if cx_virt > 0 && cy_virt > 0 {
+            (
+                win32_ffi::GetSystemMetrics(win32_ffi::SM_XVIRTUALSCREEN),
+                win32_ffi::GetSystemMetrics(win32_ffi::SM_YVIRTUALSCREEN),
+                cx_virt,
+                cy_virt,
+            )
+        } else {
+            (
+                0,
+                0,
+                win32_ffi::GetSystemMetrics(win32_ffi::SM_CXSCREEN).max(1),
+                win32_ffi::GetSystemMetrics(win32_ffi::SM_CYSCREEN).max(1),
+            )
+        }
+    };
+    Ok((
+        None,
+        ViewportTransform {
+            monitor_id: "win32-virtual-screen".to_string(),
+            virtual_x: vx,
+            virtual_y: vy,
+            width: vw.max(1) as u32,
+            height: vh.max(1) as u32,
+            scale_factor: 1.0,
+        },
+    ))
+}
+
 impl WindowsCapture {
     pub fn new(clock: SessionClock) -> Self {
+        win32_ffi::enable_dpi_awareness();
         Self {
             clock,
             wgc: Mutex::new(None),
@@ -146,32 +210,17 @@ impl WindowsCapture {
     }
 
     fn capture_wgc(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
-        let monitors = Monitor::enumerate().map_err(|e| format!("WGC enumerate monitors: {e}"))?;
-        let target = req
-            .monitor_id
-            .as_deref()
-            .and_then(|wanted| {
-                monitors
-                    .iter()
-                    .find(|m| m.device_name().ok().as_deref() == Some(wanted))
-                    .cloned()
-            })
-            .or_else(|| Monitor::primary().ok())
-            .or_else(|| monitors.into_iter().next())
-            .ok_or_else(|| "no active Windows monitor".to_string())?;
-
-        let mon_id = target
-            .device_name()
-            .unwrap_or_else(|_| "DISPLAY1".to_string());
-        let mon_w = target.width().unwrap_or(1920);
-        let mon_h = target.height().unwrap_or(1080);
+        let (Some(target), transform) = resolve_windows_monitor(req.monitor_id.as_deref(), false)?
+        else {
+            return Err("no active Windows monitor".to_string());
+        };
 
         let latest_arc = {
             let mut guard = self
                 .wgc
                 .lock()
                 .map_err(|_| "WGC lock poisoned".to_string())?;
-            let need_restart = guard.as_ref().is_none_or(|a| a.monitor_id != mon_id);
+            let need_restart = guard.as_ref().is_none_or(|a| a.transform != transform);
             if need_restart {
                 *guard = None;
                 let latest = Arc::new(Mutex::new(None));
@@ -179,9 +228,7 @@ impl WindowsCapture {
                 let session_us = self.clock.now_us() as i128;
                 let sink = Arc::new(WgcSink {
                     latest: Arc::clone(&latest),
-                    monitor_id: mon_id.clone(),
-                    monitor_w: mon_w,
-                    monitor_h: mon_h,
+                    transform: transform.clone(),
                     clock: self.clock.clone(),
                     qpc_offset_signed: session_us - qpc_us,
                 });
@@ -198,7 +245,7 @@ impl WindowsCapture {
                 let control = WgcHandler::start_free_threaded(settings)
                     .map_err(|e| format!("WGC start_free_threaded: {e}"))?;
                 *guard = Some(ActiveWgc {
-                    monitor_id: mon_id,
+                    transform,
                     latest: Arc::clone(&latest),
                     control: Some(control),
                 });
@@ -227,28 +274,11 @@ impl WindowsCapture {
 
     fn capture_gdi(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
         let pre_us = self.clock.now_us();
-        let (vx, vy, vw, vh) = unsafe {
-            let cx_virt = win32_ffi::GetSystemMetrics(win32_ffi::SM_CXVIRTUALSCREEN);
-            let cy_virt = win32_ffi::GetSystemMetrics(win32_ffi::SM_CYVIRTUALSCREEN);
-            if cx_virt > 0 && cy_virt > 0 {
-                (
-                    win32_ffi::GetSystemMetrics(win32_ffi::SM_XVIRTUALSCREEN),
-                    win32_ffi::GetSystemMetrics(win32_ffi::SM_YVIRTUALSCREEN),
-                    cx_virt,
-                    cy_virt,
-                )
-            } else {
-                (
-                    0,
-                    0,
-                    win32_ffi::GetSystemMetrics(win32_ffi::SM_CXSCREEN).max(1),
-                    win32_ffi::GetSystemMetrics(win32_ffi::SM_CYSCREEN).max(1),
-                )
-            }
-        };
-
-        let w = vw as u32;
-        let h = vh as u32;
+        let (_, transform) = resolve_windows_monitor(req.monitor_id.as_deref(), true)?;
+        let (vx, vy) = (transform.virtual_x, transform.virtual_y);
+        let vw = i32::try_from(transform.width).unwrap_or(1).max(1);
+        let vh = i32::try_from(transform.height).unwrap_or(1).max(1);
+        let (w, h) = (vw as u32, vh as u32);
         let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
 
         unsafe {
@@ -317,10 +347,6 @@ impl WindowsCapture {
 
         let post_us = self.clock.now_us();
         let (title, _pid) = win32_ffi::foreground_window_title_pid();
-        let mon_id = req
-            .monitor_id
-            .clone()
-            .unwrap_or_else(|| "win32-virtual-screen".to_string());
 
         Ok(RawFrame {
             width: w,
@@ -334,12 +360,9 @@ impl WindowsCapture {
                 source: PositionSource::Estimated,
             },
             transform: ViewportTransform {
-                monitor_id: mon_id,
-                virtual_x: vx,
-                virtual_y: vy,
                 width: w,
                 height: h,
-                scale_factor: 1.0,
+                ..transform
             },
             active_window: if title.is_empty() {
                 None

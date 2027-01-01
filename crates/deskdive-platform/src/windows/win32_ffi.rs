@@ -3,7 +3,9 @@
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
+use deskdive_core::ViewportTransform;
 use std::ffi::c_void;
+use std::mem::size_of;
 
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
@@ -59,11 +61,76 @@ pub const VK_RWIN: u16 = 0x5C;
 
 pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4445_534B_4449_5645;
 
+pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+pub const WH_KEYBOARD_LL: i32 = 13;
+pub const WH_MOUSE_LL: i32 = 14;
+
+pub const WM_QUIT: u32 = 0x0012;
+pub const WM_KEYDOWN: u32 = 0x0100;
+pub const WM_SYSKEYDOWN: u32 = 0x0104;
+pub const WM_MOUSEMOVE: u32 = 0x0200;
+pub const WM_LBUTTONDOWN: u32 = 0x0201;
+pub const WM_RBUTTONDOWN: u32 = 0x0204;
+pub const WM_MBUTTONDOWN: u32 = 0x0207;
+
+pub const PM_NOREMOVE: u32 = 0x0000;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct POINT {
     pub x: i32,
     pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct RECT {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MONITORINFOEXW {
+    pub cbSize: u32,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: u32,
+    pub szDevice: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct KBDLLHOOKSTRUCT {
+    pub vkCode: u32,
+    pub scanCode: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MSLLHOOKSTRUCT {
+    pub pt: POINT,
+    pub mouseData: u32,
+    pub flags: u32,
+    pub time: u32,
+    pub dwExtraInfo: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MSG {
+    pub hwnd: isize,
+    pub message: u32,
+    pub wParam: usize,
+    pub lParam: isize,
+    pub time: u32,
+    pub pt: POINT,
 }
 
 #[repr(C)]
@@ -144,6 +211,38 @@ unsafe extern "system" {
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
     pub fn GetDC(hWnd: isize) -> isize;
     pub fn ReleaseDC(hWnd: isize, hDC: isize) -> i32;
+    pub fn MonitorFromWindow(hwnd: isize, dwFlags: u32) -> isize;
+    pub fn GetMonitorInfoW(hMonitor: isize, lpmi: *mut MONITORINFOEXW) -> i32;
+    pub fn SetWindowsHookExW(
+        idHook: i32,
+        lpfn: unsafe extern "system" fn(i32, usize, isize) -> isize,
+        hmod: isize,
+        dwThreadId: u32,
+    ) -> isize;
+    pub fn CallNextHookEx(hhk: isize, nCode: i32, wParam: usize, lParam: isize) -> isize;
+    pub fn UnhookWindowsHookEx(hhk: isize) -> i32;
+    pub fn GetMessageW(lpMsg: *mut MSG, hWnd: isize, wMsgFilterMin: u32, wMsgFilterMax: u32)
+    -> i32;
+    pub fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: isize,
+        wMsgFilterMin: u32,
+        wMsgFilterMax: u32,
+        wRemoveMsg: u32,
+    ) -> i32;
+    pub fn PostThreadMessageW(idThread: u32, Msg: u32, wParam: usize, lParam: isize) -> i32;
+    pub fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    pub fn SetProcessDPIAware() -> i32;
+}
+
+pub fn enable_dpi_awareness() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4 (Windows 10 1703+).
+        if SetProcessDpiAwarenessContext(-4isize) == 0 {
+            let _ = SetProcessDPIAware();
+        }
+    });
 }
 
 #[link(name = "gdi32")]
@@ -179,6 +278,8 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
+    pub fn GetCurrentThreadId() -> u32;
+    pub fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
 }
 
 pub fn foreground_window_title_pid() -> (String, u32) {
@@ -213,4 +314,54 @@ pub fn qpc_now_us() -> Option<u64> {
     }
     let us = ((count as u128).saturating_mul(1_000_000)) / (freq as u128);
     Some(us as u64)
+}
+
+pub fn device_name_matches(dev: &str, wanted: &str) -> bool {
+    if dev.eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    fn strip(s: &str) -> &str {
+        s.strip_prefix(r"\\.\").unwrap_or(s)
+    }
+    strip(dev).eq_ignore_ascii_case(strip(wanted))
+}
+
+pub fn monitor_info_from_handle(hmon: isize) -> Option<ViewportTransform> {
+    if hmon == 0 {
+        return None;
+    }
+    let mut info = MONITORINFOEXW {
+        cbSize: size_of::<MONITORINFOEXW>() as u32,
+        ..MONITORINFOEXW::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut info) } == 0 {
+        return None;
+    }
+    let w = info.rcMonitor.right.saturating_sub(info.rcMonitor.left);
+    let h = info.rcMonitor.bottom.saturating_sub(info.rcMonitor.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let end = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    Some(ViewportTransform {
+        monitor_id: String::from_utf16_lossy(&info.szDevice[..end]),
+        virtual_x: info.rcMonitor.left,
+        virtual_y: info.rcMonitor.top,
+        width: w as u32,
+        height: h as u32,
+        scale_factor: 1.0,
+    })
+}
+
+pub fn foreground_monitor_handle_and_transform() -> Option<(isize, ViewportTransform)> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return None;
+    }
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_info_from_handle(hmon).map(|vt| (hmon, vt))
 }

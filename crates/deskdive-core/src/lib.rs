@@ -36,9 +36,10 @@ pub use ports::{
     DesktopPerception, DuplexCapabilities, DuplexControl, DuplexFeed, DuplexFeedItem,
     DuplexFeedSender, DuplexOutput, DuplexOutputEvent, DuplexOutputReceiver, DuplexSession,
     EncodedResult, InputCommand, InputOutcome, ReleaseOutcome, SemanticsNode, SemanticsOutcome,
-    SemanticsRequest, TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource, ToolCodec,
-    ToolDefinition, ToolDefinitions, ToolResult, TurnCapabilities, TurnClient, TurnContent,
-    TurnEvent, TurnMessage, TurnRequest, TurnRole, TurnToolCall, TurnUsage, VisionCap,
+    SemanticsRequest, TakeoverDeadbandFilter, TakeoverEvent, TakeoverReceiver, TakeoverSender,
+    TakeoverSource, ToolCodec, ToolDefinition, ToolDefinitions, ToolResult, TurnCapabilities,
+    TurnClient, TurnContent, TurnEvent, TurnMessage, TurnRequest, TurnRole, TurnToolCall,
+    TurnUsage, VisionCap,
 };
 pub use request_id::{
     EffectDisposition, IdempotencyTable, LogicalEffectId, RequestId, RequestLookup, RequestScope,

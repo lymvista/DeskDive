@@ -35,8 +35,16 @@ impl DesktopInput for WindowsDesktopInput {
         self.inner.emergency_release()
     }
 
+    fn release_owned_holds(&self) -> ReleaseOutcome {
+        self.inner.release_owned_holds()
+    }
+
     fn subscribe_takeover(&self) -> TakeoverReceiver {
         self.inner.subscribe_takeover()
+    }
+
+    fn set_takeover_armed(&self, armed: bool) {
+        self.inner.set_takeover_armed(armed);
     }
 }
 

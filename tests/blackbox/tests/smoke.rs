@@ -539,10 +539,10 @@ fn source_normalized_coords_with_active_roi() {
     let server = FakeHttpServer::start(|turn_idx, _req| match turn_idx {
         0 => {
             // Emit 3 proposals on an observation that has active crop `roi = {x:400,y:300,width:800,height:400}`
-            // inside full 1920x1080 bounds:
+            // inside non-default 3024x1964 bounds:
             // 1) source_normalized float (0.25, 0.75) -> MUST stay (0.25, 0.75)
             // 2) source_normalized int   (500, 250)   -> MUST map to (0.5, 0.25)
-            // 3) view_normalized         (0.5, 0.5)   -> MUST project via ROI to ((400+400)/1920, (300+200)/1080)
+            // 3) view_normalized         (0.5, 0.5)   -> MUST project via ROI to ((400+400)/3024, (300+200)/1964)
             let chunk = concat!(
                 "data: {\"id\":\"roi-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
                 "{\"index\":0,\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"coordinates\\\":\\\"source_normalized\\\",\\\"action\\\":{\\\"kind\\\":\\\"click\\\",\\\"x\\\":0.25,\\\"y\\\":0.75}}\"}},",
@@ -560,13 +560,13 @@ fn source_normalized_coords_with_active_roi() {
     });
 
     let sb = TempSandbox::new("roi_coords");
-    let obs_path = sb.write(
-        "obs_roi.json",
-        &sample_observation_json(
-            r#"{ "x": 400, "y": 300, "width": 800, "height": 400 }"#,
-            false,
-        ),
-    );
+    let obs_json = sample_observation_json(
+        r#"{ "x": 400, "y": 300, "width": 800, "height": 400 }"#,
+        false,
+    )
+    .replace("\"width\": 1920", "\"width\": 3024")
+    .replace("\"height\": 1080", "\"height\": 1964");
+    let obs_path = sb.write("obs_roi.json", &obs_json);
     let cfg_path = sb.write(
         "deskdive.toml",
         &format!(
@@ -632,8 +632,8 @@ brain = {{ provider = "p" }}
     assert!((y1 - 0.25).abs() < 1e-6, "expected 0.25, got {y1}");
 
     let (x2, y2) = extract_pt(&effects[2], "click");
-    let expected_view_x = 800.0 / 1920.0;
-    let expected_view_y = 500.0 / 1080.0;
+    let expected_view_x = 800.0 / 3024.0;
+    let expected_view_y = 500.0 / 1964.0;
     assert!(
         (x2 - expected_view_x).abs() < 1e-6,
         "expected {expected_view_x}, got {x2}"

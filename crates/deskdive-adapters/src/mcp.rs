@@ -28,7 +28,7 @@ use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData, transport::io::stdio_pipes};
 use serde_json::{Map, Value, json};
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -77,6 +77,39 @@ struct SemanticSelection {
     node_ids: HashSet<u64>,
 }
 
+struct ActiveActionGuard<'a>(&'a McpRuntimeContext);
+
+impl<'a> ActiveActionGuard<'a> {
+    fn new(ctx: &'a McpRuntimeContext) -> Self {
+        if let Ok(owner) = ctx.owner.lock() {
+            ctx.active_actions.fetch_add(1, Ordering::AcqRel);
+            ctx.sync_takeover_armed_locked(&owner);
+        } else {
+            ctx.active_actions.fetch_add(1, Ordering::AcqRel);
+        }
+        Self(ctx)
+    }
+}
+
+impl Drop for ActiveActionGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(owner) = self.0.owner.lock() {
+            self.0.active_actions.fetch_sub(1, Ordering::AcqRel);
+            self.0.sync_takeover_armed_locked(&owner);
+        } else {
+            self.0.active_actions.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct CounterGuard<'a>(&'a AtomicUsize);
+
+impl Drop for CounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared runtime state backing the 6-tool Stdio MCP server.
 pub struct McpRuntimeContext {
     pub instance_id: String,
@@ -94,7 +127,10 @@ pub struct McpRuntimeContext {
     pending_commands: Mutex<VecDeque<Value>>,
     stop_tx: watch::Sender<bool>,
     stopped: Arc<AtomicBool>,
+    epoch_notify: tokio::sync::Notify,
     seq_counter: AtomicU64,
+    active_actions: AtomicUsize,
+    releases_in_flight: AtomicUsize,
 }
 
 impl McpRuntimeContext {
@@ -120,6 +156,7 @@ impl McpRuntimeContext {
                 observation: obs,
             });
         let (stop_tx, _) = watch::channel(false);
+        input.set_takeover_armed(false);
         Arc::new(Self {
             instance_id: format!("pid-{}", std::process::id()),
             session_id: format!("mcp-{now_us}"),
@@ -136,7 +173,10 @@ impl McpRuntimeContext {
             pending_commands: Mutex::new(VecDeque::new()),
             stop_tx,
             stopped: Arc::new(AtomicBool::new(false)),
+            epoch_notify: tokio::sync::Notify::new(),
             seq_counter: AtomicU64::new(1),
+            active_actions: AtomicUsize::new(0),
+            releases_in_flight: AtomicUsize::new(0),
         })
     }
 
@@ -144,16 +184,80 @@ impl McpRuntimeContext {
         self.stop_tx.subscribe()
     }
 
-    pub fn request_stop_externally(&self) -> ReleaseOutcome {
-        let release = self.input.emergency_release();
-        (self.on_halt_audio)();
-        if let Ok(mut owner) = self.owner.lock() {
-            let _ = owner.handle(OwnerEvent::SessionStop);
-            let _ = owner.handle(OwnerEvent::EmergencyReleaseComplete(release.clone()));
+    fn is_takeover_armed_locked(&self, owner: &Owner) -> bool {
+        owner.phase == SessionPhase::Open
+            && owner.gate == deskdive_core::InputGate::Live
+            && !self.stopped.load(Ordering::Acquire)
+            && (self.active_actions.load(Ordering::Acquire) > 0
+                || owner.press_edge != deskdive_core::PressEdgeState::Clear)
+    }
+
+    pub fn is_takeover_armed(&self) -> bool {
+        self.owner
+            .lock()
+            .is_ok_and(|o| self.is_takeover_armed_locked(&o))
+    }
+
+    fn sync_takeover_armed_locked(&self, owner: &Owner) {
+        self.input
+            .set_takeover_armed(self.is_takeover_armed_locked(owner));
+    }
+
+    pub fn request_rearm_from_local_ipc(&self) -> Result<String, String> {
+        let mut owner = self
+            .owner
+            .lock()
+            .map_err(|_| "owner mutex poisoned".to_string())?;
+        if self.releases_in_flight.load(Ordering::Acquire) > 0 {
+            return Err("fenced: emergency release still in progress".to_string());
         }
-        self.stopped.store(true, Ordering::Release);
-        let _ = self.stop_tx.send(true);
+        let cmds = owner.handle(OwnerEvent::RearmAuthority);
+        self.sync_takeover_armed_locked(&owner);
+        for cmd in cmds {
+            if let OwnerCommand::RejectProposal { reject, .. } = cmd {
+                return Err(reject.to_string());
+            }
+        }
+        Ok("session resumed".to_string())
+    }
+
+    fn finish_fence_and_release(&self, event: OwnerEvent, stop_stdio: bool) -> ReleaseOutcome {
+        if stop_stdio {
+            self.stopped.store(true, Ordering::Release);
+        }
+        self.releases_in_flight.fetch_add(1, Ordering::AcqRel);
+        let _rel_guard = CounterGuard(&self.releases_in_flight);
+        let expected_press = if let Ok(mut owner) = self.owner.lock() {
+            let expected = owner.active_press_effect();
+            let _ = owner.handle(event);
+            self.sync_takeover_armed_locked(&owner);
+            expected
+        } else {
+            None
+        };
+        self.epoch_notify.notify_waiters();
+        (self.on_halt_audio)();
+        let release = self.input.emergency_release();
+        if let Ok(mut owner) = self.owner.lock() {
+            let _ = owner.settle_matched_emergency_release(expected_press, release.clone());
+            self.sync_takeover_armed_locked(&owner);
+        }
+        if stop_stdio {
+            let _ = self.stop_tx.send(true);
+        }
         release
+    }
+
+    pub fn request_pause_from_takeover(
+        &self,
+        mono_us: u64,
+        source: deskdive_core::TakeoverSource,
+    ) -> ReleaseOutcome {
+        self.finish_fence_and_release(OwnerEvent::PhysicalTakeover { mono_us, source }, false)
+    }
+
+    pub fn request_stop_externally(&self) -> ReleaseOutcome {
+        self.finish_fence_and_release(OwnerEvent::SessionStop, true)
     }
 
     pub fn queue_hud_command(&self, cmd: Value) {
@@ -770,14 +874,30 @@ async fn handle_observe(
     }
 
     if !include_image {
-        let sem = ctx.perception.semantics(SemanticsRequest {
-            task_reference: task_reference.clone(),
-            target: None,
-            max_candidates: if task_reference.is_some() { 12 } else { 64 },
-            timeout_ms: 800,
-        });
+        let mut sem = query_semantics_async(
+            ctx,
+            SemanticsRequest {
+                task_reference: task_reference.clone(),
+                target: None,
+                max_candidates: if task_reference.is_some() { 12 } else { 64 },
+                timeout_ms: 800,
+            },
+        )
+        .await?;
         let mut nodes = sem.nodes;
-        if let Some(ref query) = task_reference {
+        let privacy_masked = ctx
+            .owner
+            .lock()
+            .is_ok_and(|o| o.boundaries.is_window_private(sem.active_window.as_ref()));
+        if privacy_masked {
+            nodes.clear();
+            if let Some(ref mut w) = sem.active_window {
+                w.title = None;
+            }
+            if let Ok(mut sel) = ctx.semantic_selection.lock() {
+                *sel = None;
+            }
+        } else if let Some(ref query) = task_reference {
             let needle = query.to_ascii_lowercase();
             nodes.retain(|n| n.name.to_ascii_lowercase().contains(&needle));
             if nodes.len() > 12 {
@@ -802,7 +922,11 @@ async fn handle_observe(
             (Some(a), Some(b)) => a.app_id == b.app_id && a.surface_id == b.surface_id,
             _ => false,
         };
-        let view_corr = if win_matches { last_corr } else { None };
+        let view_corr = if win_matches && !privacy_masked {
+            last_corr
+        } else {
+            None
+        };
         if let Some(ref corr) = view_corr
             && let Ok(mut sel) = ctx.semantic_selection.lock()
         {
@@ -821,6 +945,9 @@ async fn handle_observe(
             "partial": sem.partial,
             "error": sem.error,
         });
+        if privacy_masked {
+            out["privacy_masked"] = json!(true);
+        }
         if let Some(corr) = view_corr {
             out["view_correlation"] = json!(corr);
         }
@@ -835,7 +962,11 @@ async fn handle_observe(
         include_image: true,
     };
 
-    let outcome = match ctx.perception.capture(cap_req) {
+    let perception = Arc::clone(&ctx.perception);
+    let cap_outcome = tokio::task::spawn_blocking(move || perception.capture(cap_req))
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("capture task failed: {e}"), None))?;
+    let outcome = match cap_outcome {
         CaptureOutcome::Ok(obs) => CaptureOutcome::Ok(obs),
         CaptureOutcome::Unchanged { observation_id } => {
             CaptureOutcome::Unchanged { observation_id }
@@ -882,31 +1013,28 @@ async fn handle_observe(
             }
             Ok(ok_json(meta))
         }
-        CaptureOutcome::Ok(mut obs) => {
+        CaptureOutcome::Ok(obs) => {
             let mut owner = ctx
                 .owner
                 .lock()
                 .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-            if let Some(prev) = owner.timeline.latest_observation.as_ref()
-                && obs.id <= prev.id
-            {
-                obs.id = prev.id.saturating_add(1);
-            }
-            let _ = owner.handle(OwnerEvent::ObservationArrived {
-                observation: obs.clone(),
-                target_invalidated: false,
-            });
-            let delivered = owner.timeline.latest_observation.clone().unwrap_or(obs);
+            let delivered = record_masked_obs(&mut owner, obs);
             let env = ctx.next_envelope(&owner);
             let corr = delivered
-                .active_window
+                .encoded
                 .as_ref()
+                .and(delivered.active_window.as_ref())
                 .filter(|w| w.app_id.as_deref().is_some_and(|a| !a.trim().is_empty()))
                 .map(|_| {
                     stable_correlation_id(
                         delivered.id ^ (delivered.scene_revision << 16) ^ ctx.clock.now_us(),
                     )
                 });
+            if delivered.encoded.is_none()
+                && let Ok(mut sel) = ctx.semantic_selection.lock()
+            {
+                *sel = None;
+            }
             let cropped = roi.is_some();
             if let Ok(mut lv) = ctx.last_view.lock() {
                 *lv = Some(SentView {
@@ -1113,7 +1241,7 @@ async fn handle_act(
         sha256_bytes(&serde_json::to_vec(&Value::Object(canonical_obj)).unwrap_or_default())
     );
 
-    let (cmds, scope, native_wayland, exec_mode, _epoch) = {
+    let (cmds, scope, native_wayland, exec_mode, action_epoch) = {
         let mut owner = ctx
             .owner
             .lock()
@@ -1227,6 +1355,15 @@ async fn handle_act(
     let mut checkpoint_images: Vec<(u8, String, Value)> = Vec::new();
     let mut dispatch_idx = 0usize;
 
+    let has_dispatch = cmds.iter().any(|c| {
+        matches!(
+            c,
+            OwnerCommand::DispatchInput { .. } | OwnerCommand::DispatchSemantic { .. }
+        )
+    });
+    let _active_guard = has_dispatch.then(|| ActiveActionGuard::new(ctx));
+    let mut pending_hold: Option<(deskdive_core::LogicalEffectId, u64)> = None;
+
     for cmd in cmds {
         match cmd {
             OwnerCommand::RenderOverlay {
@@ -1241,17 +1378,38 @@ async fn handle_act(
                 settled_count += 1;
             }
             OwnerCommand::DispatchSemantic { effect_id, action } => {
-                let outcome = if ctx.fixture_observation.is_some() {
+                if let Some(reason) = ctx
+                    .owner
+                    .lock()
+                    .ok()
+                    .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
+                {
+                    last_disposition = settle_input_and_compensate(
+                        ctx,
+                        effect_id,
+                        InputOutcome::Rejected {
+                            reason: reason.to_string(),
+                        },
+                        &mut last_reason,
+                    )
+                    .await;
+                    break;
+                }
+                let mut outcome = if ctx.fixture_observation.is_some() {
                     InputOutcome::Applied {
                         partial_count: None,
                     }
                 } else {
-                    let sem = ctx.perception.semantics(SemanticsRequest {
-                        task_reference: Some(action.target.clone()),
-                        target: None,
-                        max_candidates: 12,
-                        timeout_ms: 800,
-                    });
+                    let sem = query_semantics_async(
+                        ctx,
+                        SemanticsRequest {
+                            task_reference: Some(action.target.clone()),
+                            target: None,
+                            max_candidates: 12,
+                            timeout_ms: 800,
+                        },
+                    )
+                    .await?;
                     if let Some(err) = sem.error {
                         InputOutcome::Rejected { reason: err }
                     } else {
@@ -1260,94 +1418,132 @@ async fn handle_act(
                         }
                     }
                 };
-                if let Ok(mut owner) = ctx.owner.lock() {
-                    let _ = owner.handle(OwnerEvent::InputSettled {
-                        effect_id,
-                        outcome: outcome.clone(),
-                    });
+                if matches!(outcome, InputOutcome::Applied { .. })
+                    && let Some(reason) = ctx
+                        .owner
+                        .lock()
+                        .ok()
+                        .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
+                {
+                    outcome = InputOutcome::Rejected {
+                        reason: reason.to_string(),
+                    };
                 }
-                last_disposition = outcome_to_disposition(&outcome, &mut last_reason);
+                last_disposition =
+                    settle_input_and_compensate(ctx, effect_id, outcome, &mut last_reason).await;
                 settled_count += 1;
             }
             OwnerCommand::DispatchInput { effect_id, cmd } => {
                 let step_no = dispatch_idx + 1;
                 dispatch_idx += 1;
 
+                let mut reject_reason: Option<String> = None;
                 if let Some(ref timings) = timing
                     && let Some(t) = timings.get(step_no - 1)
                 {
                     let target_offset = Duration::from_millis(t.offset_ms);
                     let elapsed = started.elapsed();
                     if elapsed < target_offset {
-                        tokio::time::sleep(target_offset - elapsed).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(target_offset - elapsed) => {}
+                            _ = ctx.epoch_notify.notified() => {}
+                        }
                     }
                     if started.elapsed() > Duration::from_millis(t.expiry_ms) {
-                        let outcome = InputOutcome::Rejected {
-                            reason: format!("block step {step_no} expired at {} ms", t.expiry_ms),
-                        };
-                        if let Ok(mut owner) = ctx.owner.lock() {
-                            let _ = owner.handle(OwnerEvent::InputSettled {
-                                effect_id,
-                                outcome: outcome.clone(),
-                            });
-                        }
-                        last_disposition = outcome_to_disposition(&outcome, &mut last_reason);
-                        break;
+                        reject_reason = Some(format!(
+                            "block step {step_no} expired at {} ms",
+                            t.expiry_ms
+                        ));
                     }
                 }
-
-                if foreground_pin && started.elapsed() >= deadline {
-                    let outcome = InputOutcome::Rejected {
-                        reason: "workflow 12s deadline exceeded".to_string(),
-                    };
-                    if let Ok(mut owner) = ctx.owner.lock() {
-                        let _ = owner.handle(OwnerEvent::InputSettled {
-                            effect_id,
-                            outcome: outcome.clone(),
-                        });
-                    }
-                    last_disposition = outcome_to_disposition(&outcome, &mut last_reason);
-                    break;
+                if reject_reason.is_none() && foreground_pin && started.elapsed() >= deadline {
+                    reject_reason = Some("workflow 12s deadline exceeded".to_string());
                 }
-
-                if foreground_pin
+                if reject_reason.is_none()
+                    && foreground_pin
                     && step_no > 1
                     && ctx.fixture_observation.is_none()
-                    && !foreground_window_matches(ctx, current_active_window.as_ref())
+                    && !foreground_window_matches(ctx, current_active_window.as_ref()).await
                 {
-                    let outcome = InputOutcome::Rejected {
-                        reason: "foreground window pin lost".to_string(),
-                    };
-                    if let Ok(mut owner) = ctx.owner.lock() {
-                        let _ = owner.handle(OwnerEvent::InputSettled {
-                            effect_id,
-                            outcome: outcome.clone(),
-                        });
-                    }
-                    last_disposition = outcome_to_disposition(&outcome, &mut last_reason);
+                    reject_reason = Some("foreground window pin lost".to_string());
+                }
+                if reject_reason.is_none()
+                    && let Some(reason) = ctx.owner.lock().ok().and_then(|o| {
+                        stale_action_reason(ctx, &o, action_epoch, cmd.action.is_safety_release())
+                    })
+                {
+                    reject_reason = Some(reason.to_string());
+                }
+
+                if let Some(reason) = reject_reason {
+                    last_disposition = settle_input_and_compensate(
+                        ctx,
+                        effect_id,
+                        InputOutcome::Rejected { reason },
+                        &mut last_reason,
+                    )
+                    .await;
                     break;
                 }
 
-                let outcome = if let Action::Wait { duration } = cmd.action {
-                    tokio::time::sleep(duration).await;
-                    InputOutcome::Applied {
-                        partial_count: None,
+                let is_safety_release = cmd.action.is_safety_release();
+                let hold_duration_ms = match cmd.action {
+                    Action::Hold { duration_ms, .. } => Some(duration_ms),
+                    _ => None,
+                };
+                let mut outcome = if let Action::Wait { duration } = cmd.action {
+                    tokio::select! {
+                        _ = tokio::time::sleep(duration) => {}
+                        _ = ctx.epoch_notify.notified() => {}
+                    }
+                    if let Some(reason) = ctx
+                        .owner
+                        .lock()
+                        .ok()
+                        .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
+                    {
+                        InputOutcome::Rejected {
+                            reason: reason.to_string(),
+                        }
+                    } else {
+                        InputOutcome::Applied {
+                            partial_count: None,
+                        }
                     }
                 } else if ctx.fixture_observation.is_some() {
                     InputOutcome::Applied {
                         partial_count: None,
                     }
                 } else {
-                    ctx.input.inject(cmd.clone())
+                    let input = Arc::clone(&ctx.input);
+                    tokio::task::spawn_blocking(move || input.inject(cmd))
+                        .await
+                        .map_err(|e| {
+                            ErrorData::internal_error(
+                                format!("input inject task failed: {e}"),
+                                None,
+                            )
+                        })?
                 };
 
-                if let Ok(mut owner) = ctx.owner.lock() {
-                    let _ = owner.handle(OwnerEvent::InputSettled {
-                        effect_id,
-                        outcome: outcome.clone(),
-                    });
+                if !is_safety_release
+                    && matches!(outcome, InputOutcome::Applied { .. })
+                    && ctx.owner.lock().is_ok_and(|o| {
+                        o.basis.epoch != action_epoch || ctx.stopped.load(Ordering::Acquire)
+                    })
+                {
+                    outcome = InputOutcome::Uncertain {
+                        reason: "interrupted by takeover or stop".to_string(),
+                    };
                 }
-                last_disposition = outcome_to_disposition(&outcome, &mut last_reason);
+                let applied = matches!(outcome, InputOutcome::Applied { .. });
+                if is_safety_release {
+                    pending_hold = None;
+                } else if applied && let Some(ms) = hold_duration_ms {
+                    pending_hold = Some((effect_id, ms));
+                }
+                last_disposition =
+                    settle_input_and_compensate(ctx, effect_id, outcome, &mut last_reason).await;
                 settled_count += 1;
 
                 let is_err = !matches!(last_disposition, EffectDisposition::Applied);
@@ -1359,7 +1555,8 @@ async fn handle_act(
                     && let Ok(cp) = u8::try_from(step_no)
                     && checkpoints.contains(&cp)
                     && checkpoint_images.len() < MAX_WORKFLOW_IMAGES - 1
-                    && let Some((b64, meta)) = capture_step_jpeg(ctx, cp)
+                    && let Some((meta, b64)) =
+                        capture_workflow_image(ctx, false, Some(MAX_WORKFLOW_JPEG_BYTES)).await
                 {
                     checkpoint_images.push((cp, b64, meta));
                 }
@@ -1367,6 +1564,25 @@ async fn handle_act(
             _ => {}
         }
     }
+    if let Some((hold_eff, ms)) = pending_hold
+        && ctx.owner.lock().is_ok_and(|o| {
+            o.press_edge == deskdive_core::PressEdgeState::Held
+                && o.active_press_effect() == Some(hold_eff)
+        })
+    {
+        let ctx_exp = Arc::clone(ctx);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let should_release = ctx_exp
+                .owner
+                .lock()
+                .is_ok_and(|mut o| o.expire_hold(hold_eff));
+            if should_release {
+                release_and_settle_matched(&ctx_exp, Some(hold_eff), true).await;
+            }
+        });
+    }
+    drop(_active_guard);
 
     let (status_str, failed) = match &last_disposition {
         EffectDisposition::Applied => ("executed", false),
@@ -1406,8 +1622,12 @@ async fn handle_act(
         data["checkpoints"] = Value::Array(cp_meta);
     }
 
-    if return_observation && images_out.len() < MAX_WORKFLOW_IMAGES {
-        if let Some((obs_meta, b64)) = capture_terminal_observation(ctx) {
+    let session_open = ctx
+        .owner
+        .lock()
+        .is_ok_and(|o| o.phase == SessionPhase::Open && !ctx.stopped.load(Ordering::Acquire));
+    if return_observation && !failed && session_open && images_out.len() < MAX_WORKFLOW_IMAGES {
+        if let Some((obs_meta, b64)) = capture_workflow_image(ctx, true, None).await {
             data["observation"] = obs_meta;
             images_out.push(b64);
         } else {
@@ -1458,19 +1678,69 @@ fn outcome_to_disposition(
     }
 }
 
-fn foreground_window_matches(
+async fn query_semantics_async(
+    ctx: &Arc<McpRuntimeContext>,
+    req: SemanticsRequest,
+) -> Result<deskdive_core::SemanticsOutcome, ErrorData> {
+    let perception = Arc::clone(&ctx.perception);
+    tokio::task::spawn_blocking(move || perception.semantics(req))
+        .await
+        .map_err(|e| ErrorData::internal_error(format!("semantics task failed: {e}"), None))
+}
+
+fn stale_action_reason(
+    ctx: &McpRuntimeContext,
+    owner: &Owner,
+    action_epoch: u64,
+    is_safety_release: bool,
+) -> Option<&'static str> {
+    if is_safety_release {
+        return (owner.phase == SessionPhase::Closed).then_some("session closed");
+    }
+    if ctx.stopped.load(Ordering::Acquire) || owner.phase == SessionPhase::Closed {
+        Some("session stopped")
+    } else if owner.basis.epoch != action_epoch {
+        Some("action superseded by takeover or stop")
+    } else if owner.phase != SessionPhase::Open || owner.gate != deskdive_core::InputGate::Live {
+        Some("session paused or fenced by physical takeover")
+    } else {
+        None
+    }
+}
+
+fn record_masked_obs(owner: &mut Owner, mut obs: Observation) -> Observation {
+    if let Some(prev) = owner.timeline.latest_observation.as_ref()
+        && obs.id <= prev.id
+    {
+        obs.id = prev.id.saturating_add(1);
+    }
+    let _ = owner.handle(OwnerEvent::ObservationArrived {
+        observation: obs.clone(),
+        target_invalidated: false,
+    });
+    owner.timeline.latest_observation.clone().unwrap_or(obs)
+}
+
+async fn foreground_window_matches(
     ctx: &Arc<McpRuntimeContext>,
     expected: Option<&ActiveWindowInfo>,
 ) -> bool {
     let Some(exp) = expected else {
         return true;
     };
-    let sem = ctx.perception.semantics(SemanticsRequest {
-        task_reference: None,
-        target: None,
-        max_candidates: 1,
-        timeout_ms: 200,
-    });
+    let Ok(sem) = query_semantics_async(
+        ctx,
+        SemanticsRequest {
+            task_reference: None,
+            target: None,
+            max_candidates: 1,
+            timeout_ms: 200,
+        },
+    )
+    .await
+    else {
+        return false;
+    };
     match sem.active_window {
         Some(cur) => {
             cur.app_id == exp.app_id && cur.surface_id == exp.surface_id && cur.bounds == exp.bounds
@@ -1479,61 +1749,130 @@ fn foreground_window_matches(
     }
 }
 
-fn capture_step_jpeg(ctx: &Arc<McpRuntimeContext>, _step: u8) -> Option<(String, Value)> {
-    let obs = match ctx.perception.capture(CaptureRequest {
-        monitor_id: None,
-        roi: None,
-        max_size: None,
-        min_acquired_at_us: None,
-        include_image: true,
-    }) {
-        CaptureOutcome::Ok(o) => o,
-        _ => ctx.fixture_observation.clone()?,
-    };
-    let encoded = obs.encoded.as_ref()?;
-    if encoded.bytes.len() > MAX_WORKFLOW_JPEG_BYTES {
-        return None;
+async fn release_and_settle_matched(
+    ctx: &Arc<McpRuntimeContext>,
+    expected_press: Option<deskdive_core::LogicalEffectId>,
+    owned_only: bool,
+) {
+    let should_release = ctx
+        .owner
+        .lock()
+        .is_ok_and(|o| o.active_press_effect() == expected_press);
+    if !should_release {
+        return;
     }
-    let meta = json!({
-        "observation_id": obs.id,
-        "width": encoded.width,
-        "height": encoded.height,
-        "bytes": encoded.bytes.len(),
-    });
-    Some((encode_base64(&encoded.bytes), meta))
-}
-
-fn capture_terminal_observation(ctx: &Arc<McpRuntimeContext>) -> Option<(Value, String)> {
-    let obs = match ctx.perception.capture(CaptureRequest {
-        monitor_id: None,
-        roi: None,
-        max_size: None,
-        min_acquired_at_us: None,
-        include_image: true,
-    }) {
-        CaptureOutcome::Ok(o) => o,
-        _ => ctx.fixture_observation.clone()?,
+    ctx.releases_in_flight.fetch_add(1, Ordering::AcqRel);
+    let _rel_guard = CounterGuard(&ctx.releases_in_flight);
+    let rel = if ctx.fixture_observation.is_some() {
+        ReleaseOutcome {
+            held_after: 0,
+            elapsed_ms: 0,
+            error: None,
+        }
+    } else {
+        let input = Arc::clone(&ctx.input);
+        tokio::task::spawn_blocking(move || {
+            if owned_only {
+                input.release_owned_holds()
+            } else {
+                input.emergency_release()
+            }
+        })
+        .await
+        .unwrap_or_else(|e| ReleaseOutcome {
+            held_after: 1,
+            elapsed_ms: 0,
+            error: Some(format!("compensating release join failed: {e}")),
+        })
     };
     if let Ok(mut owner) = ctx.owner.lock() {
-        let _ = owner.handle(OwnerEvent::ObservationArrived {
-            observation: obs.clone(),
-            target_invalidated: false,
-        });
+        let _ = owner.settle_matched_emergency_release(expected_press, rel);
+        ctx.sync_takeover_armed_locked(&owner);
     }
-    if let Ok(mut lv) = ctx.last_view.lock() {
+}
+
+async fn settle_input_and_compensate(
+    ctx: &Arc<McpRuntimeContext>,
+    effect_id: deskdive_core::LogicalEffectId,
+    outcome: InputOutcome,
+    reason_out: &mut Option<String>,
+) -> EffectDisposition {
+    let (need_release, expected_press) = if let Ok(mut owner) = ctx.owner.lock() {
+        let expected = owner.active_press_effect();
+        let cmds = owner.handle(OwnerEvent::InputSettled {
+            effect_id,
+            outcome: outcome.clone(),
+        });
+        ctx.sync_takeover_armed_locked(&owner);
+        (cmds.contains(&OwnerCommand::EmergencyRelease), expected)
+    } else {
+        (false, None)
+    };
+    if need_release {
+        release_and_settle_matched(ctx, expected_press, false).await;
+    }
+    outcome_to_disposition(&outcome, reason_out)
+}
+
+async fn capture_workflow_image(
+    ctx: &Arc<McpRuntimeContext>,
+    record_view: bool,
+    max_bytes: Option<usize>,
+) -> Option<(Value, String)> {
+    let perception = Arc::clone(&ctx.perception);
+    let cap_req = CaptureRequest {
+        monitor_id: None,
+        roi: None,
+        max_size: None,
+        min_acquired_at_us: None,
+        include_image: true,
+    };
+    let mut obs = match tokio::task::spawn_blocking(move || perception.capture(cap_req))
+        .await
+        .ok()
+    {
+        Some(CaptureOutcome::Ok(o)) => o,
+        _ => ctx.fixture_observation.clone()?,
+    };
+    let delivered = if let Ok(mut owner) = ctx.owner.lock() {
+        if record_view {
+            record_masked_obs(&mut owner, obs)
+        } else {
+            if owner
+                .boundaries
+                .is_window_private(obs.active_window.as_ref())
+            {
+                obs.encoded = None;
+                if let Some(ref mut win) = obs.active_window {
+                    win.title = None;
+                }
+            }
+            obs
+        }
+    } else {
+        return None;
+    };
+    if record_view && let Ok(mut lv) = ctx.last_view.lock() {
         *lv = Some(SentView {
-            observation: obs.clone(),
+            observation: delivered.clone(),
             cropped: false,
             view_correlation: None,
         });
     }
-    let encoded = obs.encoded.as_ref()?;
-    let meta = json!({
-        "observation_id": obs.id,
+    let encoded = delivered.encoded.as_ref()?;
+    if max_bytes.is_some_and(|lim| encoded.bytes.len() > lim) {
+        return None;
+    }
+    let mut meta = json!({
+        "observation_id": delivered.id,
         "width": encoded.width,
         "height": encoded.height,
-        "active_window": obs.active_window,
     });
+    if record_view {
+        meta["active_window"] = json!(delivered.active_window);
+    } else {
+        meta["bytes"] = json!(encoded.bytes.len());
+    }
     Some((meta, encode_base64(&encoded.bytes)))
 }
 

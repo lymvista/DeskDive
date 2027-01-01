@@ -8,8 +8,8 @@
 - Releases: https://github.com/lymvista/DeskDive/releases
 - Setup skill: https://github.com/lymvista/DeskDive/blob/main/skills/deskdive/SKILL.md
 - Official downloads ONLY from deskdive.dev and GitHub Releases. `deskdive.org` is an unofficial third-party site not affiliated with DeskDive.
-## CLI commands (11)
-`run`, `plan`, `guide`, `agent`, `mcp`, `connect`, `disconnect`, `stop`, `doctor`, `self-check`, `record`.
+## CLI commands (12)
+`run`, `plan`, `guide`, `agent`, `mcp`, `connect`, `disconnect`, `stop`, `resume`, `doctor`, `self-check`, `record`.
 
 ## Active release archives
 - Tag: `v0.6.0-rc1`

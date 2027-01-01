@@ -18,6 +18,7 @@ use std::time::Duration;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
     Stop,
+    Resume,
     Ping,
 }
 
@@ -101,10 +102,16 @@ impl Drop for IpcStopListener {
 }
 
 /// Binds a local IPC listener with `try_overwrite(false)` so an existing live listener
-/// is never overwritten. Invokes `on_stop` when a client sends `IpcCommand::Stop`.
-pub fn start_ipc_stop_listener<F>(endpoint: Option<&str>, on_stop: F) -> io::Result<IpcStopListener>
+/// is never overwritten. Invokes `on_stop` on `IpcCommand::Stop` and optional `on_resume`
+/// on `IpcCommand::Resume`.
+pub fn start_ipc_control_listener<F, R>(
+    endpoint: Option<&str>,
+    on_stop: F,
+    on_resume: Option<R>,
+) -> io::Result<IpcStopListener>
 where
     F: Fn() -> u32 + Send + Sync + 'static,
+    R: Fn() -> Result<String, String> + Send + Sync + 'static,
 {
     let ep = endpoint
         .map(str::to_string)
@@ -124,6 +131,7 @@ where
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::clone(&shutdown);
     let on_stop = Arc::new(on_stop);
+    let on_resume = on_resume.map(Arc::new);
 
     let handle = thread::Builder::new()
         .name("deskdive-ipc-listener".to_string())
@@ -154,6 +162,25 @@ where
                                 shutdown_flag.store(true, Ordering::Release);
                                 break;
                             }
+                            Ok(IpcCommand::Resume) => match &on_resume {
+                                Some(cb) => match cb() {
+                                    Ok(message) => IpcReply {
+                                        ok: true,
+                                        message,
+                                        held_after: 0,
+                                    },
+                                    Err(message) => IpcReply {
+                                        ok: false,
+                                        message,
+                                        held_after: 0,
+                                    },
+                                },
+                                None => IpcReply {
+                                    ok: false,
+                                    message: "session does not support local resume".to_string(),
+                                    held_after: 0,
+                                },
+                            },
                             Ok(IpcCommand::Ping) => IpcReply {
                                 ok: true,
                                 message: "alive".to_string(),
@@ -182,6 +209,14 @@ where
         handle: Some(handle),
         socket_path,
     })
+}
+
+/// Binds a local IPC listener supporting `Stop` and `Ping` only.
+pub fn start_ipc_stop_listener<F>(endpoint: Option<&str>, on_stop: F) -> io::Result<IpcStopListener>
+where
+    F: Fn() -> u32 + Send + Sync + 'static,
+{
+    start_ipc_control_listener(endpoint, on_stop, None::<fn() -> Result<String, String>>)
 }
 
 fn write_reply(stream: &mut Stream, reply: &IpcReply) -> io::Result<()> {

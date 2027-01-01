@@ -544,3 +544,73 @@ duplex = {{ provider = "d" }}
         );
     }
 }
+
+#[test]
+fn text_and_shifted_symbol_wire_parsing() {
+    // Verifies JSON wire-to-action parsing for text and shifted-symbol chords; OS keycode injection is verified in platform runs.
+    let server = FakeHttpServer::start(|_idx, req| {
+        let body = req.json_body();
+        if body
+            .get("messages")
+            .and_then(JsonVal::as_array)
+            .is_some_and(|ms| {
+                ms.iter()
+                    .any(|m| m.get("role").and_then(JsonVal::as_str) == Some("tool"))
+            })
+        {
+            return FakeResponse::sse(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            );
+        }
+        FakeResponse::sse(concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"t0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"text\\\",\\\"text\\\":\\\"12*34=\\\"}}\"}},",
+            "{\"index\":1,\"id\":\"k0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"key\\\",\\\"chord\\\":[\\\"*\\\"]}}\"}}",
+            "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+    });
+
+    let sb = TempSandbox::new("symbol_wire");
+    let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
+    let cfg = write_brain_only_config(&sb, "deskdive.toml", &server.base_url());
+    let mut cmd = sb.command();
+    cmd.arg("--config")
+        .arg(&cfg)
+        .arg("--json")
+        .arg("run")
+        .arg("--observation-json")
+        .arg(&obs_path)
+        .arg("--max-turns")
+        .arg("2")
+        .arg("--task")
+        .arg("Parse text and symbol");
+    let out = run_cmd(cmd);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep = JsonVal::parse(&String::from_utf8_lossy(&out.stdout)).expect("valid JSON");
+    let effects = rep
+        .get("effects")
+        .and_then(JsonVal::as_array)
+        .expect("effects");
+    assert_eq!(effects.len(), 2);
+    assert_eq!(
+        effects[0]
+            .get("action")
+            .and_then(|a| a.get("text"))
+            .and_then(|t| t.get("value"))
+            .and_then(JsonVal::as_str),
+        Some("12*34=")
+    );
+    let chord = effects[1]
+        .get("action")
+        .and_then(|a| a.get("key"))
+        .and_then(|k| k.get("chord"))
+        .and_then(JsonVal::as_array)
+        .expect("chord");
+    assert_eq!(chord.len(), 1);
+    assert_eq!(chord[0].as_str(), Some("*"));
+}

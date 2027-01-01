@@ -35,3 +35,5 @@ sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libpul
 - **Audio**: `cpal` + `aec3` + `rubato` + `earshot`.
 
 When a Wayland compositor does not grant multi-step workflow or input permissions through the portal, DeskDive returns an explicit error instead of silently pretending an action succeeded.
+
+Portal authorization requests use `PersistMode::ExplicitlyRevoked` with a 20 s bounded consent timeout and store the restore token with mode `0600` at `$XDG_STATE_HOME/deskdive/wayland-restore-token` (falling back to `~/.local/state/deskdive/wayland-restore-token`).

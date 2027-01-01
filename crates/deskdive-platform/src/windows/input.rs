@@ -4,39 +4,61 @@
 use crate::windows::win32_ffi::{self, INPUT, INPUT_0, KEYBDINPUT, MOUSEINPUT, POINT};
 use deskdive_core::{
     Action, HoldInputs, InputCommand, InputOutcome, MouseButton, ReleaseOutcome, SessionClock,
-    TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource, Target, ViewportTransform,
+    TakeoverDeadbandFilter, TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource,
+    Target, ViewportTransform,
 };
 use std::collections::HashSet;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+struct HookState {
+    clock: SessionClock,
+    armed: Arc<AtomicBool>,
+    tx: TakeoverSender,
+    filter: TakeoverDeadbandFilter,
+}
+
+static HOOK_STATE: Mutex<Option<HookState>> = Mutex::new(None);
 
 pub struct Win32Input {
     held_buttons: Mutex<HashSet<MouseButton>>,
     held_vks: Mutex<HashSet<u16>>,
     synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
     takeover_tx: TakeoverSender,
     stop: Arc<AtomicBool>,
+    hook_thread_id: Arc<AtomicU32>,
     monitor_thread: Option<JoinHandle<()>>,
     clock: SessionClock,
 }
 
 impl Win32Input {
     pub fn new(clock: SessionClock) -> Self {
+        win32_ffi::enable_dpi_awareness();
         let (takeover_tx, _) = TakeoverReceiver::channel(64);
         let synthetic_until_us = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(true));
+        let disarm_gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let hook_thread_id = Arc::new(AtomicU32::new(0));
         let tx = takeover_tx.clone();
         let mon_stop = Arc::clone(&stop);
         let mon_synth = Arc::clone(&synthetic_until_us);
+        let mon_armed = Arc::clone(&armed);
+        let mon_disarm = Arc::clone(&disarm_gen);
+        let mon_tid = Arc::clone(&hook_thread_id);
         let mon_clock = clock.clone();
 
         let monitor_thread = thread::Builder::new()
             .name("deskdive-win32-takeover".to_string())
             .spawn(move || {
-                run_takeover_monitor(mon_clock, mon_synth, tx, mon_stop);
+                run_takeover_monitor(
+                    mon_clock, mon_synth, mon_armed, mon_disarm, tx, mon_stop, mon_tid,
+                );
             })
             .ok();
 
@@ -44,10 +66,25 @@ impl Win32Input {
             held_buttons: Mutex::new(HashSet::new()),
             held_vks: Mutex::new(HashSet::new()),
             synthetic_until_us,
+            armed,
+            disarm_gen,
             takeover_tx,
             stop,
+            hook_thread_id,
             monitor_thread,
             clock,
+        }
+    }
+
+    pub fn set_takeover_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Release);
+        if !armed {
+            self.disarm_gen.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut guard) = HOOK_STATE.lock()
+                && let Some(state) = guard.as_mut()
+            {
+                state.filter.reset();
+            }
         }
     }
 
@@ -62,11 +99,7 @@ impl Win32Input {
 
         let resolve_xy = |target: &Target| -> Result<(i32, i32), InputOutcome> {
             match target {
-                Target::Point(pt) => {
-                    let px = (vt.virtual_x as f64) + pt.x * (vt.width as f64);
-                    let py = (vt.virtual_y as f64) + pt.y * (vt.height as f64);
-                    Ok((px.round() as i32, py.round() as i32))
-                }
+                Target::Point(pt) => Ok(vt.project_physical_point(*pt)),
                 Target::Query(_) | Target::Node(_) => Err(InputOutcome::Rejected {
                     reason: "Win32 input requires resolved normalized Target::Point".to_string(),
                 }),
@@ -208,9 +241,8 @@ impl Win32Input {
                     }
                 }
                 HoldInputs::Button { button, anchor } => {
-                    let px = (vt.virtual_x as f64) + anchor.x * (vt.width as f64);
-                    let py = (vt.virtual_y as f64) + anchor.y * (vt.height as f64);
-                    let _ = send_mouse_abs_move_res(px.round() as i32, py.round() as i32);
+                    let (px, py) = vt.project_physical_point(*anchor);
+                    let _ = send_mouse_abs_move_res(px, py);
                     if let Ok(mut held) = self.held_buttons.lock() {
                         held.insert(*button);
                     }
@@ -219,16 +251,12 @@ impl Win32Input {
                 }
             },
             Action::Release | Action::ReleaseAll => {
-                let rel = self.emergency_release();
-                if rel.held_after == 0 {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
+                let rel = if matches!(cmd.action, Action::Release) {
+                    self.release_owned_holds()
                 } else {
-                    InputOutcome::Uncertain {
-                        reason: rel.error.unwrap_or_else(|| "release failed".to_string()),
-                    }
-                }
+                    self.emergency_release()
+                };
+                rel.into_input_outcome()
             }
             Action::Wait { duration } => {
                 thread::sleep(*duration);
@@ -242,7 +270,7 @@ impl Win32Input {
         }
     }
 
-    pub fn emergency_release(&self) -> ReleaseOutcome {
+    fn release_inputs(&self, sweep_os_state: bool) -> ReleaseOutcome {
         let started = Instant::now();
         self.synthetic_until_us.store(
             self.clock.now_us().saturating_add(45_000),
@@ -261,23 +289,25 @@ impl Win32Input {
             }
         }
 
-        // Forcibly release any modifier or mouse button still marked down in OS state.
-        for vk in [
-            win32_ffi::VK_LBUTTON,
-            win32_ffi::VK_RBUTTON,
-            win32_ffi::VK_MBUTTON,
-            win32_ffi::VK_SHIFT,
-            win32_ffi::VK_CONTROL,
-            win32_ffi::VK_MENU,
-            win32_ffi::VK_LWIN,
-            win32_ffi::VK_RWIN,
-        ] {
-            if unsafe { win32_ffi::GetAsyncKeyState(vk as i32) } < 0 {
-                match vk {
-                    win32_ffi::VK_LBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_LEFTUP),
-                    win32_ffi::VK_RBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_RIGHTUP),
-                    win32_ffi::VK_MBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_MIDDLEUP),
-                    _ => send_vk(vk, true),
+        if sweep_os_state {
+            // Forcibly release any modifier or mouse button still marked down in OS state.
+            for vk in [
+                win32_ffi::VK_LBUTTON,
+                win32_ffi::VK_RBUTTON,
+                win32_ffi::VK_MBUTTON,
+                win32_ffi::VK_SHIFT,
+                win32_ffi::VK_CONTROL,
+                win32_ffi::VK_MENU,
+                win32_ffi::VK_LWIN,
+                win32_ffi::VK_RWIN,
+            ] {
+                if unsafe { win32_ffi::GetAsyncKeyState(vk as i32) } < 0 {
+                    match vk {
+                        win32_ffi::VK_LBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_LEFTUP),
+                        win32_ffi::VK_RBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_RIGHTUP),
+                        win32_ffi::VK_MBUTTON => send_mouse_flags(win32_ffi::MOUSEEVENTF_MIDDLEUP),
+                        _ => send_vk(vk, true),
+                    }
                 }
             }
         }
@@ -291,6 +321,14 @@ impl Win32Input {
         }
     }
 
+    pub fn release_owned_holds(&self) -> ReleaseOutcome {
+        self.release_inputs(false)
+    }
+
+    pub fn emergency_release(&self) -> ReleaseOutcome {
+        self.release_inputs(true)
+    }
+
     pub fn subscribe_takeover(&self) -> TakeoverReceiver {
         self.takeover_tx.subscribe()
     }
@@ -298,60 +336,239 @@ impl Win32Input {
 
 impl Drop for Win32Input {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::SeqCst);
+        let tid = self.hook_thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                win32_ffi::PostThreadMessageW(tid, win32_ffi::WM_QUIT, 0, 0);
+            }
+        }
         if let Some(h) = self.monitor_thread.take() {
             let _ = h.join();
         }
     }
 }
 
+unsafe extern "system" fn ll_mouse_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+    if n_code >= 0
+        && l_param != 0
+        && let Ok(mut guard) = HOOK_STATE.lock()
+        && let Some(state) = guard.as_mut()
+    {
+        let ms = unsafe { *(l_param as *const win32_ffi::MSLLHOOKSTRUCT) };
+        let msg = w_param as u32;
+        if ms.dwExtraInfo == win32_ffi::DESKDIVE_WIN_EXTRA_INFO {
+            if msg == win32_ffi::WM_MOUSEMOVE {
+                state.filter.reseed_abs_origin(ms.pt.x, ms.pt.y);
+            }
+        } else if !state.armed.load(Ordering::Acquire) {
+            state.filter.reset();
+        } else {
+            let emit = match msg {
+                win32_ffi::WM_MOUSEMOVE => state.filter.on_abs_position(ms.pt.x, ms.pt.y),
+                win32_ffi::WM_LBUTTONDOWN
+                | win32_ffi::WM_RBUTTONDOWN
+                | win32_ffi::WM_MBUTTONDOWN => true,
+                _ => false,
+            };
+            if emit {
+                let _ = state.tx.send(TakeoverEvent {
+                    mono_us: state.clock.now_us(),
+                    source: TakeoverSource::Mouse,
+                });
+            }
+        }
+    }
+    unsafe { win32_ffi::CallNextHookEx(0, n_code, w_param, l_param) }
+}
+
+unsafe extern "system" fn ll_keyboard_proc(n_code: i32, w_param: usize, l_param: isize) -> isize {
+    if n_code >= 0 && l_param != 0 {
+        let kb = unsafe { *(l_param as *const win32_ffi::KBDLLHOOKSTRUCT) };
+        let msg = w_param as u32;
+        if kb.dwExtraInfo != win32_ffi::DESKDIVE_WIN_EXTRA_INFO
+            && (msg == win32_ffi::WM_KEYDOWN || msg == win32_ffi::WM_SYSKEYDOWN)
+            && let Ok(mut guard) = HOOK_STATE.lock()
+            && let Some(state) = guard.as_mut()
+        {
+            let now = state.clock.now_us();
+            let source = if kb.vkCode == u32::from(win32_ffi::VK_ESCAPE)
+                && state.filter.on_escape_press(now)
+            {
+                Some(TakeoverSource::Hotkey)
+            } else if state.armed.load(Ordering::Acquire) {
+                Some(TakeoverSource::Keyboard)
+            } else {
+                state.filter.reset();
+                None
+            };
+            if let Some(source) = source {
+                let _ = state.tx.send(TakeoverEvent {
+                    mono_us: now,
+                    source,
+                });
+            }
+        }
+    }
+    unsafe { win32_ffi::CallNextHookEx(0, n_code, w_param, l_param) }
+}
+
+fn cleanup_hooks(mouse_hook: isize, kbd_hook: isize, hook_thread_id: &AtomicU32) {
+    unsafe {
+        if kbd_hook != 0 {
+            win32_ffi::UnhookWindowsHookEx(kbd_hook);
+        }
+        if mouse_hook != 0 {
+            win32_ffi::UnhookWindowsHookEx(mouse_hook);
+        }
+    }
+    if let Ok(mut guard) = HOOK_STATE.lock() {
+        *guard = None;
+    }
+    hook_thread_id.store(0, Ordering::Release);
+}
+
+fn any_vk_down(vks: &[u16]) -> bool {
+    vks.iter()
+        .any(|&vk| unsafe { win32_ffi::GetAsyncKeyState(i32::from(vk)) } < 0)
+}
+
 fn run_takeover_monitor(
     clock: SessionClock,
     synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
+    hook_thread_id: Arc<AtomicU32>,
 ) {
-    let mut last_pt = POINT::default();
+    let mut msg = win32_ffi::MSG::default();
     unsafe {
-        win32_ffi::GetCursorPos(&mut last_pt);
+        // Ensure the thread message queue exists before exposing the thread ID to Drop.
+        win32_ffi::PeekMessageW(&mut msg, 0, 0, 0, win32_ffi::PM_NOREMOVE);
+    }
+    let tid = unsafe { win32_ffi::GetCurrentThreadId() };
+    hook_thread_id.store(tid, Ordering::SeqCst);
+    if stop.load(Ordering::SeqCst) {
+        hook_thread_id.store(0, Ordering::Release);
+        return;
+    }
+
+    if let Ok(mut guard) = HOOK_STATE.lock() {
+        *guard = Some(HookState {
+            clock: clock.clone(),
+            armed: Arc::clone(&armed),
+            tx: tx.clone(),
+            filter: TakeoverDeadbandFilter::new(12),
+        });
+    }
+
+    let hmod = unsafe { win32_ffi::GetModuleHandleW(std::ptr::null()) };
+    let mouse_hook =
+        unsafe { win32_ffi::SetWindowsHookExW(win32_ffi::WH_MOUSE_LL, ll_mouse_proc, hmod, 0) };
+    let kbd_hook = if mouse_hook != 0 {
+        unsafe {
+            win32_ffi::SetWindowsHookExW(win32_ffi::WH_KEYBOARD_LL, ll_keyboard_proc, hmod, 0)
+        }
+    } else {
+        0
+    };
+
+    if mouse_hook == 0 || kbd_hook == 0 {
+        cleanup_hooks(mouse_hook, 0, &hook_thread_id);
+        run_takeover_polling_fallback(clock, synthetic_until_us, armed, disarm_gen, tx, stop);
+        return;
     }
 
     while !stop.load(Ordering::Acquire) {
+        let ret = unsafe { win32_ffi::GetMessageW(&mut msg, 0, 0, 0) };
+        if ret <= 0 {
+            break;
+        }
+    }
+
+    cleanup_hooks(mouse_hook, kbd_hook, &hook_thread_id);
+}
+
+fn run_takeover_polling_fallback(
+    clock: SessionClock,
+    synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
+    tx: TakeoverSender,
+    stop: Arc<AtomicBool>,
+) {
+    let mut filter = TakeoverDeadbandFilter::new(12);
+    let mut seen_disarm_gen = disarm_gen.load(Ordering::Acquire);
+    let mut pt = POINT::default();
+    if unsafe { win32_ffi::GetCursorPos(&mut pt) } != 0 {
+        let _ = filter.on_abs_position(pt.x, pt.y);
+    }
+    let mut esc_was_down = false;
+
+    while !stop.load(Ordering::Acquire) {
         thread::sleep(Duration::from_millis(25));
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let now_us = clock.now_us();
-        let mut pt = POINT::default();
-        unsafe {
-            win32_ffi::GetCursorPos(&mut pt);
+        let is_armed = armed.load(Ordering::Acquire);
+        let cur_gen = disarm_gen.load(Ordering::Acquire);
+        if cur_gen != seen_disarm_gen {
+            seen_disarm_gen = cur_gen;
+            filter.reset();
         }
         let synth_active = now_us <= synthetic_until_us.load(Ordering::Acquire);
-        let moved = (pt.x - last_pt.x).abs() > 8 || (pt.y - last_pt.y).abs() > 8;
-        last_pt = pt;
+        let mut cur = POINT::default();
+        let got_pt = unsafe { win32_ffi::GetCursorPos(&mut cur) } != 0;
 
-        let mut physical_key_down = false;
-        if !synth_active {
-            for vk in [
-                win32_ffi::VK_LBUTTON as i32,
-                win32_ffi::VK_RBUTTON as i32,
-                win32_ffi::VK_ESCAPE as i32,
-                win32_ffi::VK_CONTROL as i32,
-                win32_ffi::VK_SHIFT as i32,
-                win32_ffi::VK_MENU as i32,
-            ] {
-                if unsafe { win32_ffi::GetAsyncKeyState(vk) } < 0 {
-                    physical_key_down = true;
-                    break;
-                }
-            }
-        }
+        let esc_down = any_vk_down(&[win32_ffi::VK_ESCAPE]);
+        let esc_edge = esc_down && !esc_was_down;
+        esc_was_down = esc_down;
+        let double_esc = !synth_active && esc_edge && filter.on_escape_press(now_us);
 
-        if !synth_active && (moved || physical_key_down) {
+        if double_esc {
             let _ = tx.send(TakeoverEvent {
                 mono_us: now_us,
-                source: if physical_key_down {
-                    TakeoverSource::Keyboard
-                } else {
-                    TakeoverSource::Mouse
-                },
+                source: TakeoverSource::Hotkey,
+            });
+            continue;
+        }
+        if !is_armed {
+            filter.reset();
+            continue;
+        }
+        if synth_active {
+            if got_pt {
+                filter.reseed_abs_origin(cur.x, cur.y);
+            }
+            continue;
+        }
+
+        let moved = got_pt && filter.on_abs_position(cur.x, cur.y);
+        let mod_key_down = any_vk_down(&[
+            win32_ffi::VK_CONTROL,
+            win32_ffi::VK_SHIFT,
+            win32_ffi::VK_MENU,
+        ]);
+        let mouse_btn_down = any_vk_down(&[
+            win32_ffi::VK_LBUTTON,
+            win32_ffi::VK_RBUTTON,
+            win32_ffi::VK_MBUTTON,
+        ]);
+
+        let source = if esc_down || mod_key_down {
+            Some(TakeoverSource::Keyboard)
+        } else if moved || mouse_btn_down {
+            Some(TakeoverSource::Mouse)
+        } else {
+            None
+        };
+
+        if let Some(source) = source {
+            let _ = tx.send(TakeoverEvent {
+                mono_us: now_us,
+                source,
             });
         }
     }
@@ -390,25 +607,47 @@ fn to_normalized_65535(x: i32, y: i32) -> (i32, i32) {
     }
 }
 
-fn send_mouse_abs_move_res(x: i32, y: i32) -> Result<(), String> {
-    let (nx, ny) = to_normalized_65535(x, y);
-    let inp = INPUT {
+fn send_input(inp: INPUT) -> bool {
+    unsafe { win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32) == 1 }
+}
+
+fn mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> INPUT {
+    INPUT {
         r#type: win32_ffi::INPUT_MOUSE,
         u: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: nx,
-                dy: ny,
-                mouseData: 0,
-                dwFlags: win32_ffi::MOUSEEVENTF_MOVE
-                    | win32_ffi::MOUSEEVENTF_ABSOLUTE
-                    | win32_ffi::MOUSEEVENTF_VIRTUALDESK,
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
             },
         },
-    };
-    let sent = unsafe { win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32) };
-    if sent == 1 {
+    }
+}
+
+fn keybd_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: win32_ffi::INPUT_KEYBOARD,
+        u: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
+            },
+        },
+    }
+}
+
+fn send_mouse_abs_move_res(x: i32, y: i32) -> Result<(), String> {
+    let (nx, ny) = to_normalized_65535(x, y);
+    let flags = win32_ffi::MOUSEEVENTF_MOVE
+        | win32_ffi::MOUSEEVENTF_ABSOLUTE
+        | win32_ffi::MOUSEEVENTF_VIRTUALDESK;
+    if send_input(mouse_input(nx, ny, 0, flags)) {
         Ok(())
     } else {
         Err("Win32 SendInput mouse move returned 0".to_string())
@@ -425,40 +664,11 @@ fn send_mouse_abs_move(x: i32, y: i32) -> InputOutcome {
 }
 
 fn send_mouse_flags(flags: u32) {
-    let inp = INPUT {
-        r#type: win32_ffi::INPUT_MOUSE,
-        u: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
-            },
-        },
-    };
-    unsafe {
-        win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32);
-    }
+    let _ = send_input(mouse_input(0, 0, 0, flags));
 }
 
 fn send_mouse_flags_outcome(flags: u32) -> InputOutcome {
-    let inp = INPUT {
-        r#type: win32_ffi::INPUT_MOUSE,
-        u: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
-            },
-        },
-    };
-    let sent = unsafe { win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32) };
-    if sent == 1 {
+    if send_input(mouse_input(0, 0, 0, flags)) {
         InputOutcome::Applied {
             partial_count: None,
         }
@@ -470,44 +680,16 @@ fn send_mouse_flags_outcome(flags: u32) -> InputOutcome {
 }
 
 fn send_mouse_wheel(flags: u32, amount: i32) {
-    let inp = INPUT {
-        r#type: win32_ffi::INPUT_MOUSE,
-        u: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: amount as u32,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
-            },
-        },
-    };
-    unsafe {
-        win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32);
-    }
+    let _ = send_input(mouse_input(0, 0, amount as u32, flags));
 }
 
 fn send_vk(vk: u16, key_up: bool) {
-    let inp = INPUT {
-        r#type: win32_ffi::INPUT_KEYBOARD,
-        u: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: if key_up {
-                    win32_ffi::KEYEVENTF_KEYUP
-                } else {
-                    0
-                },
-                time: 0,
-                dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
-            },
-        },
+    let flags = if key_up {
+        win32_ffi::KEYEVENTF_KEYUP
+    } else {
+        0
     };
-    unsafe {
-        win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32);
-    }
+    let _ = send_input(keybd_input(vk, 0, flags));
 }
 
 fn send_unicode_utf16(code_unit: u16, key_up: bool) {
@@ -517,21 +699,7 @@ fn send_unicode_utf16(code_unit: u16, key_up: bool) {
         } else {
             0
         };
-    let inp = INPUT {
-        r#type: win32_ffi::INPUT_KEYBOARD,
-        u: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: 0,
-                wScan: code_unit,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: win32_ffi::DESKDIVE_WIN_EXTRA_INFO,
-            },
-        },
-    };
-    unsafe {
-        win32_ffi::SendInput(1, &inp, size_of::<INPUT>() as i32);
-    }
+    let _ = send_input(keybd_input(0, code_unit, flags));
 }
 
 fn mouse_flags(button: MouseButton) -> (u32, u32) {

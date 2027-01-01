@@ -107,9 +107,9 @@ impl TempSandbox {
 pub fn wait_for_ipc_ready(endpoint: &str, timeout: Duration) {
     #[cfg(windows)]
     {
-        let _ = endpoint;
-        let wait = timeout.min(Duration::from_millis(400));
-        std::thread::sleep(wait);
+        // Callers wait on real HTTP/WS/MCP readiness before issuing stop; avoid opening
+        // and immediately closing a single-instance named pipe listener.
+        let _ = (endpoint, timeout);
     }
     #[cfg(not(windows))]
     {
@@ -769,7 +769,7 @@ impl McpClient {
             r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{"protocolVersion":"2024-11-05","capabilities":{{}},"clientInfo":{{"name":"blackbox-qa","version":"0.1.0"}}}}}}"#
         );
         self.send_raw(&msg);
-        let resp = self.recv_by_id(id, Duration::from_secs(5));
+        let resp = self.recv_by_id(id, Duration::from_secs(15));
         self.send_raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         resp
     }

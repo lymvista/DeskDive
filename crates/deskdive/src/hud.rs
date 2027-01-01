@@ -167,6 +167,7 @@ pub fn should_run_hud(cli: &Cli) -> bool {
         | Commands::Connect(_)
         | Commands::Disconnect(_)
         | Commands::Stop
+        | Commands::Resume
         | Commands::Doctor(_)
         | Commands::SelfCheck
         | Commands::Record(_) => (false, false),

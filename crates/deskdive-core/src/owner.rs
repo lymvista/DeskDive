@@ -271,6 +271,7 @@ struct InFlightEffect {
     return_observation: bool,
     is_hold: bool,
     is_drag: bool,
+    release_target: Option<LogicalEffectId>,
     remaining_steps: usize,
 }
 
@@ -316,6 +317,7 @@ pub struct Owner {
     last_mono_us: u64,
     last_answered_turn: Option<u64>,
     native_wayland: bool,
+    latest_observation_private: bool,
 }
 
 impl Owner {
@@ -357,6 +359,7 @@ impl Owner {
             last_mono_us: 0,
             last_answered_turn: None,
             native_wayland: false,
+            latest_observation_private: false,
         }
     }
 
@@ -472,9 +475,29 @@ impl Owner {
         if self.boundaries.is_empty() {
             return Ok(());
         }
+        let matches_latest_private = self.latest_observation_private
+            && match (
+                active_window.and_then(|w| w.app_id.as_deref()),
+                self.timeline
+                    .latest_observation
+                    .as_ref()
+                    .and_then(|o| o.active_window.as_ref())
+                    .and_then(|w| w.app_id.as_deref()),
+            ) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, _) => true,
+                _ => false,
+            };
+        if self.boundaries.is_window_private(active_window)
+            || (!self.boundaries.private_apps.is_empty() && matches_latest_private)
+        {
+            return Err(OwnerReject::BoundaryBlocked(
+                "active window is restricted by private_apps".to_string(),
+            ));
+        }
         if let Some(win) = active_window
             && let Some(app) = win.app_id.as_deref()
-            && (self.boundaries.is_private_app(app) || self.boundaries.is_blocked_app(app))
+            && self.boundaries.is_blocked_app(app)
         {
             return Err(OwnerReject::BoundaryBlocked(format!(
                 "app `{app}` is restricted by boundaries"
@@ -581,6 +604,41 @@ impl Owner {
         self.active_press_effect = None;
     }
 
+    fn complete_release_transition(&mut self) {
+        match self.press_edge {
+            PressEdgeState::Crossing => self.press_edge = PressEdgeState::EarlyUp,
+            PressEdgeState::BothUp => self.press_edge = PressEdgeState::Releasing,
+            PressEdgeState::Held | PressEdgeState::Releasing | PressEdgeState::Draining => {
+                self.complete_press_clear();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn active_press_effect(&self) -> Option<LogicalEffectId> {
+        self.active_press_effect
+    }
+
+    pub fn settle_matched_emergency_release(
+        &mut self,
+        expected_press: Option<LogicalEffectId>,
+        outcome: ReleaseOutcome,
+    ) -> Vec<OwnerCommand> {
+        if self.active_press_effect != expected_press {
+            return Vec::new();
+        }
+        self.handle(OwnerEvent::EmergencyReleaseComplete(outcome))
+    }
+
+    pub fn expire_hold(&mut self, effect_id: LogicalEffectId) -> bool {
+        if self.active_press_effect == Some(effect_id) && self.press_edge == PressEdgeState::Held {
+            self.press_edge = PressEdgeState::Releasing;
+            true
+        } else {
+            false
+        }
+    }
+
     fn maybe_flush_route_switch(&mut self, cmds: &mut Vec<OwnerCommand>) {
         if self.in_flight_effects.is_empty()
             && let Some(next_route) = self.pending_route_switch.take()
@@ -646,6 +704,10 @@ impl Owner {
                             return_observation,
                             is_hold: action.is_hold(),
                             is_drag: action.is_drag(),
+                            release_target: action
+                                .is_safety_release()
+                                .then_some(self.active_press_effect)
+                                .flatten(),
                             remaining_steps: 1,
                         },
                     );
@@ -1066,6 +1128,12 @@ impl Owner {
                             self.press_edge = PressEdgeState::Sending;
                             self.active_press_effect = Some(effect_id);
                         }
+                        let release_target = sequence
+                            .steps
+                            .last()
+                            .is_some_and(Action::is_safety_release)
+                            .then_some(self.active_press_effect)
+                            .flatten();
                         self.effect_stage = EffectStage::Sent;
                         self.in_flight_effects.insert(
                             effect_id,
@@ -1074,6 +1142,7 @@ impl Owner {
                                 return_observation: sequence.foreground_pin,
                                 is_hold: sequence.steps.iter().any(Action::is_hold),
                                 is_drag: sequence.steps.iter().any(Action::is_drag),
+                                release_target,
                                 remaining_steps: sequence.steps.len(),
                             },
                         );
@@ -1193,6 +1262,7 @@ impl Owner {
                                 return_observation: false,
                                 is_hold: false,
                                 is_drag: false,
+                                release_target: None,
                                 remaining_steps: 1,
                             },
                         );
@@ -1335,17 +1405,7 @@ impl Owner {
             }
             OwnerEvent::EmergencyReleaseComplete(outcome) => {
                 if outcome.held_after == 0 && outcome.error.is_none() {
-                    match self.press_edge {
-                        PressEdgeState::Crossing => {
-                            self.press_edge = PressEdgeState::EarlyUp;
-                        }
-                        PressEdgeState::Held
-                        | PressEdgeState::Releasing
-                        | PressEdgeState::Draining => {
-                            self.complete_press_clear();
-                        }
-                        _ => {}
-                    }
+                    self.complete_release_transition();
                 }
             }
             OwnerEvent::RearmAuthority => {
@@ -1450,6 +1510,12 @@ impl Owner {
                             _ => {}
                         }
                     }
+                }
+                if let Some(target_press) = info.release_target
+                    && matches!(outcome, InputOutcome::Applied { .. })
+                    && self.active_press_effect == Some(target_press)
+                {
+                    self.complete_release_transition();
                 }
 
                 let obs_id = self.timeline.latest_observation.as_ref().map(|o| o.id);
@@ -1596,13 +1662,15 @@ impl Owner {
                 target_invalidated,
             } => {
                 self.last_mono_us = self.last_mono_us.max(observation.acquired.mono_us);
-                let is_private = observation
-                    .active_window
-                    .as_ref()
-                    .and_then(|w| w.app_id.as_deref())
-                    .is_some_and(|app| self.boundaries.is_private_app(app));
+                let is_private = self
+                    .boundaries
+                    .is_window_private(observation.active_window.as_ref());
+                self.latest_observation_private = is_private;
                 if is_private {
                     observation.encoded = None;
+                    if let Some(ref mut win) = observation.active_window {
+                        win.title = None;
+                    }
                 }
 
                 if self.capture_barrier == CaptureBarrier::Pending {
@@ -1676,6 +1744,10 @@ impl Owner {
             }
             OwnerEvent::UpdateBoundaries(boundaries) => {
                 self.boundaries = boundaries;
+                self.latest_observation_private =
+                    self.timeline.latest_observation.as_ref().is_some_and(|o| {
+                        self.boundaries.is_window_private(o.active_window.as_ref())
+                    });
             }
             OwnerEvent::SetExecutionMode(mode) => {
                 self.mode = mode;

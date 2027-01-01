@@ -167,6 +167,8 @@ pub enum Commands {
     Disconnect(ConnectArgs),
     /// Stop an active DeskDive session over local IPC and release held inputs.
     Stop,
+    /// Locally rearm a paused DeskDive session over local IPC.
+    Resume,
     /// Check configuration, credentials, display, audio, accessibility, and system ffmpeg.
     Doctor(DoctorArgs),
     /// Run a local capture, overlay, and input-release self-check.

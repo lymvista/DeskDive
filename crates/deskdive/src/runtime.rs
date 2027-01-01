@@ -8,12 +8,13 @@ use deskdive_adapters::{
     DuplexSessionConfig, EffectEvent, GeminiLiveAdapter, GenaiAdapter, GenaiConfig,
     GenaiProviderKind, HostKind, IncrementalToolDecoder, IpcCommand, JsonToolCodec,
     LocalDuplexBinaryAdapter, LogOutputFormat, McpRuntimeContext, Memory, MiniCpmORealtimeAdapter,
-    ModelActivityEvent, ObservationEvent, OpenAiRealtimeAdapter, ProviderKind,
+    ModelActivityEvent, ObservationEvent, OpenAiRealtimeAdapter, ProviderAuthProbe, ProviderKind,
     QwenOmniRealtimeAdapter, ResolvedConfig, ResolvedProvider, SecretResolver, SessionHeaderEvent,
     ToolCodec, ToolCodecKind, TurnStream, WorkerGuard, XmlTagCodec, connect_host,
     default_config_path, default_ipc_endpoint, disconnect_host, emit_effect, emit_model_activity,
-    emit_observation, emit_session_header, load_config, print_mcp_config_json, probe_system_ffmpeg,
-    resolve_config, send_ipc_command, serve_stdio_mcp, start_ipc_stop_listener,
+    emit_observation, emit_session_header, load_config, print_mcp_config_json, probe_provider_auth,
+    probe_system_ffmpeg, resolve_config, send_ipc_command, serve_stdio_mcp,
+    start_ipc_control_listener, start_ipc_stop_listener,
 };
 use deskdive_core::{
     Action, ActionSequence, ActiveWindowInfo, AudioConfig, AudioOrigin, Cancel, CaptureOutcome,
@@ -357,6 +358,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         Commands::Connect(conn_args) => return run_connect_cmd(&cli, conn_args, true),
         Commands::Disconnect(conn_args) => return run_connect_cmd(&cli, conn_args, false),
         Commands::Stop => return run_stop_cmd(&cli),
+        Commands::Resume => return run_resume_cmd(&cli),
         Commands::Doctor(doc_args) => return run_doctor_cmd(&cli, doc_args).await,
         Commands::SelfCheck => return run_self_check_cmd(&cli),
         Commands::Record(rec_args) => return run_record_cmd(&cli, rec_args).await,
@@ -443,7 +445,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
     });
 
     let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-        observation: initial_obs.clone(),
+        observation: initial_obs,
         target_invalidated: false,
     });
     record_owner_timeline_cmds(&obs_cmds, &mut memory, &clock)?;
@@ -818,6 +820,7 @@ async fn execute_http_session(
     }];
 
     let mut effects_out = Vec::new();
+    let holds = HoldExpiryTracker::new(Arc::clone(&ports.input), is_fixture_mode);
     let mut final_text = String::new();
     let mut final_speech = String::new();
     let mut final_reasoning = String::new();
@@ -977,6 +980,7 @@ async fn execute_http_session(
                 clock,
                 ports,
                 hud_handle,
+                &holds,
                 is_fixture_mode,
                 active_source,
                 proposal,
@@ -1025,6 +1029,91 @@ struct SingleTurnOutput {
     usage: TurnUsage,
 }
 
+struct HoldExpiryTracker {
+    active_hold: Arc<std::sync::atomic::AtomicU64>,
+    completed: Arc<std::sync::Mutex<Vec<(LogicalEffectId, deskdive_core::ReleaseOutcome)>>>,
+    input: Arc<dyn deskdive_core::DesktopInput>,
+    is_fixture_mode: bool,
+}
+
+impl HoldExpiryTracker {
+    fn new(input: Arc<dyn deskdive_core::DesktopInput>, is_fixture_mode: bool) -> Self {
+        Self {
+            active_hold: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            completed: Arc::new(std::sync::Mutex::new(Vec::new())),
+            input,
+            is_fixture_mode,
+        }
+    }
+
+    fn drain(&self, owner: &mut Owner) {
+        if let Ok(mut queue) = self.completed.lock() {
+            for (eff_id, rel) in queue.drain(..) {
+                let _ = owner.settle_matched_emergency_release(Some(eff_id), rel);
+            }
+        }
+    }
+
+    fn clear(&self) {
+        self.active_hold
+            .store(0, std::sync::atomic::Ordering::Release);
+    }
+
+    fn schedule(&self, effect_id: LogicalEffectId, duration_ms: u64) {
+        self.active_hold
+            .store(effect_id.0, std::sync::atomic::Ordering::Release);
+        let active = Arc::clone(&self.active_hold);
+        let completed = Arc::clone(&self.completed);
+        let input = Arc::clone(&self.input);
+        let is_fixture_mode = self.is_fixture_mode;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+            if active
+                .compare_exchange(
+                    effect_id.0,
+                    0,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                return;
+            }
+            let rel = if is_fixture_mode {
+                deskdive_core::ReleaseOutcome {
+                    held_after: 0,
+                    elapsed_ms: 0,
+                    error: None,
+                }
+            } else {
+                tokio::task::spawn_blocking(move || input.release_owned_holds())
+                    .await
+                    .unwrap_or_else(|e| deskdive_core::ReleaseOutcome {
+                        held_after: 1,
+                        elapsed_ms: 0,
+                        error: Some(format!("hold expiry release join failed: {e}")),
+                    })
+            };
+            if let Ok(mut queue) = completed.lock() {
+                queue.push((effect_id, rel));
+            }
+        });
+    }
+}
+
+impl Drop for HoldExpiryTracker {
+    fn drop(&mut self) {
+        if self
+            .active_hold
+            .swap(0, std::sync::atomic::Ordering::AcqRel)
+            != 0
+            && !self.is_fixture_mode
+        {
+            let _ = self.input.release_owned_holds();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_proposal_to_owner(
     owner: &mut Owner,
@@ -1032,11 +1121,13 @@ fn apply_proposal_to_owner(
     clock: &SessionClock,
     ports: &PlatformPorts,
     hud_handle: &HudHandle,
+    holds: &HoldExpiryTracker,
     is_fixture_mode: bool,
     source: ProposalSource,
     proposal: deskdive_adapters::DecodedProposal,
     effects_out: &mut Vec<SettledEffectReport>,
 ) -> Result<ToolResult, String> {
+    holds.drain(owner);
     let call_id = proposal.call_id;
     let basis = owner.basis;
     let latest_obs = owner.timeline.latest_observation().cloned();
@@ -1068,11 +1159,11 @@ fn apply_proposal_to_owner(
             let obs = match ports.perception.capture(cap_req) {
                 CaptureOutcome::Ok(o) => {
                     let cmds = owner.handle(OwnerEvent::ObservationArrived {
-                        observation: o.clone(),
+                        observation: o,
                         target_invalidated: false,
                     });
                     record_owner_timeline_cmds(&cmds, memory, clock)?;
-                    Some(o)
+                    owner.timeline.latest_observation.clone()
                 }
                 _ => latest_obs,
             };
@@ -1109,6 +1200,7 @@ fn apply_proposal_to_owner(
                 clock,
                 ports,
                 hud_handle,
+                holds,
                 is_fixture_mode,
                 source,
                 call_id,
@@ -1134,6 +1226,7 @@ fn apply_proposal_to_owner(
                 clock,
                 ports,
                 hud_handle,
+                holds,
                 is_fixture_mode,
                 source,
                 call_id,
@@ -1168,6 +1261,7 @@ fn apply_proposal_to_owner(
                 clock,
                 ports,
                 hud_handle,
+                holds,
                 is_fixture_mode,
                 source,
                 call_id,
@@ -1192,6 +1286,7 @@ fn settle_owner_commands(
     clock: &SessionClock,
     ports: &PlatformPorts,
     hud_handle: &HudHandle,
+    holds: &HoldExpiryTracker,
     is_fixture_mode: bool,
     source: ProposalSource,
     call_id: String,
@@ -1201,6 +1296,7 @@ fn settle_owner_commands(
 ) -> Result<ToolResult, String> {
     record_owner_timeline_cmds(&cmds, memory, clock)?;
     let mut effect_id_opt: Option<LogicalEffectId> = None;
+    let mut pending_hold: Option<(LogicalEffectId, u64)> = None;
     let mut ok = true;
     let mut summary = "settled".to_string();
     let mut disposition = EffectDisposition::Applied;
@@ -1209,6 +1305,13 @@ fn settle_owner_commands(
         match cmd {
             OwnerCommand::DispatchInput { effect_id, cmd } => {
                 effect_id_opt = Some(effect_id);
+                if cmd.action.is_safety_release() {
+                    holds.clear();
+                }
+                let hold_duration_ms = match cmd.action {
+                    Action::Hold { duration_ms, .. } => Some(duration_ms),
+                    _ => None,
+                };
                 let frame_to_action_ms = latest_obs
                     .as_ref()
                     .map(|o| clock.now_us().saturating_sub(o.acquired.mono_us) / 1000);
@@ -1224,6 +1327,26 @@ fn settle_owner_commands(
                     outcome: outcome.clone(),
                 });
                 record_owner_timeline_cmds(&settle_cmds, memory, clock)?;
+                if settle_cmds.contains(&OwnerCommand::EmergencyRelease) {
+                    holds.clear();
+                    pending_hold = None;
+                    let rel = if is_fixture_mode {
+                        deskdive_core::ReleaseOutcome {
+                            held_after: 0,
+                            elapsed_ms: 0,
+                            error: None,
+                        }
+                    } else {
+                        ports.input.emergency_release()
+                    };
+                    let _ = owner.settle_matched_emergency_release(Some(effect_id), rel);
+                } else if cmd.action.is_safety_release() {
+                    pending_hold = None;
+                } else if matches!(outcome, InputOutcome::Applied { .. })
+                    && let Some(ms) = hold_duration_ms
+                {
+                    pending_hold = Some((effect_id, ms));
+                }
                 let eff_disp = match &outcome {
                     InputOutcome::Applied { .. } => EffectDisposition::Applied,
                     InputOutcome::Partial {
@@ -1393,14 +1516,16 @@ fn settle_owner_commands(
                     && let CaptureOutcome::Ok(obs) = ports.perception.capture(cap_req)
                 {
                     let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-                        observation: obs.clone(),
+                        observation: obs,
                         target_invalidated: false,
                     });
                     record_owner_timeline_cmds(&obs_cmds, memory, clock)?;
-                    latest_obs = Some(obs);
+                    latest_obs = owner.timeline.latest_observation.clone();
                 }
             }
             OwnerCommand::EmergencyRelease => {
+                holds.clear();
+                pending_hold = None;
                 if !is_fixture_mode {
                     let _ = ports.input.emergency_release();
                 }
@@ -1414,6 +1539,13 @@ fn settle_owner_commands(
             }
             _ => {}
         }
+    }
+
+    if let Some((eff, ms)) = pending_hold
+        && owner.press_edge == deskdive_core::PressEdgeState::Held
+        && owner.active_press_effect() == Some(eff)
+    {
+        holds.schedule(eff, ms);
     }
 
     Ok(ToolResult {
@@ -1578,6 +1710,7 @@ async fn execute_duplex_session(
         .await;
 
     let mut effects_out = Vec::new();
+    let holds = HoldExpiryTracker::new(Arc::clone(&ports.input), is_fixture_mode);
     let mut final_text = String::new();
     let mut final_speech = String::new();
     let mut final_reasoning = String::new();
@@ -1780,6 +1913,7 @@ async fn execute_duplex_session(
                                     clock,
                                     ports,
                                     hud_handle,
+                                    &holds,
                                     is_fixture_mode,
                                     ProposalSource::Brain,
                                     prop,
@@ -1984,6 +2118,7 @@ async fn execute_duplex_session(
                                         clock,
                                         ports,
                                         hud_handle,
+                                        &holds,
                                         is_fixture_mode,
                                         ProposalSource::Duplex,
                                         prop,
@@ -2127,7 +2262,8 @@ async fn execute_duplex_session(
                             target_invalidated: false,
                         });
                         record_owner_timeline_cmds(&obs_cmds, memory, clock)?;
-                        let _ = feed_tx.send(DuplexFeedItem::Observation(obs)).await;
+                        let delivered = owner.timeline.latest_observation.clone().unwrap_or(obs);
+                        let _ = feed_tx.send(DuplexFeedItem::Observation(delivered)).await;
                     }
                     _ => {
                         capture_backoff_until = Some(Instant::now() + Duration::from_secs(5));
@@ -2393,12 +2529,17 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let ctx_for_ipc = Arc::clone(&ctx);
+    let ctx_for_resume = Arc::clone(&ctx);
     let cancel_for_ipc = cancel_tx.clone();
-    let _ipc_guard = start_ipc_stop_listener(None, move || {
-        let rel = ctx_for_ipc.request_stop_externally();
-        let _ = cancel_for_ipc.send(true);
-        rel.held_after
-    })
+    let _ipc_guard = start_ipc_control_listener(
+        None,
+        move || {
+            let rel = ctx_for_ipc.request_stop_externally();
+            let _ = cancel_for_ipc.send(true);
+            rel.held_after
+        },
+        Some(move || ctx_for_resume.request_rearm_from_local_ipc()),
+    )
     .ok();
 
     let is_fixture_mode = mcp_args.observation_json.is_some();
@@ -2406,16 +2547,23 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
         let ctx_for_takeover = Arc::clone(&ctx);
         let cancel_for_takeover = cancel_tx.clone();
         tokio::spawn(async move {
-            if let Ok(ev) = takeover_rx.recv().await {
-                let rel = ctx_for_takeover.request_stop_externally();
-                if let Ok(mut owner) = ctx_for_takeover.owner.lock() {
-                    let _ = owner.handle(OwnerEvent::PhysicalTakeover {
-                        mono_us: ev.mono_us,
-                        source: ev.source,
-                    });
-                    let _ = owner.handle(OwnerEvent::EmergencyReleaseComplete(rel));
+            loop {
+                match takeover_rx.recv().await {
+                    Ok(ev) if ev.source == deskdive_core::TakeoverSource::Hotkey => {
+                        let _ = ctx_for_takeover.request_pause_from_takeover(ev.mono_us, ev.source);
+                        let _ = ctx_for_takeover.request_stop_externally();
+                        let _ = cancel_for_takeover.send(true);
+                        break;
+                    }
+                    Ok(ev) => {
+                        if ctx_for_takeover.is_takeover_armed() {
+                            let _ =
+                                ctx_for_takeover.request_pause_from_takeover(ev.mono_us, ev.source);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                let _ = cancel_for_takeover.send(true);
             }
         })
     });
@@ -2521,6 +2669,20 @@ fn run_connect_cmd(cli: &Cli, conn_args: &ConnectArgs, do_connect: bool) -> Resu
     Ok(())
 }
 
+fn run_resume_cmd(cli: &Cli) -> Result<(), String> {
+    let reply = send_ipc_command(None, IpcCommand::Resume)
+        .map_err(|err| format!("no active IPC listener ({err})"))?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", reply.message);
+    }
+    if reply.ok { Ok(()) } else { Err(reply.message) }
+}
+
 fn run_stop_cmd(cli: &Cli) -> Result<(), String> {
     let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
     match send_ipc_command(None, IpcCommand::Stop) {
@@ -2584,11 +2746,13 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
         Err(err) => (false, err, None),
     };
 
+    let mut auth_probes: Vec<ProviderAuthProbe> = Vec::new();
     let secrets_ok = if doc_args.auth {
         if let Some(cfg) = &resolved_opt {
-            cfg.providers
-                .values()
-                .all(|p| p.api_key.as_ref().is_none_or(|s| !s.expose().is_empty()))
+            for provider in cfg.providers.values() {
+                auth_probes.push(probe_provider_auth(provider, Duration::from_secs(5)).await);
+            }
+            auth_probes.iter().all(|p| p.ok)
         } else {
             config_ok
         }
@@ -2624,6 +2788,7 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
         },
         "auth_checked": doc_args.auth,
         "credentials_ok": secrets_ok,
+        "auth_probes": auth_probes,
         "display": {
             "graphical": graphical,
             "native_wayland": native_wayland,
@@ -2646,6 +2811,12 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
             "credentials_ok: {secrets_ok} (auth_checked={})",
             doc_args.auth
         );
+        for probe in &auth_probes {
+            println!(
+                "auth_probe[{}]: ok={} detail={}",
+                probe.name, probe.ok, probe.detail
+            );
+        }
         println!(
             "display: graphical={graphical} native_wayland={native_wayland} capture_ready={capture_probe}"
         );

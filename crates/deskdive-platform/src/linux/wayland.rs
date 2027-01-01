@@ -9,19 +9,27 @@
 use crate::vision::{RawFrame, RawPixelFormat};
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
-use ashpd::desktop::{PersistMode, Session};
+use ashpd::desktop::{PersistMode, ResponseError, Session};
 use deskdive_core::{
     Action, ActiveWindowInfo, CaptureRequest, CaptureTimestamp, HoldInputs, InputCommand,
-    InputOutcome, MouseButton, PositionSource, ReleaseOutcome, SessionClock, TakeoverEvent,
-    TakeoverReceiver, TakeoverSender, TakeoverSource, Target, ViewportTransform,
+    InputOutcome, MouseButton, NormalizedPoint, PositionSource, ReleaseOutcome, SessionClock,
+    TakeoverDeadbandFilter, TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource,
+    Target, ViewportTransform,
 };
-use evdev::{Device as EvdevDevice, EventSummary};
+use evdev::{
+    AbsoluteAxisCode, BusType, Device as EvdevDevice, EventSummary, InputEvent, KeyCode,
+    RelativeAxisCode, SynchronizationCode,
+};
 use libspa_sys as spa;
 use pipewire_sys as pw;
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_void};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::fd::IntoRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,26 +37,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
+enum WaylandOp {
+    Move { x: f64, y: f64 },
+    Button { button: i32, pressed: bool },
+    Scroll { steps: i32 },
+    KeySym { keysym: i32, pressed: bool },
+}
+
+#[derive(Clone, Debug)]
 enum WaylandCmd {
-    Move {
-        x: f64,
-        y: f64,
+    Batch {
+        ops: Vec<WaylandOp>,
+        cancel_gen: u64,
+        reply: std::sync::mpsc::SyncSender<Result<(), (bool, String)>>,
     },
-    Button {
-        button: i32,
-        pressed: bool,
-    },
-    Scroll {
-        steps: i32,
-    },
-    KeySym {
-        keysym: i32,
-        pressed: bool,
-    },
-    EmergencyRelease {
-        buttons: Vec<i32>,
-        keysyms: Vec<i32>,
-        reply: std::sync::mpsc::SyncSender<Result<(), String>>,
+    Release {
+        reply: std::sync::mpsc::SyncSender<Option<String>>,
     },
     Shutdown,
 }
@@ -57,16 +61,32 @@ struct PortalState {
     latest_frame: Arc<Mutex<Option<RawFrame>>>,
     cmd_tx: std::sync::mpsc::Sender<WaylandCmd>,
     has_remote_desktop: bool,
-    ready: bool,
-    init_error: Option<String>,
+    logical_size: Option<(u32, u32)>,
+}
+
+type PortalInitResult = Result<(bool, Option<(u32, u32)>), String>;
+
+enum PortalConn {
+    Ready(PortalState),
+    Failed(String),
+}
+
+struct PortalStreamInfo {
+    node_id: u32,
+    logical_size: Option<(u32, u32)>,
+    fd: std::os::fd::OwnedFd,
+    restore_token: Option<String>,
 }
 
 /// Combined Wayland ScreenCast + RemoteDesktop portal + PipeWire capture + evdev monitor.
 pub struct WaylandBackend {
-    portal: Mutex<Option<PortalState>>,
-    held_buttons: Mutex<HashSet<i32>>,
-    held_keysyms: Mutex<HashSet<i32>>,
+    portal: Mutex<Option<PortalConn>>,
+    held_buttons: Arc<Mutex<HashSet<i32>>>,
+    held_keysyms: Arc<Mutex<HashSet<i32>>>,
+    batch_cancel_gen: Arc<AtomicU64>,
     synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
     takeover_tx: TakeoverSender,
     stop: Arc<AtomicBool>,
     evdev_thread: Option<JoinHandle<()>>,
@@ -77,22 +97,36 @@ impl WaylandBackend {
     pub fn new(clock: SessionClock) -> Self {
         let (takeover_tx, _) = TakeoverReceiver::channel(64);
         let synthetic_until_us = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(true));
+        let disarm_gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let evdev_thread = spawn_evdev_monitor(
             clock.clone(),
             Arc::clone(&synthetic_until_us),
+            Arc::clone(&armed),
+            Arc::clone(&disarm_gen),
             takeover_tx.clone(),
             Arc::clone(&stop),
         );
         Self {
             portal: Mutex::new(None),
-            held_buttons: Mutex::new(HashSet::new()),
-            held_keysyms: Mutex::new(HashSet::new()),
+            held_buttons: Arc::new(Mutex::new(HashSet::new())),
+            held_keysyms: Arc::new(Mutex::new(HashSet::new())),
+            batch_cancel_gen: Arc::new(AtomicU64::new(0)),
             synthetic_until_us,
+            armed,
+            disarm_gen,
             takeover_tx,
             stop,
             evdev_thread,
             clock,
+        }
+    }
+
+    pub fn set_takeover_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Release);
+        if !armed {
+            self.disarm_gen.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -101,61 +135,63 @@ impl WaylandBackend {
             .portal
             .lock()
             .map_err(|_| "Wayland portal state lock poisoned".to_string())?;
-        if let Some(st) = guard.as_ref() {
-            if st.ready {
-                return Ok(());
-            }
-            if let Some(err) = &st.init_error {
-                return Err(err.clone());
-            }
+        if let Some(conn) = guard.as_ref() {
+            return match conn {
+                PortalConn::Ready(_) => Ok(()),
+                PortalConn::Failed(err) => Err(err.clone()),
+            };
         }
 
         let latest_frame = Arc::new(Mutex::new(None));
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(u32, bool), String>>(1);
+        // Zero-capacity rendezvous ensures the worker only persists tokens / starts PipeWire
+        // if the caller actually received `Ok(...)` before timing out.
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<PortalInitResult>(0);
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<WaylandCmd>();
         let frame_sink = Arc::clone(&latest_frame);
         let clock = self.clock.clone();
+        let synthetic_until_us = Arc::clone(&self.synthetic_until_us);
+        let held_buttons = Arc::clone(&self.held_buttons);
+        let held_keysyms = Arc::clone(&self.held_keysyms);
+        let batch_cancel_gen = Arc::clone(&self.batch_cancel_gen);
 
         thread::Builder::new()
             .name("deskdive-wayland-portal".to_string())
             .spawn(move || {
-                run_portal_worker(cmd_rx, init_tx, frame_sink, clock);
+                run_portal_worker(PortalWorkerCtx {
+                    cmd_rx,
+                    init_tx,
+                    frame_sink,
+                    clock,
+                    synthetic_until_us,
+                    held_buttons,
+                    held_keysyms,
+                    batch_cancel_gen,
+                });
             })
             .map_err(|e| format!("spawn wayland portal thread: {e}"))?;
 
-        match init_rx.recv_timeout(Duration::from_secs(8)) {
-            Ok(Ok((_node_id, has_remote_desktop))) => {
-                *guard = Some(PortalState {
+        let result = match init_rx.recv_timeout(Duration::from_secs(21)) {
+            Ok(Ok((has_remote_desktop, logical_size))) => {
+                *guard = Some(PortalConn::Ready(PortalState {
                     latest_frame,
                     cmd_tx,
                     has_remote_desktop,
-                    ready: true,
-                    init_error: None,
-                });
-                Ok(())
+                    logical_size,
+                }));
+                return Ok(());
             }
-            Ok(Err(err)) => {
-                *guard = Some(PortalState {
-                    latest_frame,
-                    cmd_tx,
-                    has_remote_desktop: false,
-                    ready: false,
-                    init_error: Some(err.clone()),
-                });
-                Err(err)
+            Ok(Err(err)) => err,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                "Wayland portal ScreenCast/RemoteDesktop session timed out after 20s waiting for portal consent prompt".to_string()
             }
-            Err(_) => {
-                let err = "Wayland portal ScreenCast/RemoteDesktop session timed out".to_string();
-                *guard = Some(PortalState {
-                    latest_frame,
-                    cmd_tx,
-                    has_remote_desktop: false,
-                    ready: false,
-                    init_error: Some(err.clone()),
-                });
-                Err(err)
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                "Wayland portal worker exited before completing ScreenCast/RemoteDesktop session setup".to_string()
             }
-        }
+        };
+        drop(cmd_tx);
+        drop(init_rx);
+        *guard = Some(PortalConn::Failed(result.clone()));
+        Err(result)
     }
 
     pub fn capture_raw(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
@@ -165,9 +201,9 @@ impl WaylandBackend {
                 .portal
                 .lock()
                 .map_err(|_| "Wayland portal state lock poisoned".to_string())?;
-            let st = guard
-                .as_ref()
-                .ok_or_else(|| "Wayland portal not initialized".to_string())?;
+            let Some(PortalConn::Ready(st)) = guard.as_ref() else {
+                return Err("Wayland portal not initialized".to_string());
+            };
             Arc::clone(&st.latest_frame)
         };
 
@@ -202,7 +238,7 @@ impl WaylandBackend {
             return InputOutcome::UnsupportedWayland { reason };
         }
 
-        let (cmd_tx, frame_dims) = {
+        let (cmd_tx, frame_dims, logical_size) = {
             let guard = match self.portal.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -211,7 +247,7 @@ impl WaylandBackend {
                     };
                 }
             };
-            let Some(st) = guard.as_ref() else {
+            let Some(PortalConn::Ready(st)) = guard.as_ref() else {
                 return InputOutcome::Rejected {
                     reason: "Wayland portal unavailable".to_string(),
                 };
@@ -228,21 +264,36 @@ impl WaylandBackend {
                 .ok()
                 .and_then(|f| f.as_ref().map(|r| (r.width, r.height)))
                 .unwrap_or((1920, 1080));
-            (st.cmd_tx.clone(), dims)
+            (st.cmd_tx.clone(), dims, st.logical_size)
         };
 
-        let vt = cmd.transform.unwrap_or_else(|| ViewportTransform {
-            monitor_id: "wayland-portal".to_string(),
-            virtual_x: 0,
-            virtual_y: 0,
-            width: frame_dims.0,
-            height: frame_dims.1,
-            scale_factor: 1.0,
-        });
+        let vt = match logical_size {
+            Some((lw, lh)) => ViewportTransform {
+                monitor_id: "wayland-portal".to_string(),
+                virtual_x: 0,
+                virtual_y: 0,
+                width: lw,
+                height: lh,
+                scale_factor: 1.0,
+            },
+            None => cmd.transform.unwrap_or_else(|| ViewportTransform {
+                monitor_id: "wayland-portal".to_string(),
+                virtual_x: 0,
+                virtual_y: 0,
+                width: frame_dims.0,
+                height: frame_dims.1,
+                scale_factor: 1.0,
+            }),
+        };
+
+        let project_stream_xy = |pt: NormalizedPoint| -> (f64, f64) {
+            let (lx, ly) = vt.project_logical_point(pt);
+            (lx - f64::from(vt.virtual_x), ly - f64::from(vt.virtual_y))
+        };
 
         let to_stream_xy = |target: &Target| -> Result<(f64, f64), InputOutcome> {
             match target {
-                Target::Point(pt) => Ok((pt.x * f64::from(vt.width), pt.y * f64::from(vt.height))),
+                Target::Point(pt) => Ok(project_stream_xy(*pt)),
                 Target::Query(_) | Target::Node(_) => Err(InputOutcome::Rejected {
                     reason: "Wayland backend requires resolved normalized point coordinates"
                         .to_string(),
@@ -250,18 +301,14 @@ impl WaylandBackend {
             }
         };
 
-        self.synthetic_until_us.store(
-            self.clock.now_us().saturating_add(45_000),
-            Ordering::Release,
-        );
-
+        let mut ops: Vec<WaylandOp> = Vec::new();
         match &cmd.action {
             Action::Move { target } => {
                 let (x, y) = match to_stream_xy(target) {
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-                let _ = cmd_tx.send(WaylandCmd::Move { x, y });
+                ops.push(WaylandOp::Move { x, y });
             }
             Action::Click {
                 target,
@@ -273,13 +320,13 @@ impl WaylandBackend {
                     Err(e) => return e,
                 };
                 let btn = evdev_button(*button);
-                let _ = cmd_tx.send(WaylandCmd::Move { x, y });
+                ops.push(WaylandOp::Move { x, y });
                 for _ in 0..(*count).max(1) {
-                    let _ = cmd_tx.send(WaylandCmd::Button {
+                    ops.push(WaylandOp::Button {
                         button: btn,
                         pressed: true,
                     });
-                    let _ = cmd_tx.send(WaylandCmd::Button {
+                    ops.push(WaylandOp::Button {
                         button: btn,
                         pressed: false,
                     });
@@ -295,30 +342,26 @@ impl WaylandBackend {
                     Err(e) => return e,
                 };
                 let btn = evdev_button(MouseButton::Left);
-                if let Ok(mut held) = self.held_buttons.lock() {
-                    held.insert(btn);
-                }
-                let _ = cmd_tx.send(WaylandCmd::Move { x: x0, y: y0 });
-                let _ = cmd_tx.send(WaylandCmd::Button {
-                    button: btn,
-                    pressed: true,
-                });
-                let _ = cmd_tx.send(WaylandCmd::Move { x: x1, y: y1 });
-                let _ = cmd_tx.send(WaylandCmd::Button {
-                    button: btn,
-                    pressed: false,
-                });
-                if let Ok(mut held) = self.held_buttons.lock() {
-                    held.remove(&btn);
-                }
+                ops.extend([
+                    WaylandOp::Move { x: x0, y: y0 },
+                    WaylandOp::Button {
+                        button: btn,
+                        pressed: true,
+                    },
+                    WaylandOp::Move { x: x1, y: y1 },
+                    WaylandOp::Button {
+                        button: btn,
+                        pressed: false,
+                    },
+                ]);
             }
             Action::Scroll { target, delta } => {
                 let (x, y) = match to_stream_xy(target) {
                     Ok(v) => v,
                     Err(e) => return e,
                 };
-                let _ = cmd_tx.send(WaylandCmd::Move { x, y });
-                let _ = cmd_tx.send(WaylandCmd::Scroll { steps: *delta });
+                ops.push(WaylandOp::Move { x, y });
+                ops.push(WaylandOp::Scroll { steps: *delta });
             }
             Action::Key { chord } => {
                 let syms: Vec<i32> = chord.iter().filter_map(|k| key_name_to_xkb(k)).collect();
@@ -328,32 +371,26 @@ impl WaylandBackend {
                     };
                 }
                 for &sym in &syms {
-                    if let Ok(mut held) = self.held_keysyms.lock() {
-                        held.insert(sym);
-                    }
-                    let _ = cmd_tx.send(WaylandCmd::KeySym {
+                    ops.push(WaylandOp::KeySym {
                         keysym: sym,
                         pressed: true,
                     });
                 }
                 for &sym in syms.iter().rev() {
-                    let _ = cmd_tx.send(WaylandCmd::KeySym {
+                    ops.push(WaylandOp::KeySym {
                         keysym: sym,
                         pressed: false,
                     });
-                    if let Ok(mut held) = self.held_keysyms.lock() {
-                        held.remove(&sym);
-                    }
                 }
             }
             Action::Text { value } => {
                 for ch in value.chars() {
                     let sym = char_to_xkb(ch);
-                    let _ = cmd_tx.send(WaylandCmd::KeySym {
+                    ops.push(WaylandOp::KeySym {
                         keysym: sym,
                         pressed: true,
                     });
-                    let _ = cmd_tx.send(WaylandCmd::KeySym {
+                    ops.push(WaylandOp::KeySym {
                         keysym: sym,
                         pressed: false,
                     });
@@ -361,98 +398,129 @@ impl WaylandBackend {
             }
             Action::Hold { inputs, .. } => match inputs {
                 HoldInputs::Keys { keys, modifier } => {
-                    let mut chord = Vec::new();
-                    if let Some(m) = modifier {
-                        chord.push(m.clone());
+                    let syms: Vec<i32> = modifier
+                        .iter()
+                        .chain(keys.iter())
+                        .filter_map(|n| key_name_to_xkb(n))
+                        .collect();
+                    if syms.is_empty() {
+                        return InputOutcome::Rejected {
+                            reason: "unmapped Wayland hold keys".to_string(),
+                        };
                     }
-                    chord.extend(keys.iter().cloned());
-                    for name in chord {
-                        if let Some(sym) = key_name_to_xkb(&name) {
-                            if let Ok(mut held) = self.held_keysyms.lock() {
-                                held.insert(sym);
-                            }
-                            let _ = cmd_tx.send(WaylandCmd::KeySym {
-                                keysym: sym,
-                                pressed: true,
-                            });
-                        }
+                    for sym in syms {
+                        ops.push(WaylandOp::KeySym {
+                            keysym: sym,
+                            pressed: true,
+                        });
                     }
                 }
                 HoldInputs::Button { button, anchor } => {
-                    let x = anchor.x * f64::from(vt.width);
-                    let y = anchor.y * f64::from(vt.height);
+                    let (x, y) = project_stream_xy(*anchor);
                     let btn = evdev_button(*button);
-                    if let Ok(mut held) = self.held_buttons.lock() {
-                        held.insert(btn);
-                    }
-                    let _ = cmd_tx.send(WaylandCmd::Move { x, y });
-                    let _ = cmd_tx.send(WaylandCmd::Button {
+                    ops.push(WaylandOp::Move { x, y });
+                    ops.push(WaylandOp::Button {
                         button: btn,
                         pressed: true,
                     });
                 }
             },
             Action::Release | Action::ReleaseAll => {
-                let rel = self.emergency_release();
-                return if rel.held_after == 0 {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
+                let rel = if matches!(cmd.action, Action::Release) {
+                    self.release_owned_holds()
                 } else {
-                    InputOutcome::Uncertain {
-                        reason: rel.error.unwrap_or_else(|| "release failed".to_string()),
-                    }
+                    self.emergency_release()
+                };
+                return rel.into_input_outcome();
+            }
+            Action::Wait { duration } => {
+                thread::sleep(*duration);
+                return InputOutcome::Applied {
+                    partial_count: None,
                 };
             }
-            Action::Wait { duration } => thread::sleep(*duration),
-            Action::Inspect { .. } | Action::Annotate { .. } => {}
+            Action::Inspect { .. } | Action::Annotate { .. } => {
+                return InputOutcome::Applied {
+                    partial_count: None,
+                };
+            }
         }
 
-        InputOutcome::Applied {
-            partial_count: None,
+        let op_count = ops.len();
+        let cancel_gen = self.batch_cancel_gen.load(Ordering::Acquire);
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if let Err(e) = cmd_tx.send(WaylandCmd::Batch {
+            ops,
+            cancel_gen,
+            reply: reply_tx,
+        }) {
+            return InputOutcome::Rejected {
+                reason: format!("Wayland portal send failed: {e}"),
+            };
         }
+        let timeout = Duration::from_millis(2_000 + (op_count as u64).min(500) * 20);
+        match reply_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => InputOutcome::Applied {
+                partial_count: None,
+            },
+            Ok(Err((true, reason))) => InputOutcome::Uncertain { reason },
+            Ok(Err((false, reason))) => InputOutcome::Rejected { reason },
+            Err(e) => {
+                self.batch_cancel_gen.fetch_add(1, Ordering::AcqRel);
+                InputOutcome::Uncertain {
+                    reason: format!("Wayland portal inject wait failed: {e}"),
+                }
+            }
+        }
+    }
+
+    pub fn release_owned_holds(&self) -> ReleaseOutcome {
+        self.emergency_release()
     }
 
     pub fn emergency_release(&self) -> ReleaseOutcome {
         let started = Instant::now();
-        let buttons: Vec<i32> = self
-            .held_buttons
-            .lock()
-            .map(|mut g| g.drain().collect())
-            .unwrap_or_default();
-        let keysyms: Vec<i32> = self
-            .held_keysyms
-            .lock()
-            .map(|mut g| g.drain().collect())
-            .unwrap_or_default();
+        // Preempt any running input batch (Click/Text/Drag/Key) before releasing held items.
+        self.batch_cancel_gen.fetch_add(1, Ordering::AcqRel);
 
-        if buttons.is_empty() && keysyms.is_empty() {
-            return ReleaseOutcome {
-                held_after: 0,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                error: None,
-            };
-        }
-
-        let cmd_tx = self
-            .portal
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.cmd_tx.clone()));
-        if let Some(tx) = cmd_tx {
-            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-            let _ = tx.send(WaylandCmd::EmergencyRelease {
-                buttons,
-                keysyms,
-                reply: reply_tx,
-            });
-            let _ = reply_rx.recv_timeout(Duration::from_millis(80));
-        }
+        let cmd_tx = self.portal.lock().ok().and_then(|g| match g.as_ref() {
+            Some(PortalConn::Ready(s)) => Some(s.cmd_tx.clone()),
+            _ => None,
+        });
+        let held_now = || {
+            self.held_buttons.lock().map_or(0, |g| g.len() as u32)
+                + self.held_keysyms.lock().map_or(0, |g| g.len() as u32)
+        };
+        let (held_after, error) = match cmd_tx {
+            Some(tx) => {
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                if let Err(e) = tx.send(WaylandCmd::Release { reply: reply_tx }) {
+                    (
+                        held_now().max(1),
+                        Some(format!("Wayland release send failed: {e}")),
+                    )
+                } else {
+                    match reply_rx.recv_timeout(Duration::from_millis(80)) {
+                        Ok(err) => (held_now(), err),
+                        Err(e) => (
+                            held_now().max(1),
+                            Some(format!("Wayland release wait failed: {e}")),
+                        ),
+                    }
+                }
+            }
+            None => {
+                let h = held_now();
+                let err = (h > 0)
+                    .then(|| "Wayland portal unavailable during emergency release".to_string());
+                (h, err)
+            }
+        };
 
         ReleaseOutcome {
-            held_after: 0,
+            held_after,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            error: None,
+            error,
         }
     }
 
@@ -465,7 +533,7 @@ impl Drop for WaylandBackend {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Ok(mut guard) = self.portal.lock()
-            && let Some(st) = guard.take()
+            && let Some(PortalConn::Ready(st)) = guard.take()
         {
             let _ = st.cmd_tx.send(WaylandCmd::Shutdown);
         }
@@ -485,135 +553,453 @@ enum ActivePortalSession {
     },
 }
 
-async fn try_start_combined_portal(
-    sc: &Screencast,
-) -> Result<
-    (
-        RemoteDesktop,
-        Session<RemoteDesktop>,
-        u32,
-        std::os::fd::OwnedFd,
-    ),
-    String,
-> {
-    let rd = RemoteDesktop::new()
-        .await
-        .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
-    let session: Session<RemoteDesktop> = rd
-        .create_session(Default::default())
-        .await
-        .map_err(|e| format!("RemoteDesktop create_session failed: {e}"))?;
-    if let Err(e) = rd
-        .select_devices(
-            &session,
-            ashpd::desktop::remote_desktop::SelectDevicesOptions::default()
-                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-                .set_persist_mode(PersistMode::DoNot),
-        )
-        .await
-    {
-        let _ = session.close().await;
-        return Err(format!("RemoteDesktop select_devices failed: {e}"));
-    }
-    if let Err(e) = sc
-        .select_sources(
-            &session,
-            ashpd::desktop::screencast::SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::HIDDEN)
-                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
-                .set_multiple(false)
-                .set_persist_mode(PersistMode::DoNot),
-        )
-        .await
-    {
-        let _ = session.close().await;
-        return Err(format!("portal select_sources failed: {e}"));
-    }
-    let start_req = match rd.start(&session, None, Default::default()).await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(format!("RemoteDesktop start failed: {e}"));
-        }
-    };
-    let selected = match start_req.response() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(format!("RemoteDesktop start response rejected: {e}"));
-        }
-    };
-    let Some(stream) = selected.streams().first() else {
-        let _ = session.close().await;
-        return Err("portal returned no PipeWire streams".to_string());
-    };
-    let node_id = stream.pipe_wire_node_id();
-    let fd = match sc.open_pipe_wire_remote(&session, Default::default()).await {
-        Ok(fd) => fd,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(format!("open_pipe_wire_remote failed: {e}"));
-        }
-    };
-    Ok((rd, session, node_id, fd))
+async fn close_bounded<T: ashpd::desktop::screencast::IsScreencastSession>(session: &Session<T>) {
+    let _ = tokio::time::timeout(Duration::from_millis(500), session.close()).await;
 }
 
-async fn start_screencast_only_portal(
-    sc: &Screencast,
-) -> Result<(Session<Screencast>, u32, std::os::fd::OwnedFd), String> {
-    let session: Session<Screencast> = sc
-        .create_session(Default::default())
-        .await
-        .map_err(|e| format!("ScreenCast create_session failed: {e}"))?;
-    if let Err(e) = sc
-        .select_sources(
-            &session,
-            ashpd::desktop::screencast::SelectSourcesOptions::default()
-                .set_cursor_mode(CursorMode::HIDDEN)
-                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
-                .set_multiple(false)
-                .set_persist_mode(PersistMode::DoNot),
-        )
-        .await
-    {
-        let _ = session.close().await;
-        return Err(format!("ScreenCast select_sources failed: {e}"));
+impl ActivePortalSession {
+    async fn close(&self) {
+        match self {
+            Self::Combined { session, .. } => close_bounded(session).await,
+            Self::ScreencastOnly { session } => close_bounded(session).await,
+        }
     }
-    let start_req = match sc.start(&session, None, Default::default()).await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(format!("ScreenCast start failed: {e}"));
-        }
-    };
-    let selected = match start_req.response() {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(format!("ScreenCast start response rejected: {e}"));
-        }
-    };
-    let Some(stream) = selected.streams().first() else {
-        let _ = session.close().await;
-        return Err("ScreenCast portal returned no PipeWire streams".to_string());
-    };
-    let node_id = stream.pipe_wire_node_id();
-    let fd = match sc.open_pipe_wire_remote(&session, Default::default()).await {
-        Ok(fd) => fd,
-        Err(e) => {
-            let _ = session.close().await;
-            return Err(format!("open_pipe_wire_remote failed: {e}"));
-        }
-    };
-    Ok((session, node_id, fd))
 }
 
-fn run_portal_worker(
+fn restore_token_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME")
+        && !xdg.is_empty()
+    {
+        let base = PathBuf::from(xdg);
+        if base.is_absolute() {
+            return Some(base.join("deskdive").join("wayland-restore-token"));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("deskdive")
+            .join("wayland-restore-token"),
+    )
+}
+
+fn load_restore_token() -> Option<String> {
+    let path = restore_token_path()?;
+    let contents = fs::read_to_string(path).ok()?;
+    let trimmed = contents.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn save_restore_token(token: &str) {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Some(path) = restore_token_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let tmp_path = parent.join(format!("wayland-restore-token.tmp.{}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+        file.write_all(trimmed.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+fn clear_restore_token() {
+    if let Some(path) = restore_token_path() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+enum PortalStartError {
+    InterfaceUnavailable(String),
+    UserCancelled(String),
+    Other(String),
+}
+
+impl PortalStartError {
+    fn into_message(self) -> String {
+        match self {
+            Self::InterfaceUnavailable(msg) | Self::UserCancelled(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn is_portal_interface_unavailable(err: &ashpd::Error) -> bool {
+    match err {
+        ashpd::Error::PortalNotFound(_)
+        | ashpd::Error::RequiresVersion(_, _)
+        | ashpd::Error::Portal(ashpd::PortalError::NotFound(_)) => true,
+        ashpd::Error::Portal(ashpd::PortalError::ZBus(zbus_err)) | ashpd::Error::Zbus(zbus_err) => {
+            let msg = zbus_err.to_string();
+            msg.contains("UnknownInterface")
+                || msg.contains("UnknownMethod")
+                || msg.contains("UnknownObject")
+                || msg.contains("ServiceUnknown")
+                || msg.contains("No such interface")
+        }
+        _ => false,
+    }
+}
+
+fn is_portal_user_cancelled(err: &ashpd::Error) -> bool {
+    matches!(
+        err,
+        ashpd::Error::Response(ResponseError::Cancelled)
+            | ashpd::Error::Portal(
+                ashpd::PortalError::Cancelled(_)
+                    | ashpd::PortalError::NotAllowed(_)
+                    | ashpd::PortalError::WindowDestroyed(_)
+            )
+    )
+}
+
+fn classify_portal_error(
+    context: &str,
+    err: ashpd::Error,
+    allow_unavailable: bool,
+) -> PortalStartError {
+    let msg = format!("{context}: {err}");
+    if allow_unavailable && is_portal_interface_unavailable(&err) {
+        PortalStartError::InterfaceUnavailable(msg)
+    } else if is_portal_user_cancelled(&err) {
+        PortalStartError::UserCancelled(msg)
+    } else {
+        PortalStartError::Other(msg)
+    }
+}
+
+async fn open_portal_stream<T: ashpd::desktop::screencast::IsScreencastSession>(
+    sc: &Screencast,
+    session: &Session<T>,
+    streams: &[ashpd::desktop::screencast::Stream],
+    restore_token: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Result<PortalStreamInfo, PortalStartError> {
+    let Some(stream) = streams.first() else {
+        close_bounded(session).await;
+        return Err(PortalStartError::Other(
+            "portal returned no PipeWire streams".to_string(),
+        ));
+    };
+    let node_id = stream.pipe_wire_node_id();
+    let logical_size = stream
+        .size()
+        .and_then(|(w, h)| (w > 0 && h > 0).then_some((w as u32, h as u32)));
+    let fd = match await_until(
+        deadline,
+        sc.open_pipe_wire_remote(session, Default::default()),
+        "open_pipe_wire_remote failed",
+        false,
+    )
+    .await
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            close_bounded(session).await;
+            return Err(e);
+        }
+    };
+    Ok(PortalStreamInfo {
+        node_id,
+        logical_size,
+        fd,
+        restore_token: restore_token.map(str::to_string),
+    })
+}
+
+async fn await_until<T>(
+    deadline: tokio::time::Instant,
+    fut: impl std::future::Future<Output = Result<T, ashpd::Error>>,
+    context: &str,
+    allow_unavailable: bool,
+) -> Result<T, PortalStartError> {
+    tokio::time::timeout_at(deadline, fut)
+        .await
+        .map_err(|_| PortalStartError::Other(format!("{context} timed out after 20s")))?
+        .map_err(|e| classify_portal_error(context, e, allow_unavailable))
+}
+
+async fn close_and_err<T>(
+    session: &Session<impl ashpd::desktop::screencast::IsScreencastSession>,
+    err: PortalStartError,
+    token_used: bool,
+) -> Result<T, (PortalStartError, bool)> {
+    close_bounded(session).await;
+    Err((err, token_used))
+}
+
+async fn exec_wayland_op(
+    rd: &RemoteDesktop,
+    session: &Session<RemoteDesktop>,
+    node_id: u32,
+    op: WaylandOp,
+    held_buttons: &Mutex<HashSet<i32>>,
+    held_keysyms: &Mutex<HashSet<i32>>,
+) -> Result<(), ashpd::Error> {
+    match op {
+        WaylandOp::Move { x, y } => {
+            rd.notify_pointer_motion_absolute(session, node_id, x, y, Default::default())
+                .await
+        }
+        WaylandOp::Button { button, pressed } => {
+            if pressed && let Ok(mut g) = held_buttons.lock() {
+                g.insert(button);
+            }
+            let res = rd
+                .notify_pointer_button(session, button, key_state(pressed), Default::default())
+                .await;
+            if !pressed
+                && res.is_ok()
+                && let Ok(mut g) = held_buttons.lock()
+            {
+                g.remove(&button);
+            }
+            res
+        }
+        WaylandOp::Scroll { steps } => {
+            rd.notify_pointer_axis_discrete(
+                session,
+                ashpd::desktop::remote_desktop::Axis::Vertical,
+                steps,
+                Default::default(),
+            )
+            .await
+        }
+        WaylandOp::KeySym { keysym, pressed } => {
+            if pressed && let Ok(mut g) = held_keysyms.lock() {
+                g.insert(keysym);
+            }
+            let res = rd
+                .notify_keyboard_keysym(session, keysym, key_state(pressed), Default::default())
+                .await;
+            if !pressed
+                && res.is_ok()
+                && let Ok(mut g) = held_keysyms.lock()
+            {
+                g.remove(&keysym);
+            }
+            res
+        }
+    }
+}
+
+async fn try_start_portal(
+    sc: &Screencast,
+    combined: bool,
+    saved_token: Option<&str>,
+    deadline: tokio::time::Instant,
+) -> Result<(ActivePortalSession, PortalStreamInfo), (PortalStartError, bool)> {
+    let sc_opts = |persist: bool| {
+        let opts = ashpd::desktop::screencast::SelectSourcesOptions::default()
+            .set_cursor_mode(CursorMode::HIDDEN)
+            .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+            .set_multiple(false);
+        if persist {
+            opts.set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(saved_token)
+        } else {
+            opts
+        }
+    };
+    if combined {
+        let rd = await_until(
+            deadline,
+            RemoteDesktop::new(),
+            "RemoteDesktop unavailable",
+            true,
+        )
+        .await
+        .map_err(|e| (e, false))?;
+        let session = await_until(
+            deadline,
+            rd.create_session(Default::default()),
+            "RemoteDesktop create_session",
+            true,
+        )
+        .await
+        .map_err(|e| (e, false))?;
+        let sel_dev = await_until(
+            deadline,
+            async {
+                rd.select_devices(
+                    &session,
+                    ashpd::desktop::remote_desktop::SelectDevicesOptions::default()
+                        .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                        .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                        .set_restore_token(saved_token),
+                )
+                .await?
+                .response()
+            },
+            "RemoteDesktop select_devices",
+            true,
+        )
+        .await;
+        if let Err(e) = sel_dev {
+            return close_and_err(&session, e, true).await;
+        }
+        // Combined RemoteDesktop sessions manage persist_mode/restore_token on SelectDevices only.
+        let sel_src = await_until(
+            deadline,
+            async {
+                sc.select_sources(&session, sc_opts(false))
+                    .await?
+                    .response()
+            },
+            "portal select_sources",
+            false,
+        )
+        .await;
+        if let Err(e) = sel_src {
+            return close_and_err(&session, e, true).await;
+        }
+        let selected = match await_until(
+            deadline,
+            async {
+                rd.start(&session, None, Default::default())
+                    .await?
+                    .response()
+            },
+            "RemoteDesktop start",
+            true,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => return close_and_err(&session, e, true).await,
+        };
+        let info = open_portal_stream(
+            sc,
+            &session,
+            selected.streams(),
+            selected.restore_token(),
+            deadline,
+        )
+        .await
+        .map_err(|e| (e, true))?;
+        Ok((ActivePortalSession::Combined { rd, session }, info))
+    } else {
+        let session = await_until(
+            deadline,
+            sc.create_session(Default::default()),
+            "ScreenCast create_session",
+            false,
+        )
+        .await
+        .map_err(|e| (e, false))?;
+        let sel_src = await_until(
+            deadline,
+            async { sc.select_sources(&session, sc_opts(true)).await?.response() },
+            "ScreenCast select_sources",
+            false,
+        )
+        .await;
+        if let Err(e) = sel_src {
+            return close_and_err(&session, e, true).await;
+        }
+        let selected = match await_until(
+            deadline,
+            async {
+                sc.start(&session, None, Default::default())
+                    .await?
+                    .response()
+            },
+            "ScreenCast start",
+            false,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => return close_and_err(&session, e, true).await,
+        };
+        let info = open_portal_stream(
+            sc,
+            &session,
+            selected.streams(),
+            selected.restore_token(),
+            deadline,
+        )
+        .await
+        .map_err(|e| (e, true))?;
+        Ok((ActivePortalSession::ScreencastOnly { session }, info))
+    }
+}
+
+async fn start_portal_with_retry(
+    sc: &Screencast,
+    combined: bool,
+    saved_token: &mut Option<String>,
+    deadline: tokio::time::Instant,
+) -> Result<(ActivePortalSession, PortalStreamInfo), PortalStartError> {
+    match try_start_portal(sc, combined, saved_token.as_deref(), deadline).await {
+        Err((PortalStartError::Other(_), true))
+            if saved_token.is_some() && tokio::time::Instant::now() < deadline =>
+        {
+            clear_restore_token();
+            *saved_token = None;
+            try_start_portal(sc, combined, None, deadline)
+                .await
+                .map_err(|(e, _)| e)
+        }
+        Ok(ok) => Ok(ok),
+        Err((e, _)) => Err(e),
+    }
+}
+
+fn key_state(pressed: bool) -> KeyState {
+    if pressed {
+        KeyState::Pressed
+    } else {
+        KeyState::Released
+    }
+}
+
+struct PortalWorkerCtx {
     cmd_rx: std::sync::mpsc::Receiver<WaylandCmd>,
-    init_tx: std::sync::mpsc::SyncSender<Result<(u32, bool), String>>,
+    init_tx: std::sync::mpsc::SyncSender<PortalInitResult>,
     frame_sink: Arc<Mutex<Option<RawFrame>>>,
     clock: SessionClock,
-) {
+    synthetic_until_us: Arc<AtomicU64>,
+    held_buttons: Arc<Mutex<HashSet<i32>>>,
+    held_keysyms: Arc<Mutex<HashSet<i32>>>,
+    batch_cancel_gen: Arc<AtomicU64>,
+}
+
+fn run_portal_worker(ctx: PortalWorkerCtx) {
+    let PortalWorkerCtx {
+        cmd_rx,
+        init_tx,
+        frame_sink,
+        clock,
+        synthetic_until_us,
+        held_buttons,
+        held_keysyms,
+        batch_cancel_gen,
+    } = ctx;
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -623,135 +1009,173 @@ fn run_portal_worker(
     };
 
     rt.block_on(async move {
-        let sc = match Screencast::new().await {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let sc = match await_until(
+            deadline,
+            Screencast::new(),
+            "ScreenCast portal unavailable",
+            false,
+        )
+        .await
+        {
             Ok(p) => p,
             Err(e) => {
-                let _ = init_tx.send(Err(format!("ScreenCast portal unavailable: {e}")));
+                let _ = init_tx.send(Err(e.into_message()));
                 return;
             }
         };
 
-        let (portal_session, node_id, fd) = match try_start_combined_portal(&sc).await {
-            Ok((rd, session, node_id, fd)) => {
-                (ActivePortalSession::Combined { rd, session }, node_id, fd)
+        let mut saved_token = load_restore_token();
+        let started = match start_portal_with_retry(&sc, true, &mut saved_token, deadline).await {
+            Ok(ok) => Ok(ok),
+            Err(PortalStartError::InterfaceUnavailable(_)) => {
+                start_portal_with_retry(&sc, false, &mut saved_token, deadline).await
             }
-            Err(_) => match start_screencast_only_portal(&sc).await {
-                Ok((session, node_id, fd)) => {
-                    (ActivePortalSession::ScreencastOnly { session }, node_id, fd)
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(e));
-                    return;
-                }
-            },
+            Err(e) => Err(e),
+        };
+        let (portal_session, stream_info) = match started {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = init_tx.send(Err(e.into_message()));
+                return;
+            }
         };
 
         let has_remote_desktop = matches!(portal_session, ActivePortalSession::Combined { .. });
+        let PortalStreamInfo {
+            node_id,
+            logical_size,
+            fd,
+            restore_token,
+        } = stream_info;
+
+        if init_tx
+            .send(Ok((has_remote_desktop, logical_size)))
+            .is_err()
+        {
+            portal_session.close().await;
+            return;
+        }
+        if let Some(token) = restore_token {
+            save_restore_token(&token);
+        }
 
         let pw_stop = Arc::new(AtomicBool::new(false));
         let pw_stop_bg = Arc::clone(&pw_stop);
+        let pw_clock = clock.clone();
         let _pw_thread = thread::Builder::new()
             .name("deskdive-pw-video".to_string())
             .spawn(move || {
-                run_pipewire_video_loop(node_id, fd.into_raw_fd(), frame_sink, clock, pw_stop_bg);
+                run_pipewire_video_loop(
+                    node_id,
+                    fd.into_raw_fd(),
+                    logical_size,
+                    frame_sink,
+                    pw_clock,
+                    pw_stop_bg,
+                );
             });
 
-        let _ = init_tx.send(Ok((node_id, has_remote_desktop)));
+        let refresh_synthetic = || {
+            synthetic_until_us.store(clock.now_us().saturating_add(45_000), Ordering::Release);
+        };
 
         while let Ok(cmd) = cmd_rx.recv() {
-            match (&portal_session, cmd) {
-                (ActivePortalSession::Combined { rd, session }, WaylandCmd::Move { x, y }) => {
-                    let _ = rd
-                        .notify_pointer_motion_absolute(session, node_id, x, y, Default::default())
-                        .await;
-                }
-                (
-                    ActivePortalSession::Combined { rd, session },
-                    WaylandCmd::Button { button, pressed },
-                ) => {
-                    let st = if pressed {
-                        KeyState::Pressed
-                    } else {
-                        KeyState::Released
-                    };
-                    let _ = rd
-                        .notify_pointer_button(session, button, st, Default::default())
-                        .await;
-                }
-                (ActivePortalSession::Combined { rd, session }, WaylandCmd::Scroll { steps }) => {
-                    let _ = rd
-                        .notify_pointer_axis_discrete(
-                            session,
-                            ashpd::desktop::remote_desktop::Axis::Vertical,
-                            steps,
-                            Default::default(),
-                        )
-                        .await;
-                }
-                (
-                    ActivePortalSession::Combined { rd, session },
-                    WaylandCmd::KeySym { keysym, pressed },
-                ) => {
-                    let st = if pressed {
-                        KeyState::Pressed
-                    } else {
-                        KeyState::Released
-                    };
-                    let _ = rd
-                        .notify_keyboard_keysym(session, keysym, st, Default::default())
-                        .await;
-                }
-                (
-                    ActivePortalSession::Combined { rd, session },
-                    WaylandCmd::EmergencyRelease {
-                        buttons,
-                        keysyms,
-                        reply,
-                    },
-                ) => {
-                    for b in buttons {
-                        let _ = rd
-                            .notify_pointer_button(
-                                session,
-                                b,
-                                KeyState::Released,
-                                Default::default(),
-                            )
-                            .await;
-                    }
-                    for k in keysyms {
-                        let _ = rd
-                            .notify_keyboard_keysym(
-                                session,
-                                k,
-                                KeyState::Released,
-                                Default::default(),
-                            )
-                            .await;
-                    }
-                    let _ = reply.send(Ok(()));
-                }
-                (
-                    ActivePortalSession::ScreencastOnly { .. },
-                    WaylandCmd::EmergencyRelease { reply, .. },
-                ) => {
-                    let _ = reply.send(Ok(()));
-                }
-                (ActivePortalSession::ScreencastOnly { .. }, _) => {}
-                (_, WaylandCmd::Shutdown) => {
-                    pw_stop.store(true, Ordering::Release);
-                    match &portal_session {
-                        ActivePortalSession::Combined { session, .. } => {
-                            let _ = session.close().await;
+            match cmd {
+                WaylandCmd::Shutdown => break,
+                WaylandCmd::Batch {
+                    ops,
+                    cancel_gen,
+                    reply,
+                } => {
+                    let res = match &portal_session {
+                        ActivePortalSession::Combined { rd, session } => {
+                            let mut err = None;
+                            let mut attempted = false;
+                            for op in ops {
+                                if batch_cancel_gen.load(Ordering::Acquire) != cancel_gen {
+                                    err = Some((
+                                        attempted,
+                                        "Wayland input batch interrupted".to_string(),
+                                    ));
+                                    break;
+                                }
+                                attempted = true;
+                                refresh_synthetic();
+                                if let Err(e) = exec_wayland_op(
+                                    rd,
+                                    session,
+                                    node_id,
+                                    op,
+                                    &held_buttons,
+                                    &held_keysyms,
+                                )
+                                .await
+                                {
+                                    err = Some((true, e.to_string()));
+                                    break;
+                                }
+                                refresh_synthetic();
+                            }
+                            err.map_or(Ok(()), Err)
                         }
-                        ActivePortalSession::ScreencastOnly { session } => {
-                            let _ = session.close().await;
+                        ActivePortalSession::ScreencastOnly { .. } => Err((
+                            false,
+                            "ScreenCast-only session has no RemoteDesktop input".to_string(),
+                        )),
+                    };
+                    let _ = reply.send(res);
+                }
+                WaylandCmd::Release { reply } => {
+                    let res = match &portal_session {
+                        ActivePortalSession::Combined { rd, session } => {
+                            let buttons: Vec<i32> = held_buttons
+                                .lock()
+                                .map(|g| g.iter().copied().collect())
+                                .unwrap_or_default();
+                            let keysyms: Vec<i32> = held_keysyms
+                                .lock()
+                                .map(|g| g.iter().copied().collect())
+                                .unwrap_or_default();
+                            let mut first_err = None;
+                            let up_ops = buttons
+                                .into_iter()
+                                .map(|button| WaylandOp::Button {
+                                    button,
+                                    pressed: false,
+                                })
+                                .chain(keysyms.into_iter().map(|keysym| WaylandOp::KeySym {
+                                    keysym,
+                                    pressed: false,
+                                }));
+                            for op in up_ops {
+                                refresh_synthetic();
+                                if let Err(e) = exec_wayland_op(
+                                    rd,
+                                    session,
+                                    node_id,
+                                    op,
+                                    &held_buttons,
+                                    &held_keysyms,
+                                )
+                                .await
+                                {
+                                    first_err.get_or_insert_with(|| e.to_string());
+                                }
+                                refresh_synthetic();
+                            }
+                            first_err
                         }
-                    }
-                    break;
+                        ActivePortalSession::ScreencastOnly { .. } => {
+                            Some("ScreenCast-only session cannot release input".to_string())
+                        }
+                    };
+                    let _ = reply.send(res);
                 }
             }
         }
+        pw_stop.store(true, Ordering::Release);
+        portal_session.close().await;
     });
 }
 
@@ -761,10 +1185,22 @@ struct PwStreamState {
     node_id: u32,
     width: u32,
     height: u32,
+    logical_size: Option<(u32, u32)>,
     pixel_format: RawPixelFormat,
     frame_sink: Arc<Mutex<Option<RawFrame>>>,
     clock: SessionClock,
     stop: Arc<AtomicBool>,
+}
+
+unsafe fn unwrap_spa_prop_pod(pod: *const spa::spa_pod) -> *const spa::spa_pod {
+    let mut n_vals = 0u32;
+    let mut choice = 0u32;
+    let child = unsafe { spa::spa_pod_get_values(pod, &mut n_vals, &mut choice) };
+    if n_vals > 0 && !child.is_null() {
+        child
+    } else {
+        pod
+    }
 }
 
 unsafe extern "C" fn on_pw_param_changed(data: *mut c_void, id: u32, param: *const spa::spa_pod) {
@@ -772,45 +1208,38 @@ unsafe extern "C" fn on_pw_param_changed(data: *mut c_void, id: u32, param: *con
         return;
     }
     let state = unsafe { &mut *(data as *mut PwStreamState) };
-    let pod = unsafe { &*param };
-    if pod.type_ != spa::SPA_TYPE_Object {
+    if unsafe { !spa::spa_pod_is_object_type(param, spa::SPA_TYPE_OBJECT_Format) } {
         return;
     }
-    let obj = unsafe { &*(param.cast::<spa::spa_pod_object>()) };
-    if obj.body.type_ != spa::SPA_TYPE_OBJECT_Format {
-        return;
-    }
-
-    let body_bytes = (pod.size as usize).saturating_sub(size_of::<spa::spa_pod_object_body>());
-    let mut ptr_cur = unsafe { (param as *const u8).add(size_of::<spa::spa_pod_object>()) };
-    let end_ptr = unsafe { ptr_cur.add(body_bytes) };
-
-    while unsafe { ptr_cur.add(size_of::<spa::spa_pod_prop>()) <= end_ptr } {
-        let prop = unsafe { &*(ptr_cur.cast::<spa::spa_pod_prop>()) };
-        let val_pod_ptr = unsafe { ptr_cur.add(size_of::<spa::spa_pod_prop>()) };
-        let val_pod = unsafe { &*(val_pod_ptr.cast::<spa::spa_pod>()) };
-        let val_total = round_up_8(size_of::<spa::spa_pod>() + val_pod.size as usize);
-
-        if prop.key == spa::SPA_FORMAT_VIDEO_format && val_pod.type_ == spa::SPA_TYPE_Id {
-            let fmt_val = unsafe { (*(val_pod_ptr.cast::<spa::spa_pod_id>())).value };
+    let fmt_prop =
+        unsafe { spa::spa_pod_find_prop(param, ptr::null(), spa::SPA_FORMAT_VIDEO_format) };
+    if !fmt_prop.is_null() {
+        let mut fmt_val = 0u32;
+        if unsafe { spa::spa_pod_get_id(unwrap_spa_prop_pod(&(*fmt_prop).value), &mut fmt_val) }
+            >= 0
+        {
             state.pixel_format = match fmt_val {
                 spa::SPA_VIDEO_FORMAT_RGBA | spa::SPA_VIDEO_FORMAT_RGBx => RawPixelFormat::Rgba8,
                 _ => RawPixelFormat::Bgra8,
             };
-        } else if prop.key == spa::SPA_FORMAT_VIDEO_size && val_pod.type_ == spa::SPA_TYPE_Rectangle
+        }
+    }
+    let size_prop =
+        unsafe { spa::spa_pod_find_prop(param, ptr::null(), spa::SPA_FORMAT_VIDEO_size) };
+    if !size_prop.is_null() {
+        let mut rect = spa::spa_rectangle {
+            width: 0,
+            height: 0,
+        };
+        if unsafe {
+            spa::spa_pod_get_rectangle(unwrap_spa_prop_pod(&(*size_prop).value), &mut rect)
+        } >= 0
+            && rect.width > 0
+            && rect.height > 0
         {
-            let rect = unsafe { (*(val_pod_ptr.cast::<spa::spa_pod_rectangle>())).value };
-            if rect.width > 0 && rect.height > 0 {
-                state.width = rect.width;
-                state.height = rect.height;
-            }
+            state.width = rect.width;
+            state.height = rect.height;
         }
-
-        let prop_step = size_of::<spa::spa_pod_prop>() + val_total;
-        if prop_step == 0 {
-            break;
-        }
-        ptr_cur = unsafe { ptr_cur.add(prop_step) };
     }
 }
 
@@ -893,7 +1322,12 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                         virtual_y: 0,
                         width: state.width,
                         height: state.height,
-                        scale_factor: 1.0,
+                        scale_factor: state
+                            .logical_size
+                            .map(|(lw, _)| {
+                                (f64::from(state.width) / f64::from(lw.max(1))).clamp(1.0, 4.0)
+                            })
+                            .unwrap_or(1.0),
                     },
                     active_window: Some(ActiveWindowInfo {
                         app_id: None,
@@ -912,13 +1346,10 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
     unsafe { pw::pw_stream_queue_buffer(state.stream, pw_buf) };
 }
 
-fn round_up_8(n: usize) -> usize {
-    (n + 7) & !7
-}
-
 fn run_pipewire_video_loop(
     node_id: u32,
     raw_fd: i32,
+    logical_size: Option<(u32, u32)>,
     frame_sink: Arc<Mutex<Option<RawFrame>>>,
     clock: SessionClock,
     stop: Arc<AtomicBool>,
@@ -960,12 +1391,14 @@ fn run_pipewire_video_loop(
             return;
         }
 
+        let (init_w, init_h) = logical_size.unwrap_or((1280, 720));
         let mut state = Box::new(PwStreamState {
             stream,
             main_loop,
             node_id,
-            width: 1280,
-            height: 720,
+            width: init_w,
+            height: init_h,
+            logical_size,
             pixel_format: RawPixelFormat::Bgra8,
             frame_sink,
             clock,
@@ -1076,45 +1509,225 @@ fn push_prop_choice_enum_ids(buf: &mut Vec<u8>, key: u32, ids: &[u32]) {
     }
 }
 
+struct EvdevMonitorState {
+    filter: TakeoverDeadbandFilter,
+    pending_x: Option<i32>,
+    pending_y: Option<i32>,
+    abs_updated: bool,
+    tool_mask: u8,
+}
+
+impl EvdevMonitorState {
+    fn new() -> Self {
+        Self {
+            filter: TakeoverDeadbandFilter::new(12),
+            pending_x: None,
+            pending_y: None,
+            abs_updated: false,
+            tool_mask: 0,
+        }
+    }
+
+    fn contacts(&self) -> u8 {
+        (0..=5)
+            .rev()
+            .find(|&i| (self.tool_mask & (1 << i)) != 0)
+            .map_or(0, |i| i.max(1))
+    }
+
+    fn handle_event(
+        &mut self,
+        ev: InputEvent,
+        clock: &SessionClock,
+        synthetic_until_us: &AtomicU64,
+        armed: bool,
+    ) -> Option<TakeoverEvent> {
+        let now = clock.now_us();
+        let is_synthetic = now <= synthetic_until_us.load(Ordering::Acquire);
+        let source = match ev.destructure() {
+            EventSummary::RelativeAxis(_, axis, val) => {
+                if !armed {
+                    self.filter.reset();
+                    return None;
+                }
+                if is_synthetic {
+                    return None;
+                }
+                let (dx, dy) = match axis {
+                    RelativeAxisCode::REL_X => (i64::from(val), 0),
+                    RelativeAxisCode::REL_Y => (0, i64::from(val)),
+                    _ => return None,
+                };
+                self.filter
+                    .on_rel_motion(dx, dy)
+                    .then_some(TakeoverSource::Mouse)
+            }
+            EventSummary::AbsoluteAxis(
+                _,
+                AbsoluteAxisCode::ABS_X | AbsoluteAxisCode::ABS_MT_POSITION_X,
+                val,
+            ) => {
+                self.pending_x = Some(val);
+                self.abs_updated = true;
+                None
+            }
+            EventSummary::AbsoluteAxis(
+                _,
+                AbsoluteAxisCode::ABS_Y | AbsoluteAxisCode::ABS_MT_POSITION_Y,
+                val,
+            ) => {
+                self.pending_y = Some(val);
+                self.abs_updated = true;
+                None
+            }
+            EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
+                if self.contacts() == 0 {
+                    self.pending_x = None;
+                    self.pending_y = None;
+                    self.abs_updated = false;
+                    return None;
+                }
+                if !self.abs_updated {
+                    return None;
+                }
+                let (Some(x), Some(y)) = (self.pending_x, self.pending_y) else {
+                    return None;
+                };
+                self.abs_updated = false;
+                if !armed {
+                    self.filter.reset();
+                    None
+                } else if is_synthetic {
+                    self.filter.reseed_abs_origin(x, y);
+                    None
+                } else {
+                    self.filter
+                        .on_abs_position(x, y)
+                        .then_some(TakeoverSource::Mouse)
+                }
+            }
+            EventSummary::Key(_, code, val) => {
+                let bit = match code {
+                    KeyCode::BTN_TOUCH => Some(0),
+                    KeyCode::BTN_TOOL_FINGER => Some(1),
+                    KeyCode::BTN_TOOL_DOUBLETAP => Some(2),
+                    KeyCode::BTN_TOOL_TRIPLETAP => Some(3),
+                    KeyCode::BTN_TOOL_QUADTAP => Some(4),
+                    KeyCode::BTN_TOOL_QUINTTAP => Some(5),
+                    _ => None,
+                };
+                if let Some(b) = bit {
+                    if val != 0 {
+                        self.tool_mask |= 1 << b;
+                    } else {
+                        self.tool_mask &= !(1 << b);
+                    }
+                    self.filter.on_contact_change(self.contacts());
+                    return None;
+                }
+                if val != 1
+                    || matches!(
+                        code,
+                        KeyCode::BTN_TOOL_PEN
+                            | KeyCode::BTN_TOOL_RUBBER
+                            | KeyCode::BTN_TOOL_BRUSH
+                            | KeyCode::BTN_TOOL_PENCIL
+                            | KeyCode::BTN_TOOL_AIRBRUSH
+                            | KeyCode::BTN_TOOL_MOUSE
+                            | KeyCode::BTN_TOOL_LENS
+                    )
+                {
+                    return None;
+                }
+                if code == KeyCode::KEY_ESC {
+                    // Never suppress physical Escape during synthetic typing windows.
+                    return if self.filter.on_escape_press(now) {
+                        Some(TakeoverEvent {
+                            mono_us: now,
+                            source: TakeoverSource::Hotkey,
+                        })
+                    } else if armed {
+                        Some(TakeoverEvent {
+                            mono_us: now,
+                            source: TakeoverSource::Keyboard,
+                        })
+                    } else {
+                        self.filter.reset();
+                        None
+                    };
+                }
+                if !armed {
+                    self.filter.reset();
+                    return None;
+                }
+                if is_synthetic {
+                    return None;
+                }
+                if matches!(
+                    code,
+                    KeyCode::BTN_LEFT
+                        | KeyCode::BTN_RIGHT
+                        | KeyCode::BTN_MIDDLE
+                        | KeyCode::BTN_SIDE
+                        | KeyCode::BTN_EXTRA
+                ) {
+                    Some(TakeoverSource::Mouse)
+                } else {
+                    Some(TakeoverSource::Keyboard)
+                }
+            }
+            _ => None,
+        };
+        source.map(|source| TakeoverEvent {
+            mono_us: now,
+            source,
+        })
+    }
+}
+
 fn spawn_evdev_monitor(
     clock: SessionClock,
     synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
-    let mut devices: Vec<EvdevDevice> = evdev::enumerate()
+    let mut devices: Vec<(EvdevDevice, EvdevMonitorState)> = evdev::enumerate()
         .map(|(_, dev)| dev)
-        .filter(|dev| dev.supported_keys().is_some() || dev.supported_relative_axes().is_some())
+        .filter(|dev| dev.input_id().bus_type() != BusType::BUS_VIRTUAL)
+        .filter(|dev| {
+            dev.supported_keys().is_some()
+                || dev.supported_relative_axes().is_some()
+                || dev.supported_absolute_axes().is_some()
+        })
+        .map(|dev| {
+            let _ = dev.set_nonblocking(true);
+            (dev, EvdevMonitorState::new())
+        })
         .collect();
-    for dev in &mut devices {
-        let _ = dev.set_nonblocking(true);
-    }
 
     thread::Builder::new()
         .name("deskdive-wayland-evdev".to_string())
         .spawn(move || {
+            let mut seen_disarm_gen = disarm_gen.load(Ordering::Acquire);
             while !stop.load(Ordering::Acquire) {
+                let is_armed = armed.load(Ordering::Acquire);
+                let cur_gen = disarm_gen.load(Ordering::Acquire);
+                let disarmed_since_poll = cur_gen != seen_disarm_gen;
+                seen_disarm_gen = cur_gen;
                 let mut any_event = false;
-                for dev in &mut devices {
+                for (dev, state) in &mut devices {
+                    if !is_armed || disarmed_since_poll {
+                        state.filter.reset();
+                    }
                     if let Ok(events) = dev.fetch_events() {
                         for ev in events {
                             any_event = true;
-                            let src = match ev.destructure() {
-                                EventSummary::Key(_, _, 1) => Some(TakeoverSource::Keyboard),
-                                EventSummary::RelativeAxis(_, _, _)
-                                | EventSummary::AbsoluteAxis(_, _, _) => {
-                                    Some(TakeoverSource::Mouse)
-                                }
-                                _ => None,
-                            };
-                            if let Some(source) = src {
-                                let now = clock.now_us();
-                                if now > synthetic_until_us.load(Ordering::Acquire) {
-                                    let _ = tx.send(TakeoverEvent {
-                                        mono_us: now,
-                                        source,
-                                    });
-                                }
+                            if let Some(takeover) =
+                                state.handle_event(ev, &clock, &synthetic_until_us, is_armed)
+                            {
+                                let _ = tx.send(takeover);
                             }
                         }
                     }

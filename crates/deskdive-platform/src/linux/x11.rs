@@ -10,7 +10,8 @@ use crate::vision::{RawFrame, RawPixelFormat};
 use deskdive_core::{
     Action, ActiveWindowInfo, CaptureRequest, CaptureTimestamp, HoldInputs, InputCommand,
     InputOutcome, MouseButton, PixelRect, PositionSource, ReleaseOutcome, SessionClock,
-    TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource, Target, ViewportTransform,
+    TakeoverDeadbandFilter, TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource,
+    Target, ViewportTransform,
 };
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -405,6 +406,9 @@ pub struct X11Input {
     held_keycodes: Mutex<HashSet<u8>>,
     held_buttons: Mutex<HashSet<u8>>,
     synthetic_until_us: Arc<AtomicU64>,
+    synthetic_esc_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
     takeover_tx: TakeoverSender,
     stop: Arc<AtomicBool>,
     monitor_thread: Option<JoinHandle<()>>,
@@ -420,10 +424,16 @@ impl X11Input {
 
         let (takeover_tx, _) = TakeoverReceiver::channel(64);
         let synthetic_until_us = Arc::new(AtomicU64::new(0));
+        let synthetic_esc_until_us = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(true));
+        let disarm_gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_thread = spawn_xinput_monitor(
             clock.clone(),
             Arc::clone(&synthetic_until_us),
+            Arc::clone(&synthetic_esc_until_us),
+            Arc::clone(&armed),
+            Arc::clone(&disarm_gen),
             takeover_tx.clone(),
             Arc::clone(&stop),
         );
@@ -434,11 +444,21 @@ impl X11Input {
             held_keycodes: Mutex::new(HashSet::new()),
             held_buttons: Mutex::new(HashSet::new()),
             synthetic_until_us,
+            synthetic_esc_until_us,
+            armed,
+            disarm_gen,
             takeover_tx,
             stop,
             monitor_thread,
             clock,
         })
+    }
+
+    pub fn set_takeover_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Release);
+        if !armed {
+            self.disarm_gen.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     fn mark_synthetic_window(&self, duration_us: u64) {
@@ -473,8 +493,7 @@ impl X11Input {
         let to_screen_xy = |target: &Target| -> Result<(i16, i16), InputOutcome> {
             match target {
                 Target::Point(pt) => {
-                    let px = vt.virtual_x + (pt.x * f64::from(vt.width)).round() as i32;
-                    let py = vt.virtual_y + (pt.y * f64::from(vt.height)).round() as i32;
+                    let (px, py) = vt.project_physical_point(*pt);
                     Ok((
                         i16::try_from(px).unwrap_or(0),
                         i16::try_from(py).unwrap_or(0),
@@ -569,6 +588,12 @@ impl X11Input {
                         reason: format!("unmapped X11 key chord: {chord:?}"),
                     };
                 }
+                if lookup_keycode(&conn, 0xFF1B).is_some_and(|esc| keycodes.contains(&esc)) {
+                    self.synthetic_esc_until_us.store(
+                        self.clock.now_us().saturating_add(45_000),
+                        Ordering::Release,
+                    );
+                }
                 for &kc in &keycodes {
                     if let Ok(mut held) = self.held_keycodes.lock() {
                         held.insert(kc);
@@ -597,6 +622,12 @@ impl X11Input {
                     }
                     chord.extend(keys.iter().cloned());
                     let keycodes = resolve_chord_keycodes(&conn, &chord);
+                    if lookup_keycode(&conn, 0xFF1B).is_some_and(|esc| keycodes.contains(&esc)) {
+                        self.synthetic_esc_until_us.store(
+                            self.clock.now_us().saturating_add(45_000),
+                            Ordering::Release,
+                        );
+                    }
                     for kc in keycodes {
                         if let Ok(mut held) = self.held_keycodes.lock() {
                             held.insert(kc);
@@ -607,8 +638,7 @@ impl X11Input {
                     }
                 }
                 HoldInputs::Button { button, anchor } => {
-                    let px = vt.virtual_x + (anchor.x * f64::from(vt.width)).round() as i32;
-                    let py = vt.virtual_y + (anchor.y * f64::from(vt.height)).round() as i32;
+                    let (px, py) = vt.project_physical_point(*anchor);
                     let _ = xtest_motion(
                         &conn,
                         root,
@@ -626,16 +656,12 @@ impl X11Input {
             },
             Action::Release | Action::ReleaseAll => {
                 drop(conn);
-                let rel = self.emergency_release();
-                return if rel.held_after == 0 {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
+                let rel = if matches!(cmd.action, Action::Release) {
+                    self.release_owned_holds()
                 } else {
-                    InputOutcome::Uncertain {
-                        reason: rel.error.unwrap_or_else(|| "release failed".to_string()),
-                    }
+                    self.emergency_release()
                 };
+                return rel.into_input_outcome();
             }
             Action::Wait { duration } => {
                 std::thread::sleep(*duration);
@@ -649,9 +675,7 @@ impl X11Input {
         }
     }
 
-    /// Releases every synthetically held key and mouse button over an independent X11
-    /// connection — never waits on capture, AX, or UI locks (`B1 <= 100 ms & held_after = 0`).
-    pub fn emergency_release(&self) -> ReleaseOutcome {
+    fn release_inputs(&self, sweep_modifiers: bool) -> ReleaseOutcome {
         let started = Instant::now();
         let conn_guard = self.release_conn.lock();
         let Ok(conn) = conn_guard else {
@@ -680,10 +704,12 @@ impl X11Input {
                 let _ = xtest_key(&conn, root, kc, false);
             }
         }
-        // Defensive release of common modifier keycodes if held.
-        for sym in [0xFFE1u32, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB] {
-            if let Some(kc) = lookup_keycode(&conn, sym) {
-                let _ = xtest_key(&conn, root, kc, false);
+        if sweep_modifiers {
+            // Defensive release of common modifier keycodes if held.
+            for sym in [0xFFE1u32, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB] {
+                if let Some(kc) = lookup_keycode(&conn, sym) {
+                    let _ = xtest_key(&conn, root, kc, false);
+                }
             }
         }
         let flush_err = conn.flush().err().map(|e| e.to_string());
@@ -692,6 +718,16 @@ impl X11Input {
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             error: flush_err,
         }
+    }
+
+    pub fn release_owned_holds(&self) -> ReleaseOutcome {
+        self.release_inputs(false)
+    }
+
+    /// Releases every synthetically held key and mouse button over an independent X11
+    /// connection — never waits on capture, AX, or UI locks (`B1 <= 100 ms & held_after = 0`).
+    pub fn emergency_release(&self) -> ReleaseOutcome {
+        self.release_inputs(true)
     }
 
     pub fn subscribe_takeover(&self) -> TakeoverReceiver {
@@ -711,6 +747,9 @@ impl Drop for X11Input {
 fn spawn_xinput_monitor(
     clock: SessionClock,
     synthetic_until_us: Arc<AtomicU64>,
+    synthetic_esc_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    disarm_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
@@ -725,33 +764,98 @@ fn spawn_xinput_monitor(
                 | xinput::XIEventMask::RAW_MOTION,
         ],
     }];
+    let esc_keycode = lookup_keycode(&conn, 0xFF1B);
     conn.xinput_xi_select_events(root, &masks).ok()?;
     conn.flush().ok()?;
 
     thread::Builder::new()
         .name("deskdive-x11-takeover".to_string())
         .spawn(move || {
+            let mut filter = TakeoverDeadbandFilter::new(12);
+            let mut seen_disarm_gen = disarm_gen.load(Ordering::Acquire);
+            let query_ptr = || {
+                conn.query_pointer(root)
+                    .ok()
+                    .and_then(|c| c.reply().ok())
+                    .map(|r| (i32::from(r.root_x), i32::from(r.root_y)))
+            };
             while !stop.load(Ordering::Acquire) {
+                let is_armed = armed.load(Ordering::Acquire);
+                let cur_gen = disarm_gen.load(Ordering::Acquire);
+                if cur_gen != seen_disarm_gen {
+                    seen_disarm_gen = cur_gen;
+                    filter.reset();
+                }
                 match conn.poll_for_event() {
                     Ok(Some(ev)) => {
+                        let now = clock.now_us();
+                        let is_synthetic = now <= synthetic_until_us.load(Ordering::Acquire);
                         let source = match ev {
-                            Event::XinputRawKeyPress(_) => Some(TakeoverSource::Keyboard),
-                            Event::XinputRawButtonPress(_) | Event::XinputRawMotion(_) => {
-                                Some(TakeoverSource::Mouse)
+                            Event::XinputRawKeyPress(kp) => {
+                                let is_esc =
+                                    esc_keycode.is_some_and(|kc| kp.detail == u32::from(kc));
+                                if is_esc {
+                                    let synth_esc =
+                                        now <= synthetic_esc_until_us.load(Ordering::Acquire);
+                                    if !synth_esc && filter.on_escape_press(now) {
+                                        Some(TakeoverSource::Hotkey)
+                                    } else if !is_armed {
+                                        filter.reset();
+                                        None
+                                    } else {
+                                        (!synth_esc).then_some(TakeoverSource::Keyboard)
+                                    }
+                                } else if !is_armed {
+                                    filter.reset();
+                                    None
+                                } else {
+                                    (!is_synthetic).then_some(TakeoverSource::Keyboard)
+                                }
+                            }
+                            Event::XinputRawMotion(_) => {
+                                if !is_armed {
+                                    filter.reset();
+                                    None
+                                } else if let Some((rx, ry)) = query_ptr() {
+                                    if is_synthetic {
+                                        filter.reseed_abs_origin(rx, ry);
+                                        None
+                                    } else {
+                                        filter
+                                            .on_abs_position(rx, ry)
+                                            .then_some(TakeoverSource::Mouse)
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            Event::XinputRawButtonPress(_) => {
+                                if !is_armed {
+                                    filter.reset();
+                                    None
+                                } else {
+                                    (!is_synthetic).then_some(TakeoverSource::Mouse)
+                                }
                             }
                             _ => None,
                         };
-                        if let Some(src) = source {
-                            let now = clock.now_us();
-                            if now > synthetic_until_us.load(Ordering::Acquire) {
-                                let _ = tx.send(TakeoverEvent {
-                                    mono_us: now,
-                                    source: src,
-                                });
-                            }
+                        if let Some(source) = source {
+                            let _ = tx.send(TakeoverEvent {
+                                mono_us: now,
+                                source,
+                            });
                         }
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(8)),
+                    Ok(None) => {
+                        if !is_armed {
+                            filter.reset();
+                        } else if clock.now_us() <= synthetic_until_us.load(Ordering::Acquire)
+                            && let Some((rx, ry)) = query_ptr()
+                        {
+                            filter.reseed_abs_origin(rx, ry);
+                        }
+                        thread::sleep(Duration::from_millis(8));
+                    }
                     Err(_) => break,
                 }
             }

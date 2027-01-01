@@ -82,6 +82,51 @@ pub struct ViewportTransform {
     pub scale_factor: f64,
 }
 
+fn project_axis(u: f64, span: u32) -> u32 {
+    let s = span.max(1);
+    let clamped = if u.is_finite() {
+        u.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    ((clamped * f64::from(s)).floor() as u32).min(s - 1)
+}
+
+impl ViewportTransform {
+    /// Effective logical dimensions (`width / scale`, `height / scale`), clamped `>= 1`.
+    pub fn logical_size(&self) -> (u32, u32) {
+        let s = if self.scale_factor.is_finite() && self.scale_factor >= 1.0 {
+            self.scale_factor
+        } else {
+            1.0
+        };
+        let lw = ((f64::from(self.width.max(1)) / s).floor() as u32).max(1);
+        let lh = ((f64::from(self.height.max(1)) / s).floor() as u32).max(1);
+        (lw, lh)
+    }
+
+    /// Projects normalized `[0, 1]^2` into clamped OS logical display coordinates
+    /// `[virtual_x, virtual_x + lw - 1] x [virtual_y, virtual_y + lh - 1]` (P5).
+    pub fn project_logical_point(&self, pt: crate::boundaries::NormalizedPoint) -> (f64, f64) {
+        let (lw, lh) = self.logical_size();
+        (
+            f64::from(self.virtual_x) + f64::from(project_axis(pt.x, lw)),
+            f64::from(self.virtual_y) + f64::from(project_axis(pt.y, lh)),
+        )
+    }
+
+    /// Projects normalized `[0, 1]^2` into clamped OS physical pixel coordinates
+    /// `[virtual_x, virtual_x + width - 1] x [virtual_y, virtual_y + height - 1]` (P5).
+    pub fn project_physical_point(&self, pt: crate::boundaries::NormalizedPoint) -> (i32, i32) {
+        (
+            self.virtual_x
+                .saturating_add(project_axis(pt.x, self.width) as i32),
+            self.virtual_y
+                .saturating_add(project_axis(pt.y, self.height) as i32),
+        )
+    }
+}
+
 /// Content-addressed encoded image artifact shared across consumers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncodedImage {

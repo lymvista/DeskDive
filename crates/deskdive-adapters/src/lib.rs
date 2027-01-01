@@ -29,7 +29,7 @@ pub use duplex_session::{
 };
 pub use ipc::{
     IpcCommand, IpcReply, IpcStopListener, default_ipc_endpoint, send_ipc_command,
-    start_ipc_stop_listener,
+    start_ipc_control_listener, start_ipc_stop_listener,
 };
 pub use mcp::{
     DeskDiveMcpServer, HaltAudioCallback, McpRuntimeContext, OverlayCallback,
@@ -54,5 +54,6 @@ pub use tool_codec::{
 };
 pub use turn_client::{
     ChatCompletionsAdapter, ChatCompletionsConfig, GenaiAdapter, GenaiConfig, GenaiProviderKind,
-    TurnEventStream, TurnStream, normalize_chat_completions_url, normalize_trailing_slash,
+    ProviderAuthProbe, TurnEventStream, TurnStream, normalize_chat_completions_url,
+    normalize_trailing_slash, probe_provider_auth,
 };

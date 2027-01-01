@@ -419,6 +419,20 @@ pub struct ReleaseOutcome {
     pub error: Option<String>,
 }
 
+impl ReleaseOutcome {
+    pub fn into_input_outcome(self) -> InputOutcome {
+        if self.held_after == 0 && self.error.is_none() {
+            InputOutcome::Applied {
+                partial_count: None,
+            }
+        } else {
+            InputOutcome::Uncertain {
+                reason: self.error.unwrap_or_else(|| "release failed".to_string()),
+            }
+        }
+    }
+}
+
 /// Physical operator takeover trigger source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -433,6 +447,89 @@ pub enum TakeoverSource {
 pub struct TakeoverEvent {
     pub mono_us: u64,
     pub source: TakeoverSource,
+}
+
+/// Pure deadband, touchpad contact-reset, and double-Escape detector (P6).
+#[derive(Clone, Debug)]
+pub struct TakeoverDeadbandFilter {
+    threshold: i64,
+    double_escape_window_us: u64,
+    acc_x: i64,
+    acc_y: i64,
+    last_abs: Option<(i32, i32)>,
+    contact_count: u8,
+    last_esc_us: Option<u64>,
+}
+
+impl TakeoverDeadbandFilter {
+    pub const fn new(threshold: i64) -> Self {
+        Self {
+            threshold: if threshold > 0 { threshold } else { 1 },
+            double_escape_window_us: 600_000,
+            acc_x: 0,
+            acc_y: 0,
+            last_abs: None,
+            contact_count: 0,
+            last_esc_us: None,
+        }
+    }
+
+    pub fn on_rel_motion(&mut self, dx: i64, dy: i64) -> bool {
+        self.acc_x = self.acc_x.saturating_add(dx);
+        self.acc_y = self.acc_y.saturating_add(dy);
+        if self
+            .acc_x
+            .saturating_abs()
+            .saturating_add(self.acc_y.saturating_abs())
+            >= self.threshold
+        {
+            self.acc_x = 0;
+            self.acc_y = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_abs_position(&mut self, x: i32, y: i32) -> bool {
+        match self.last_abs.replace((x, y)) {
+            None => false,
+            Some((px, py)) => {
+                self.on_rel_motion(i64::from(x) - i64::from(px), i64::from(y) - i64::from(py))
+            }
+        }
+    }
+
+    /// Updates the absolute pointer baseline without clearing accumulated
+    /// human deadband displacement (self-tagged synthetic warps, P6).
+    pub fn reseed_abs_origin(&mut self, x: i32, y: i32) {
+        self.last_abs = Some((x, y));
+    }
+
+    pub fn on_contact_change(&mut self, contacts: u8) {
+        if contacts != self.contact_count {
+            self.contact_count = contacts;
+            self.reset();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.acc_x = 0;
+        self.acc_y = 0;
+        self.last_abs = None;
+    }
+
+    pub fn on_escape_press(&mut self, mono_us: u64) -> bool {
+        if let Some(prev) = self.last_esc_us
+            && mono_us.saturating_sub(prev) <= self.double_escape_window_us
+        {
+            self.last_esc_us = None;
+            true
+        } else {
+            self.last_esc_us = Some(mono_us);
+            false
+        }
+    }
 }
 
 /// Broadcast sender for physical takeover events.
@@ -478,7 +575,14 @@ impl TakeoverReceiver {
 pub trait DesktopInput: Send + Sync {
     fn inject(&self, cmd: InputCommand) -> InputOutcome;
     fn emergency_release(&self) -> ReleaseOutcome;
+    /// Releases only inputs synthetically held by DeskDive (for normal Hold expiry / Release),
+    /// leaving user-preheld OS keys/buttons untouched (P1).
+    fn release_owned_holds(&self) -> ReleaseOutcome {
+        self.emergency_release()
+    }
     fn subscribe_takeover(&self) -> TakeoverReceiver;
+    /// Synchronizes whether physical takeover deadband monitoring is armed (P6).
+    fn set_takeover_armed(&self, _armed: bool) {}
 }
 
 /// Capture parameters for [`DesktopPerception::capture`].

@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive"
-version = "0.6.0-rc1"
+version = "0.6.0-rc2"
 dependencies = [
  "cc",
  "clap",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive-adapters"
-version = "0.6.0-rc1"
+version = "0.6.0-rc2"
 dependencies = [
  "deskdive-core",
  "directories",
@@ -1235,7 +1235,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive-core"
-version = "0.6.0-rc1"
+version = "0.6.0-rc2"
 dependencies = [
  "futures-core",
  "serde",
@@ -1246,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "deskdive-platform"
-version = "0.6.0-rc1"
+version = "0.6.0-rc2"
 dependencies = [
  "aec3",
  "ashpd",

@@ -1,6 +1,6 @@
 # CLI reference
 
-DeskDive exposes 11 subcommands from a single native Rust binary.
+DeskDive exposes 12 subcommands from a single native Rust binary.
 
 ## Global flags
 
@@ -26,7 +26,8 @@ DeskDive exposes 11 subcommands from a single native Rust binary.
 | `deskdive connect <HOST>` | Register DeskDive stdio MCP in a host config (`claude-code`, `codex`, `gemini-cli`, `opencode`, `cursor`, `antigravity`, `github-copilot`; `--host-config <PATH>`). |
 | `deskdive disconnect <HOST>` | Remove DeskDive's managed stdio MCP entry from a host config. |
 | `deskdive stop` | Stop an active session over local IPC and release held inputs. |
-| `deskdive doctor [--auth]` | Inspect config, credentials, display, audio, accessibility, and system `ffmpeg` (`--auth` probes configured endpoints). |
+| `deskdive resume` | Locally rearm a paused DeskDive session over local IPC. |
+| `deskdive doctor [--auth]` | Inspect config, credentials, display, audio, accessibility, and system `ffmpeg` (`--auth` runs bounded HTTP/WebSocket endpoint probes without printing secrets). |
 | `deskdive self-check` | Run offline local capture, overlay, and input-release self-check. |
 | `deskdive record` | Record desktop frames to MP4 via system `ffmpeg` (`-o`, `--duration-secs`, `--fps`, `--observation-json`). |
 

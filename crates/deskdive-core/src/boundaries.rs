@@ -67,6 +67,30 @@ impl UserBoundaries {
             .any(|pattern| pattern.eq_ignore_ascii_case(app_id))
     }
 
+    /// Returns `true` when `private_apps` is non-empty and the window matches a private app
+    /// (by `app_id` or case-insensitive `title` substring), OR when `app_id` is unavailable
+    /// (fail-closed so unattributed multi-app/title-only captures cannot leak private apps).
+    pub fn is_window_private(&self, win: Option<&ActiveWindowInfo>) -> bool {
+        if self.private_apps.is_empty() {
+            return false;
+        }
+        let Some(w) = win else {
+            return true;
+        };
+        let Some(app) = w.app_id.as_deref().filter(|a| !a.trim().is_empty()) else {
+            return true;
+        };
+        if self.is_private_app(app) {
+            return true;
+        }
+        w.title.as_deref().is_some_and(|t| {
+            let lower = t.to_ascii_lowercase();
+            self.private_apps
+                .iter()
+                .any(|p| !p.is_empty() && lower.contains(&p.to_ascii_lowercase()))
+        })
+    }
+
     pub fn is_blocked_app(&self, app_id: &str) -> bool {
         self.blocked_apps
             .iter()

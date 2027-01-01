@@ -1,13 +1,14 @@
 //! macOS CoreGraphics (`cidre::cg`) input injection + `CGEventTap` physical takeover
 //! monitor + isolated `emergency_release` (`B1 <= 100 ms & held_after = 0`).
 
-use cidre::{cf, cg};
+use cidre::{arc, cf, cg};
 use deskdive_core::{
     Action, HoldInputs, InputCommand, InputOutcome, MouseButton, ReleaseOutcome, SessionClock,
-    TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource, Target, ViewportTransform,
+    TakeoverDeadbandFilter, TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource,
+    Target, ViewportTransform,
 };
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -25,32 +26,41 @@ unsafe extern "C" {
 pub struct MacOsInput {
     held_keycodes: Mutex<HashSet<cg::KeyCode>>,
     held_buttons: Mutex<HashSet<MouseButton>>,
-    synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    filter: Arc<Mutex<TakeoverDeadbandFilter>>,
     takeover_tx: TakeoverSender,
     stop: Arc<AtomicBool>,
     monitor_thread: Option<JoinHandle<()>>,
-    clock: SessionClock,
 }
 
 impl MacOsInput {
     pub fn new(clock: SessionClock) -> Self {
         let (takeover_tx, _) = TakeoverReceiver::channel(64);
-        let synthetic_until_us = Arc::new(AtomicU64::new(0));
+        let armed = Arc::new(AtomicBool::new(true));
+        let filter = Arc::new(Mutex::new(TakeoverDeadbandFilter::new(12)));
         let stop = Arc::new(AtomicBool::new(false));
         let monitor_thread = spawn_cg_takeover_monitor(
-            clock.clone(),
-            Arc::clone(&synthetic_until_us),
+            clock,
+            Arc::clone(&armed),
+            Arc::clone(&filter),
             takeover_tx.clone(),
             Arc::clone(&stop),
         );
         Self {
             held_keycodes: Mutex::new(HashSet::new()),
             held_buttons: Mutex::new(HashSet::new()),
-            synthetic_until_us,
+            armed,
+            filter,
             takeover_tx,
             stop,
             monitor_thread,
-            clock,
+        }
+    }
+
+    pub fn set_takeover_armed(&self, armed: bool) {
+        self.armed.store(armed, Ordering::Release);
+        if !armed && let Ok(mut filter) = self.filter.lock() {
+            filter.reset();
         }
     }
 
@@ -74,8 +84,7 @@ impl MacOsInput {
         let to_cg_point = |target: &Target| -> Result<cg::Point, InputOutcome> {
             match target {
                 Target::Point(pt) => {
-                    let px = f64::from(vt.virtual_x) + pt.x * f64::from(vt.width);
-                    let py = f64::from(vt.virtual_y) + pt.y * f64::from(vt.height);
+                    let (px, py) = vt.project_logical_point(*pt);
                     Ok(cg::Point { x: px, y: py })
                 }
                 Target::Query(_) | Target::Node(_) => Err(InputOutcome::Rejected {
@@ -83,11 +92,6 @@ impl MacOsInput {
                 }),
             }
         };
-
-        self.synthetic_until_us.store(
-            self.clock.now_us().saturating_add(45_000),
-            Ordering::Release,
-        );
 
         match &cmd.action {
             Action::Move { target } => {
@@ -136,104 +140,56 @@ impl MacOsInput {
                 if let Ok(pt) = to_cg_point(target) {
                     post_mouse(cg::EventType::MOUSE_MOVED, pt, cg::MouseButton::Left);
                 }
-                if let Some(mut ev) = cg::Event::wheel_1(None, cg::ScrollEventUnit::Line, -*delta) {
-                    ev.set_field_i64(
-                        cg::EventField::EVENT_SOURCE_USER_DATA,
-                        DESKDIVE_MAC_SOURCE_TAG,
-                    );
-                    ev.post(cg::EventTapLocation::Hid);
+                if let Some(ev) = cg::Event::wheel_1(None, cg::ScrollEventUnit::Line, -*delta) {
+                    tag_and_post(ev);
                 }
             }
             Action::Key { chord } => {
-                let mut codes = Vec::with_capacity(chord.len());
-                for token in chord {
-                    match key_name_to_macos_keycode(token) {
-                        Some(kc) => codes.push(kc),
-                        None => {
-                            return InputOutcome::Rejected {
-                                reason: format!("unmapped macOS key token '{token}'"),
-                            };
-                        }
-                    }
-                }
-                if let Ok(mut held) = self.held_keycodes.lock() {
-                    for &kc in &codes {
-                        held.insert(kc);
-                    }
-                }
-                for &kc in &codes {
-                    post_key(kc, true);
-                }
-                for &kc in codes.iter().rev() {
-                    post_key(kc, false);
-                }
-                if let Ok(mut held) = self.held_keycodes.lock() {
-                    for &kc in &codes {
-                        held.remove(&kc);
-                    }
-                }
+                let (codes, flags) = match resolve_macos_chord(chord.iter().map(String::as_str)) {
+                    Ok(v) => v,
+                    Err(reason) => return InputOutcome::Rejected { reason },
+                };
+                self.post_chord(&codes, flags, true);
             }
             Action::Text { value } => {
-                let utf16: Vec<u16> = value.encode_utf16().collect();
-                for chunk in utf16.chunks(16) {
-                    if let Some(mut down) = cg::Event::keyboard(None, 0, true) {
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(
-                                &mut *down,
-                                chunk.len(),
-                                chunk.as_ptr(),
-                            );
-                        }
-                        down.set_field_i64(
-                            cg::EventField::EVENT_SOURCE_USER_DATA,
-                            DESKDIVE_MAC_SOURCE_TAG,
-                        );
-                        down.post(cg::EventTapLocation::Hid);
+                let mut chars = value.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
                     }
-                    if let Some(mut up) = cg::Event::keyboard(None, 0, false) {
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(&mut *up, chunk.len(), chunk.as_ptr());
+                    let mut utf16 = [0u16; 2];
+                    let slice = ch.encode_utf16(&mut utf16);
+                    if let Some((kc, needs_shift)) = char_to_macos_key(ch) {
+                        let flags = needs_shift.then_some(cg::EventFlags::SHIFT);
+                        if needs_shift {
+                            post_key_event(0x38, true, None, None);
                         }
-                        up.set_field_i64(
-                            cg::EventField::EVENT_SOURCE_USER_DATA,
-                            DESKDIVE_MAC_SOURCE_TAG,
-                        );
-                        up.post(cg::EventTapLocation::Hid);
+                        post_key_event(kc, true, flags, Some(slice));
+                        post_key_event(kc, false, flags, Some(slice));
+                        if needs_shift {
+                            post_key_event(0x38, false, None, None);
+                        }
+                    } else {
+                        post_key_event(0, true, None, Some(slice));
+                        post_key_event(0, false, None, Some(slice));
                     }
                 }
             }
             Action::Hold { inputs, .. } => match inputs {
                 HoldInputs::Keys { keys, modifier } => {
-                    let mut codes = Vec::new();
-                    if let Some(m) = modifier
-                        && let Some(kc) = key_name_to_macos_keycode(m)
-                    {
-                        codes.push(kc);
-                    }
-                    for k in keys {
-                        if let Some(kc) = key_name_to_macos_keycode(k) {
-                            codes.push(kc);
-                        }
-                    }
-                    if codes.is_empty() {
-                        return InputOutcome::Rejected {
-                            reason: "unmapped macOS hold keys".to_string(),
-                        };
-                    }
-                    if let Ok(mut held) = self.held_keycodes.lock() {
-                        for &kc in &codes {
-                            held.insert(kc);
-                        }
-                    }
-                    for kc in codes {
-                        post_key(kc, true);
-                    }
+                    let tokens = modifier
+                        .iter()
+                        .map(String::as_str)
+                        .chain(keys.iter().map(String::as_str));
+                    let (codes, flags) = match resolve_macos_chord(tokens) {
+                        Ok(v) => v,
+                        Err(reason) => return InputOutcome::Rejected { reason },
+                    };
+                    self.post_chord(&codes, flags, false);
                 }
                 HoldInputs::Button { button, anchor } => {
-                    let pt = cg::Point {
-                        x: f64::from(vt.virtual_x) + anchor.x * f64::from(vt.width),
-                        y: f64::from(vt.virtual_y) + anchor.y * f64::from(vt.height),
-                    };
+                    let (px, py) = vt.project_logical_point(*anchor);
+                    let pt = cg::Point { x: px, y: py };
                     let (down, _, cg_btn) = cg_mouse(*button);
                     if let Ok(mut held) = self.held_buttons.lock() {
                         held.insert(*button);
@@ -242,16 +198,12 @@ impl MacOsInput {
                 }
             },
             Action::Release | Action::ReleaseAll => {
-                let rel = self.emergency_release();
-                return if rel.held_after == 0 {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
+                let rel = if matches!(cmd.action, Action::Release) {
+                    self.release_owned_holds()
                 } else {
-                    InputOutcome::Uncertain {
-                        reason: rel.error.unwrap_or_else(|| "release failed".to_string()),
-                    }
+                    self.emergency_release()
                 };
+                return rel.into_input_outcome();
             }
             Action::Wait { duration } => {
                 thread::sleep(*duration);
@@ -264,13 +216,29 @@ impl MacOsInput {
         }
     }
 
-    pub fn emergency_release(&self) -> ReleaseOutcome {
-        let started = Instant::now();
-        self.synthetic_until_us.store(
-            self.clock.now_us().saturating_add(30_000),
-            Ordering::Release,
-        );
+    fn post_chord(&self, codes: &[cg::KeyCode], flags: cg::EventFlags, release: bool) {
+        if let Ok(mut held) = self.held_keycodes.lock() {
+            held.extend(codes.iter().copied());
+        }
+        for &kc in codes {
+            let f = (!is_modifier_keycode(kc)).then_some(flags);
+            post_key_event(kc, true, f, None);
+        }
+        if release {
+            for &kc in codes.iter().rev() {
+                let f = (!is_modifier_keycode(kc)).then_some(flags);
+                post_key_event(kc, false, f, None);
+            }
+            if let Ok(mut held) = self.held_keycodes.lock() {
+                for &kc in codes {
+                    held.remove(&kc);
+                }
+            }
+        }
+    }
 
+    fn release_inputs(&self, sweep_modifiers: bool) -> ReleaseOutcome {
+        let started = Instant::now();
         let pt = cg::Point { x: 0.0, y: 0.0 };
         if let Ok(mut held) = self.held_buttons.lock() {
             for btn in held.drain() {
@@ -280,12 +248,14 @@ impl MacOsInput {
         }
         if let Ok(mut held) = self.held_keycodes.lock() {
             for kc in held.drain() {
-                post_key(kc, false);
+                post_key_event(kc, false, None, None);
             }
         }
-        // Defensive release of macOS modifier keycodes (Cmd/Shift/Opt/Ctrl).
-        for kc in [54u16, 55, 56, 58, 59, 60, 61, 62] {
-            post_key(kc, false);
+        if sweep_modifiers {
+            // Defensive release of macOS modifier keycodes (Cmd/Shift/Opt/Ctrl).
+            for kc in [54u16, 55, 56, 58, 59, 60, 61, 62] {
+                post_key_event(kc, false, None, None);
+            }
         }
 
         let held_after = self.held_buttons.lock().map_or(0, |g| g.len() as u32)
@@ -295,6 +265,14 @@ impl MacOsInput {
             elapsed_ms: started.elapsed().as_millis() as u64,
             error: None,
         }
+    }
+
+    pub fn release_owned_holds(&self) -> ReleaseOutcome {
+        self.release_inputs(false)
+    }
+
+    pub fn emergency_release(&self) -> ReleaseOutcome {
+        self.release_inputs(true)
     }
 
     pub fn subscribe_takeover(&self) -> TakeoverReceiver {
@@ -313,7 +291,8 @@ impl Drop for MacOsInput {
 
 struct TapCtx {
     clock: SessionClock,
-    synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    filter: Arc<Mutex<TakeoverDeadbandFilter>>,
     tx: TakeoverSender,
 }
 
@@ -328,19 +307,50 @@ extern "C" fn on_cg_tap_event(
     }
     let ctx = unsafe { &*user_info };
     if event.field_i64(cg::EventField::EVENT_SOURCE_USER_DATA) == DESKDIVE_MAC_SOURCE_TAG {
+        if event_type == cg::EventType::MOUSE_MOVED
+            && let Ok(mut filter) = ctx.filter.lock()
+        {
+            let loc = event.location();
+            filter.reseed_abs_origin(loc.x.round() as i32, loc.y.round() as i32);
+        }
         return Some(event);
     }
     let now = ctx.clock.now_us();
-    if now <= ctx.synthetic_until_us.load(Ordering::Acquire) {
-        return Some(event);
-    }
+    let is_armed = ctx.armed.load(Ordering::Acquire);
     let source = if event_type == cg::EventType::KEY_DOWN {
-        Some(TakeoverSource::Keyboard)
+        let keycode = event.field_i64(cg::EventField::KEYBOARD_EVENT_KEYCODE);
+        if keycode == 0x35
+            && ctx
+                .filter
+                .lock()
+                .is_ok_and(|mut filter| filter.on_escape_press(now))
+        {
+            Some(TakeoverSource::Hotkey)
+        } else if is_armed {
+            Some(TakeoverSource::Keyboard)
+        } else {
+            if let Ok(mut filter) = ctx.filter.lock() {
+                filter.reset();
+            }
+            None
+        }
+    } else if !is_armed {
+        if let Ok(mut filter) = ctx.filter.lock() {
+            filter.reset();
+        }
+        None
     } else if event_type == cg::EventType::LEFT_MOUSE_DOWN
         || event_type == cg::EventType::RIGHT_MOUSE_DOWN
-        || event_type == cg::EventType::MOUSE_MOVED
     {
         Some(TakeoverSource::Mouse)
+    } else if event_type == cg::EventType::MOUSE_MOVED {
+        let loc = event.location();
+        ctx.filter
+            .lock()
+            .is_ok_and(|mut filter| {
+                filter.on_abs_position(loc.x.round() as i32, loc.y.round() as i32)
+            })
+            .then_some(TakeoverSource::Mouse)
     } else {
         None
     };
@@ -355,7 +365,8 @@ extern "C" fn on_cg_tap_event(
 
 fn spawn_cg_takeover_monitor(
     clock: SessionClock,
-    synthetic_until_us: Arc<AtomicU64>,
+    armed: Arc<AtomicBool>,
+    filter: Arc<Mutex<TakeoverDeadbandFilter>>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
@@ -367,7 +378,8 @@ fn spawn_cg_takeover_monitor(
         .spawn(move || {
             let ctx = Box::new(TapCtx {
                 clock,
-                synthetic_until_us,
+                armed,
+                filter,
                 tx,
             });
             let ctx_ptr = Box::into_raw(ctx);
@@ -397,24 +409,76 @@ fn spawn_cg_takeover_monitor(
         .ok()
 }
 
+fn tag_and_post(mut ev: arc::R<cg::Event>) {
+    ev.set_field_i64(
+        cg::EventField::EVENT_SOURCE_USER_DATA,
+        DESKDIVE_MAC_SOURCE_TAG,
+    );
+    ev.post(cg::EventTapLocation::Hid);
+}
+
 fn post_mouse(ev_type: cg::EventType, pt: cg::Point, btn: cg::MouseButton) {
-    if let Some(mut ev) = cg::Event::mouse(None, ev_type, pt, btn) {
-        ev.set_field_i64(
-            cg::EventField::EVENT_SOURCE_USER_DATA,
-            DESKDIVE_MAC_SOURCE_TAG,
-        );
-        ev.post(cg::EventTapLocation::Hid);
+    if let Some(ev) = cg::Event::mouse(None, ev_type, pt, btn) {
+        tag_and_post(ev);
     }
 }
 
-fn post_key(kc: cg::KeyCode, down: bool) {
+fn post_key_event(
+    kc: cg::KeyCode,
+    down: bool,
+    flags: Option<cg::EventFlags>,
+    utf16: Option<&[u16]>,
+) {
     if let Some(mut ev) = cg::Event::keyboard(None, kc, down) {
-        ev.set_field_i64(
-            cg::EventField::EVENT_SOURCE_USER_DATA,
-            DESKDIVE_MAC_SOURCE_TAG,
-        );
-        ev.post(cg::EventTapLocation::Hid);
+        if let Some(f) = flags {
+            ev.set_flags(f);
+        }
+        if let Some(s) = utf16 {
+            unsafe {
+                CGEventKeyboardSetUnicodeString(&mut *ev, s.len(), s.as_ptr());
+            }
+        }
+        tag_and_post(ev);
     }
+}
+
+fn resolve_macos_chord<'a>(
+    tokens: impl IntoIterator<Item = &'a str>,
+) -> Result<(Vec<cg::KeyCode>, cg::EventFlags), String> {
+    let mut codes = Vec::new();
+    let mut needs_shift = false;
+    for token in tokens {
+        let (kc, shift) = key_name_to_macos_key(token)
+            .ok_or_else(|| format!("unmapped macOS key token '{token}'"))?;
+        needs_shift |= shift;
+        codes.push(kc);
+    }
+    if codes.is_empty() {
+        return Err("unmapped macOS key chord".to_string());
+    }
+    if needs_shift && !codes.iter().any(|&kc| kc == 0x38 || kc == 0x3C) {
+        codes.insert(0, 0x38);
+    }
+    let flags = modifier_flags_for_codes(&codes);
+    Ok((codes, flags))
+}
+
+fn is_modifier_keycode(kc: cg::KeyCode) -> bool {
+    matches!(kc, 0x36 | 0x37 | 0x38 | 0x3A | 0x3B | 0x3C | 0x3D | 0x3E)
+}
+
+fn modifier_flags_for_codes(codes: &[cg::KeyCode]) -> cg::EventFlags {
+    let mut flags = cg::EventFlags(0);
+    for &kc in codes {
+        match kc {
+            0x36 | 0x37 => flags |= cg::EventFlags::CMD,
+            0x38 | 0x3C => flags |= cg::EventFlags::SHIFT,
+            0x3A | 0x3D => flags |= cg::EventFlags::ALT,
+            0x3B | 0x3E => flags |= cg::EventFlags::CTRL,
+            _ => {}
+        }
+    }
+    flags
 }
 
 fn cg_mouse(btn: MouseButton) -> (cg::EventType, cg::EventType, cg::MouseButton) {
@@ -437,57 +501,75 @@ fn cg_mouse(btn: MouseButton) -> (cg::EventType, cg::EventType, cg::MouseButton)
     }
 }
 
-fn key_name_to_macos_keycode(key: &str) -> Option<cg::KeyCode> {
-    match key.trim().to_ascii_lowercase().as_str() {
-        "a" => Some(0x00),
-        "s" => Some(0x01),
-        "d" => Some(0x02),
-        "f" => Some(0x03),
-        "h" => Some(0x04),
-        "g" => Some(0x05),
-        "z" => Some(0x06),
-        "x" => Some(0x07),
-        "c" => Some(0x08),
-        "v" => Some(0x09),
-        "b" => Some(0x0B),
-        "q" => Some(0x0C),
-        "w" => Some(0x0D),
-        "e" => Some(0x0E),
-        "r" => Some(0x0F),
-        "y" => Some(0x10),
-        "t" => Some(0x11),
-        "1" => Some(0x12),
-        "2" => Some(0x13),
-        "3" => Some(0x14),
-        "4" => Some(0x15),
-        "6" => Some(0x16),
-        "5" => Some(0x17),
-        "9" => Some(0x19),
-        "7" => Some(0x1A),
-        "8" => Some(0x1C),
-        "0" => Some(0x1D),
-        "o" => Some(0x1F),
-        "u" => Some(0x20),
-        "i" => Some(0x22),
-        "p" => Some(0x23),
-        "return" | "enter" => Some(0x24),
-        "l" => Some(0x25),
-        "j" => Some(0x26),
-        "k" => Some(0x28),
-        "n" => Some(0x2D),
-        "m" => Some(0x2E),
-        "tab" => Some(0x30),
-        "space" => Some(0x31),
-        "backspace" | "delete" => Some(0x33),
-        "escape" | "esc" => Some(0x35),
-        "cmd" | "command" | "super" | "meta" => Some(0x37),
-        "shift" => Some(0x38),
-        "alt" | "option" => Some(0x3A),
-        "ctrl" | "control" => Some(0x3B),
-        "left" => Some(0x7B),
-        "right" => Some(0x7C),
-        "down" => Some(0x7D),
-        "up" => Some(0x7E),
-        _ => None,
+fn char_to_macos_key(ch: char) -> Option<(cg::KeyCode, bool)> {
+    const SHIFTED_PAIRS: &[u8] = b"!1@2#3$4%5^6&7*8(9)0_-+={[}]|\\:;\"'<,>.?/~`";
+    const ANSI_KEYCODES: &[u8; 51] = b"asdfhgzxcv\0bqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `";
+    if !ch.is_ascii() {
+        return None;
     }
+    let b = ch as u8;
+    let (base, shifted) = if b.is_ascii_uppercase() {
+        (b.to_ascii_lowercase(), true)
+    } else if b == b'\r' {
+        (b'\n', false)
+    } else if let Some(pair) = SHIFTED_PAIRS.as_chunks::<2>().0.iter().find(|p| p[0] == b) {
+        (pair[1], true)
+    } else {
+        (b, false)
+    };
+    (base != 0)
+        .then(|| ANSI_KEYCODES.iter().position(|&c| c == base))
+        .flatten()
+        .map(|idx| (idx as cg::KeyCode, shifted))
+}
+
+fn key_name_to_macos_key(key: &str) -> Option<(cg::KeyCode, bool)> {
+    let trimmed = key.trim();
+    if let Some(ch) = single_char(key).or_else(|| single_char(trimmed))
+        && let Some(mapped) = char_to_macos_key(ch)
+    {
+        return Some(mapped);
+    }
+    let kc = match trimmed.to_ascii_lowercase().as_str() {
+        "return" | "enter" => 0x24,
+        "tab" => 0x30,
+        "space" => 0x31,
+        "backspace" => 0x33,
+        "delete" | "forwarddelete" | "forward_delete" | "del" => 0x75,
+        "escape" | "esc" => 0x35,
+        "cmd" | "command" | "super" | "meta" | "win" => 0x37,
+        "rshift" | "rightshift" | "right_shift" => 0x3C,
+        "shift" | "lshift" | "leftshift" | "left_shift" => 0x38,
+        "capslock" | "caps_lock" => 0x39,
+        "alt" | "option" | "lalt" | "opt" => 0x3A,
+        "ctrl" | "control" | "lctrl" => 0x3B,
+        "f1" => 0x7A,
+        "f2" => 0x78,
+        "f3" => 0x63,
+        "f4" => 0x76,
+        "f5" => 0x60,
+        "f6" => 0x61,
+        "f7" => 0x62,
+        "f8" => 0x64,
+        "f9" => 0x65,
+        "f10" => 0x6D,
+        "f11" => 0x67,
+        "f12" => 0x6F,
+        "home" => 0x73,
+        "pageup" | "page_up" | "pgup" => 0x74,
+        "end" => 0x77,
+        "pagedown" | "page_down" | "pgdn" => 0x79,
+        "left" | "arrowleft" => 0x7B,
+        "right" | "arrowright" => 0x7C,
+        "down" | "arrowdown" => 0x7D,
+        "up" | "arrowup" => 0x7E,
+        _ => return None,
+    };
+    Some((kc, false))
+}
+
+fn single_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }

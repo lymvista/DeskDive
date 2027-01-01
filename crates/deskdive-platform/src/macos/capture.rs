@@ -12,11 +12,20 @@ use deskdive_core::{
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+unsafe extern "C" {
+    fn CGDisplayCopyDisplayMode(display: cg::DirectDisplayId) -> *mut std::ffi::c_void;
+    fn CGDisplayModeGetWidth(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeGetHeight(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeGetPixelWidth(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *mut std::ffi::c_void) -> usize;
+    fn CGDisplayModeRelease(mode: *mut std::ffi::c_void);
+}
+
 struct FrameSinkState {
     latest: Option<RawFrame>,
     clock: SessionClock,
     monitor_id: String,
-    scale_factor: f64,
+    logical_width: f64,
     virtual_x: i32,
     virtual_y: i32,
 }
@@ -79,6 +88,7 @@ impl OutputImpl for FrameSink {
                 (st.clock.now_us(), PositionSource::Estimated)
             };
             let active_window = focused_window_info();
+            let scale_factor = (f64::from(width) / st.logical_width).clamp(1.0, 4.0);
             st.latest = Some(RawFrame {
                 width,
                 height,
@@ -96,7 +106,7 @@ impl OutputImpl for FrameSink {
                     virtual_y: st.virtual_y,
                     width,
                     height,
-                    scale_factor: st.scale_factor,
+                    scale_factor,
                 },
                 active_window,
             });
@@ -264,23 +274,22 @@ fn start_sc_stream(
         .recv_timeout(Duration::from_secs(3))
         .map_err(|_| "SCShareableContent timed out (Screen Recording permission?)".to_string())??;
     let displays = content.displays();
-    let display = wanted_monitor
-        .and_then(|w| displays.iter().find(|d| d.display_id().0.to_string() == w))
-        .or_else(|| displays.first())
-        .ok_or_else(|| "no macOS SCDisplay available".to_string())?;
+    let display = match wanted_monitor {
+        Some(w) => displays
+            .iter()
+            .find(|d| d.display_id().0.to_string() == w)
+            .ok_or_else(|| format!("requested macOS display '{w}' not found"))?,
+        None => displays
+            .first()
+            .ok_or_else(|| "no macOS SCDisplay available".to_string())?,
+    };
 
     let display_id = display.display_id();
     let frame_pts = display.frame();
-    let w = (display.width().max(1) as usize) * 2;
-    let h = (display.height().max(1) as usize) * 2;
-    let scale_factor = if frame_pts.size.width > 0.0 {
-        (w as f64 / frame_pts.size.width).clamp(1.0, 4.0)
-    } else {
-        1.0
-    };
 
     let empty_windows = ns::Array::<sc::Window>::new();
     let filter = sc::ContentFilter::with_display_excluding_windows(display, &empty_windows);
+    let (w, h, logical_width) = display_backing_metrics(display_id, display, &filter);
 
     let mut cfg = sc::StreamCfg::new();
     cfg.set_width(w);
@@ -295,7 +304,7 @@ fn start_sc_stream(
         latest: None,
         clock,
         monitor_id: mon_id.clone(),
-        scale_factor,
+        logical_width,
         virtual_x: frame_pts.origin.x as i32,
         virtual_y: frame_pts.origin.y as i32,
     }));
@@ -324,6 +333,63 @@ fn start_sc_stream(
         delegate,
         state,
     })
+}
+
+fn display_backing_metrics(
+    display_id: cg::DirectDisplayId,
+    display: &sc::Display,
+    filter: &sc::ContentFilter,
+) -> (usize, usize, f64) {
+    let frame_pts = display.frame();
+    let logical_w = if frame_pts.size.width > 0.0 {
+        frame_pts.size.width
+    } else {
+        display.width().max(1) as f64
+    };
+    let logical_h = if frame_pts.size.height > 0.0 {
+        frame_pts.size.height
+    } else {
+        display.height().max(1) as f64
+    };
+    let scaled_dims = |scale: f64| {
+        let s = scale.clamp(1.0, 4.0);
+        (
+            (logical_w * s).round().max(1.0) as usize,
+            (logical_h * s).round().max(1.0) as usize,
+            logical_w,
+        )
+    };
+
+    let mode = unsafe { CGDisplayCopyDisplayMode(display_id) };
+    if !mode.is_null() {
+        let mw = unsafe { CGDisplayModeGetWidth(mode) };
+        let mh = unsafe { CGDisplayModeGetHeight(mode) };
+        let pw = unsafe { CGDisplayModeGetPixelWidth(mode) };
+        let ph = unsafe { CGDisplayModeGetPixelHeight(mode) };
+        unsafe { CGDisplayModeRelease(mode) };
+        if pw > 0 && ph > 0 {
+            if mw > 0
+                && mh > 0
+                && (mw != logical_w.round() as usize || mh != logical_h.round() as usize)
+            {
+                return scaled_dims(pw as f64 / mw as f64);
+            }
+            return (pw, ph, logical_w);
+        }
+    }
+
+    if cidre::api::macos_available("14.0") {
+        let scale = f64::from(filter.point_pixel_scale());
+        if scale.is_finite() && scale >= 1.0 {
+            return scaled_dims(scale);
+        }
+    }
+
+    (
+        display.width().max(1) as usize,
+        display.height().max(1) as usize,
+        logical_w,
+    )
 }
 
 struct FrontmostWindow {

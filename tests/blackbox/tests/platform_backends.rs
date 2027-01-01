@@ -11,6 +11,8 @@ use common::{
     sample_observation_json,
 };
 use std::fs;
+use std::thread;
+use std::time::Duration;
 
 fn write_brain_only_config(sb: &TempSandbox, name: &str, base_url: &str) -> std::path::PathBuf {
     sb.write(
@@ -506,6 +508,131 @@ fn update_block_semantic_action_and_headless_input_refusal() {
             "expected honest headless display server rejection, got: {rejected_reason:?}"
         );
     }
+}
+
+/// Runs a task against a model that answers turn `i` with `turns[i]`: seconds to wait, then the
+/// `desktop_act` arguments of its tool calls. Returns each input that was sent, as the y of a
+/// click or `None` for any other input, and the tool results the model got back.
+fn run_slow_model(
+    tag: &str,
+    turns: &'static [(u64, &'static [&'static str])],
+) -> (Vec<Option<f64>>, Vec<JsonVal>) {
+    let server = FakeHttpServer::start(move |idx, _req| {
+        let Some((wait_secs, calls)) = turns.get(idx) else {
+            return FakeResponse::sse(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            );
+        };
+        thread::sleep(Duration::from_secs(*wait_secs));
+        let calls: Vec<String> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, args)| {
+                let args = args.replace('"', "\\\"");
+                format!(
+                    r#"{{"index":{i},"id":"t{idx}_{i}","type":"function","function":{{"name":"desktop_act","arguments":"{args}"}}}}"#
+                )
+            })
+            .collect();
+        FakeResponse::sse(format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n",
+            calls.join(",")
+        ))
+    });
+    let sb = TempSandbox::new(tag);
+    let obs_path = sb.write("obs.json", &sample_observation_json("null", true));
+    let cfg = write_brain_only_config(&sb, "deskdive.toml", &server.base_url());
+    let mut cmd = sb.command();
+    cmd.arg("--config")
+        .arg(&cfg)
+        .arg("--json")
+        .arg("run")
+        .arg("--observation-json")
+        .arg(&obs_path)
+        .arg("--task")
+        .arg("Open the invoice");
+    let out = run_cmd(cmd);
+    assert!(
+        out.status.success(),
+        "slow model run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = JsonVal::parse(&String::from_utf8_lossy(&out.stdout)).expect("valid JSON");
+    let sent = report
+        .get("effects")
+        .and_then(JsonVal::as_array)
+        .expect("effects")
+        .iter()
+        .map(|e| {
+            e.get("action")
+                .and_then(|a| a.get("click"))
+                .and_then(|c| c.get("target"))
+                .and_then(|t| t.get("point"))
+                .and_then(|p| p.get("y"))
+                .and_then(JsonVal::as_f64)
+        })
+        .collect();
+    let last = server.requests().last().expect("requests").json_body();
+    let results = last
+        .get("messages")
+        .and_then(JsonVal::as_array)
+        .expect("messages")
+        .iter()
+        .filter(|m| m.get("role").and_then(JsonVal::as_str) == Some("tool"))
+        .cloned()
+        .collect();
+    (sent, results)
+}
+
+#[test]
+fn late_click_is_refused_with_a_current_frame() {
+    // The first answer is late, so its point may be another row by now. The text that follows the
+    // click must not be typed either.
+    let (sent, results) = run_slow_model(
+        "late_click",
+        &[
+            (
+                11,
+                &[
+                    r#"{"action":{"kind":"click","x":0.25,"y":0.25}}"#,
+                    r#"{"action":{"kind":"text","text":"paid"}}"#,
+                ],
+            ),
+            (0, &[r#"{"action":{"kind":"click","x":0.25,"y":0.5}}"#]),
+        ],
+    );
+    assert_eq!(
+        sent,
+        [Some(0.5)],
+        "only the answer to the new frame may act"
+    );
+    assert_eq!(results.len(), 3);
+    for refused in &results[..2] {
+        assert!(
+            common::message_contains_text(refused, "stale proposal basis"),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .get("content")
+                .and_then(JsonVal::as_array)
+                .is_some_and(|parts| parts.iter().any(|p| p.get("image_url").is_some())),
+            "the refusal must carry a frame: {refused:?}"
+        );
+    }
+}
+
+#[test]
+fn click_age_limit_spares_quick_answers_and_never_refuses_twice_in_a_row() {
+    let (sent, _) = run_slow_model(
+        "slow_model",
+        &[
+            (0, &[r#"{"action":{"kind":"click","x":0.25,"y":0.125}}"#]),
+            (11, &[r#"{"action":{"kind":"click","x":0.25,"y":0.25}}"#]),
+            (11, &[r#"{"action":{"kind":"click","x":0.25,"y":0.5}}"#]),
+        ],
+    );
+    assert_eq!(sent, [Some(0.125), Some(0.5)]);
 }
 
 #[test]

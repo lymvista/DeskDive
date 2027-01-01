@@ -926,6 +926,8 @@ async fn execute_http_session(
     let mut final_reasoning = String::new();
     let mut total_usage = TurnUsage::default();
     let mut turns_executed = 0usize;
+    let mut looked_again = false;
+    let mut not_replaced = None;
 
     for turn_idx in 0..max_turns {
         if session_cancel.is_cancelled() {
@@ -937,6 +939,7 @@ async fn execute_http_session(
             .latest_observation()
             .map(Observation::as_ref)
             .ok_or_else(|| "missing observation in timeline".to_string())?;
+        let shown_at = not_replaced.take().unwrap_or_else(Instant::now);
 
         let req = TurnRequest {
             model: brain_route.model.clone(),
@@ -1058,6 +1061,25 @@ async fn execute_http_session(
 
         let supports_mm_tool = brain_client.capabilities().multimodal_tool_results;
 
+        // Refuse a late click once, if the tool result can show the model a current frame.
+        // A model that is always this slow still gets every second try.
+        let mut stale_basis = None;
+        if supports_mm_tool
+            && mode == ExecutionMode::Run
+            && turn_out.decoded.proposals.iter().any(clicks_a_point)
+        {
+            if shown_at.elapsed() > CLICK_FRAME_MAX_AGE && !looked_again {
+                stale_basis = Some(owner.basis);
+                looked_again =
+                    invalidate_shown_frame(owner, memory, clock, ports, is_fixture_mode)?;
+                has_observed_geometry |= looked_again;
+                // Without a current frame the next click is still a late one.
+                not_replaced = (!looked_again).then_some(shown_at);
+            } else {
+                looked_again = false;
+            }
+        }
+
         let mut takeover_event = None;
         for proposal in turn_out.decoded.proposals {
             if session_cancel.is_cancelled()
@@ -1099,6 +1121,7 @@ async fn execute_http_session(
                 is_fixture_mode,
                 &mut has_observed_geometry,
                 active_source,
+                stale_basis,
                 proposal,
                 &mut effects_out,
             )
@@ -1150,6 +1173,61 @@ struct SingleTurnOutput {
     reasoning: String,
     raw_tool_calls: Vec<TurnToolCall>,
     usage: TurnUsage,
+}
+
+/// A model may think for a few seconds. A click on a frame shown earlier needs a new look.
+const CLICK_FRAME_MAX_AGE: Duration = Duration::from_secs(10);
+
+fn clicks_a_point(proposal: &deskdive_adapters::DecodedProposal) -> bool {
+    let is_click = |action: &Action| {
+        matches!(
+            action,
+            Action::Click {
+                target: deskdive_core::Target::Point(_),
+                ..
+            }
+        )
+    };
+    match &proposal.payload {
+        DecodedPayload::Action(action) => is_click(action),
+        DecodedPayload::Sequence(sequence) => sequence.steps.iter().any(is_click),
+        DecodedPayload::Observe(_) | DecodedPayload::Semantic(_) => false,
+    }
+}
+
+/// Content can move under a point while the model is answering. Takes a current frame and
+/// invalidates the basis of that answer, so `Owner` refuses its actions as `StaleBasis`.
+/// Returns whether the model gets a current frame with the refusal.
+fn invalidate_shown_frame(
+    owner: &mut Owner,
+    memory: &mut Memory,
+    clock: &SessionClock,
+    ports: &PlatformPorts,
+    is_fixture_mode: bool,
+) -> Result<bool, String> {
+    let Some(shown) = owner.timeline.latest_observation().cloned() else {
+        return Ok(false);
+    };
+    let (observation, is_current) = if is_fixture_mode {
+        (shown, true)
+    } else {
+        match ports.perception.capture(CaptureRequest {
+            monitor_id: Some(shown.transform.monitor_id.clone()),
+            roi: None,
+            max_size: None,
+            min_acquired_at_us: None,
+            include_image: true,
+        }) {
+            CaptureOutcome::Ok(current) => (current, true),
+            _ => (shown, false),
+        }
+    };
+    let cmds = owner.handle(OwnerEvent::ObservationArrived {
+        observation,
+        target_invalidated: true,
+    });
+    record_owner_timeline_cmds(&cmds, memory, clock)?;
+    Ok(is_current)
 }
 
 struct HoldExpiryTracker {
@@ -1251,12 +1329,13 @@ async fn apply_proposal_to_owner(
     is_fixture_mode: bool,
     has_observed_geometry: &mut bool,
     source: ProposalSource,
+    stale_basis: Option<deskdive_core::ProposalBasis>,
     proposal: deskdive_adapters::DecodedProposal,
     effects_out: &mut Vec<SettledEffectReport>,
 ) -> Result<ToolResult, String> {
     holds.drain(owner);
     let call_id = proposal.call_id;
-    let basis = owner.basis;
+    let basis = stale_basis.unwrap_or(owner.basis);
     let latest_obs = owner.timeline.latest_observation().cloned();
     let active_window = latest_obs.as_ref().and_then(|o| o.active_window.clone());
 
@@ -2348,6 +2427,7 @@ async fn execute_duplex_session(
                                     is_fixture_mode,
                                     &mut has_observed_geometry,
                                     ProposalSource::Brain,
+                                    None,
                                     prop,
                                     &mut effects_out,
                                 )
@@ -2576,6 +2656,7 @@ async fn execute_duplex_session(
                                         is_fixture_mode,
                                         &mut has_observed_geometry,
                                         ProposalSource::Duplex,
+                                        None,
                                         prop,
                                         &mut effects_out,
                                     )

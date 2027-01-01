@@ -32,8 +32,8 @@ pub use ipc::{
     start_ipc_control_listener, start_ipc_stop_listener,
 };
 pub use mcp::{
-    DeskDiveMcpServer, HaltAudioCallback, McpRuntimeContext, OverlayCallback,
-    print_mcp_config_json, serve_stdio_mcp,
+    DeskDiveMcpServer, HaltAudioCallback, McpRuntimeContext, OverlayCallback, OverlayRenderReceipt,
+    overlay_receipt_to_outcome, print_mcp_config_json, serve_stdio_mcp,
 };
 pub use memory::{
     ColdTier, HotAudioChunk, HotRawFrame, HotTier, Memory, MemoryError, SemanticDiffRecord,

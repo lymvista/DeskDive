@@ -18,7 +18,7 @@ use deskdive_core::{
     ObservationRef, OverlayShape, Owner, OwnerCommand, OwnerEvent, OwnerReject, PixelRect,
     PostActionMode, ReleaseOutcome, RequestId, RequestScope, RequestState, SemanticAction,
     SemanticIntent, SemanticsRequest, SessionClock, SessionPhase, StepTiming, Target,
-    WORKFLOW_DEADLINE_SECS,
+    ViewportTransform, WORKFLOW_DEADLINE_SECS,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -57,8 +57,16 @@ pub fn print_mcp_config_json(executable_path: &str) -> Value {
     })
 }
 
+/// Result returned by [`OverlayCallback`] describing actual surface presentation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverlayRenderReceipt {
+    pub presented: bool,
+    pub error: Option<String>,
+}
+
 /// Callback invoked when `overlay_annotate` renders or clears shapes.
-pub type OverlayCallback = Arc<dyn Fn(u32, u32, Vec<OverlayShape>) + Send + Sync>;
+pub type OverlayCallback =
+    Arc<dyn Fn(ViewportTransform, Vec<OverlayShape>) -> OverlayRenderReceipt + Send + Sync>;
 /// Callback invoked when `session_stop` flushes audio output.
 pub type HaltAudioCallback = Arc<dyn Fn() + Send + Sync>;
 
@@ -1160,7 +1168,8 @@ async fn handle_act(
     };
     let coordinates = parse_mcp_coordinates(obj.get("coordinates"))?;
 
-    let view_ref = ctx.current_view_ref().unwrap_or_else(default_obs_ref);
+    let observed_view = ctx.current_view_ref();
+    let view_ref = observed_view.clone().unwrap_or_else(default_obs_ref);
     if let CoordinateSpace::ViewNormalized { view_id } = coordinates
         && (request_id.is_none() || view_id != view_ref.observation_id)
     {
@@ -1311,11 +1320,13 @@ async fn handle_act(
             request_id: rid,
             state,
         } = cmd
-            && !matches!(state, RequestState::Pending { .. })
             && !cmds.iter().any(|c| {
                 matches!(
                     c,
-                    OwnerCommand::PreviewAction { .. } | OwnerCommand::RenderOverlay { .. }
+                    OwnerCommand::DispatchInput { .. }
+                        | OwnerCommand::DispatchSemantic { .. }
+                        | OwnerCommand::PreviewAction { .. }
+                        | OwnerCommand::RenderOverlay { .. }
                 )
             })
         {
@@ -1370,13 +1381,39 @@ async fn handle_act(
 
     for cmd in cmds {
         match cmd {
-            OwnerCommand::RenderOverlay {
-                effect_id: _,
-                shapes,
-            } => {
-                let (w, h) = (view_ref.transform.width, view_ref.transform.height);
-                (ctx.on_overlay)(w, h, shapes);
+            OwnerCommand::RenderOverlay { effect_id, shapes } => {
+                if let Some(reason) = ctx
+                    .owner
+                    .lock()
+                    .ok()
+                    .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
+                {
+                    last_disposition = settle_input_and_compensate(
+                        ctx,
+                        effect_id,
+                        InputOutcome::Rejected {
+                            reason: reason.to_string(),
+                        },
+                        &mut last_reason,
+                    )
+                    .await;
+                    break;
+                }
+                let shapes_empty = shapes.is_empty();
+                let receipt = run_overlay_async(ctx, observed_view.clone(), shapes).await;
+                let (disp, interrupted) = settle_overlay_for_epoch(
+                    ctx,
+                    effect_id,
+                    action_epoch,
+                    shapes_empty,
+                    &receipt,
+                    &mut last_reason,
+                );
+                last_disposition = disp;
                 settled_count += 1;
+                if interrupted || !matches!(last_disposition, EffectDisposition::Applied) {
+                    break;
+                }
             }
             OwnerCommand::PreviewAction { .. } => {
                 settled_count += 1;
@@ -1880,6 +1917,73 @@ async fn capture_workflow_image(
     Some((meta, encode_base64(&encoded.bytes)))
 }
 
+async fn run_overlay_async(
+    ctx: &Arc<McpRuntimeContext>,
+    observed_view: Option<ObservationRef>,
+    shapes: Vec<OverlayShape>,
+) -> OverlayRenderReceipt {
+    if observed_view.is_none() && !shapes.is_empty() {
+        return OverlayRenderReceipt {
+            presented: false,
+            error: Some("no observed display geometry; call desktop_observe first".into()),
+        };
+    }
+    let vt = observed_view.map_or_else(|| default_obs_ref().transform, |v| v.transform);
+    let cb = Arc::clone(&ctx.on_overlay);
+    tokio::task::spawn_blocking(move || cb(vt, shapes))
+        .await
+        .unwrap_or_else(|e| OverlayRenderReceipt {
+            presented: false,
+            error: Some(format!("overlay task failed: {e}")),
+        })
+}
+
+pub fn overlay_receipt_to_outcome(
+    shapes_empty: bool,
+    receipt: &OverlayRenderReceipt,
+) -> InputOutcome {
+    if receipt.presented || (shapes_empty && receipt.error.is_none()) {
+        InputOutcome::Applied {
+            partial_count: None,
+        }
+    } else {
+        InputOutcome::Uncertain {
+            reason: receipt
+                .error
+                .clone()
+                .unwrap_or_else(|| "overlay not presented on a graphical surface".into()),
+        }
+    }
+}
+
+fn settle_overlay_for_epoch(
+    ctx: &McpRuntimeContext,
+    effect_id: deskdive_core::LogicalEffectId,
+    action_epoch: u64,
+    shapes_empty: bool,
+    receipt: &OverlayRenderReceipt,
+    reason_out: &mut Option<String>,
+) -> (EffectDisposition, bool) {
+    let mut outcome = overlay_receipt_to_outcome(shapes_empty, receipt);
+    let mut interrupted = false;
+    if let Ok(mut owner) = ctx.owner.lock() {
+        interrupted = owner.basis.epoch != action_epoch
+            || owner.phase != SessionPhase::Open
+            || ctx.stopped.load(Ordering::Acquire);
+        if interrupted && matches!(outcome, InputOutcome::Applied { .. }) {
+            outcome = InputOutcome::Uncertain {
+                reason: "interrupted by takeover or stop".into(),
+            };
+        }
+        let _ = owner.handle(OwnerEvent::InputSettled {
+            effect_id,
+            outcome: outcome.clone(),
+        });
+        ctx.sync_takeover_armed_locked(&owner);
+    }
+    (outcome_to_disposition(&outcome, reason_out), interrupted)
+}
+
 async fn handle_annotate(
     ctx: &Arc<McpRuntimeContext>,
     args: Value,
@@ -1896,37 +2000,38 @@ async fn handle_annotate(
         .and_then(Value::as_array)
         .ok_or_else(|| ErrorData::invalid_params("`shapes` array is required", None))?;
 
-    let view_ref = ctx.current_view_ref().unwrap_or_else(default_obs_ref);
+    let observed_view = ctx.current_view_ref();
+    let view_ref = observed_view.clone().unwrap_or_else(default_obs_ref);
     let mut shapes = Vec::with_capacity(shapes_arr.len());
     for item in shapes_arr {
         shapes.push(parse_overlay_shape(&view_ref, item)?);
     }
+    let shape_count = shapes.len();
 
     let digest = format!(
         "{:02x?}",
         sha256_bytes(&serde_json::to_vec(&args).unwrap_or_default())
     );
-    let cmds = {
+    let (cmds, action_epoch) = {
         let mut owner = ctx
             .owner
             .lock()
             .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
         let scope = ctx.request_scope(owner.basis.epoch);
         let basis = owner.basis;
-        owner.handle(OwnerEvent::SubmitAction {
+        let cmds = owner.handle(OwnerEvent::SubmitAction {
             source: deskdive_core::ProposalSource::Mcp,
             basis,
             request_id,
             scope: Some(scope),
             payload_digest: digest,
-            action: Action::Annotate {
-                shapes: shapes.clone(),
-            },
+            action: Action::Annotate { shapes },
             post_action: PostActionMode::Automatic,
             return_observation: false,
             active_window: None,
             target_rect: None,
-        })
+        });
+        (cmds, basis.epoch)
     };
 
     for cmd in &cmds {
@@ -1959,16 +2064,72 @@ async fn handle_annotate(
         }
     }
 
-    (ctx.on_overlay)(
-        view_ref.transform.width,
-        view_ref.transform.height,
-        shapes.clone(),
+    let Some((effect_id, render_shapes)) = cmds.into_iter().find_map(|c| match c {
+        OwnerCommand::RenderOverlay { effect_id, shapes } => Some((effect_id, shapes)),
+        _ => None,
+    }) else {
+        return Ok(ok_json(json!({
+            "status": "planned",
+            "shapes": shape_count,
+            "presented": false,
+            "request_id": request_id.map(|r| r.0.to_string()),
+        })));
+    };
+    if let Some(reason) = ctx
+        .owner
+        .lock()
+        .ok()
+        .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
+    {
+        let mut reason_out = None;
+        let _ = settle_input_and_compensate(
+            ctx,
+            effect_id,
+            InputOutcome::Rejected {
+                reason: reason.to_string(),
+            },
+            &mut reason_out,
+        )
+        .await;
+        return Ok(err_json(json!({
+            "status": "rejected",
+            "reason": reason,
+            "request_id": request_id.map(|r| r.0.to_string()),
+        })));
+    }
+    let shapes_empty = render_shapes.is_empty();
+    let receipt = run_overlay_async(ctx, observed_view, render_shapes).await;
+    let mut reason_out = None;
+    let (disp, interrupted) = settle_overlay_for_epoch(
+        ctx,
+        effect_id,
+        action_epoch,
+        shapes_empty,
+        &receipt,
+        &mut reason_out,
     );
-    Ok(ok_json(json!({
-        "status": if shapes.is_empty() { "cleared" } else { "annotated" },
-        "shapes": shapes.len(),
+    let status = if shapes_empty {
+        if matches!(disp, EffectDisposition::Applied) {
+            "cleared"
+        } else {
+            "applied_unverified"
+        }
+    } else if interrupted {
+        "interrupted"
+    } else {
+        "annotated"
+    };
+    let mut out = json!({
+        "status": status,
+        "shapes": shape_count,
+        "presented": receipt.presented,
+        "disposition": disp,
         "request_id": request_id.map(|r| r.0.to_string()),
-    })))
+    });
+    if let Some(err) = receipt.error.or(reason_out) {
+        out["presentation_error"] = json!(err);
+    }
+    Ok(ok_json(out))
 }
 
 async fn handle_status(

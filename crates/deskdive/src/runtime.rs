@@ -8,13 +8,14 @@ use deskdive_adapters::{
     DuplexSessionConfig, EffectEvent, GeminiLiveAdapter, GenaiAdapter, GenaiConfig,
     GenaiProviderKind, HostKind, IncrementalToolDecoder, IpcCommand, JsonToolCodec,
     LocalDuplexBinaryAdapter, LogOutputFormat, McpRuntimeContext, Memory, MiniCpmORealtimeAdapter,
-    ModelActivityEvent, ObservationEvent, OpenAiRealtimeAdapter, ProviderAuthProbe, ProviderKind,
-    QwenOmniRealtimeAdapter, ResolvedConfig, ResolvedProvider, SecretResolver, SessionHeaderEvent,
-    ToolCodec, ToolCodecKind, TurnStream, WorkerGuard, XmlTagCodec, connect_host,
-    default_config_path, default_ipc_endpoint, disconnect_host, emit_effect, emit_model_activity,
-    emit_observation, emit_session_header, load_config, print_mcp_config_json, probe_provider_auth,
-    probe_system_ffmpeg, resolve_config, send_ipc_command, serve_stdio_mcp,
-    start_ipc_control_listener, start_ipc_stop_listener,
+    ModelActivityEvent, ObservationEvent, OpenAiRealtimeAdapter, OverlayRenderReceipt,
+    ProviderAuthProbe, ProviderKind, QwenOmniRealtimeAdapter, ResolvedConfig, ResolvedProvider,
+    SecretResolver, SessionHeaderEvent, ToolCodec, ToolCodecKind, TurnStream, WorkerGuard,
+    XmlTagCodec, connect_host, default_config_path, default_ipc_endpoint, disconnect_host,
+    emit_effect, emit_model_activity, emit_observation, emit_session_header, load_config,
+    overlay_receipt_to_outcome, print_mcp_config_json, probe_provider_auth, probe_system_ffmpeg,
+    resolve_config, send_ipc_command, serve_stdio_mcp, start_ipc_control_listener,
+    start_ipc_stop_listener,
 };
 use deskdive_core::{
     Action, ActionSequence, ActiveWindowInfo, AudioConfig, AudioOrigin, Cancel, CaptureOutcome,
@@ -428,7 +429,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         .unwrap_or(0);
     let clock = SessionClock::new(wall_ms);
 
-    let ports = create_platform_ports(native_wayland, clock.clone());
+    let ports = build_session_ports(native_wayland, clock.clone(), &hud_handle);
     let mut takeover_rx = ports.input.subscribe_takeover();
 
     let mut owner = Owner::new(
@@ -447,7 +448,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         Topology::Hybrid { .. } => "hybrid",
     };
 
-    let initial_obs = load_or_build_observation(
+    let (initial_obs, has_observed_geometry) = load_or_build_observation(
         task_args.observation_json.as_deref(),
         hud.monitor.as_deref(),
         &clock,
@@ -503,6 +504,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
                 &hud_handle,
                 &session_cancel,
                 is_fixture_mode,
+                has_observed_geometry,
                 effective_mode,
                 topology_name,
                 cli.locale.clone(),
@@ -526,6 +528,7 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
                 &hud_handle,
                 &session_cancel,
                 is_fixture_mode,
+                has_observed_geometry,
                 effective_mode,
                 topology_name,
                 cli.locale.clone(),
@@ -570,6 +573,87 @@ fn session_pref_path() -> PathBuf {
     base.join("deskdive").join("session_backend")
 }
 
+pub(crate) fn peek_session_backend(explicit: Option<SessionBackendArg>, forget: bool) -> bool {
+    if let Some(sel) = explicit {
+        return matches!(sel, SessionBackendArg::Wayland);
+    }
+    if !forget && let Ok(saved) = fs::read_to_string(session_pref_path()) {
+        let s = saved.trim();
+        if s.eq_ignore_ascii_case("wayland") {
+            return true;
+        }
+        if s.eq_ignore_ascii_case("x11") {
+            return false;
+        }
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+fn build_session_ports(
+    native_wayland: bool,
+    clock: SessionClock,
+    hud: &HudHandle,
+) -> PlatformPorts {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ports = create_platform_ports(native_wayland, clock);
+        if hud.is_live() {
+            ports.perception = Arc::new(HudExcludingPerception {
+                inner: ports.perception,
+                hud: hud.clone(),
+            });
+        }
+        ports
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = hud;
+        create_platform_ports(native_wayland, clock)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct HudExcludingPerception {
+    inner: Arc<dyn deskdive_core::DesktopPerception>,
+    hud: HudHandle,
+}
+
+#[cfg(target_os = "linux")]
+struct CaptureHideGuard<'a> {
+    hud: &'a HudHandle,
+    id: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CaptureHideGuard<'_> {
+    fn drop(&mut self) {
+        self.hud.release_capture_hide(self.id);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl deskdive_core::DesktopPerception for HudExcludingPerception {
+    fn capture(&self, req: CaptureRequest) -> CaptureOutcome {
+        let _guard = if req.include_image {
+            match self.hud.acquire_capture_hide() {
+                Ok(id) => Some(CaptureHideGuard { hud: &self.hud, id }),
+                Err(err) => {
+                    return CaptureOutcome::Failed {
+                        reason: format!("HUD capture exclusion failed: {err}"),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+        self.inner.capture(req)
+    }
+
+    fn semantics(&self, req: SemanticsRequest) -> deskdive_core::SemanticsOutcome {
+        self.inner.semantics(req)
+    }
+}
+
 fn resolve_session_backend(explicit: Option<SessionBackendArg>, forget: bool) -> bool {
     let pref_path = session_pref_path();
     if forget {
@@ -584,18 +668,8 @@ fn resolve_session_backend(explicit: Option<SessionBackendArg>, forget: bool) ->
             SessionBackendArg::X11 => "x11",
         };
         let _ = fs::write(&pref_path, val);
-        return matches!(sel, SessionBackendArg::Wayland);
     }
-    if let Ok(saved) = fs::read_to_string(&pref_path) {
-        let s = saved.trim();
-        if s.eq_ignore_ascii_case("wayland") {
-            return true;
-        }
-        if s.eq_ignore_ascii_case("x11") {
-            return false;
-        }
-    }
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
+    peek_session_backend(explicit, forget)
 }
 
 fn open_session_memory(dev_mode: bool, origin_wall_ms: i64) -> Result<Memory, String> {
@@ -629,7 +703,7 @@ fn load_or_build_observation(
     monitor_override: Option<&str>,
     clock: &SessionClock,
     perception: &dyn deskdive_core::DesktopPerception,
-) -> Result<Observation, String> {
+) -> Result<(Observation, bool), String> {
     if let Some(path) = fixture_path {
         let raw = fs::read_to_string(path).map_err(|e| {
             format!(
@@ -642,7 +716,7 @@ fn load_or_build_observation(
         if let Some(m) = monitor_override {
             obs.transform.monitor_id = m.to_string();
         }
-        return Ok(obs);
+        return Ok((obs, true));
     }
 
     if let CaptureOutcome::Ok(mut obs) = perception.capture(CaptureRequest {
@@ -655,38 +729,41 @@ fn load_or_build_observation(
         if let Some(m) = monitor_override {
             obs.transform.monitor_id = m.to_string();
         }
-        return Ok(obs);
+        return Ok((obs, true));
     }
 
-    Ok(Observation {
-        id: 1,
-        surface_id: 1,
-        acquired: CaptureTimestamp {
-            mono_us: clock.now_us(),
-            bracket_end_us: None,
-            source: PositionSource::Estimated,
+    Ok((
+        Observation {
+            id: 1,
+            surface_id: 1,
+            acquired: CaptureTimestamp {
+                mono_us: clock.now_us(),
+                bracket_end_us: None,
+                source: PositionSource::Estimated,
+            },
+            transform: ViewportTransform {
+                monitor_id: monitor_override.unwrap_or("primary").to_string(),
+                virtual_x: 0,
+                virtual_y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+            },
+            roi: None,
+            base_observation_id: None,
+            changed_tiles: Vec::new(),
+            dhash: 0,
+            encoded: None,
+            active_window: Some(ActiveWindowInfo {
+                app_id: None,
+                title: Some("headless".to_string()),
+                surface_id: None,
+                bounds: None,
+            }),
+            scene_revision: 1,
         },
-        transform: ViewportTransform {
-            monitor_id: monitor_override.unwrap_or("primary").to_string(),
-            virtual_x: 0,
-            virtual_y: 0,
-            width: 1920,
-            height: 1080,
-            scale_factor: 1.0,
-        },
-        roi: None,
-        base_observation_id: None,
-        changed_tiles: Vec::new(),
-        dhash: 0,
-        encoded: None,
-        active_window: Some(ActiveWindowInfo {
-            app_id: None,
-            title: Some("headless".to_string()),
-            surface_id: None,
-            bounds: None,
-        }),
-        scene_revision: 1,
-    })
+        false,
+    ))
 }
 
 fn record_owner_timeline_cmds(
@@ -748,6 +825,7 @@ async fn execute_http_session(
     hud_handle: &HudHandle,
     session_cancel: &Cancel,
     is_fixture_mode: bool,
+    mut has_observed_geometry: bool,
     mode: ExecutionMode,
     topology_name: &str,
     locale: Option<String>,
@@ -980,20 +1058,32 @@ async fn execute_http_session(
 
         let supports_mm_tool = brain_client.capabilities().multimodal_tool_results;
 
+        let mut takeover_event = None;
         for proposal in turn_out.decoded.proposals {
-            if session_cancel.is_cancelled() {
+            if session_cancel.is_cancelled()
+                || takeover_event.is_some()
+                || owner.phase != deskdive_core::SessionPhase::Open
+            {
                 break;
             }
             if !is_fixture_mode {
-                while let Ok(Ok(ev)) =
-                    tokio::time::timeout(std::time::Duration::ZERO, takeover_rx.recv()).await
-                {
-                    let _ = ports.input.emergency_release();
-                    let takeover_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
-                        mono_us: ev.mono_us,
-                        source: ev.source,
-                    });
-                    record_owner_timeline_cmds(&takeover_cmds, memory, clock)?;
+                loop {
+                    match tokio::time::timeout(std::time::Duration::ZERO, takeover_rx.recv()).await
+                    {
+                        Ok(Ok(ev)) => {
+                            let _ = ports.input.emergency_release();
+                            let takeover_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
+                                mono_us: ev.mono_us,
+                                source: ev.source,
+                            });
+                            record_owner_timeline_cmds(&takeover_cmds, memory, clock)?;
+                        }
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                        _ => break,
+                    }
+                }
+                if owner.phase != deskdive_core::SessionPhase::Open {
+                    break;
                 }
             }
             let tool_result = apply_proposal_to_owner(
@@ -1002,12 +1092,17 @@ async fn execute_http_session(
                 clock,
                 ports,
                 hud_handle,
+                session_cancel,
+                takeover_rx,
+                &mut takeover_event,
                 &holds,
                 is_fixture_mode,
+                &mut has_observed_geometry,
                 active_source,
                 proposal,
                 &mut effects_out,
-            )?;
+            )
+            .await?;
             let encoded = codec.encode_result(&tool_result);
             let tool_content = if supports_mm_tool {
                 encoded.content
@@ -1025,6 +1120,12 @@ async fn execute_http_session(
                 tool_calls: Vec::new(),
                 tool_call_id: Some(encoded.call_id),
             });
+            if takeover_event.is_some() || owner.phase != deskdive_core::SessionPhase::Open {
+                break;
+            }
+        }
+        if takeover_event.is_some() || owner.phase != deskdive_core::SessionPhase::Open {
+            break;
         }
     }
 
@@ -1137,14 +1238,18 @@ impl Drop for HoldExpiryTracker {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_proposal_to_owner(
+async fn apply_proposal_to_owner(
     owner: &mut Owner,
     memory: &mut Memory,
     clock: &SessionClock,
     ports: &PlatformPorts,
     hud_handle: &HudHandle,
+    session_cancel: &Cancel,
+    takeover_rx: &mut TakeoverReceiver,
+    takeover_event: &mut Option<deskdive_core::TakeoverEvent>,
     holds: &HoldExpiryTracker,
     is_fixture_mode: bool,
+    has_observed_geometry: &mut bool,
     source: ProposalSource,
     proposal: deskdive_adapters::DecodedProposal,
     effects_out: &mut Vec<SettledEffectReport>,
@@ -1180,6 +1285,7 @@ fn apply_proposal_to_owner(
             };
             let obs = match ports.perception.capture(cap_req) {
                 CaptureOutcome::Ok(o) => {
+                    *has_observed_geometry = true;
                     let cmds = owner.handle(OwnerEvent::ObservationArrived {
                         observation: o,
                         target_invalidated: false,
@@ -1187,7 +1293,17 @@ fn apply_proposal_to_owner(
                     record_owner_timeline_cmds(&cmds, memory, clock)?;
                     owner.timeline.latest_observation.clone()
                 }
-                _ => latest_obs,
+                CaptureOutcome::Failed { reason } => {
+                    return Ok(ToolResult {
+                        call_id,
+                        effect_id: None,
+                        ok: false,
+                        summary: reason.clone(),
+                        disposition: Some(EffectDisposition::Rejected { reason }),
+                        observation: None,
+                    });
+                }
+                CaptureOutcome::Unchanged { .. } => latest_obs,
             };
             Ok(ToolResult {
                 call_id,
@@ -1222,14 +1338,19 @@ fn apply_proposal_to_owner(
                 clock,
                 ports,
                 hud_handle,
+                session_cancel,
+                takeover_rx,
+                takeover_event,
                 holds,
                 is_fixture_mode,
+                has_observed_geometry,
                 source,
                 call_id,
                 cmds,
                 latest_obs,
                 effects_out,
             )
+            .await
         }
         DecodedPayload::Sequence(sequence) => {
             let digest = format!("{sequence:?}");
@@ -1248,14 +1369,19 @@ fn apply_proposal_to_owner(
                 clock,
                 ports,
                 hud_handle,
+                session_cancel,
+                takeover_rx,
+                takeover_event,
                 holds,
                 is_fixture_mode,
+                has_observed_geometry,
                 source,
                 call_id,
                 cmds,
                 latest_obs,
                 effects_out,
-            )?;
+            )
+            .await?;
             if let Some(last) = effects_out.last_mut()
                 && last.sequence.is_none()
             {
@@ -1283,14 +1409,19 @@ fn apply_proposal_to_owner(
                 clock,
                 ports,
                 hud_handle,
+                session_cancel,
+                takeover_rx,
+                takeover_event,
                 holds,
                 is_fixture_mode,
+                has_observed_geometry,
                 source,
                 call_id,
                 cmds,
                 latest_obs,
                 effects_out,
-            )?;
+            )
+            .await?;
             if let Some(last) = effects_out.last_mut()
                 && last.semantic.is_none()
             {
@@ -1301,15 +1432,81 @@ fn apply_proposal_to_owner(
     }
 }
 
+struct SettlementCtx<'a> {
+    owner: &'a mut Owner,
+    memory: &'a mut Memory,
+    clock: &'a SessionClock,
+    ports: &'a PlatformPorts,
+    holds: &'a HoldExpiryTracker,
+    is_fixture_mode: bool,
+    has_observed_geometry: &'a mut bool,
+}
+
+fn handle_settlement_followups(
+    ctx: &mut SettlementCtx<'_>,
+    effect_id: LogicalEffectId,
+    settle_cmds: &[OwnerCommand],
+    pending_hold: &mut Option<(LogicalEffectId, u64)>,
+    latest_obs: &mut Option<Observation>,
+) -> Result<bool, String> {
+    record_owner_timeline_cmds(settle_cmds, ctx.memory, ctx.clock)?;
+    let released = settle_cmds.contains(&OwnerCommand::EmergencyRelease);
+    if released {
+        ctx.holds.clear();
+        *pending_hold = None;
+        let rel = if ctx.is_fixture_mode {
+            deskdive_core::ReleaseOutcome {
+                held_after: 0,
+                elapsed_ms: 0,
+                error: None,
+            }
+        } else {
+            ctx.ports.input.emergency_release()
+        };
+        let _ = ctx
+            .owner
+            .settle_matched_emergency_release(Some(effect_id), rel);
+    }
+    for cmd in settle_cmds {
+        if let OwnerCommand::RequestCapture(cap_req) = cmd
+            && !ctx.is_fixture_mode
+            && let CaptureOutcome::Ok(obs) = ctx.ports.perception.capture(cap_req.clone())
+        {
+            *ctx.has_observed_geometry = true;
+            let obs_cmds = ctx.owner.handle(OwnerEvent::ObservationArrived {
+                observation: obs,
+                target_invalidated: false,
+            });
+            record_owner_timeline_cmds(&obs_cmds, ctx.memory, ctx.clock)?;
+            *latest_obs = ctx.owner.timeline.latest_observation.clone();
+        }
+    }
+    Ok(released)
+}
+
+async fn recv_takeover_or_pending(rx: &mut TakeoverReceiver) -> deskdive_core::TakeoverEvent {
+    loop {
+        match rx.recv().await {
+            Ok(ev) => return ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending().await,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn settle_owner_commands(
+async fn settle_owner_commands(
     owner: &mut Owner,
     memory: &mut Memory,
     clock: &SessionClock,
     ports: &PlatformPorts,
     hud_handle: &HudHandle,
+    session_cancel: &Cancel,
+    takeover_rx: &mut TakeoverReceiver,
+    takeover_event: &mut Option<deskdive_core::TakeoverEvent>,
     holds: &HoldExpiryTracker,
     is_fixture_mode: bool,
+    has_observed_geometry: &mut bool,
     source: ProposalSource,
     call_id: String,
     cmds: Vec<OwnerCommand>,
@@ -1348,23 +1545,25 @@ fn settle_owner_commands(
                     effect_id,
                     outcome: outcome.clone(),
                 });
-                record_owner_timeline_cmds(&settle_cmds, memory, clock)?;
-                if settle_cmds.contains(&OwnerCommand::EmergencyRelease) {
-                    holds.clear();
+                let released = handle_settlement_followups(
+                    &mut SettlementCtx {
+                        owner,
+                        memory,
+                        clock,
+                        ports,
+                        holds,
+                        is_fixture_mode,
+                        has_observed_geometry,
+                    },
+                    effect_id,
+                    &settle_cmds,
+                    &mut pending_hold,
+                    &mut latest_obs,
+                )?;
+                if cmd.action.is_safety_release() {
                     pending_hold = None;
-                    let rel = if is_fixture_mode {
-                        deskdive_core::ReleaseOutcome {
-                            held_after: 0,
-                            elapsed_ms: 0,
-                            error: None,
-                        }
-                    } else {
-                        ports.input.emergency_release()
-                    };
-                    let _ = owner.settle_matched_emergency_release(Some(effect_id), rel);
-                } else if cmd.action.is_safety_release() {
-                    pending_hold = None;
-                } else if matches!(outcome, InputOutcome::Applied { .. })
+                } else if !released
+                    && matches!(outcome, InputOutcome::Applied { .. })
                     && let Some(ms) = hold_duration_ms
                 {
                     pending_hold = Some((effect_id, ms));
@@ -1415,6 +1614,9 @@ fn settle_owner_commands(
                     sequence: None,
                     semantic: None,
                 });
+                if !matches!(outcome, InputOutcome::Applied { .. }) {
+                    break;
+                }
             }
             OwnerCommand::DispatchSemantic { effect_id, action } => {
                 effect_id_opt = Some(effect_id);
@@ -1441,7 +1643,21 @@ fn settle_owner_commands(
                     effect_id,
                     outcome: outcome.clone(),
                 });
-                record_owner_timeline_cmds(&settle_cmds, memory, clock)?;
+                let _ = handle_settlement_followups(
+                    &mut SettlementCtx {
+                        owner,
+                        memory,
+                        clock,
+                        ports,
+                        holds,
+                        is_fixture_mode,
+                        has_observed_geometry,
+                    },
+                    effect_id,
+                    &settle_cmds,
+                    &mut pending_hold,
+                    &mut latest_obs,
+                )?;
                 let eff_disp = match &outcome {
                     InputOutcome::Applied { .. } => EffectDisposition::Applied,
                     InputOutcome::Partial {
@@ -1488,6 +1704,9 @@ fn settle_owner_commands(
                     sequence: None,
                     semantic: Some(action),
                 });
+                if !matches!(outcome, InputOutcome::Applied { .. }) {
+                    break;
+                }
             }
             OwnerCommand::PreviewAction { effect_id, action } => {
                 effect_id_opt = Some(effect_id);
@@ -1511,32 +1730,181 @@ fn settle_owner_commands(
             }
             OwnerCommand::RenderOverlay { effect_id, shapes } => {
                 effect_id_opt = Some(effect_id);
-                let (w, h) = latest_obs
-                    .as_ref()
-                    .map_or((1920, 1080), |o| (o.transform.width, o.transform.height));
-                hud_handle.render_shapes(w, h, shapes.clone());
-                summary = format!("rendered {} guidance overlay shapes", shapes.len());
-                emit_effect(&EffectEvent {
-                    proposal_source: source,
-                    effect_id,
-                    frame_to_action_ms: Some(0),
-                    takeover_latency_ms: None,
-                    disposition: &EffectDisposition::Applied,
+                let shapes_empty = shapes.is_empty();
+                let vt_opt = if *has_observed_geometry {
+                    latest_obs.as_ref().map(|o| o.transform.clone())
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    shapes_empty.then(|| ViewportTransform {
+                        monitor_id: String::new(),
+                        virtual_x: 0,
+                        virtual_y: 0,
+                        width: 1,
+                        height: 1,
+                        scale_factor: 1.0,
+                    })
                 });
-                effects_out.push(SettledEffectReport {
-                    effect_id: effect_id.0,
-                    source,
-                    disposition: EffectDisposition::Applied,
-                    kind: "render_overlay".to_string(),
-                    action: Some(Action::Annotate { shapes }),
-                    sequence: None,
-                    semantic: None,
-                });
+                let mut hit_takeover = None;
+                if let Some(vt) = vt_opt {
+                    let receipt = if is_fixture_mode {
+                        hud_handle
+                            .render_shapes_async(vt, shapes.clone(), session_cancel)
+                            .await
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = session_cancel.cancelled() => OverlayRenderReceipt {
+                                presented: false,
+                                error: Some("HUD present cancelled".into()),
+                            },
+                            ev = recv_takeover_or_pending(takeover_rx) => {
+                                hit_takeover = Some(ev);
+                                OverlayRenderReceipt::default()
+                            }
+                            r = hud_handle.render_shapes_async(vt, shapes.clone(), session_cancel) => r,
+                        }
+                    };
+                    let mut takeover_latency_ms = None;
+                    let (outcome, stop_batch) = if let Some(ev) = hit_takeover {
+                        let t_start = Instant::now();
+                        holds.clear();
+                        pending_hold = None;
+                        let release = ports.input.emergency_release();
+                        let reason = format!("physical takeover via {:?}", ev.source);
+                        let settled_cmds = owner.handle(OwnerEvent::InputSettled {
+                            effect_id,
+                            outcome: InputOutcome::Rejected {
+                                reason: reason.clone(),
+                            },
+                        });
+                        record_owner_timeline_cmds(&settled_cmds, memory, clock)?;
+                        let t_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
+                            mono_us: ev.mono_us,
+                            source: ev.source,
+                        });
+                        record_owner_timeline_cmds(&t_cmds, memory, clock)?;
+                        let r_cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
+                        record_owner_timeline_cmds(&r_cmds, memory, clock)?;
+                        takeover_latency_ms =
+                            Some(u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX));
+                        *takeover_event = Some(ev);
+                        ok = false;
+                        summary = reason.clone();
+                        disposition = EffectDisposition::Rejected { reason };
+                        (None, true)
+                    } else {
+                        let out = overlay_receipt_to_outcome(shapes_empty, &receipt);
+                        let stop = !matches!(out, InputOutcome::Applied { .. });
+                        (Some(out), stop)
+                    };
+                    if let Some(outcome) = outcome {
+                        let settled_cmds = owner.handle(OwnerEvent::InputSettled {
+                            effect_id,
+                            outcome: outcome.clone(),
+                        });
+                        let _ = handle_settlement_followups(
+                            &mut SettlementCtx {
+                                owner,
+                                memory,
+                                clock,
+                                ports,
+                                holds,
+                                is_fixture_mode,
+                                has_observed_geometry,
+                            },
+                            effect_id,
+                            &settled_cmds,
+                            &mut pending_hold,
+                            &mut latest_obs,
+                        )?;
+                        match outcome {
+                            InputOutcome::Applied { .. } => {
+                                summary =
+                                    format!("rendered {} guidance overlay shapes", shapes.len());
+                                disposition = EffectDisposition::Applied;
+                            }
+                            InputOutcome::Uncertain { reason } => {
+                                ok = false;
+                                summary = format!(
+                                    "overlay unverified ({} shapes): {reason}",
+                                    shapes.len()
+                                );
+                                disposition = EffectDisposition::AppliedUnverified { reason };
+                            }
+                            _ => {}
+                        }
+                    }
+                    emit_effect(&EffectEvent {
+                        proposal_source: source,
+                        effect_id,
+                        frame_to_action_ms: Some(0),
+                        takeover_latency_ms,
+                        disposition: &disposition,
+                    });
+                    effects_out.push(SettledEffectReport {
+                        effect_id: effect_id.0,
+                        source,
+                        disposition: disposition.clone(),
+                        kind: "render_overlay".to_string(),
+                        action: Some(Action::Annotate { shapes }),
+                        sequence: None,
+                        semantic: None,
+                    });
+                    if stop_batch {
+                        break;
+                    }
+                } else {
+                    let reason = "no observed display geometry for overlay".to_string();
+                    let settled_cmds = owner.handle(OwnerEvent::InputSettled {
+                        effect_id,
+                        outcome: InputOutcome::Uncertain {
+                            reason: reason.clone(),
+                        },
+                    });
+                    let _ = handle_settlement_followups(
+                        &mut SettlementCtx {
+                            owner,
+                            memory,
+                            clock,
+                            ports,
+                            holds,
+                            is_fixture_mode,
+                            has_observed_geometry,
+                        },
+                        effect_id,
+                        &settled_cmds,
+                        &mut pending_hold,
+                        &mut latest_obs,
+                    )?;
+                    ok = false;
+                    summary = format!("overlay unverified ({} shapes): {reason}", shapes.len());
+                    disposition = EffectDisposition::AppliedUnverified { reason };
+                    emit_effect(&EffectEvent {
+                        proposal_source: source,
+                        effect_id,
+                        frame_to_action_ms: Some(0),
+                        takeover_latency_ms: None,
+                        disposition: &disposition,
+                    });
+                    effects_out.push(SettledEffectReport {
+                        effect_id: effect_id.0,
+                        source,
+                        disposition: disposition.clone(),
+                        kind: "render_overlay".to_string(),
+                        action: Some(Action::Annotate { shapes }),
+                        sequence: None,
+                        semantic: None,
+                    });
+                    break;
+                };
             }
             OwnerCommand::RequestCapture(cap_req) => {
                 if !is_fixture_mode
                     && let CaptureOutcome::Ok(obs) = ports.perception.capture(cap_req)
                 {
+                    *has_observed_geometry = true;
                     let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
                         observation: obs,
                         target_invalidated: false,
@@ -1593,6 +1961,39 @@ fn accumulate_usage(total: &mut TurnUsage, delta: TurnUsage) {
     }
 }
 
+async fn halt_duplex_on_takeover(
+    audio_ctrl: Option<&Arc<AudioPipelineController>>,
+    brain_cancel: &mut Option<Cancel>,
+    duplex_caps: &DuplexCapabilities,
+    feed_tx: &deskdive_core::DuplexFeedSender,
+    duplex_cancel: &Cancel,
+) {
+    if let Some(ctrl) = audio_ctrl {
+        ctrl.halt_playback();
+    }
+    if let Some(bc) = brain_cancel.take() {
+        bc.cancel();
+    }
+    let audio_end_ms = audio_ctrl.and_then(|ctrl| {
+        let cursor = ctrl.playback_cursor();
+        (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
+            .then_some(cursor.played_ms)
+    });
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt {
+            audio_end_ms,
+        })),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)),
+    )
+    .await;
+    duplex_cancel.cancel();
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_duplex_session(
     resolved: &ResolvedConfig,
@@ -1606,6 +2007,7 @@ async fn execute_duplex_session(
     hud_handle: &HudHandle,
     session_cancel: &Cancel,
     is_fixture_mode: bool,
+    mut has_observed_geometry: bool,
     mode: ExecutionMode,
     topology_name: &str,
     locale: Option<String>,
@@ -1928,20 +2330,43 @@ async fn execute_duplex_session(
                                 }
                                 final_reasoning.push_str(&brain_out.reasoning);
                             }
+                            let mut takeover_event = None;
                             for prop in brain_out.decoded.proposals {
+                                if session_cancel.is_cancelled() || takeover_event.is_some() {
+                                    break;
+                                }
                                 let tool_res = apply_proposal_to_owner(
                                     owner,
                                     memory,
                                     clock,
                                     ports,
                                     hud_handle,
+                                    session_cancel,
+                                    takeover_rx,
+                                    &mut takeover_event,
                                     &holds,
                                     is_fixture_mode,
+                                    &mut has_observed_geometry,
                                     ProposalSource::Brain,
                                     prop,
                                     &mut effects_out,
-                                )?;
+                                )
+                                .await?;
+                                if takeover_event.is_some() {
+                                    break;
+                                }
                                 let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
+                            }
+                            if takeover_event.is_some() {
+                                halt_duplex_on_takeover(
+                                    audio_ctrl.as_ref(),
+                                    &mut brain_cancel,
+                                    &duplex_caps,
+                                    &feed_tx,
+                                    &duplex_cancel,
+                                )
+                                .await;
+                                break;
                             }
                             let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
                             record_owner_timeline_cmds(&finish_cmds, memory, clock)?;
@@ -2133,20 +2558,43 @@ async fn execute_duplex_session(
                         decoder.push_tool_delta(0, Some(&call_id), Some(&name), &arguments_json);
                         match decoder.finish() {
                             Ok(decoded) if !decoded.proposals.is_empty() => {
+                                let mut takeover_event = None;
                                 for prop in decoded.proposals {
+                                    if session_cancel.is_cancelled() || takeover_event.is_some() {
+                                        break;
+                                    }
                                     let tool_res = apply_proposal_to_owner(
                                         owner,
                                         memory,
                                         clock,
                                         ports,
                                         hud_handle,
+                                        session_cancel,
+                                        takeover_rx,
+                                        &mut takeover_event,
                                         &holds,
                                         is_fixture_mode,
+                                        &mut has_observed_geometry,
                                         ProposalSource::Duplex,
                                         prop,
                                         &mut effects_out,
-                                    )?;
+                                    )
+                                    .await?;
+                                    if takeover_event.is_some() {
+                                        break;
+                                    }
                                     let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
+                                }
+                                if takeover_event.is_some() {
+                                    halt_duplex_on_takeover(
+                                        audio_ctrl.as_ref(),
+                                        &mut brain_cancel,
+                                        &duplex_caps,
+                                        &feed_tx,
+                                        &duplex_cancel,
+                                    )
+                                    .await;
+                                    break;
                                 }
                             }
                             Ok(_) => {
@@ -2269,6 +2717,7 @@ async fn execute_duplex_session(
                 capture_rx = None;
                 match cap_res {
                     Ok(CaptureOutcome::Ok(obs)) => {
+                        has_observed_geometry = true;
                         capture_backoff_until = None;
                         emit_observation(&ObservationEvent {
                             acquired_mono_us: obs.acquired.mono_us,
@@ -2508,12 +2957,12 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
     let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
     let resolved = load_optional_config(cli.config.as_deref())?;
     let clock = SessionClock::new(current_wall_ms());
-    let ports = create_platform_ports(native_wayland, clock.clone());
+    let ports = build_session_ports(native_wayland, clock.clone(), &hud_handle);
     let mut takeover_rx = ports.input.subscribe_takeover();
 
     let mut owner = default_mcp_owner(native_wayland, resolved.as_ref());
     let fixture_obs = if let Some(obs_path) = mcp_args.observation_json.as_deref() {
-        let obs = load_or_build_observation(
+        let (obs, _) = load_or_build_observation(
             Some(obs_path),
             cli.hud_monitor.as_deref(),
             &clock,
@@ -2530,7 +2979,7 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
 
     let hud_cb_handle = hud_handle.clone();
     let on_overlay: deskdive_adapters::OverlayCallback =
-        Arc::new(move |w, h, shapes| hud_cb_handle.render_shapes(w, h, shapes));
+        Arc::new(move |vt, shapes| hud_cb_handle.render_shapes_blocking(vt, shapes));
     let audio_ctrl = ports.audio_controller();
     let on_halt_audio: deskdive_adapters::HaltAudioCallback = Arc::new(move || {
         if let Some(ctrl) = &audio_ctrl {
@@ -2873,6 +3322,8 @@ fn run_self_check_cmd(cli: &Cli) -> Result<(), String> {
     let overlay_rgba = crate::hud::rasterize_hud_overlay(
         320,
         180,
+        0,
+        0,
         &[OverlayShape::Circle {
             center: NormalizedPoint { x: 0.5, y: 0.5 },
             radius_px: 18.0,
@@ -2920,12 +3371,15 @@ async fn run_record_cmd(cli: &Cli, rec_args: &RecordArgs) -> Result<(), String> 
     let duration_secs = rec_args.duration_secs.max(1);
 
     let fixture_obs = if let Some(path) = rec_args.observation_json.as_deref() {
-        Some(load_or_build_observation(
-            Some(path),
-            cli.hud_monitor.as_deref(),
-            &clock,
-            &*ports.perception,
-        )?)
+        Some(
+            load_or_build_observation(
+                Some(path),
+                cli.hud_monitor.as_deref(),
+                &clock,
+                &*ports.perception,
+            )?
+            .0,
+        )
     } else {
         None
     };

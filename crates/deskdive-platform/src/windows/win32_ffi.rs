@@ -79,6 +79,22 @@ pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct POINT {
     pub x: i32,
     pub y: i32,
@@ -234,6 +250,28 @@ unsafe extern "system" {
     pub fn PostThreadMessageW(idThread: u32, Msg: u32, wParam: usize, lParam: isize) -> i32;
     pub fn SetProcessDpiAwarenessContext(value: isize) -> i32;
     pub fn SetProcessDPIAware() -> i32;
+    fn GetWindowLongPtrW(hWnd: isize, nIndex: i32) -> isize;
+    fn SetWindowLongPtrW(hWnd: isize, nIndex: i32, dwNewLong: isize) -> isize;
+    fn SetWindowPos(
+        hWnd: isize,
+        hWndInsertAfter: isize,
+        X: i32,
+        Y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: u32,
+    ) -> i32;
+    fn UpdateLayeredWindow(
+        hWnd: isize,
+        hdcDst: isize,
+        pptDst: *const POINT,
+        psize: *const Size,
+        hdcSrc: isize,
+        pptSrc: *const POINT,
+        crKey: u32,
+        pblend: *const BlendFunction,
+        dwFlags: u32,
+    ) -> i32;
 }
 
 pub fn enable_dpi_awareness() {
@@ -273,6 +311,14 @@ unsafe extern "system" {
         lpbmi: *mut BITMAPINFO,
         usage: u32,
     ) -> i32;
+    fn CreateDIBSection(
+        hdc: isize,
+        pbmi: *const BITMAPINFO,
+        usage: u32,
+        ppvBits: *mut *mut c_void,
+        hSection: isize,
+        offset: u32,
+    ) -> isize;
 }
 
 #[link(name = "kernel32")]
@@ -289,6 +335,8 @@ unsafe extern "system" {
         lpdwSize: *mut u32,
     ) -> i32;
     pub fn CloseHandle(hObject: isize) -> i32;
+    fn SetLastError(dwErrCode: u32);
+    fn GetLastError() -> u32;
 }
 
 pub fn process_basename_from_pid(pid: u32) -> Option<String> {
@@ -399,4 +447,127 @@ pub fn foreground_monitor_handle_and_transform() -> Option<(isize, ViewportTrans
     }
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     monitor_info_from_handle(hmon).map(|vt| (hmon, vt))
+}
+
+pub(crate) fn present_layered_bgra(
+    hwnd: isize,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    bgra: &[u8],
+) -> Result<(), String> {
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| hwnd != 0 && w > 0 && h > 0 && bgra.len() == n)
+        .ok_or_else(|| "invalid layered overlay target or buffer".to_string())?;
+    // GWL_EXSTYLE = -20; clear WS_EX_APPWINDOW (0x40000); set TOPMOST|TRANSPARENT|TOOLWINDOW|LAYERED|NOACTIVATE.
+    unsafe { SetLastError(0) };
+    let ex_raw = unsafe { GetWindowLongPtrW(hwnd, -20) };
+    if ex_raw == 0 && unsafe { GetLastError() } != 0 {
+        return Err(format!(
+            "GetWindowLongPtrW failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let ex = ex_raw as usize;
+    let want = (ex & !0x0004_0000) | 0x0808_00A8;
+    if want != ex {
+        unsafe { SetLastError(0) };
+        if unsafe { SetWindowLongPtrW(hwnd, -20, want as isize) } == 0
+            && unsafe { GetLastError() } != 0
+        {
+            return Err(format!(
+                "SetWindowLongPtrW failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    let mem_dc = unsafe { CreateCompatibleDC(0) };
+    if mem_dc == 0 {
+        return Err("CreateCompatibleDC failed".into());
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..BITMAPINFOHEADER::default()
+        },
+        bmiColors: [RGBQUAD::default()],
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let dib = unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0) };
+    if dib == 0 || bits.is_null() {
+        unsafe {
+            if dib != 0 {
+                DeleteObject(dib);
+            }
+            DeleteDC(mem_dc);
+        }
+        return Err("CreateDIBSection failed".into());
+    }
+    let old = unsafe { SelectObject(mem_dc, dib) };
+    if old == 0 {
+        unsafe {
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+        }
+        return Err("SelectObject failed".into());
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), expected) };
+    let (dst, src, sz) = (
+        POINT { x, y },
+        POINT::default(),
+        Size {
+            cx: w as i32,
+            cy: h as i32,
+        },
+    );
+    let blend = BlendFunction {
+        blend_op: 0,
+        blend_flags: 0,
+        source_constant_alpha: 255,
+        alpha_format: 1,
+    };
+    let ok = unsafe { UpdateLayeredWindow(hwnd, 0, &dst, &sz, mem_dc, &src, 0, &blend, 2) };
+    let err = (ok == 0).then(|| {
+        format!(
+            "UpdateLayeredWindow failed: {}",
+            std::io::Error::last_os_error()
+        )
+    });
+    unsafe {
+        SelectObject(mem_dc, old);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+    }
+    if let Some(msg) = err {
+        return Err(msg);
+    }
+    // HWND_TOPMOST = -1; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW.
+    if unsafe { SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0053) } == 0 {
+        return Err(format!(
+            "SetWindowPos failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn hide_layered_window(hwnd: isize) -> Result<(), String> {
+    if hwnd != 0 {
+        // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW.
+        if unsafe { SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0097) } == 0 {
+            return Err(format!(
+                "SetWindowPos(HIDE) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
 }

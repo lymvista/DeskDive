@@ -687,14 +687,7 @@ impl Owner {
 
                 if let Action::Annotate { shapes } = action {
                     cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
-                    self.settle_immediate(
-                        effect_id,
-                        request_id,
-                        eff_scope,
-                        payload_digest,
-                        EffectDisposition::Applied,
-                        cmds,
-                    );
+                    self.defer_overlay(effect_id, request_id, eff_scope, payload_digest, 1, cmds);
                 } else {
                     self.effect_stage = EffectStage::Sent;
                     self.in_flight_effects.insert(
@@ -745,20 +738,59 @@ impl Owner {
                 );
             }
             ExecutionMode::Guide => {
+                let is_overlay = matches!(action, Action::Annotate { .. });
                 if let Action::Annotate { shapes } = action {
                     cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
                 } else {
                     cmds.push(OwnerCommand::PreviewAction { effect_id, action });
                 }
-                self.settle_immediate(
-                    effect_id,
-                    request_id,
-                    eff_scope,
-                    payload_digest,
-                    EffectDisposition::Applied,
-                    cmds,
-                );
+                if is_overlay {
+                    self.defer_overlay(effect_id, request_id, eff_scope, payload_digest, 1, cmds);
+                } else {
+                    self.settle_immediate(
+                        effect_id,
+                        request_id,
+                        eff_scope,
+                        payload_digest,
+                        EffectDisposition::Applied,
+                        cmds,
+                    );
+                }
             }
+        }
+    }
+
+    fn defer_overlay(
+        &mut self,
+        effect_id: LogicalEffectId,
+        request_id: Option<RequestId>,
+        eff_scope: Option<RequestScope>,
+        payload_digest: String,
+        remaining_steps: usize,
+        cmds: &mut Vec<OwnerCommand>,
+    ) {
+        self.effect_stage = EffectStage::Sent;
+        self.in_flight_effects.insert(
+            effect_id,
+            InFlightEffect {
+                post_action: PostActionMode::ClientManaged,
+                return_observation: false,
+                is_hold: false,
+                is_drag: false,
+                release_target: None,
+                remaining_steps,
+            },
+        );
+        if let (Some(req_id), Some(scope)) = (request_id, eff_scope) {
+            let state = RequestState::Pending {
+                effect_id,
+                payload_digest,
+            };
+            self.idempotency.insert(scope, req_id, state.clone());
+            cmds.push(OwnerCommand::SettleRequest {
+                request_id: req_id,
+                state,
+            });
         }
     }
 
@@ -1138,7 +1170,15 @@ impl Owner {
                         self.in_flight_effects.insert(
                             effect_id,
                             InFlightEffect {
-                                post_action: PostActionMode::Automatic,
+                                post_action: if sequence
+                                    .steps
+                                    .iter()
+                                    .all(|s| matches!(s, Action::Annotate { .. }))
+                                {
+                                    PostActionMode::ClientManaged
+                                } else {
+                                    PostActionMode::Automatic
+                                },
                                 return_observation: sequence.foreground_pin,
                                 is_hold: sequence.steps.iter().any(Action::is_hold),
                                 is_drag: sequence.steps.iter().any(Action::is_drag),
@@ -1158,22 +1198,28 @@ impl Owner {
                             });
                         }
                         for step in sequence.steps {
-                            cmds.push(OwnerCommand::DispatchInput {
-                                effect_id,
-                                cmd: InputCommand {
+                            if let Action::Annotate { shapes } = step {
+                                cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
+                            } else {
+                                cmds.push(OwnerCommand::DispatchInput {
                                     effect_id,
-                                    action: step,
-                                    transform: transform.clone(),
-                                    foreground_pin: sequence.foreground_pin,
-                                },
-                            });
+                                    cmd: InputCommand {
+                                        effect_id,
+                                        action: step,
+                                        transform: transform.clone(),
+                                        foreground_pin: sequence.foreground_pin,
+                                    },
+                                });
+                            }
                         }
                     }
                     ExecutionMode::Plan | ExecutionMode::Guide => {
+                        let mut overlay_count = 0usize;
                         for step in sequence.steps {
                             if self.mode == ExecutionMode::Guide
                                 && let Action::Annotate { shapes } = step
                             {
+                                overlay_count += 1;
                                 cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
                             } else {
                                 cmds.push(OwnerCommand::PreviewAction {
@@ -1182,14 +1228,25 @@ impl Owner {
                                 });
                             }
                         }
-                        self.settle_immediate(
-                            effect_id,
-                            request_id,
-                            eff_scope,
-                            payload_digest,
-                            EffectDisposition::Applied,
-                            &mut cmds,
-                        );
+                        if overlay_count > 0 {
+                            self.defer_overlay(
+                                effect_id,
+                                request_id,
+                                eff_scope,
+                                payload_digest,
+                                overlay_count,
+                                &mut cmds,
+                            );
+                        } else {
+                            self.settle_immediate(
+                                effect_id,
+                                request_id,
+                                eff_scope,
+                                payload_digest,
+                                EffectDisposition::Applied,
+                                &mut cmds,
+                            );
+                        }
                     }
                 }
             }

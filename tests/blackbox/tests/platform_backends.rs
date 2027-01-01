@@ -318,6 +318,33 @@ fn hud_flags_and_headless_overlay_isolation() {
         "headless guide --hud failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let followup_tool = server
+        .requests()
+        .into_iter()
+        .filter_map(|req| {
+            req.json_body()
+                .get("messages")
+                .and_then(JsonVal::as_array)
+                .and_then(|msgs| {
+                    msgs.iter()
+                        .find(|m| m.get("role").and_then(JsonVal::as_str) == Some("tool"))
+                        .and_then(|m| m.get("content"))
+                        .and_then(JsonVal::as_str)
+                        .map(str::to_string)
+                })
+        })
+        .next()
+        .expect("expected follow-up request with tool result");
+    let parsed_tool = JsonVal::parse(&followup_tool).expect("followup tool JSON");
+    assert!(
+        parsed_tool
+            .get("disposition")
+            .and_then(|d| d.get("applied_unverified"))
+            .and_then(|u| u.get("reason"))
+            .and_then(JsonVal::as_str)
+            .is_some_and(|r| !r.is_empty()),
+        "followup tool message must carry applied_unverified.reason: {followup_tool}"
+    );
     let rep = JsonVal::parse(&String::from_utf8_lossy(&out.stdout)).expect("valid JSON output");
     assert_eq!(rep.get("mode").and_then(JsonVal::as_str), Some("guide"));
     let hud = rep.get("hud").expect("hud object");
@@ -340,6 +367,14 @@ fn hud_flags_and_headless_overlay_isolation() {
     assert_eq!(
         effects[0].get("kind").and_then(JsonVal::as_str),
         Some("render_overlay")
+    );
+    assert!(
+        effects[0]
+            .get("disposition")
+            .and_then(|d| d.get("applied_unverified"))
+            .is_some(),
+        "headless guide --hud must settle render_overlay as applied_unverified: {:?}",
+        effects[0]
     );
 
     let rolled = find_rolling_log_file(&log_dir, "hud_headless.jsonl").expect("telemetry log");

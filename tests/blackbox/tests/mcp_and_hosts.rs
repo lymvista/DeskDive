@@ -97,16 +97,56 @@ fn mcp_workflow_cap_roi_overlay_status_and_resume() {
     }
 
     // 2. overlay_annotate all 5 shape types, then empty shapes: [] clears
-    let ann_resp = client.call_tool(
-        "overlay_annotate",
-        r#"{"request_id":"401","shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":20}},{"box":{"bounds":{"x":10,"y":20,"width":100,"height":50}}},{"normalized_rect":{"top_left":{"x":0.1,"y":0.1},"bottom_right":{"x":0.4,"y":0.4}}},{"arrow":{"from":{"x":0.1,"y":0.2},"to":{"x":0.8,"y":0.9}}},{"label":{"at":{"x":0.3,"y":0.3},"text":"Pin"}}]}"#,
-    );
+    let shapes_payload = r#"{"request_id":"401","shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":20}},{"box":{"bounds":{"x":10,"y":20,"width":100,"height":50}}},{"normalized_rect":{"top_left":{"x":0.1,"y":0.1},"bottom_right":{"x":0.4,"y":0.4}}},{"arrow":{"from":{"x":0.1,"y":0.2},"to":{"x":0.8,"y":0.9}}},{"label":{"at":{"x":0.3,"y":0.3},"text":"Pin"}}]}"#;
+    let ann_resp = client.call_tool("overlay_annotate", shapes_payload);
     let ann_json = mcp_result_json(&ann_resp);
     assert_eq!(
         ann_json.get("status").and_then(JsonVal::as_str),
         Some("annotated")
     );
     assert_eq!(ann_json.get("shapes").and_then(JsonVal::as_f64), Some(5.0));
+    assert_eq!(
+        ann_json.get("presented").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    let st401 = mcp_result_json(&client.call_tool("session_status", r#"{"get_result":"401"}"#));
+    assert!(
+        st401
+            .get("state")
+            .and_then(|s| s.get("settled"))
+            .and_then(|s| s.get("disposition"))
+            .and_then(|d| d.get("applied_unverified"))
+            .is_some(),
+        "401 must settle as applied_unverified headless: {st401:?}"
+    );
+    let rep401 = mcp_result_json(&client.call_tool("overlay_annotate", shapes_payload));
+    assert_eq!(
+        rep401.get("replayed").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        rep401.get("state"),
+        st401.get("state"),
+        "replayed 401 state must match settled state"
+    );
+    let act_ann = mcp_result_json(&client.call_tool(
+        "desktop_act",
+        r#"{"request_id":"403","action":{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":12}}}"#,
+    ));
+    assert_eq!(
+        act_ann.get("status").and_then(JsonVal::as_str),
+        Some("applied_unverified")
+    );
+    let st403 = mcp_result_json(&client.call_tool("session_status", r#"{"get_result":"403"}"#));
+    assert!(
+        st403
+            .get("state")
+            .and_then(|s| s.get("settled"))
+            .and_then(|s| s.get("disposition"))
+            .and_then(|d| d.get("applied_unverified"))
+            .is_some(),
+        "403 must settle as applied_unverified headless: {st403:?}"
+    );
 
     let clear_resp = client.call_tool("overlay_annotate", r#"{"request_id":"402","shapes":[]}"#);
     let clear_json = mcp_result_json(&clear_resp);
@@ -117,6 +157,20 @@ fn mcp_workflow_cap_roi_overlay_status_and_resume() {
     assert_eq!(
         clear_json.get("shapes").and_then(JsonVal::as_f64),
         Some(0.0)
+    );
+    assert_eq!(
+        clear_json.get("presented").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    let st402 = mcp_result_json(&client.call_tool("session_status", r#"{"get_result":"402"}"#));
+    assert_eq!(
+        st402
+            .get("state")
+            .and_then(|s| s.get("settled"))
+            .and_then(|s| s.get("disposition"))
+            .and_then(JsonVal::as_str),
+        Some("applied"),
+        "402 clear must settle as applied: {st402:?}"
     );
 
     // 3. session_status: base status, get_result hit & miss, take_command idempotency & conflict

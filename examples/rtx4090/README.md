@@ -1,5 +1,5 @@
-# Local runtime examples
+# Local RTX 4090 Examples
 
-Choose the [HTTP setup](http/README.md) for separate speech, vision and voice services or the [realtime setup](omni/README.md) for a continuous session.
+Choose the [HTTP setup](http/README.md) for a local OpenAI-compatible vision model over loopback HTTP, or the [realtime setup](omni/README.md) for a native full-duplex WebSocket engine.
 
-The HTTP example uses `kind = "openai-compat"`. A loopback address alone does not give that route a free tariff. A local `kind = "seppia"` route qualifies as `FreeLocal` when that is the engine you run. With `max_session_micro_usd = 0`, check every active route before starting.
+DeskDive talks to local inference engines over standard HTTP or WebSocket protocols. Start your preferred inference server on loopback first, then launch DeskDive with the matching `version = 3` configuration file.

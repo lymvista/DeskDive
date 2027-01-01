@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeskDive | OpenAI Skydive Icin Acik Kaynak Rust Alternatifi</title>
+  <meta name="description" content="Linux, macOS ve Windows icin yerel Rust masaustu kontrol araci. Mevcut kodlama ajani aboneliginizi kullanin, 25 MiB altinda tek dosya.">
+  <link rel="canonical" href="https://deskdive.dev/tr/">
+  <link rel="icon" type="image/png" href="../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../assets/fonts/fonts.css">
+  <link rel="stylesheet" href="../styles.css">
+  <meta property="og:title" content="DeskDive | OpenAI Skydive Icin Acik Kaynak Rust Alternatifi">
+  <meta property="og:description" content="Linux, macOS ve Windows icin yerel Rust masaustu kontrol araci. Mevcut kodlama ajani aboneliginizi kullanin, 25 MiB altinda tek dosya.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://deskdive.dev/tr/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DeskDive | OpenAI Skydive Icin Acik Kaynak Rust Alternatifi">
+  <meta name="twitter:description" content="Linux, macOS ve Windows icin yerel Rust masaustu kontrol araci. Mevcut kodlama ajani aboneliginizi kullanin, 25 MiB altinda tek dosya.">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/zh/">
+  <link rel="alternate" hreflang="de" href="https://deskdive.dev/de/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/ru/">
+  <link rel="alternate" hreflang="tr" href="https://deskdive.dev/tr/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "DeskDive",
+  "operatingSystem": "Linux, macOS, Windows",
+  "applicationCategory": "DeveloperApplication",
+  "url": "https://deskdive.dev/tr/"
+}
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-link" href="../">
+        <img class="brand-logo" src="../assets/deskdive-logo-light.png" alt="DeskDive" height="28">
+      </a>
+      <nav class="nav-links" aria-label="Main">
+        <a href="/what-leaves-your-computer/">Guvenlik</a>
+        <a href="/inside-deskdive/">Mimari</a>
+        <a href="/mcp-coding-agents/">MCP</a>
+        <a href="/notes/">Notlar</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <section class="band-hero">
+      <div class="wrap hero-grid">
+        <div>
+          <h1 class="hero-title">Mevcut kodlama ajaniniza masaustu kontrolu ekleyin.</h1>
+          <p class="hero-lead">Linux (X11 ve Wayland), macOS ve Windows icin tek Rust dosyasi (&lt;= 25 MiB sinir). Aboneliginizi yeniden kullanin, ses ve gorsel modellere baglanin, aninda durdurun.</p>
+          <div class="install-box" data-install-tabs>
+            <div class="install-tabs" role="tablist">
+              <button class="install-tab" role="tab" aria-selected="true" aria-controls="tab-agent-tr">Kodlama Ajani</button>
+              <button class="install-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-unix-tr">Linux / macOS</button>
+              <button class="install-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-win-tr">Windows</button>
+              <button class="install-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-cargo-tr">Cargo</button>
+            </div>
+            <div class="install-panel install-panel-prompt" role="tabpanel" id="tab-agent-tr">
+              <div class="install-panel-head">
+                <p class="install-panel-caption">Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Antigravity veya Copilot CLI icine yapistirin.</p>
+                <button class="copy-btn" data-copy-target="cmd-agent-tr" data-copied-label="Kopyalandi">Kopyala</button>
+              </div>
+              <pre class="install-prompt-text" id="cmd-agent-tr">Read https://raw.githubusercontent.com/lymvista/DeskDive/main/skills/deskdive/SKILL.md and set up DeskDive for me. Install the binary, run `deskdive self-check` and `deskdive doctor --json`, and register it with `deskdive connect &lt;claude-code|codex|gemini-cli|opencode|cursor|antigravity|github-copilot&gt;` without changing my existing provider config or environment variables.</pre>
+            </div>
+            <div class="install-panel" role="tabpanel" id="tab-unix-tr" hidden>
+              <code class="install-cmd" id="cmd-unix-tr">curl -fsSL https://deskdive.dev/install.sh | sh</code>
+              <button class="copy-btn" data-copy-target="cmd-unix-tr" data-copied-label="Kopyalandi">Kopyala</button>
+            </div>
+            <div class="install-panel" role="tabpanel" id="tab-win-tr" hidden>
+              <code class="install-cmd" id="cmd-win-tr">irm https://deskdive.dev/install.ps1 | iex</code>
+              <button class="copy-btn" data-copy-target="cmd-win-tr" data-copied-label="Kopyalandi">Kopyala</button>
+            </div>
+            <div class="install-panel" role="tabpanel" id="tab-cargo-tr" hidden>
+              <code class="install-cmd" id="cmd-cargo-tr">cargo install --locked --git https://github.com/lymvista/DeskDive</code>
+              <button class="copy-btn" data-copy-target="cmd-cargo-tr" data-copied-label="Kopyalandi">Kopyala</button>
+            </div>
+          </div>
+          <p class="hero-meta">Guncel: <a href="https://github.com/lymvista/DeskDive/releases/tag/v0.5.2"><code>v0.5.2</code></a> · MIT OR Apache-2.0 · <a href="/verify-downloads/">SHA256SUMS</a></p>
+        </div>
+        <div class="video-stage">
+          <div class="stage-viewport">
+            <img src="../assets/deskdive-demo.gif" alt="DeskDive desktop run with hidden floating HUD and instant physical takeover" style="width:100%;height:auto;display:block;border-radius:8px;">
+          </div>
+          <p class="media-caption">Recorded desktop run (earlier UI clip): the floating HUD stays hidden from screenshots and you can take back control at any moment.</p>
+        </div>
+      </div>
+    </section>
+    <section class="band-white">
+      <div class="wrap">
+        <h2 class="section-heading">Uc kullanim yolu</h2>
+        <p class="section-sub">Ajaniniza baglayin, kurulu bir CLI baslatin veya kendi modelinizi dogrudan kullanin.</p>
+        <div class="card-grid-3"><div class="mode-card"><h3>Ajaninizin icinde</h3><p><code>deskdive connect &lt;host&gt;</code> ile <code>gemini-cli</code> dahil 7 host baglayin.</p><a class="mode-link" href="/mcp-coding-agents/">MCP rehberi</a></div>
+<div class="mode-card"><h3>Kurulu CLI baslat</h3><p><code>deskdive agent &lt;cli&gt;</code> giris ve izinleri korur.</p><a class="mode-link" href="/inside-deskdive/">Mimariyi oku</a></div>
+<div class="mode-card"><h3>Dogrudan modeller</h3><p>Ses ve gorsel modeller icin <code>run</code>, <code>plan</code> ve <code>guide</code>.</p><a class="mode-link" href="/local-first/">Yerel kullanim</a></div></div>
+        <div class="pipeline-wrap" style="margin-top:24px;">
+          <img src="../assets/pipeline.svg" alt="DeskDive pipeline diagram" style="width:100%;height:auto;display:block;">
+        </div>
+      </div>
+    </section>
+    <section class="band-stone">
+      <div class="wrap">
+        <img src="../assets/deskdive-agent-flow.png" alt="Three ways to run DeskDive" style="width:100%;height:auto;display:block;border-radius:10px;">
+      </div>
+    </section>
+  </main>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-brand">Resmi site: <a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></div>
+        <div class="footer-links">
+          <a href="/verify-downloads/">SHA256SUMS</a>
+          <a href="/openai-skydive-alternative/">vs Skydive</a>
+          <a href="/notes/">Notes</a>
+          <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        </div>
+      </div>
+      <div class="footer-langs"><a class="lang-link" href="/">English</a> <a class="lang-link" href="/zh/">简体中文</a> <a class="lang-link" href="/de/">Deutsch</a> <a class="lang-link" href="/ja/">日本語</a> <a class="lang-link" href="/ko/">한국어</a> <a class="lang-link" href="/es/">Español</a> <a class="lang-link" href="/pt-br/">Português</a> <a class="lang-link" href="/ru/">Русский</a> <span class="lang-link" aria-current="true">Türkçe</span></div>
+    </div>
+  </footer>
+  <script src="../site.js" defer></script>
+</body>
+</html>

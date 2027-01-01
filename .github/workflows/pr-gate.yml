@@ -95,20 +95,20 @@ jobs:
                       files.some(
                         (f) =>
                           f.status === 'added' &&
-                          /^src\/(desktop|overlay|audio)\/[^/]+(\/mod)?\.rs$/.test(f.filename)
+                          /^crates\/deskdive-platform\/src\/(linux|macos|windows)\/.+\.rs$/.test(f.filename)
                       )
                     ) {
-                      reasons.push('adds a new desktop, overlay, or audio backend module');
+                      reasons.push('adds a new OS backend module');
                     }
                     if (
                       files.some((f) =>
-                        /^(src\/(desktop\/(mod|driver)\.rs$|overlay\/mod\.rs$|audio\/mod\.rs$|models\/mod\.rs$|mcp\.rs$|session\.rs$|control\/(gate\.rs$|owner\.rs$|owner\/))|\.github\/workflows\/)/.test(
+                        /^(crates\/deskdive-core\/|crates\/deskdive-adapters\/src\/mcp\.rs$|crates\/deskdive-adapters\/src\/duplex_session\.rs$|\.github\/workflows\/)/.test(
                           f.filename
                         )
                       )
                     ) {
                       reasons.push(
-                        'touches core trait, safety-gate, session, MCP, or CI workflow files'
+                        'touches core state, MCP, duplex protocol, or CI workflow files'
                       );
                     }
                   }
@@ -206,7 +206,7 @@ jobs:
                         '',
                         'DeskDive merges small focused PRs directly, while larger or core-area proposals are queued by default for batch architectural consolidation in an upcoming release so contributors do not need to rebase repeatedly. Credit is preserved via `Co-authored-by` trailers, linked issues/PRs, and release notes when work is absorbed.',
                         '',
-                        '- If this implements an `accepted` Issue, link it in the PR description (for example `Fixes #123`) and this label clears automatically on the next run.',
+                        '- If this implements an `accepted` Issue, link it in the PR description (for example `Fixes #42`) and this label clears automatically on the next run.',
                         '- If this is a focused fix that happened to touch a shared file, leave a brief note on scope in your own words and a maintainer can add `accepted` to proceed.',
                       ].join('\n');
 

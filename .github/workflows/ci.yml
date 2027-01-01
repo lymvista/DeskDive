@@ -41,7 +41,6 @@ jobs:
           fi
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "$ZERO" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "run_rust=true" >> "$GITHUB_OUTPUT"
-            echo "Detect fallback: missing or invalid base SHA; running full Rust CI."
             exit 0
           fi
           if [ "$EVENT_NAME" = "pull_request" ]; then
@@ -51,14 +50,13 @@ jobs:
           fi
           if [ -z "$CHANGED" ]; then
             echo "run_rust=true" >> "$GITHUB_OUTPUT"
-            echo "Detect fallback: empty diff; running full Rust CI."
             exit 0
           fi
           RUN_RUST=false
           while IFS= read -r f; do
             case "$f" in
               README.md|README.zh-CN.md|llms.txt|SECURITY.md|CONTRIBUTING.md|GOVERNANCE.md|CODE_OF_CONDUCT.md|ACCESSIBILITY.md|NOTICE|THIRD_PARTY_LICENSES|LICENSE-MIT|LICENSE-APACHE|.github/PULL_REQUEST_TEMPLATE.md) ;;
-              docs/*|site/*|assets/*|skills/*|.github/ISSUE_TEMPLATE/*) ;;
+              docs/*|site/*|assets/*|skills/*|examples/*|THIRD_PARTY_LICENSES/*|.github/ISSUE_TEMPLATE/*) ;;
               *)
                 RUN_RUST=true
                 echo "Non-docs path changed: $f"
@@ -74,6 +72,8 @@ jobs:
           components: rustfmt
       - if: steps.detect.outputs.run_rust == 'true'
         run: cargo fmt --all --check
+      - if: steps.detect.outputs.run_rust == 'true'
+        run: cargo fmt --manifest-path tests/blackbox/Cargo.toml --all --check
       - if: steps.detect.outputs.run_rust == 'true'
         run: sh -n scripts/install.sh
 
@@ -93,35 +93,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-${{ runner.os }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
-        with:
-          tool: nextest
-      - name: Install test dependencies
+      - name: Install native audio, PipeWire, and test dependencies
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth alsa-utils
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo clippy --locked --all-targets --features wayland -- -D warnings
-      - run: xvfb-run -a cargo nextest run --locked --profile ci
-      - run: cargo test --locked --doc
-      - name: Test native system CA trust
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
-          case "$version" in 0.[0-3].*) exit 0 ;; esac
-
-          test_bin=$(cargo test --locked --lib --no-run --message-format=json |
-            jq -er 'select(.reason == "compiler-artifact" and .target.kind == ["lib"] and .profile.test).executable // empty')
-          test_name=models::brain::transport::ca_trust::system_ca_store
-          "$test_bin" --list | grep -Fx "$test_name: test"
-
-          # Only the test process and its children should see the fixture as a system root.
-          sudo unshare --mount --propagation private sh -eu -c '
-            mount -o bind,ro -- "$1" /etc/ssl/certs/ca-certificates.crt
-            exec setpriv --reuid "$2" --regid "$3" --clear-groups --no-new-privs \
-              "$4" --exact "$5" --ignored
-          ' sh "$PWD/tests/fixtures/tls/ca.pem.fixture" "$(id -u)" "$(id -g)" "$test_bin" "$test_name"
-      - run: xvfb-run -a cargo nextest run --locked --features wayland --profile ci
+          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libpulse-dev libclang-dev xvfb xauth
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
+      - run: cargo build --locked --bin deskdive
+      - run: xvfb-run -a cargo test --manifest-path tests/blackbox/Cargo.toml
 
   macos:
     name: CI / macOS
@@ -129,6 +109,8 @@ jobs:
     if: needs.fmt-and-installer.outputs.run_rust == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "14.2"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -139,12 +121,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-${{ runner.os }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
-        with:
-          tool: nextest
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo nextest run --locked --profile ci
-      - run: cargo test --locked --doc
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
+      - run: cargo build --locked --bin deskdive
+      - run: cargo test --manifest-path tests/blackbox/Cargo.toml
 
   windows:
     name: CI / Windows
@@ -162,9 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-${{ runner.os }}
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
-        with:
-          tool: nextest
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo nextest run --locked --profile ci
-      - run: cargo test --locked --doc
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
+      - run: cargo build --locked --bin deskdive
+      - run: cargo test --manifest-path tests/blackbox/Cargo.toml

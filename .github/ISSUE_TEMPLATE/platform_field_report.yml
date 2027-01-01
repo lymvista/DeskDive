@@ -1,17 +1,17 @@
 name: Platform Field Report (Windows / macOS / Wayland)
-description: Share real-machine DPI, multi-monitor, audio/Bluetooth, and takeover test results
+description: Share real-machine DPI, multi-monitor, audio, and takeover test results
 title: "[Field Report]: "
 labels: ["platform"]
 body:
   - type: markdown
     attributes:
       value: |
-        DeskDive is primary-tested on Linux X11. Real hardware field reports on Windows, macOS, and Wayland compositors help verify scaling, audio, and safety takeover across devices. Please strip private text, usernames, and credentials before submitting.
+        Real hardware field reports on Windows, macOS, Linux X11, and Wayland compositors help verify scaling, audio, and takeover across devices. Strip private text, usernames, and credentials before submitting.
   - type: input
     id: env
     attributes:
-      label: OS build, compositor/window manager, and DeskDive version
-      placeholder: "Windows 11 24H2 (x64) / DeskDive v0.5.0"
+      label: OS build, compositor or window manager, and DeskDive version
+      placeholder: "Windows 11 24H2 (x64) / DeskDive v0.6.0-rc1"
     validations:
       required: true
   - type: input
@@ -24,21 +24,20 @@ body:
   - type: input
     id: audio_hw
     attributes:
-      label: Microphone / headset / GPU hardware (if voice or CUDA tested)
-      placeholder: "Bluetooth HFP headset (WASAPI), RTX 4070"
+      label: Microphone or headset hardware (if voice was tested)
+      placeholder: "USB headset (WASAPI)"
   - type: textarea
     id: checks
     attributes:
       label: Checklist of behaviors observed
-      description: Note what worked, what failed, and whether target windows ran elevated/sandboxed.
+      description: Note what worked, what failed, and whether target windows ran elevated or sandboxed.
       value: |
-        - [ ] `deskdive doctor --json` passed display/audio checks
-        - [ ] Overlay Pill appears without stealing focus and hides from captures
-        - [ ] Pointer click / drag / keyboard input lands accurately on all monitors
-        - [ ] Moving the physical mouse or pressing a key pauses automation (`Paused`)
-        - [ ] Double-Escape or HUD `Stop` stops cleanly and releases held modifiers
-        - [ ] Destructive action halts in `Confirm action?` and requires physical click
-        - [ ] Two voice turns on headset/mic complete without drop or playback hang
+        - [ ] `deskdive doctor --json` reported display and audio status cleanly
+        - [ ] Floating HUD appears without stealing focus and stays hidden from captures
+        - [ ] Pointer click, drag, and keyboard input land accurately across monitors
+        - [ ] Moving the physical mouse or pressing a key pauses automation immediately
+        - [ ] Running `deskdive stop` stops cleanly and releases held keys
+        - [ ] Two voice turns on headset or mic complete without drop or playback hang
     validations:
       required: true
   - type: textarea

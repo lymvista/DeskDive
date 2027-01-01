@@ -26,15 +26,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Pin Linux runners: the build host's glibc is the oldest glibc the binary runs on.
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            features: --features wayland
             archive: deskdive-x86_64-unknown-linux-gnu.tar.gz
             bin: deskdive
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            features: --features wayland
             archive: deskdive-aarch64-unknown-linux-gnu.tar.gz
             bin: deskdive
           - os: macos-latest
@@ -59,12 +56,19 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Match the macOS deployment target for Rust and Objective-C
+      - name: Install native Linux audio and PipeWire headers
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+          sudo apt-get update
+          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libpulse-dev libclang-dev
+
+      - name: Set macOS deployment target
         if: runner.os == 'macOS'
-        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+        run: echo "MACOSX_DEPLOYMENT_TARGET=14.2" >> "$GITHUB_ENV"
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }} ${{ matrix.features }}
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin deskdive
 
       - name: Verify unpacked binary size (<= 25 MiB)
         run: |
@@ -102,9 +106,8 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      # No build cache on the Windows signing job for clean reproducible origin-verified builds.
       - name: Build release binary
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin deskdive
 
       - name: Verify unpacked binary size (<= 25 MiB)
         shell: pwsh
@@ -119,13 +122,14 @@ jobs:
         run: |
           $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           $pkgVersion = ($meta.packages | Where-Object { $_.name -eq "deskdive" }).version
-          if ($pkgVersion -notmatch '^\d+\.\d+\.\d+$') {
+          if ($pkgVersion -notmatch '^(\d+\.\d+\.\d+)(?:-rc\d+)?$') {
             throw "Unexpected package version: $pkgVersion"
           }
+          $baseVersion = $Matches[1]
           if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_NAME -ne "v$pkgVersion") {
             throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$pkgVersion"
           }
-          $winVersion = "$pkgVersion.0"
+          $winVersion = "$baseVersion.0"
           $vi = (Get-Item "target/x86_64-pc-windows-msvc/release/deskdive.exe").VersionInfo
           Write-Host "PE metadata: ProductName='$($vi.ProductName)' OriginalFilename='$($vi.OriginalFilename)' ProductVersion='$($vi.ProductVersion)' FileVersion='$($vi.FileVersion)'"
           if ($vi.ProductName -ne "DeskDive") { throw "Unexpected ProductName: $($vi.ProductName)" }
@@ -169,11 +173,6 @@ jobs:
             throw "Signed binary missing: signed/deskdive.exe"
           }
           $sig = Get-AuthenticodeSignature -FilePath "signed/deskdive.exe"
-          Write-Host "Status: $($sig.Status)"
-          Write-Host "StatusMessage: $($sig.StatusMessage)"
-          Write-Host "SignerCertificate.Subject: $($sig.SignerCertificate.Subject)"
-          Write-Host "SignerCertificate.Issuer: $($sig.SignerCertificate.Issuer)"
-          Write-Host "TimeStamperCertificate.Subject: $($sig.TimeStamperCertificate.Subject)"
           if ($null -eq $sig.SignerCertificate) {
             throw "Signed binary has no SignerCertificate"
           }

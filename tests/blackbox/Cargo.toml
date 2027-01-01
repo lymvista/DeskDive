@@ -1,0 +1,12 @@
+[package]
+name = "deskdive-blackbox-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.test]
+opt-level = 2
+
+[dependencies]

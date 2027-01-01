@@ -1,25 +1,25 @@
 name: Feature Request
-description: Propose a new model adapter, backend capability, or workflow improvement
+description: Propose a new protocol adapter, platform capability, or workflow improvement
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Opening an issue or Discussion first is required before implementing new backends, core trait changes, safety-gate changes, cross-platform refactors, heavy dependencies, or large features so we can align on scope and binary size early. Direct PRs remain welcome for narrow bug fixes, localized platform bug fixes, tests, and docs (see `CONTRIBUTING.md` and `GOVERNANCE.md`).
+        Please open an issue or Discussion first before implementing new OS backends, `deskdive-core` state changes, heavy dependencies, or large features so we can align on scope and binary size early. Direct PRs remain welcome for narrow bug fixes, localized platform fixes, black-box tests, and docs (see `CONTRIBUTING.md` and `GOVERNANCE.md`).
   - type: textarea
     id: problem
     attributes:
-      label: What problem does this solve?
-      description: Describe the real workflow gap and why current DeskDive routing/CLI/MCP flags do not cover it.
+      label: What problem does this solve
+      description: Describe the real workflow gap and why current DeskDive CLI, MCP, or routing options do not cover it.
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior & architectural fit
+      label: Proposed behavior and fit
       description: |
-        DeskDive keeps a single `<= 25 MiB` native binary behind `DesktopBackend`, `Overlay`, `AudioBackend`, and `Speech`/`Brain`/`Motor`/`Verify` traits without bypassing local `Confirm` safety or physical takeover.
+        DeskDive keeps a single stripped binary `<= 25 MiB` across `deskdive-core`, `deskdive-platform`, `deskdive-adapters`, and `deskdive`, keeping inference engines outside the binary and preserving instant physical takeover.
     validations:
       required: true
   - type: textarea

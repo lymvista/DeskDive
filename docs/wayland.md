@@ -1,92 +1,37 @@
-# Linux Wayland and X11 Guide
+# Linux X11 and Wayland guide
 
-On Linux, DeskDive detects your display server automatically and verifies that it answers, so a Wayland desktop that also exposes XWayland is recognized accurately. Run `deskdive doctor --json` to inspect the active backend and fix commands.
+One Linux release binary (`x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`, built on Ubuntu 24.04 / `GLIBC 2.39`) supports both X11 and Wayland sessions. No separate feature flag is required when installing or building from source.
 
-## Wayland is built into official Linux releases
-
-Official Linux release archives (`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, `GLIBC 2.39` baseline on Ubuntu 24.04) are compiled with `--features wayland`. When building from source, pass the feature flag explicitly:
+## Install and verify
 
 ```sh
-cargo install --locked --features wayland --git https://github.com/lymvista/DeskDive
+curl -fsSL https://deskdive.dev/install.sh | sh
+deskdive self-check
+deskdive doctor --json
 ```
 
-If you build with `--no-default-features` (without `tray` or `wayland`), zero `zbus` / D-Bus crates are linked in.
+## Display session selection
 
-## Session selection
-
-When detection is ambiguous, DeskDive uses a saved selection or the declared session without prompting. Use `--session x11` or `--session wayland` to select a backend explicitly.
+DeskDive detects X11 or Wayland automatically. Override or reset with global flags:
 
 ```sh
-deskdive run --session wayland                  # choose explicitly (also: --session x11)
-DESKDIVE_SESSION=x11 deskdive run               # override from environment
-deskdive run --forget-session                   # clear a remembered choice
-deskdive mcp --print-config --session wayland   # keep --session in the printed MCP command
+deskdive --session x11 doctor --json
+deskdive --session wayland doctor --json
+deskdive --forget-session doctor --json
 ```
 
-### WSL2, WSLg and read-only containers
+## Building from source on Linux
 
-Keep a working `DISPLAY` or an explicit `--session wayland`. A read-only `/tmp/.X11-unix` can still serve an existing socket. If display detection fails and `X0` is a socket there, try `DISPLAY=:0 deskdive doctor --session x11`. Check session access if the connection is refused. `doctor` never starts an X server.
-
-Without a usable display, `deskdive run --headless --text-only` supports conversation. A connected display can still be captured and controlled with those flags. See [recipe E](./configuration.md#e-wsl2-wslg-and-read-only-containers) for an isolated `xvfb-run -a` diagnostic on writable Linux.
-
-## Display-scoped runtime
-
-Select the session before startup. On local X11, `:7`, `:7.1` and `unix/:07.1` share the account's `run/x11-7` socket, log directory and exclusive server lock. The screen suffix still selects the screen for capture and input. Different local servers can operate independently. A global Owner excludes every server. Native Wayland, ambiguous sessions and nonlocal display addresses use the account-wide runtime. Redirecting `HOME` does not create another claim.
+Install native development headers before running `cargo build --release --locked --bin deskdive`:
 
 ```sh
-DISPLAY=:7 deskdive daemon start --session x11
-DISPLAY=:7 deskdive daemon status --session x11 --json
-DISPLAY=:7 deskdive daemon stop --session x11
+sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libpulse-dev libclang-dev
 ```
 
-Use the same display for the daemon and clients. Settings, credentials and memory stay shared. On X11 a recording needs a positive HUD acknowledgement that the private speech line was removed before the first frame. It stays hidden through stop.
+## Backends used
 
-In `doctor --json`, raw input injection and supervised action readiness are separate checks. Supervised actions also need a live physical monitor, bounded takeover and successful capture. Native Wayland reports guarded workflows unavailable. A readable input device alone cannot establish foreground window ownership.
+- **X11**: `x11rb` (`MIT-SHM`, `XTest`, `XInput2`, `RandR`, `XFixes`).
+- **Wayland**: `ashpd` (`ScreenCast` + `RemoteDesktop` portals), `pipewire-sys`/`libspa-sys`, `evdev`, `atspi`.
+- **Audio**: `cpal` + `aec3` + `rubato` + `earshot`.
 
-## Capture and input availability
-
-GNOME and COSMIC use the ScreenCast portal. Select a screen when prompted. A nested Sway or Hyprland session uses `grim` even if it inherits the parent desktop name. Automated tests cover COSMIC detection. Capture with a live COSMIC portal still needs verification.
-
-Portal capture uses PipeWire and GStreamer. A helper reads raw frames through `appsink`. If the required libraries or format are unavailable, DeskDive can use `gst-launch-1.0` with `videorate` and `pngenc` without asking you to select a screen again. Both paths need `pipewiresrc` and `videoconvert`. A denied request ends capture.
-
-On X11, DeskDive uses XRender for downscaling and MIT-SHM for pixel transfers when available. If scaling fails, DeskDive resizes the same source on the CPU.
-
-For X11 review, wait 250 ms after the card appears, then click Confirm or Run. The press and release must come from the same physical device and land on the same button. Stop and Cancel act on press. Xvfb tests cover event ordering and rejection of synthetic clicks. Physical input still needs verification on hardware.
-
-## Compositor matrix (`v0.5.0`)
-
-Verified offline in container sessions invoked explicitly with `--session wayland`:
-
-| Compositor | Screen capture & HUD | `daemon status --json` highlights | Honest boundary |
-| --- | --- | --- | --- |
-| **KDE Plasma (KWin 5.27.11)** | `org.kde.KWin.ScreenShot2` (`spectacle` fallback), `wlr-layer-shell` Pill/Popover and `StatusNotifierWatcher` tray | `protocol_version: 2`, `hud_visible: true`, `confirmation_available: false`, `hold: "free"` | Capture only. Input injection reports `ok: false` even with a visible HUD. |
-| **Sway 1.10.1 (wlroots)** | `grim` capture (`HEADLESS-1`); `wlr-layer-shell` Pill rendered cleanly below the top bar | `hud_visible: true`, `confirmation_available: false`, clean foreground `daemon run` stop | Capture-only; Alpine container required host `/usr/share/fonts` for `cosmic-text` |
-| **GNOME Shell 46.0** | `xdg-desktop-portal` ScreenCast (opened lazily when capture is requested) | `protocol_version: 2`, `hud_visible: false`, `confirmation_available: false` | No `wlr-layer-shell` overlay on GNOME; input injection `ok: false`; Frame Tap sharing is not available when `hud_visible` is `false` |
-| **Hyprland (wlroots)** | `grim` with `hyprctl` output geometry and focused-window metadata (observation only) | `wlr-layer-shell` | Native Wayland is capture-only. X11 capture goes through XWayland, which cannot see native Wayland windows, so the frame is black unless an X11 app is visible. `deskdive doctor` reports a black frame as a failed `X11 image` check. Nested llvmpipe container lacks a usable output; physical-GPU reports welcome |
-
-On Linux without `ffmpeg` on `PATH`, `deskdive record start --json` returns `error: "no_ffmpeg"` with an explicit install hint.
-
-## App-exclusion coverage, AT-SPI2, and Hold disclosure
-
-- On X11 and Wayland, optional semantic snapshots (`snapshot` and `focused_entry`) use an in-process bounded async `zbus` AT-SPI2 client (compiled out only when neither `tray` nor `wayland` features are enabled).
-- On X11 use the exact `WM_CLASS` for [window rules](./configuration.md#policy-rules-in-toml-v1) and the desktop ID for `launch_app`. `[privacy] excluded_apps` checks identity before semantic reads and publication, across the full source before cropping.
-- **Native Wayland fails closed with a nonempty exclusion list when it cannot verify every window in the source.** Focused-window metadata alone is insufficient. DeskDive can refuse the configuration before opening a portal. Changing review policy or choosing a smaller crop cannot supply missing coverage.
-- Wayland reports Hold and clean-exclusion capabilities honestly per compositor, refusing gestures or frame sharing whenever exclusion or hold-release safety cannot be proven.
-
-## Opt-in ScreenCast restore token and evdev monitoring
-
-- `[control] wayland_restore_token = true` (default `false`) stores only the ScreenCast selection token in private user storage so repeated captures can skip re-selecting the screen. Turning it off performs zero token file I/O. Restoring a selection grants zero input or approval authority.
-- `[control] wayland_monitor = true` (default `false`) enables opt-in read-only evdev monitoring for physical interruption detection and deduplication. Without verified hardware `/dev/input/event*` monitoring on a live native compositor, Wayland stays strictly capture-only.
-- `[control] wayland_input = true` (default `false`) enables opt-in RemoteDesktop portal input experiments; hold-release and confirmation stay gated unless the compositor verifies both input injection and physical origin.
-
-## KDE Plasma registration
-
-Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
-
-## Native Wayland input
-
-Check the active backend’s input and release capabilities. Screen sharing consent and evdev monitoring alone grant no input rights. Physical takeover timing still needs per-compositor hardware verification.
-
-Use `--session wayland` to test native behavior when both backends are reachable. With XWayland, `--session x11` selects the X11 backend. Input and AT-SPI2 reads depend on live X11 capabilities and window identity. This grants no authority over native Wayland windows.
-
-Note: on Hide-only X11 environments without a compositor, `frame_tap` availability may differ between capability status and the native non-Hide exclusion check performed by the live sharing path.
+When a Wayland compositor does not grant multi-step workflow or input permissions through the portal, DeskDive returns an explicit error instead of silently pretending an action succeeded.

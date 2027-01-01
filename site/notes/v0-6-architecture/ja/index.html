@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeskDive v0.6.0-rc1 アーキテクチャと移行ガイド</title>
+  <meta name="description" content="4 crate 構成へ刷新。既存サブスク再利用、全二重音声、確認ポップアップ廃止、Linux 単一バイナリ。">
+  <link rel="canonical" href="https://deskdive.dev/notes/v0-6-architecture/ja/">
+  <link rel="icon" type="image/png" href="../../../assets/favicon.png">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms.txt" title="DeskDive LLM Context">
+  <link rel="alternate" type="text/plain" href="https://deskdive.dev/llms-full.txt" title="DeskDive Full LLM Context">
+  <link rel="stylesheet" href="../../../assets/fonts/fonts.css">
+  <link rel="stylesheet" href="../../../styles.css">
+  <meta property="og:title" content="DeskDive v0.6.0-rc1 アーキテクチャと移行ガイド">
+  <meta property="og:description" content="4 crate 構成へ刷新。既存サブスク再利用、全二重音声、確認ポップアップ廃止、Linux 単一バイナリ。">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://deskdive.dev/notes/v0-6-architecture/ja/">
+  <meta property="og:image" content="https://deskdive.dev/assets/og.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="DeskDive v0.6.0-rc1 アーキテクチャと移行ガイド">
+  <meta name="twitter:description" content="4 crate 構成へ刷新。既存サブスク再利用、全二重音声、確認ポップアップ廃止、Linux 単一バイナリ。">
+  <meta name="twitter:image" content="https://deskdive.dev/assets/og.png">
+  <link rel="alternate" hreflang="en" href="https://deskdive.dev/notes/v0-6-architecture/">
+  <link rel="alternate" hreflang="zh-CN" href="https://deskdive.dev/notes/v0-6-architecture/zh-cn/">
+  <link rel="alternate" hreflang="de" href="https://deskdive.dev/notes/v0-6-architecture/de/">
+  <link rel="alternate" hreflang="ja" href="https://deskdive.dev/notes/v0-6-architecture/ja/">
+  <link rel="alternate" hreflang="ko" href="https://deskdive.dev/notes/v0-6-architecture/ko/">
+  <link rel="alternate" hreflang="es" href="https://deskdive.dev/notes/v0-6-architecture/es/">
+  <link rel="alternate" hreflang="pt-BR" href="https://deskdive.dev/notes/v0-6-architecture/pt-br/">
+  <link rel="alternate" hreflang="ru" href="https://deskdive.dev/notes/v0-6-architecture/ru/">
+  <link rel="alternate" hreflang="tr" href="https://deskdive.dev/notes/v0-6-architecture/tr/">
+  <link rel="alternate" hreflang="x-default" href="https://deskdive.dev/notes/v0-6-architecture/">
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "DeskDive v0.6.0-rc1 アーキテクチャと移行ガイド",
+  "description": "4 crate 構成へ刷新。既存サブスク再利用、全二重音声、確認ポップアップ廃止、Linux 単一バイナリ。",
+  "url": "https://deskdive.dev/notes/v0-6-architecture/ja/",
+  "dateModified": "2027-01-01"
+}
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand-link" href="../../../">
+        <img class="brand-logo" src="../../../assets/deskdive-logo-light.png" alt="DeskDive" height="28">
+      </a>
+      <nav class="nav-links" aria-label="Main">
+        <a href="/what-leaves-your-computer/">Security</a>
+        <a href="/inside-deskdive/">Inside</a>
+        <a href="/mcp-coding-agents/">MCP</a>
+        <a href="/notes/">Notes</a>
+        <a class="nav-github" href="https://github.com/lymvista/DeskDive">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <article class="article-shell">
+      <div class="wrap">
+        <div class="article-header">
+          <h1 class="page-title">DeskDive v0.6.0-rc1 アーキテクチャと移行ガイド</h1>
+          <p class="page-lead">4 crate 構成へ刷新。既存サブスク再利用、全二重音声、確認ポップアップ廃止、Linux 単一バイナリ。</p>
+        </div>
+        <div class="article-body">
+          <section class="article-section"><h2>What changed</h2><p>DeskDive v0.6.0-rc1 replaces the legacy v0.5.2 codebase (320,573 lines) with 4 focused Rust crates (26,065 lines) and external black-box tests (8,357 lines). The old Python <code>engine/</code>, <code>protocols/</code>, TUI, and confirmation popup are removed.</p></section>
+<section class="article-section"><h2>Migration from v0.5</h2><p>Update <code>deskdive.toml</code> to <code>version = 3</code>, rename <code>[privacy]</code> to <code>[boundaries]</code>, and remove retired <code>[routing].verify</code> or relay settings. See <code>docs/configuration.md</code> for working examples.</p></section>
+<section class="article-section"><h2>Architecture &amp; footprint</h2><img src="../../../assets/deskdive-benchmarks.png" alt="DeskDive footprint summary" style="width:100%;height:auto;border-radius:10px;"></section>
+        </div>
+      </div>
+    </article>
+  </main>
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <div class="footer-top-row">
+        <div class="footer-brand">公式サイト：<a href="https://deskdive.dev/">deskdive.dev</a> · <a href="https://github.com/lymvista/DeskDive">github.com/lymvista/DeskDive</a></div>
+        <div class="footer-links">
+          <a href="/verify-downloads/">SHA256SUMS</a>
+          <a href="/openai-skydive-alternative/">vs Skydive</a>
+          <a href="/notes/">Notes</a>
+          <a href="https://github.com/lymvista/DeskDive">GitHub</a>
+        </div>
+      </div>
+      <div class="footer-langs"><a class="lang-link" href="/notes/v0-6-architecture/">English</a> <a class="lang-link" href="/notes/v0-6-architecture/zh-cn/">简体中文</a> <a class="lang-link" href="/notes/v0-6-architecture/de/">Deutsch</a> <span class="lang-link" aria-current="true">日本語</span> <a class="lang-link" href="/notes/v0-6-architecture/ko/">한국어</a> <a class="lang-link" href="/notes/v0-6-architecture/es/">Español</a> <a class="lang-link" href="/notes/v0-6-architecture/pt-br/">Português</a> <a class="lang-link" href="/notes/v0-6-architecture/ru/">Русский</a> <a class="lang-link" href="/notes/v0-6-architecture/tr/">Türkçe</a></div>
+    </div>
+  </footer>
+  <script src="../../../site.js" defer></script>
+</body>
+</html>

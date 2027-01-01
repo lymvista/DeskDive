@@ -1,0 +1,33 @@
+[package]
+name = "deskdive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Native Rust real-time voice and vision desktop control agent"
+
+[[bin]]
+name = "deskdive"
+path = "src/main.rs"
+
+[dependencies]
+deskdive-core.workspace = true
+deskdive-platform.workspace = true
+deskdive-adapters.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winit.workspace = true
+tray-icon.workspace = true
+cosmic-text.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-std", "io-util", "net", "signal", "fs"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tray-icon = { workspace = true, features = ["ksni"] }
+
+[target.'cfg(all(windows, target_env = "msvc"))'.build-dependencies]
+cc = "1"

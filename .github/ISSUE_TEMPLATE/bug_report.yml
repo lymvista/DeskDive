@@ -6,19 +6,19 @@ body:
   - type: markdown
     attributes:
       value: |
-        Please sanitize any API keys, private screen text, usernames, or local paths before submitting. For installation or routing setup help, please use [Discussions](https://github.com/lymvista/DeskDive/discussions).
+        Please strip any API keys, private screen text, usernames, or local paths before submitting. For installation or model setup help, use [Discussions](https://github.com/lymvista/DeskDive/discussions).
   - type: input
     id: version
     attributes:
       label: DeskDive version
-      description: Output of `deskdive --version` or release tag (e.g. `v0.5.0`)
-      placeholder: "0.5.0"
+      description: Output of `deskdive --version` or release tag (for example `v0.6.0-rc1`)
+      placeholder: "0.6.0-rc1"
     validations:
       required: true
   - type: dropdown
     id: os
     attributes:
-      label: Operating system & display session
+      label: Operating system and display session
       options:
         - Linux (X11)
         - Linux (Wayland)
@@ -29,7 +29,7 @@ body:
   - type: textarea
     id: summary
     attributes:
-      label: What happened?
+      label: What happened
       description: Describe what you ran, what you expected, and what actually happened.
     validations:
       required: true
@@ -37,19 +37,19 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Minimal commands or TOML routing snippet (with no API keys or private hosts).
+      description: Minimal commands or `deskdive.toml` snippet (with no API keys or private hosts).
     validations:
       required: true
   - type: textarea
     id: doctor
     attributes:
       label: Sanitized `deskdive doctor --json` output
-      description: Run `deskdive doctor --json` (and optionally attach sanitized `deskdive daemon logs` or `--log warn,control=debug` output) and remove any private hostnames or paths if present.
+      description: Run `deskdive doctor --json` (and optionally pass `--log warn,deskdive=debug --log-file deskdive.log`), then remove any private hostnames or paths.
       render: json
   - type: checkboxes
     id: confirm
     attributes:
-      label: Confirmation
+      label: Checklist
       options:
-        - label: I searched existing issues and Discussions, and stripped any API keys, private text, or local paths.
+        - label: I searched existing issues and Discussions, and removed any API keys, private text, or local paths.
           required: true

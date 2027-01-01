@@ -1,0 +1,39 @@
+[package]
+name = "deskdive-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Platform OS adapters, real-time audio DSP, and desktop vision for DeskDive"
+
+[dependencies]
+deskdive-core.workspace = true
+aec3.workspace = true
+ringbuf.workspace = true
+rubato.workspace = true
+earshot.workspace = true
+fast_image_resize.workspace = true
+jpeg-encoder.workspace = true
+tiny-skia.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "rt"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi.workspace = true
+windows-capture.workspace = true
+uiautomation.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal.workspace = true
+cidre.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }
+x11rb.workspace = true
+ashpd.workspace = true
+pipewire-sys.workspace = true
+libspa-sys.workspace = true
+evdev.workspace = true
+atspi = { workspace = true, features = ["zbus"] }

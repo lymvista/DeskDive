@@ -1,0 +1,31 @@
+[package]
+name = "deskdive-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Model protocol, ToolCodec, SQLite Memory, Stdio MCP, IPC, config, and secret adapters for DeskDive"
+
+[dependencies]
+deskdive-core.workspace = true
+tokio-tungstenite.workspace = true
+reqwest.workspace = true
+eventsource-stream.workspace = true
+genai.workspace = true
+rusqlite.workspace = true
+rmcp.workspace = true
+interprocess.workspace = true
+figment.workspace = true
+directories.workspace = true
+keyring.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+ffmpeg-sidecar.workspace = true
+futures-core.workspace = true
+futures-sink = { version = "0.3", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync", "time", "io-std", "io-util", "net", "process", "fs"] }

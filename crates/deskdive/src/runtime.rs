@@ -1609,6 +1609,8 @@ async fn execute_duplex_session(
     let mut duplex_finished = false;
     let mut out_closed = false;
     let mut closing_sent = false;
+    let mut capture_rx: Option<tokio::sync::oneshot::Receiver<CaptureOutcome>> = None;
+    let mut capture_backoff_until: Option<Instant> = None;
 
     loop {
         if duplex_finished && brain_rx.is_none() {
@@ -1748,32 +1750,6 @@ async fn execute_duplex_session(
                                 .await;
                         }
                     }
-                }
-            }
-            _ = capture_tick.tick(), if !is_fixture_mode => {
-                let cap_req = CaptureRequest {
-                    monitor_id: hud.monitor.clone(),
-                    roi: None,
-                    max_size: None,
-                    min_acquired_at_us: None,
-                    include_image: true,
-                };
-                if let CaptureOutcome::Ok(obs) = ports.perception.capture(cap_req) {
-                    emit_observation(&ObservationEvent {
-                        acquired_mono_us: obs.acquired.mono_us,
-                        roi: obs.roi,
-                        change_ratio: if obs.changed_tiles.is_empty() { 0.0 } else { 1.0 },
-                        encode_duration_ms: 0,
-                        image_bytes: obs.encoded.as_ref().map_or(0, |img| img.bytes.len()),
-                        audio_gaps: 0,
-                    });
-                    // Continuous streaming frames NEVER bump `observation_gen`.
-                    let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-                        observation: obs.clone(),
-                        target_invalidated: false,
-                    });
-                    record_owner_timeline_cmds(&obs_cmds, memory, clock)?;
-                    let _ = feed_tx.send(DuplexFeedItem::Observation(obs)).await;
                 }
             }
             brain_done = async {
@@ -2127,6 +2103,54 @@ async fn execute_duplex_session(
                     Err(join_err) => return Err(format!("duplex task panicked: {join_err}")),
                 }
             }
+            cap_res = async {
+                match capture_rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if capture_rx.is_some() => {
+                capture_rx = None;
+                match cap_res {
+                    Ok(CaptureOutcome::Ok(obs)) => {
+                        capture_backoff_until = None;
+                        emit_observation(&ObservationEvent {
+                            acquired_mono_us: obs.acquired.mono_us,
+                            roi: obs.roi,
+                            change_ratio: if obs.changed_tiles.is_empty() { 0.0 } else { 1.0 },
+                            encode_duration_ms: 0,
+                            image_bytes: obs.encoded.as_ref().map_or(0, |img| img.bytes.len()),
+                            audio_gaps: 0,
+                        });
+                        // Continuous streaming frames NEVER bump `observation_gen`.
+                        let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
+                            observation: obs.clone(),
+                            target_invalidated: false,
+                        });
+                        record_owner_timeline_cmds(&obs_cmds, memory, clock)?;
+                        let _ = feed_tx.send(DuplexFeedItem::Observation(obs)).await;
+                    }
+                    _ => {
+                        capture_backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                }
+            }
+            _ = capture_tick.tick(), if !is_fixture_mode && capture_rx.is_none() => {
+                if capture_backoff_until.is_none_or(|until| Instant::now() >= until) {
+                    let perception = Arc::clone(&ports.perception);
+                    let cap_req = CaptureRequest {
+                        monitor_id: hud.monitor.clone(),
+                        roi: None,
+                        max_size: None,
+                        min_acquired_at_us: None,
+                        include_image: true,
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let _ = tx.send(perception.capture(cap_req));
+                    });
+                    capture_rx = Some(rx);
+                }
+            }
         }
     }
 
@@ -2379,7 +2403,7 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
 
     let ctx_for_takeover = Arc::clone(&ctx);
     let cancel_for_takeover = cancel_tx.clone();
-    tokio::spawn(async move {
+    let takeover_handle = tokio::spawn(async move {
         if let Ok(ev) = takeover_rx.recv().await {
             let rel = ctx_for_takeover.request_stop_externally();
             if let Ok(mut owner) = ctx_for_takeover.owner.lock() {
@@ -2395,7 +2419,7 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
 
     let ctx_for_sig = Arc::clone(&ctx);
     let cancel_for_sig = cancel_tx;
-    tokio::spawn(async move {
+    let sig_handle = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             let _ = ctx_for_sig.request_stop_externally();
             let _ = cancel_for_sig.send(true);
@@ -2403,6 +2427,8 @@ async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Re
     });
 
     let res = serve_stdio_mcp(Arc::clone(&ctx), cancel_rx).await;
+    takeover_handle.abort();
+    sig_handle.abort();
     let _ = ctx.input.emergency_release();
     hud_handle.clear();
     res

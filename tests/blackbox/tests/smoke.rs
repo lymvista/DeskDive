@@ -1082,11 +1082,12 @@ fn ws_gemini_live_unordered_and_missing_resume_fallback() {
     let ws = FakeWsServer::start(
         |_hs| WsHandshakeDecision::Accept { subprotocol: None },
         |hs, mut conn| {
-            // Read setup + initial clientContent
-            let _ = conn.recv_frame();
+            // Read setup frame first.
             let _ = conn.recv_frame();
 
             if hs.connection_idx == 0 {
+                // Read initial clientContent.
+                let _ = conn.recv_frame();
                 let _ = conn.send_text(r#"{"setupComplete":{}}"#);
                 // Transient empty sessionResumptionUpdate (no newHandle) followed by abrupt TCP drop
                 let _ = conn.send_text(r#"{"sessionResumptionUpdate":{}}"#);
@@ -1095,9 +1096,16 @@ fn ws_gemini_live_unordered_and_missing_resume_fallback() {
                 return;
             }
 
-            // Reconnected session: receive setup + HandoffDigest clientContent
+            // Reconnected session: send setupComplete, then wait for HandoffDigest clientContent
+            // (skipping any interleaved realtimeInput frames on live OSes).
             let _ = conn.send_text(r#"{"setupComplete":{}}"#);
-            let _ = conn.recv_frame();
+            for _ in 0..8 {
+                match conn.recv_frame() {
+                    Some(WsFrame::Text(t)) if t.contains("handoff digest") => break,
+                    Some(WsFrame::Close) | None => return,
+                    _ => continue,
+                }
+            }
             // Unordered toolCall + serverContent text arrival
             let _ = conn.send_text(
                 r#"{"toolCall":{"functionCalls":[{"id":"gem_1","name":"desktop_act","args":{"action":{"kind":"move","x":0.6,"y":0.4}}}]}}"#,
@@ -1105,8 +1113,14 @@ fn ws_gemini_live_unordered_and_missing_resume_fallback() {
             let _ = conn.send_text(
                 r#"{"serverContent":{"modelTurn":{"parts":[{"text":"Gemini resumed."}]},"turnComplete":true}}"#,
             );
-            // Read toolResponse
-            let _ = conn.recv_frame();
+            // Read toolResponse (skipping any interleaved realtimeInput frames on live OSes)
+            for _ in 0..16 {
+                match conn.recv_frame() {
+                    Some(WsFrame::Text(t)) if t.contains("\"toolResponse\"") => break,
+                    Some(WsFrame::Close) | None => return,
+                    _ => continue,
+                }
+            }
             let _ = conn.send_text(
                 r#"{"serverContent":{"modelTurn":{"parts":[{"text":"Done."}]},"turnComplete":true}}"#,
             );
@@ -1705,10 +1719,11 @@ fn mcp_update_block_semantic_and_workflow_checkpoints() {
     );
 
     let _ = client.call_tool("session_stop", "{}");
+    let status = client.wait_exit(std::time::Duration::from_secs(3));
     assert!(
-        client
-            .wait_exit(std::time::Duration::from_secs(3))
-            .success()
+        status.success(),
+        "mcp exited with {status}; stderr={:?}",
+        client.stderr_lines()
     );
 
     // 2. Wayland mode: guarded workflow returns honest unsupported_wayland refusal.
@@ -1742,10 +1757,11 @@ fn mcp_update_block_semantic_and_workflow_checkpoints() {
         Some(true)
     );
     let _ = wl_client.call_tool("session_stop", "{}");
+    let wl_status = wl_client.wait_exit(std::time::Duration::from_secs(3));
     assert!(
-        wl_client
-            .wait_exit(std::time::Duration::from_secs(3))
-            .success()
+        wl_status.success(),
+        "wayland mcp exited with {wl_status}; stderr={:?}",
+        wl_client.stderr_lines()
     );
 }
 
@@ -1808,10 +1824,11 @@ fn mcp_request_id_idempotency_and_conflict() {
     );
 
     let _ = client.call_tool("session_stop", "{}");
+    let status = client.wait_exit(std::time::Duration::from_secs(3));
     assert!(
-        client
-            .wait_exit(std::time::Duration::from_secs(3))
-            .success()
+        status.success(),
+        "mcp exited with {status}; stderr={:?}",
+        client.stderr_lines()
     );
 }
 
@@ -2028,12 +2045,21 @@ fn ipc_interprocess_try_overwrite_disabled() {
 
     // Primary must exit promptly because it owned the live socket; secondary must still be alive.
     let primary_status = primary.wait_exit(Duration::from_secs(2));
-    assert!(primary_status.success());
+    assert!(
+        primary_status.success(),
+        "primary mcp exited with {primary_status}; stderr={:?}",
+        primary.stderr_lines()
+    );
     assert!(
         secondary.child.try_wait().expect("try_wait").is_none(),
         "secondary listener must not have overwritten primary's live IPC socket"
     );
 
     let _ = secondary.call_tool("session_stop", "{}");
-    assert!(secondary.wait_exit(Duration::from_secs(2)).success());
+    let secondary_status = secondary.wait_exit(Duration::from_secs(2));
+    assert!(
+        secondary_status.success(),
+        "secondary mcp exited with {secondary_status}; stderr={:?}",
+        secondary.stderr_lines()
+    );
 }

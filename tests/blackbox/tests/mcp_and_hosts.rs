@@ -244,10 +244,11 @@ fn mcp_workflow_cap_roi_overlay_status_and_resume() {
     );
 
     let _ = client.call_tool("session_stop", "{}");
+    let status = client.wait_exit(std::time::Duration::from_secs(3));
     assert!(
-        client
-            .wait_exit(std::time::Duration::from_secs(3))
-            .success()
+        status.success(),
+        "mcp exited with {status}; stderr={:?}",
+        client.stderr_lines()
     );
 }
 

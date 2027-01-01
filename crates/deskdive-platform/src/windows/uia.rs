@@ -4,7 +4,7 @@
 use deskdive_core::{
     ActiveWindowInfo, PixelRect, SemanticsNode, SemanticsOutcome, SemanticsRequest, SessionClock,
 };
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
@@ -17,38 +17,76 @@ struct UiaQuery {
     reply: mpsc::SyncSender<SemanticsOutcome>,
 }
 
+struct UiaThread {
+    tx: Option<mpsc::SyncSender<UiaQuery>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for UiaThread {
+    fn drop(&mut self) {
+        // Close channel so the MTA worker exits and runs CoUninitialize cleanly before ExitProcess.
+        let _ = self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub struct UiaWorker {
-    tx: mpsc::SyncSender<UiaQuery>,
+    inner: Mutex<Option<UiaThread>>,
 }
 
 impl UiaWorker {
     pub fn spawn() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<UiaQuery>(8);
-        let _ = thread::Builder::new()
-            .name("deskdive-win-uia".to_string())
-            .spawn(move || {
-                // Dedicated MTA worker thread owns COM UIAutomation instance.
-                let automation = UIAutomation::new().ok();
-                while let Ok(req) = rx.recv() {
-                    let outcome = match automation.as_ref() {
-                        Some(auto) => run_query(auto, &req),
-                        None => SemanticsOutcome {
-                            sampled_mono_us: req.sampled_mono_us,
-                            active_window: None,
-                            nodes: Vec::new(),
-                            partial: true,
-                            error: Some("UIAutomation COM initialization failed".to_string()),
-                        },
-                    };
-                    let _ = req.reply.send(outcome);
-                }
+        Self {
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn ensure_tx(&self) -> Option<mpsc::SyncSender<UiaQuery>> {
+        let mut guard = self.inner.lock().ok()?;
+        if guard.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<UiaQuery>(8);
+            let handle = thread::Builder::new()
+                .name("deskdive-win-uia".to_string())
+                .spawn(move || {
+                    // Dedicated MTA worker thread owns COM UIAutomation instance.
+                    let automation = UIAutomation::new().ok();
+                    while let Ok(req) = rx.recv() {
+                        let outcome = match automation.as_ref() {
+                            Some(auto) => run_query(auto, &req),
+                            None => SemanticsOutcome {
+                                sampled_mono_us: req.sampled_mono_us,
+                                active_window: None,
+                                nodes: Vec::new(),
+                                partial: true,
+                                error: Some("UIAutomation COM initialization failed".to_string()),
+                            },
+                        };
+                        let _ = req.reply.send(outcome);
+                    }
+                })
+                .ok()?;
+            *guard = Some(UiaThread {
+                tx: Some(tx),
+                handle: Some(handle),
             });
-        Self { tx }
+        }
+        guard.as_ref()?.tx.clone()
     }
 
     pub fn query(&self, req: &SemanticsRequest, clock: &SessionClock) -> SemanticsOutcome {
         let sampled_mono_us = clock.now_us();
         let timeout_ms = req.timeout_ms.clamp(50, 5_000);
+        let Some(tx) = self.ensure_tx() else {
+            return SemanticsOutcome {
+                sampled_mono_us,
+                active_window: None,
+                nodes: Vec::new(),
+                partial: true,
+                error: Some("UIAutomation worker unavailable".to_string()),
+            };
+        };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let msg = UiaQuery {
             timeout_ms,
@@ -57,7 +95,7 @@ impl UiaWorker {
             sampled_mono_us,
             reply: reply_tx,
         };
-        if self.tx.try_send(msg).is_err() {
+        if tx.try_send(msg).is_err() {
             return SemanticsOutcome {
                 sampled_mono_us,
                 active_window: None,

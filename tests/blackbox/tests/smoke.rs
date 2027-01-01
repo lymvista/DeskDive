@@ -1823,7 +1823,7 @@ fn mcp_bounded_exit_on_open_stdin_stalled_stdout() {
 
     let sb = TempSandbox::new("mcp_open_stdin_stalled_stdout");
     let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
-    let sock_path = sb.path("control.sock");
+    let sock_path = sb.ipc_endpoint("control");
 
     let mut cmd = sb.command();
     cmd.env("DESKDIVE_IPC_SOCKET", &sock_path)

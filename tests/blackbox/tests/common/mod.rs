@@ -16,6 +16,8 @@ static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct TempSandbox {
     root: PathBuf,
+    #[cfg(not(windows))]
+    sock_dir: PathBuf,
 }
 
 impl TempSandbox {
@@ -30,7 +32,18 @@ impl TempSandbox {
         fs::create_dir_all(root.join("xdg_config")).expect("create xdg_config");
         fs::create_dir_all(root.join("xdg_data")).expect("create xdg_data");
         fs::create_dir_all(root.join("xdg_state")).expect("create xdg_state");
-        Self { root }
+        #[cfg(not(windows))]
+        let sock_dir = {
+            let dir = PathBuf::from(format!("/tmp/dd-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create short unix ipc dir");
+            dir
+        };
+        Self {
+            root,
+            #[cfg(not(windows))]
+            sock_dir,
+        }
     }
 
     pub fn path(&self, rel: &str) -> PathBuf {
@@ -82,7 +95,10 @@ impl TempSandbox {
         }
         #[cfg(not(windows))]
         {
-            self.path(&format!("{name}.sock")).display().to_string()
+            self.sock_dir
+                .join(format!("{name}.sock"))
+                .display()
+                .to_string()
         }
     }
 }
@@ -109,9 +125,30 @@ pub fn wait_for_ipc_ready(endpoint: &str, timeout: Duration) {
     }
 }
 
+#[allow(dead_code)]
+pub fn message_contains_text(msg: &JsonVal, needle: &str) -> bool {
+    let Some(content) = msg.get("content") else {
+        return false;
+    };
+    if let Some(s) = content.as_str() {
+        return s.contains(needle);
+    }
+    content.as_array().is_some_and(|parts| {
+        parts.iter().any(|p| {
+            p.get("text")
+                .and_then(JsonVal::as_str)
+                .is_some_and(|s| s.contains(needle))
+        })
+    })
+}
+
 impl Drop for TempSandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_dir_all(&self.sock_dir);
+        }
     }
 }
 

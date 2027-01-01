@@ -306,6 +306,11 @@ fn hud_flags_and_headless_overlay_isolation() {
         .arg("2")
         .arg("--task")
         .arg("Annotate target");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
+        cmd.arg("--observation-json").arg(&obs_path);
+    }
 
     let out = run_cmd(cmd);
     assert!(
@@ -359,11 +364,9 @@ fn update_block_semantic_action_and_headless_input_refusal() {
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Settled.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             );
         }
-        let is_headless_click = msgs.iter().any(|m| {
-            m.get("content")
-                .and_then(JsonVal::as_str)
-                .is_some_and(|s| s.contains("HEADLESS_CLICK"))
-        });
+        let is_headless_click = msgs
+            .iter()
+            .any(|m| common::message_contains_text(m, "HEADLESS_CLICK"));
         if is_headless_click {
             let click_args = r#"{"action":{"kind":"click","x":0.5,"y":0.5}}"#.replace('"', "\\\"");
             return FakeResponse::sse(format!(
@@ -433,38 +436,41 @@ fn update_block_semantic_action_and_headless_input_refusal() {
     );
 
     // 2. Non-fixture headless mode (no display server) honestly rejects synthetic `click`.
-    let mut cmd_hl = sb.command();
-    cmd_hl
-        .arg("--config")
-        .arg(&cfg)
-        .arg("--json")
-        .arg("run")
-        .arg("--max-turns")
-        .arg("2")
-        .arg("--task")
-        .arg("HEADLESS_CLICK");
-    let out_hl = run_cmd(cmd_hl);
-    assert!(
-        out_hl.status.success(),
-        "headless click run failed: {}",
-        String::from_utf8_lossy(&out_hl.stderr)
-    );
-    let rep_hl = JsonVal::parse(&String::from_utf8_lossy(&out_hl.stdout)).expect("valid JSON");
-    let effects_hl = rep_hl
-        .get("effects")
-        .and_then(JsonVal::as_array)
-        .expect("effects");
-    assert_eq!(effects_hl.len(), 1);
-    let rejected_reason = effects_hl[0]
-        .get("disposition")
-        .and_then(|d| d.get("rejected"))
-        .and_then(|r| r.get("reason"))
-        .and_then(JsonVal::as_str)
-        .unwrap_or("");
-    assert!(
-        rejected_reason.contains("display server"),
-        "expected honest headless display server rejection, got: {rejected_reason:?}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd_hl = sb.command();
+        cmd_hl
+            .arg("--config")
+            .arg(&cfg)
+            .arg("--json")
+            .arg("run")
+            .arg("--max-turns")
+            .arg("2")
+            .arg("--task")
+            .arg("HEADLESS_CLICK");
+        let out_hl = run_cmd(cmd_hl);
+        assert!(
+            out_hl.status.success(),
+            "headless click run failed: {}",
+            String::from_utf8_lossy(&out_hl.stderr)
+        );
+        let rep_hl = JsonVal::parse(&String::from_utf8_lossy(&out_hl.stdout)).expect("valid JSON");
+        let effects_hl = rep_hl
+            .get("effects")
+            .and_then(JsonVal::as_array)
+            .expect("effects");
+        assert_eq!(effects_hl.len(), 1);
+        let rejected_reason = effects_hl[0]
+            .get("disposition")
+            .and_then(|d| d.get("rejected"))
+            .and_then(|r| r.get("reason"))
+            .and_then(JsonVal::as_str)
+            .unwrap_or("");
+        assert!(
+            rejected_reason.contains("display server"),
+            "expected honest headless display server rejection, got: {rejected_reason:?}"
+        );
+    }
 }
 
 #[test]
@@ -529,9 +535,12 @@ duplex = {{ provider = "d" }}
             "expected honest WS connection failure for `{name}`"
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr_lower = stderr.to_ascii_lowercase();
         assert!(
-            stderr.contains("Connection refused"),
-            "expected genuine WS Connection refused diagnostic for `{name}`, got: {stderr}"
+            stderr_lower.contains("connection refused")
+                || stderr_lower.contains("actively refused")
+                || stderr_lower.contains("10061"),
+            "expected genuine WS connection refused diagnostic for `{name}`, got: {stderr}"
         );
     }
 }

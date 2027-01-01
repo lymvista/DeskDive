@@ -600,7 +600,7 @@ brain = { provider = "ds" }
     assert_eq!(sc.get("held_after").and_then(JsonVal::as_f64), Some(0.0));
 
     // 3. stop --json without live IPC listener falls back to emergency_release
-    let sock_unused = sb.path("unused.sock");
+    let sock_unused = sb.ipc_endpoint("unused");
     let mut stop_cmd = sb.command();
     stop_cmd
         .env("DESKDIVE_IPC_SOCKET", &sock_unused)

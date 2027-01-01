@@ -31,7 +31,7 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 const MAX_WAIT_MS: u64 = 10_000;
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -92,7 +92,7 @@ pub struct McpRuntimeContext {
     last_view: Mutex<Option<SentView>>,
     semantic_selection: Mutex<Option<SemanticSelection>>,
     pending_commands: Mutex<VecDeque<Value>>,
-    stop_notify: Arc<Notify>,
+    stop_tx: watch::Sender<bool>,
     stopped: Arc<AtomicBool>,
     seq_counter: AtomicU64,
 }
@@ -119,6 +119,7 @@ impl McpRuntimeContext {
                 view_correlation: None,
                 observation: obs,
             });
+        let (stop_tx, _) = watch::channel(false);
         Arc::new(Self {
             instance_id: format!("pid-{}", std::process::id()),
             session_id: format!("mcp-{now_us}"),
@@ -133,10 +134,14 @@ impl McpRuntimeContext {
             last_view: Mutex::new(initial_view),
             semantic_selection: Mutex::new(None),
             pending_commands: Mutex::new(VecDeque::new()),
-            stop_notify: Arc::new(Notify::new()),
+            stop_tx,
             stopped: Arc::new(AtomicBool::new(false)),
             seq_counter: AtomicU64::new(1),
         })
+    }
+
+    pub fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
     }
 
     pub fn request_stop_externally(&self) -> ReleaseOutcome {
@@ -147,7 +152,7 @@ impl McpRuntimeContext {
             let _ = owner.handle(OwnerEvent::EmergencyReleaseComplete(release.clone()));
         }
         self.stopped.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
+        let _ = self.stop_tx.send(true);
         release
     }
 
@@ -271,11 +276,12 @@ pub async fn serve_stdio_mcp(
 ) -> Result<(), String> {
     let server = DeskDiveMcpServer::new(Arc::clone(&ctx));
     let mut cancel_rx = external_cancel;
+    let mut stop_rx = ctx.subscribe_stop();
     let transport = stdio_pipes();
 
     let running = tokio::select! {
         biased;
-        _ = ctx.stop_notify.notified() => {
+        _ = wait_watch_true(&mut stop_rx) => {
             let _ = ctx.request_stop_externally();
             return Ok(());
         }
@@ -303,7 +309,7 @@ pub async fn serve_stdio_mcp(
 
     tokio::select! {
         biased;
-        _ = ctx.stop_notify.notified() => {
+        _ = wait_watch_true(&mut stop_rx) => {
             // Ensure held input is already released before touching stdout/shutdown.
             let _ = ctx.input.emergency_release();
             tokio::time::sleep(Duration::from_millis(25)).await;

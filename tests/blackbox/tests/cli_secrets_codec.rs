@@ -17,11 +17,9 @@ fn tool_codec_three_part_separation_json_and_xml() {
         let is_tool_followup = msgs
             .iter()
             .any(|m| m.get("role").and_then(JsonVal::as_str) == Some("tool"));
-        let is_xml_run = msgs.iter().any(|m| {
-            m.get("content")
-                .and_then(JsonVal::as_str)
-                .is_some_and(|s| s.contains("XML_CASE"))
-        });
+        let is_xml_run = msgs
+            .iter()
+            .any(|m| common::message_contains_text(m, "XML_CASE"));
 
         if is_xml_run {
             if !is_tool_followup {
@@ -374,11 +372,9 @@ fn cli_subcommands_run_plan_guide_and_global_flags() {
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Subcommand done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             );
         }
-        let is_guide = msgs.iter().any(|m| {
-            m.get("content")
-                .and_then(JsonVal::as_str)
-                .is_some_and(|s| s.contains("Guide"))
-        });
+        let is_guide = msgs
+            .iter()
+            .any(|m| common::message_contains_text(m, "Guide"));
         if is_guide {
             FakeResponse::sse(
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"g1\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"circle\\\",\\\"x\\\":0.5,\\\"y\\\":0.5,\\\"radius_px\\\":20}}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",

@@ -158,7 +158,11 @@ pub fn deskdive_binary_path() -> PathBuf {
         .parent()
         .and_then(Path::parent)
         .expect("tests/blackbox is two levels under workspace root");
-    let bin = workspace.join(format!("target/debug/deskdive{}", env::consts::EXE_SUFFIX));
+    let bin = env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|p| workspace.join(p))
+        .unwrap_or_else(|| workspace.join("target"))
+        .join(format!("debug/deskdive{}", env::consts::EXE_SUFFIX));
     assert!(
         bin.is_file(),
         "compiled binary missing at {}; run `cargo build --bin deskdive` first",

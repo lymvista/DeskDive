@@ -544,3 +544,145 @@ duplex = {{ provider = "d" }}
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_text_action_plans_hardware_keycodes_and_unicode_fallback() {
+    const SHIFT_VK: u64 = 0x38;
+    const SHIFT_FLAG: u64 = 0x0002_0000;
+    let esc_json = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t")
+    };
+    let all_ascii: String = (0x20u8..=0x7Eu8).map(char::from).collect();
+    let all_ascii_srv = all_ascii.clone();
+    let server = FakeHttpServer::start(move |_idx, req| {
+        let body = req.json_body();
+        let msgs = body.get("messages").and_then(JsonVal::as_array).unwrap();
+        let has = |t: &str| msgs.iter().any(|m| common::message_contains_text(m, t));
+        let text = match () {
+            _ if has("REPRO") => "12*34=",
+            _ if has("ASCII") => &all_ascii_srv,
+            _ if has("WS") => "\t\n\r\n\r ",
+            _ => "Hi caf\u{00e9} \u{1f980}",
+        };
+        let esc = esc_json(&format!(
+            "{{\"action\":{{\"kind\":\"text\",\"value\":\"{}\"}}}}",
+            esc_json(text)
+        ));
+        FakeResponse::sse(format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"t1\",\"type\":\"function\",\"function\":{{\"name\":\"desktop_act\",\"arguments\":\"{esc}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        ))
+    });
+
+    let sb = TempSandbox::new("macos_text_keycodes");
+    let obs = sb.write("obs.json", &sample_observation_json("null", false));
+    let cfg = write_brain_only_config(&sb, "deskdive.toml", &server.base_url());
+    let capture = |tag: &str| -> Vec<(String, u64, u64, String)> {
+        let log_dir = sb.path(&format!("logs_{tag}"));
+        fs::create_dir_all(&log_dir).unwrap();
+        let mut cmd = sb.command();
+        cmd.args(["--config", cfg.to_str().unwrap(), "--json"])
+            .args(["--log", "deskdive::macos_input=debug"])
+            .args(["--log-format", "jsonl"])
+            .args(["--log-file", log_dir.join("trace.jsonl").to_str().unwrap()])
+            .args(["plan", "--observation-json", obs.to_str().unwrap()])
+            .args(["--max-turns", "1", "--task", tag]);
+        let out = run_cmd(cmd);
+        assert!(
+            out.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        fs::read_to_string(find_rolling_log_file(&log_dir, "trace.jsonl").unwrap())
+            .unwrap()
+            .lines()
+            .filter_map(|l| {
+                let f = JsonVal::parse(l).ok()?.get("fields")?.clone();
+                (f.get("event")?.as_str()? == "MacOsTextCgEvent").then(|| {
+                    (
+                        f.get("kind").unwrap().as_str().unwrap().into(),
+                        f.get("virtual_key").unwrap().as_f64().unwrap() as u64,
+                        f.get("flags").unwrap().as_f64().unwrap() as u64,
+                        f.get("unicode").unwrap().as_str().unwrap().into(),
+                    )
+                })
+            })
+            .collect()
+    };
+
+    let ev = |k: &str, vk: u64, fl: u64, u: &str| (k.to_string(), vk, fl, u.to_string());
+    let key = |vk: u64| [ev("key_down", vk, 0, ""), ev("key_up", vk, 0, "")];
+    let skey = |vk: u64| {
+        [
+            ev("flags_changed", SHIFT_VK, SHIFT_FLAG, ""),
+            ev("key_down", vk, SHIFT_FLAG, ""),
+            ev("key_up", vk, SHIFT_FLAG, ""),
+            ev("flags_changed", SHIFT_VK, 0, ""),
+        ]
+    };
+    let uni = |h: &str| [ev("unicode_down", 0, 0, h), ev("unicode_up", 0, 0, h)];
+
+    // 1. Exact #440 Calculator repro: "12*34=" -> hardware keycodes + balanced Shift around '*'.
+    let mut exp_repro: Vec<_> = [0x12, 0x13].into_iter().flat_map(key).collect();
+    exp_repro.extend(
+        skey(0x1C)
+            .into_iter()
+            .chain([0x14, 0x15, 0x18].into_iter().flat_map(key)),
+    );
+    assert_eq!(capture("REPRO"), exp_repro);
+
+    // 2. Full printable ASCII (0x20..=0x7E): zero Unicode fallback, only 'A'/'a' use keycode 0.
+    let ascii = capture("ASCII");
+    assert!(!ascii.iter().any(|(k, ..)| k.starts_with("unicode")));
+    let (mut idx, mut zero_vks, mut vks) = (0usize, Vec::new(), std::collections::BTreeMap::new());
+    for ch in all_ascii.chars() {
+        let shifted = ch.is_ascii_uppercase() || "!@#$%^&*()_+{}|:\"<>?~".contains(ch);
+        let vk = ascii[idx + usize::from(shifted)].1;
+        let want: Vec<_> = if shifted {
+            skey(vk).into()
+        } else {
+            key(vk).into()
+        };
+        assert_eq!(ascii[idx..idx + want.len()], want, "char `{ch}`");
+        vks.insert(ch, vk);
+        if vk == 0 {
+            zero_vks.push(ch);
+        }
+        idx += want.len();
+    }
+    assert_eq!((idx, zero_vks), (ascii.len(), vec!['A', 'a']));
+    let sym_vks: [u64; 28] = [
+        0x31, 0x1B, 0x1B, 0x18, 0x18, 0x21, 0x21, 0x1E, 0x1E, 0x2A, 0x2A, 0x29, 0x29, 0x27, 0x27,
+        0x2B, 0x2B, 0x2F, 0x2F, 0x2C, 0x2C, 0x32, 0x32, 0x17, 0x16, 0x0B, 0x10, 0x11,
+    ];
+    for (&b, vk) in b" -_=+[{]}\\|;:'\",<.>/?`~56byt".iter().zip(sym_vks) {
+        assert_eq!(
+            vks.get(&char::from(b)),
+            Some(&vk),
+            "keycode `{}`",
+            char::from(b)
+        );
+    }
+
+    // 3. Whitespace / newlines: Tab, \n, CRLF (single Return), standalone \r, Space.
+    let exp_ws: Vec<_> = [0x30, 0x24, 0x24, 0x24, 0x31]
+        .into_iter()
+        .flat_map(key)
+        .collect();
+    assert_eq!(capture("WS"), exp_ws);
+
+    // 4. Mixed ASCII + non-ASCII ("Hi café 🦀"): hardware keycodes + UTF-16 surrogate fallback.
+    let mut exp_mixed: Vec<_> = skey(0x04).into_iter().collect();
+    exp_mixed.extend([0x22, 0x31, 0x08, 0x00, 0x03].into_iter().flat_map(key));
+    exp_mixed.extend(
+        uni("00e9")
+            .into_iter()
+            .chain(key(0x31))
+            .chain(uni("d83e,dd80")),
+    );
+    assert_eq!(capture("MIXED"), exp_mixed);
+}

@@ -13,6 +13,71 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 const DESKDIVE_MAC_SOURCE_TAG: i64 = 0x4445_534B_4D41_4331;
+pub const KVK_SHIFT: cg::KeyCode = 0x38;
+pub const CG_FLAG_SHIFT: u64 = cg::EventFlags::SHIFT.0;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MacOsTextEvent {
+    FlagsChanged(cg::KeyCode, u64),
+    Key(cg::KeyCode, bool, u64),
+    Unicode(bool, Vec<u16>),
+}
+
+/// Plan ordered macOS CoreGraphics events for `Action::Text`: real US-ANSI virtual keycodes
+/// (plus `FlagsChanged` Shift press/release) for ASCII/whitespace, UTF-16 fallback otherwise.
+pub fn plan_macos_text_events(text: &str) -> Vec<MacOsTextEvent> {
+    let mut events = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            let _ = chars.next();
+        }
+        if let Some((kc, shifted)) = ascii_char_to_macos_key(ch) {
+            if shifted {
+                events.extend([
+                    MacOsTextEvent::FlagsChanged(KVK_SHIFT, CG_FLAG_SHIFT),
+                    MacOsTextEvent::Key(kc, true, CG_FLAG_SHIFT),
+                    MacOsTextEvent::Key(kc, false, CG_FLAG_SHIFT),
+                    MacOsTextEvent::FlagsChanged(KVK_SHIFT, 0),
+                ]);
+            } else {
+                events.extend([
+                    MacOsTextEvent::Key(kc, true, 0),
+                    MacOsTextEvent::Key(kc, false, 0),
+                ]);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            let utf16 = ch.encode_utf16(&mut buf).to_vec();
+            events.extend([
+                MacOsTextEvent::Unicode(true, utf16.clone()),
+                MacOsTextEvent::Unicode(false, utf16),
+            ]);
+        }
+    }
+    events
+}
+
+fn ascii_char_to_macos_key(ch: char) -> Option<(cg::KeyCode, bool)> {
+    const SHIFTED: &[u8] = b"!@#$%^&*()_+{}|:\"<>?~";
+    const UNSHIFTED: &[u8] = b"1234567890-=[]\\;',./`";
+    let (base, shifted) = if ch == '\r' {
+        ('\n', false)
+    } else if ch.is_ascii_uppercase() {
+        (ch.to_ascii_lowercase(), true)
+    } else if let Some(idx) = SHIFTED.iter().position(|&b| u32::from(b) == u32::from(ch)) {
+        (char::from(UNSHIFTED[idx]), true)
+    } else {
+        (ch, false)
+    };
+    // US-ANSI virtual keycodes from <Carbon/HIToolbox/Events.h> (0x00..=0x32; 0x0A is ISO).
+    const KVK_TABLE: &[u8; 51] = b"asdfhgzxcv\0bqweryt123465=97-80]ou[ip\nlj'k;\\,/nm.\t `";
+    let base_byte = u8::try_from(base).ok().filter(|&b| b != 0)?;
+    KVK_TABLE
+        .iter()
+        .position(|&b| b == base_byte)
+        .map(|kc| (kc as cg::KeyCode, shifted))
+}
 
 unsafe extern "C" {
     fn CGEventKeyboardSetUnicodeString(
@@ -174,32 +239,9 @@ impl MacOsInput {
                 }
             }
             Action::Text { value } => {
-                let utf16: Vec<u16> = value.encode_utf16().collect();
-                for chunk in utf16.chunks(16) {
-                    if let Some(mut down) = cg::Event::keyboard(None, 0, true) {
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(
-                                &mut *down,
-                                chunk.len(),
-                                chunk.as_ptr(),
-                            );
-                        }
-                        down.set_field_i64(
-                            cg::EventField::EVENT_SOURCE_USER_DATA,
-                            DESKDIVE_MAC_SOURCE_TAG,
-                        );
-                        down.post(cg::EventTapLocation::Hid);
-                    }
-                    if let Some(mut up) = cg::Event::keyboard(None, 0, false) {
-                        unsafe {
-                            CGEventKeyboardSetUnicodeString(&mut *up, chunk.len(), chunk.as_ptr());
-                        }
-                        up.set_field_i64(
-                            cg::EventField::EVENT_SOURCE_USER_DATA,
-                            DESKDIVE_MAC_SOURCE_TAG,
-                        );
-                        up.post(cg::EventTapLocation::Hid);
-                    }
+                let events = plan_macos_text_events(value);
+                if let Err(reason) = self.post_text_events(&events) {
+                    return InputOutcome::Uncertain { reason };
                 }
             }
             Action::Hold { inputs, .. } => match inputs {
@@ -299,6 +341,48 @@ impl MacOsInput {
 
     pub fn subscribe_takeover(&self) -> TakeoverReceiver {
         self.takeover_tx.subscribe()
+    }
+
+    fn post_text_events(&self, events: &[MacOsTextEvent]) -> Result<(), String> {
+        let (mut shift_held, mut shift_tracked) = (false, false);
+        let res = events.iter().try_for_each(|step| match step {
+            MacOsTextEvent::FlagsChanged(kc, fl) => {
+                let pressed = (*fl & CG_FLAG_SHIFT) != 0;
+                if *kc == KVK_SHIFT
+                    && pressed
+                    && self.held_keycodes.lock().is_ok_and(|mut h| {
+                        h.insert(KVK_SHIFT);
+                        true
+                    })
+                {
+                    shift_tracked = true;
+                }
+                post_text_cg(*kc, pressed, *fl, Some(cg::EventType::FLAGS_CHANGED), None)?;
+                if *kc == KVK_SHIFT {
+                    shift_held = pressed;
+                    if !pressed && shift_tracked {
+                        let _ = self.held_keycodes.lock().map(|mut h| h.remove(&KVK_SHIFT));
+                        shift_tracked = false;
+                    }
+                }
+                Ok(())
+            }
+            MacOsTextEvent::Key(kc, down, fl) => post_text_cg(*kc, *down, *fl, None, None),
+            MacOsTextEvent::Unicode(down, u) => post_text_cg(0, *down, 0, None, Some(u)),
+        });
+        if shift_held {
+            let _ = post_text_cg(
+                KVK_SHIFT,
+                false,
+                0,
+                Some(cg::EventType::FLAGS_CHANGED),
+                None,
+            );
+        }
+        if shift_tracked {
+            let _ = self.held_keycodes.lock().map(|mut h| h.remove(&KVK_SHIFT));
+        }
+        res
     }
 }
 
@@ -415,6 +499,30 @@ fn post_key(kc: cg::KeyCode, down: bool) {
         );
         ev.post(cg::EventTapLocation::Hid);
     }
+}
+
+fn post_text_cg(
+    kc: cg::KeyCode,
+    down: bool,
+    flags: u64,
+    ev_type: Option<cg::EventType>,
+    utf16: Option<&[u16]>,
+) -> Result<(), String> {
+    let mut ev = cg::Event::keyboard(None, kc, down)
+        .ok_or_else(|| format!("failed to create macOS keyboard event for keycode {kc:#04x}"))?;
+    if let Some(ty) = ev_type {
+        ev.set_type(ty);
+    }
+    ev.set_flags(cg::EventFlags(flags));
+    if let Some(u) = utf16 {
+        unsafe { CGEventKeyboardSetUnicodeString(&mut *ev, u.len(), u.as_ptr()) };
+    }
+    ev.set_field_i64(
+        cg::EventField::EVENT_SOURCE_USER_DATA,
+        DESKDIVE_MAC_SOURCE_TAG,
+    );
+    ev.post(cg::EventTapLocation::Hid);
+    Ok(())
 }
 
 fn cg_mouse(btn: MouseButton) -> (cg::EventType, cg::EventType, cg::MouseButton) {

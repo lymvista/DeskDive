@@ -44,6 +44,36 @@ use tracing_subscriber::registry::LookupSpan;
 
 struct JsonlEventFormat;
 
+#[cfg(target_os = "macos")]
+fn trace_macos_text_plan(action: &Action) {
+    use deskdive_platform::macos::input::{MacOsTextEvent, plan_macos_text_events};
+    if !tracing::enabled!(target: "deskdive::macos_input", tracing::Level::DEBUG) {
+        return;
+    }
+    let Action::Text { value } = action else {
+        return;
+    };
+    for step in plan_macos_text_events(value) {
+        let (kind, virtual_key, flags, unicode) = match step {
+            MacOsTextEvent::FlagsChanged(kc, fl) => {
+                ("flags_changed", u64::from(kc), fl, String::new())
+            }
+            MacOsTextEvent::Key(kc, true, fl) => ("key_down", u64::from(kc), fl, String::new()),
+            MacOsTextEvent::Key(kc, false, fl) => ("key_up", u64::from(kc), fl, String::new()),
+            MacOsTextEvent::Unicode(down, u) => (
+                if down { "unicode_down" } else { "unicode_up" },
+                0,
+                0,
+                u.iter()
+                    .map(|c| format!("{c:04x}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        };
+        tracing::debug!(target: "deskdive::macos_input", event = "MacOsTextCgEvent", kind, virtual_key, flags, %unicode);
+    }
+}
+
 struct JsonlVisitor<'a> {
     fields: &'a mut Map<String, Value>,
 }
@@ -1209,6 +1239,8 @@ fn settle_owner_commands(
         match cmd {
             OwnerCommand::DispatchInput { effect_id, cmd } => {
                 effect_id_opt = Some(effect_id);
+                #[cfg(target_os = "macos")]
+                trace_macos_text_plan(&cmd.action);
                 let frame_to_action_ms = latest_obs
                     .as_ref()
                     .map(|o| clock.now_us().saturating_sub(o.acquired.mono_us) / 1000);
@@ -1346,6 +1378,8 @@ fn settle_owner_commands(
             }
             OwnerCommand::PreviewAction { effect_id, action } => {
                 effect_id_opt = Some(effect_id);
+                #[cfg(target_os = "macos")]
+                trace_macos_text_plan(&action);
                 summary = "previewed (Plan/Guide mode, zero input injected)".to_string();
                 emit_effect(&EffectEvent {
                     proposal_source: source,

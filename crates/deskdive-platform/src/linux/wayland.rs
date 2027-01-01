@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug)]
 enum WaylandOp {
     Move { x: f64, y: f64 },
+    MoveBy { dx: f64, dy: f64 },
     Button { button: i32, pressed: bool },
     Scroll { steps: i32 },
     KeySym { keysym: i32, pressed: bool },
@@ -60,11 +61,18 @@ enum WaylandCmd {
 struct PortalState {
     latest_frame: Arc<Mutex<Option<RawFrame>>>,
     cmd_tx: std::sync::mpsc::Sender<WaylandCmd>,
-    has_remote_desktop: bool,
-    logical_size: Option<(u32, u32)>,
+    caps: PortalCaps,
 }
 
-type PortalInitResult = Result<(bool, Option<(u32, u32)>), String>;
+#[derive(Clone, Copy)]
+struct PortalCaps {
+    input_granted: bool,
+    logical_size: Option<(u32, u32)>,
+    /// Monitor stream served by Mutter, see [`mutter_move_ops`].
+    mutter_monitor: bool,
+}
+
+type PortalInitResult = Result<PortalCaps, String>;
 
 enum PortalConn {
     Ready(PortalState),
@@ -73,7 +81,7 @@ enum PortalConn {
 
 struct PortalStreamInfo {
     node_id: u32,
-    logical_size: Option<(u32, u32)>,
+    caps: PortalCaps,
     fd: std::os::fd::OwnedFd,
     restore_token: Option<String>,
 }
@@ -171,12 +179,11 @@ impl WaylandBackend {
             .map_err(|e| format!("spawn wayland portal thread: {e}"))?;
 
         let result = match init_rx.recv_timeout(Duration::from_secs(21)) {
-            Ok(Ok((has_remote_desktop, logical_size))) => {
+            Ok(Ok(caps)) => {
                 *guard = Some(PortalConn::Ready(PortalState {
                     latest_frame,
                     cmd_tx,
-                    has_remote_desktop,
-                    logical_size,
+                    caps,
                 }));
                 return Ok(());
             }
@@ -196,6 +203,14 @@ impl WaylandBackend {
 
     pub fn capture_raw(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
         self.ensure_portal_connected()?;
+        self.wait_for_frame(req.min_acquired_at_us, RawFrame::clone)
+    }
+
+    fn wait_for_frame<T>(
+        &self,
+        min_acquired_at_us: Option<u64>,
+        read: impl Fn(&RawFrame) -> T,
+    ) -> Result<T, String> {
         let latest_arc = {
             let guard = self
                 .portal
@@ -212,11 +227,10 @@ impl WaylandBackend {
             if let Ok(guard) = latest_arc.lock()
                 && let Some(frame) = guard.as_ref()
             {
-                let fresh = req
-                    .min_acquired_at_us
-                    .is_none_or(|min_us| frame.acquired.mono_us >= min_us);
+                let fresh =
+                    min_acquired_at_us.is_none_or(|min_us| frame.acquired.mono_us >= min_us);
                 if fresh {
-                    return Ok(frame.clone());
+                    return Ok(read(frame));
                 }
             }
             if Instant::now() >= deadline {
@@ -238,7 +252,7 @@ impl WaylandBackend {
             return InputOutcome::UnsupportedWayland { reason };
         }
 
-        let (cmd_tx, frame_dims, logical_size) = {
+        let (cmd_tx, frame_dims, caps) = {
             let guard = match self.portal.lock() {
                 Ok(g) => g,
                 Err(_) => {
@@ -252,9 +266,9 @@ impl WaylandBackend {
                     reason: "Wayland portal unavailable".to_string(),
                 };
             };
-            if !st.has_remote_desktop {
+            if !st.caps.input_granted {
                 return InputOutcome::UnsupportedWayland {
-                    reason: "Wayland ScreenCast portal active without RemoteDesktop input support"
+                    reason: "Wayland portal session is capture-only: remote input is unsupported or was not allowed in the consent dialog"
                         .to_string(),
                 };
             }
@@ -264,10 +278,10 @@ impl WaylandBackend {
                 .ok()
                 .and_then(|f| f.as_ref().map(|r| (r.width, r.height)))
                 .unwrap_or((1920, 1080));
-            (st.cmd_tx.clone(), dims, st.logical_size)
+            (st.cmd_tx.clone(), dims, st.caps)
         };
 
-        let vt = match logical_size {
+        let vt = match caps.logical_size {
             Some((lw, lh)) => ViewportTransform {
                 monitor_id: "wayland-portal".to_string(),
                 virtual_x: 0,
@@ -444,6 +458,23 @@ impl WaylandBackend {
                     partial_count: None,
                 };
             }
+        }
+
+        if caps.mutter_monitor
+            && let Some(logical_size) = caps.logical_size
+            && ops.iter().any(|op| matches!(op, WaylandOp::Move { .. }))
+        {
+            let scale = match self.wait_for_frame(None, |f| f.transform.scale_factor) {
+                Ok(scale) => scale,
+                Err(reason) => return InputOutcome::Rejected { reason },
+            };
+            ops = ops
+                .into_iter()
+                .flat_map(|op| match op {
+                    WaylandOp::Move { x, y } => mutter_move_ops(x, y, scale, logical_size),
+                    op => vec![op],
+                })
+                .collect();
         }
 
         let op_count = ops.len();
@@ -692,9 +723,43 @@ fn classify_portal_error(
     }
 }
 
+/// Converts a logical position into what Mutter needs to land there.
+///
+/// The portal spec defines absolute positions in the stream's logical size, but Mutter divides
+/// them by the monitor scale, so it needs stream pixels. xdg-desktop-portal in turn rejects
+/// anything outside the logical size, so targets past that limit finish with a relative move,
+/// which Mutter applies in logical units.
+fn mutter_move_ops(x: f64, y: f64, scale: f64, (lw, lh): (u32, u32)) -> Vec<WaylandOp> {
+    let (px, py) = (x * scale, y * scale);
+    let ax = px.min(f64::from(lw.saturating_sub(1)));
+    let ay = py.min(f64::from(lh.saturating_sub(1)));
+    let mut ops = vec![WaylandOp::Move { x: ax, y: ay }];
+    if ax < px || ay < py {
+        ops.push(WaylandOp::MoveBy {
+            dx: (px - ax) / scale,
+            dy: (py - ay) / scale,
+        });
+    }
+    ops
+}
+
+async fn is_mutter(sc: &Screencast) -> bool {
+    sc.connection()
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "NameHasOwner",
+            &"org.gnome.Mutter.RemoteDesktop",
+        )
+        .await
+        .is_ok_and(|reply| reply.body().deserialize::<bool>().unwrap_or(false))
+}
+
 async fn open_portal_stream<T: ashpd::desktop::screencast::IsScreencastSession>(
     sc: &Screencast,
     session: &Session<T>,
+    input_granted: bool,
     streams: &[ashpd::desktop::screencast::Stream],
     restore_token: Option<&str>,
     deadline: tokio::time::Instant,
@@ -706,9 +771,13 @@ async fn open_portal_stream<T: ashpd::desktop::screencast::IsScreencastSession>(
         ));
     };
     let node_id = stream.pipe_wire_node_id();
-    let logical_size = stream
-        .size()
-        .and_then(|(w, h)| (w > 0 && h > 0).then_some((w as u32, h as u32)));
+    let caps = PortalCaps {
+        input_granted,
+        logical_size: stream
+            .size()
+            .and_then(|(w, h)| (w > 0 && h > 0).then_some((w as u32, h as u32))),
+        mutter_monitor: stream.source_type() == Some(SourceType::MONITOR) && is_mutter(sc).await,
+    };
     let fd = match await_until(
         deadline,
         sc.open_pipe_wire_remote(session, Default::default()),
@@ -725,7 +794,7 @@ async fn open_portal_stream<T: ashpd::desktop::screencast::IsScreencastSession>(
     };
     Ok(PortalStreamInfo {
         node_id,
-        logical_size,
+        caps,
         fd,
         restore_token: restore_token.map(str::to_string),
     })
@@ -763,6 +832,10 @@ async fn exec_wayland_op(
     match op {
         WaylandOp::Move { x, y } => {
             rd.notify_pointer_motion_absolute(session, node_id, x, y, Default::default())
+                .await
+        }
+        WaylandOp::MoveBy { dx, dy } => {
+            rd.notify_pointer_motion(session, dx, dy, Default::default())
                 .await
         }
         WaylandOp::Button { button, pressed } => {
@@ -892,11 +965,22 @@ async fn try_start_portal(
             Ok(s) => s,
             Err(e) => return close_and_err(&session, e, true).await,
         };
+        let granted = selected.devices();
+        let full_input = granted.contains(DeviceType::KEYBOARD | DeviceType::POINTER);
+        if !full_input && saved_token.is_some() {
+            // Token from an earlier capture-only consent: fail so the retry drops it and asks again.
+            let e = PortalStartError::Other(
+                "restored portal session lacks pointer or keyboard access".to_string(),
+            );
+            return close_and_err(&session, e, true).await;
+        }
         let info = open_portal_stream(
             sc,
             &session,
+            !granted.is_empty(),
             selected.streams(),
-            selected.restore_token(),
+            // Persisting a partial consent would skip the dialog on every later launch.
+            selected.restore_token().filter(|_| full_input),
             deadline,
         )
         .await
@@ -939,6 +1023,7 @@ async fn try_start_portal(
         let info = open_portal_stream(
             sc,
             &session,
+            false,
             selected.streams(),
             selected.restore_token(),
             deadline,
@@ -1041,18 +1126,14 @@ fn run_portal_worker(ctx: PortalWorkerCtx) {
             }
         };
 
-        let has_remote_desktop = matches!(portal_session, ActivePortalSession::Combined { .. });
         let PortalStreamInfo {
             node_id,
-            logical_size,
+            caps,
             fd,
             restore_token,
         } = stream_info;
 
-        if init_tx
-            .send(Ok((has_remote_desktop, logical_size)))
-            .is_err()
-        {
+        if init_tx.send(Ok(caps)).is_err() {
             portal_session.close().await;
             return;
         }
@@ -1069,7 +1150,7 @@ fn run_portal_worker(ctx: PortalWorkerCtx) {
                 run_pipewire_video_loop(
                     node_id,
                     fd.into_raw_fd(),
-                    logical_size,
+                    caps.logical_size,
                     frame_sink,
                     pw_clock,
                     pw_stop_bg,
@@ -1752,7 +1833,11 @@ fn char_to_xkb(ch: char) -> i32 {
     match ch {
         '\n' | '\r' => 0xFF0D,
         '\t' => 0xFF09,
-        c if (c as u32) >= 0x20 && (c as u32) <= 0x7E => c as i32,
+        // These have their own keysyms, and Mutter only finds a key when the keysym is exactly the
+        // one in the active layout.
+        ' '..='~' | '\u{A0}'..='\u{FF}' => ch as i32,
+        '\u{20AC}' => 0x20AC, // EuroSign
+        '\u{153}' => 0x13BD,  // oe
         c => (0x0100_0000 | (c as u32)) as i32,
     }
 }

@@ -627,6 +627,41 @@ fn cli_doctor_self_check_stop_and_record() {
     );
     assert!(doc.get("ffmpeg").is_some());
 
+    // doctor reports whether `/dev/input` lets the mouse and keyboard pause a Wayland session
+    #[cfg(target_os = "linux")]
+    {
+        let mut doc_wl = sb.command();
+        doc_wl.args(["--json", "--session", "wayland", "doctor"]);
+        let out = run_cmd(doc_wl);
+        let doc_wl = JsonVal::parse(&String::from_utf8_lossy(&out.stdout)).expect("doctor JSON");
+        let takeover = doc_wl.get("takeover").expect("takeover report");
+        let count = |key: &str| takeover.get(key).and_then(JsonVal::as_f64).expect("count");
+        let ready = count("pointers") + count("keyboards") > 0.0;
+        assert_eq!(
+            takeover.get("ready").and_then(JsonVal::as_bool),
+            Some(ready)
+        );
+        assert_eq!(
+            takeover.get("hint").and_then(JsonVal::as_str).is_some(),
+            !ready
+        );
+        assert!(count("unreadable") >= 0.0);
+
+        let mut doc_x11 = sb.command();
+        doc_x11.args(["--json", "--session", "x11", "doctor"]);
+        let out = run_cmd(doc_x11);
+        let doc_x11 = JsonVal::parse(&String::from_utf8_lossy(&out.stdout)).expect("doctor JSON");
+        assert!(
+            doc_x11
+                .get("takeover")
+                .is_some_and(|t| t.get("ready").is_none())
+        );
+
+        let mut forget = sb.command();
+        forget.args(["--json", "--forget-session", "doctor"]);
+        assert!(run_cmd(forget).status.success());
+    }
+
     // doctor --auth fails honestly if a configured key env var is missing
     let bad_cfg = sb.write(
         "bad_auth.toml",

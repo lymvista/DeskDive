@@ -28,7 +28,9 @@ use deskdive_core::{
     Topology, TurnClient, TurnContent, TurnEvent, TurnMessage, TurnRequest, TurnRole, TurnRoute,
     TurnToolCall, TurnUsage, UserBoundaries, ViewportTransform,
 };
-use deskdive_platform::{AudioPipelineController, PlatformPorts, create_platform_ports};
+use deskdive_platform::{
+    AudioPipelineController, PlatformPorts, TakeoverMonitorStatus, create_platform_ports,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -589,6 +591,52 @@ pub(crate) fn peek_session_backend(explicit: Option<SessionBackendArg>, forget: 
     std::env::var_os("WAYLAND_DISPLAY").is_some()
 }
 
+/// Explains how to fix a Wayland session that the mouse and keyboard cannot pause.
+fn takeover_hint(status: TakeoverMonitorStatus) -> Option<String> {
+    if status.ready() {
+        return None;
+    }
+    let cause = if status.unreadable > 0 {
+        format!(
+            "{} device(s) in /dev/input are not readable; add your user to the `input` group and log in again",
+            status.unreadable
+        )
+    } else {
+        "no mouse or keyboard found in /dev/input".to_string()
+    };
+    Some(format!(
+        "physical takeover is off: {cause}. Until then, use `deskdive stop`"
+    ))
+}
+
+/// `null` on backends that do not watch `/dev/input`.
+fn takeover_report(status: Option<TakeoverMonitorStatus>) -> serde_json::Value {
+    status.map_or(serde_json::Value::Null, |s| {
+        json!({
+            "ready": s.ready(),
+            "pointers": s.pointers,
+            "keyboards": s.keyboards,
+            "unreadable": s.unreadable,
+            "hint": takeover_hint(s),
+        })
+    })
+}
+
+fn print_takeover(status: Option<TakeoverMonitorStatus>) {
+    if let Some(s) = status {
+        println!(
+            "takeover: ready={} pointers={} keyboards={} unreadable={}",
+            s.ready(),
+            s.pointers,
+            s.keyboards,
+            s.unreadable
+        );
+        if let Some(hint) = takeover_hint(s) {
+            println!("  {hint}");
+        }
+    }
+}
+
 fn build_session_ports(
     native_wayland: bool,
     clock: SessionClock,
@@ -597,6 +645,9 @@ fn build_session_ports(
     #[cfg(target_os = "linux")]
     {
         let mut ports = create_platform_ports(native_wayland, clock);
+        if let Some(hint) = ports.takeover_monitor().and_then(takeover_hint) {
+            tracing::warn!("{hint}");
+        }
         if hud.is_live() {
             ports.perception = Arc::new(HudExcludingPerception {
                 inner: ports.perception,
@@ -3248,6 +3299,7 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
     } else {
         false
     };
+    let takeover = ports.takeover_monitor();
     let aec = ports.audio.echo_cancellation();
     let ffmpeg = probe_system_ffmpeg();
 
@@ -3265,6 +3317,7 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
             "native_wayland": native_wayland,
             "capture_ready": capture_probe,
         },
+        "takeover": takeover_report(takeover),
         "audio": {
             "echo_cancellation": aec,
         },
@@ -3291,6 +3344,7 @@ async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> 
         println!(
             "display: graphical={graphical} native_wayland={native_wayland} capture_ready={capture_probe}"
         );
+        print_takeover(takeover);
         println!("audio: echo_cancellation={aec:?}");
         println!(
             "ffmpeg: available={} path={}",
@@ -3333,6 +3387,7 @@ fn run_self_check_cmd(cli: &Cli) -> Result<(), String> {
     let release = ports.input.emergency_release();
     let overlay_ok = overlay_rgba.is_some() && !tray_rgba.is_empty();
     let release_ok = release.held_after == 0 && release.error.is_none();
+    let takeover = ports.takeover_monitor();
 
     let report = json!({
         "capture_ok": capture_ok,
@@ -3340,6 +3395,7 @@ fn run_self_check_cmd(cli: &Cli) -> Result<(), String> {
         "release_ok": release_ok,
         "held_after": release.held_after,
         "native_wayland": native_wayland,
+        "takeover": takeover_report(takeover),
     });
     if cli.json {
         println!(
@@ -3351,6 +3407,7 @@ fn run_self_check_cmd(cli: &Cli) -> Result<(), String> {
             "self-check: capture_ok={capture_ok} overlay_ok={overlay_ok} release_ok={release_ok} held_after={}",
             release.held_after
         );
+        print_takeover(takeover);
     }
     if !overlay_ok || !release_ok {
         return Err("self-check failed overlay or emergency_release verification".to_string());

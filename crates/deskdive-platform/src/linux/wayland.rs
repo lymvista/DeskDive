@@ -6,6 +6,7 @@
 //! - `evdev` physical takeover monitor (non-blocking `poll` across `/dev/input/event*`).
 //! - Honest refusal (`InputOutcome::UnsupportedWayland`) for `foreground_pin` (`workflow`).
 
+use crate::TakeoverMonitorStatus;
 use crate::vision::{RawFrame, RawPixelFormat};
 use ashpd::desktop::remote_desktop::{DeviceType, KeyState, RemoteDesktop};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
@@ -22,13 +23,13 @@ use evdev::{
 };
 use libspa_sys as spa;
 use pipewire_sys as pw;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::os::fd::IntoRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirEntryExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,6 +99,7 @@ pub struct WaylandBackend {
     takeover_tx: TakeoverSender,
     stop: Arc<AtomicBool>,
     evdev_thread: Option<JoinHandle<()>>,
+    evdev_status: Arc<Mutex<TakeoverMonitorStatus>>,
     clock: SessionClock,
 }
 
@@ -108,6 +110,7 @@ impl WaylandBackend {
         let armed = Arc::new(AtomicBool::new(true));
         let disarm_gen = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let evdev_status = Arc::new(Mutex::new(TakeoverMonitorStatus::default()));
         let evdev_thread = spawn_evdev_monitor(
             clock.clone(),
             Arc::clone(&synthetic_until_us),
@@ -115,6 +118,7 @@ impl WaylandBackend {
             Arc::clone(&disarm_gen),
             takeover_tx.clone(),
             Arc::clone(&stop),
+            Arc::clone(&evdev_status),
         );
         Self {
             portal: Mutex::new(None),
@@ -127,8 +131,16 @@ impl WaylandBackend {
             takeover_tx,
             stop,
             evdev_thread,
+            evdev_status,
             clock,
         }
+    }
+
+    pub fn takeover_monitor_status(&self) -> TakeoverMonitorStatus {
+        if self.evdev_thread.is_none() {
+            return TakeoverMonitorStatus::default();
+        }
+        self.evdev_status.lock().map(|s| *s).unwrap_or_default()
     }
 
     pub fn set_takeover_armed(&self, armed: bool) {
@@ -1774,6 +1786,73 @@ impl EvdevMonitorState {
     }
 }
 
+const EVDEV_RESCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Devices under `/dev/input` watched for physical takeover.
+#[derive(Default)]
+struct EvdevDevices {
+    /// Keyed by inode, because a replugged device can reuse the same `eventN` name.
+    monitored: HashMap<u64, (EvdevDevice, EvdevMonitorState)>,
+    ignored: HashSet<u64>,
+}
+
+impl EvdevDevices {
+    /// Opens nodes that appeared since the last scan. Nodes that cannot be opened are retried on
+    /// every scan, because udev sets their permissions shortly after creating them.
+    fn rescan(&mut self) -> TakeoverMonitorStatus {
+        let mut status = TakeoverMonitorStatus::default();
+        let mut present = HashSet::new();
+        for entry in fs::read_dir("/dev/input").into_iter().flatten().flatten() {
+            if !entry.file_name().as_encoded_bytes().starts_with(b"event") {
+                continue;
+            }
+            let ino = entry.ino();
+            present.insert(ino);
+            if self.monitored.contains_key(&ino) || self.ignored.contains(&ino) {
+                continue;
+            }
+            match EvdevDevice::open(entry.path()) {
+                Ok(dev) if is_takeover_device(&dev) && dev.set_nonblocking(true).is_ok() => {
+                    self.monitored.insert(ino, (dev, EvdevMonitorState::new()));
+                }
+                Ok(_) => {
+                    self.ignored.insert(ino);
+                }
+                Err(_) => status.unreadable += 1,
+            }
+        }
+        self.monitored.retain(|ino, _| present.contains(ino));
+        self.ignored.retain(|ino| present.contains(ino));
+        for (dev, _) in self.monitored.values() {
+            status.pointers += usize::from(is_pointer(dev));
+            status.keyboards += usize::from(is_keyboard(dev));
+        }
+        status
+    }
+}
+
+fn is_takeover_device(dev: &EvdevDevice) -> bool {
+    dev.input_id().bus_type() != BusType::BUS_VIRTUAL
+        && (dev.supported_keys().is_some()
+            || dev.supported_relative_axes().is_some()
+            || dev.supported_absolute_axes().is_some())
+}
+
+/// Mouse, touchpad or touchscreen, as opposed to gamepads and sensors.
+fn is_pointer(dev: &EvdevDevice) -> bool {
+    dev.supported_relative_axes()
+        .is_some_and(|axes| axes.contains(RelativeAxisCode::REL_X))
+        || dev
+            .supported_keys()
+            .is_some_and(|keys| keys.contains(KeyCode::BTN_TOUCH))
+}
+
+/// Typing keyboard, as opposed to power buttons and media keys.
+fn is_keyboard(dev: &EvdevDevice) -> bool {
+    dev.supported_keys()
+        .is_some_and(|keys| keys.contains(KeyCode::KEY_A))
+}
+
 fn spawn_evdev_monitor(
     clock: SessionClock,
     synthetic_until_us: Arc<AtomicU64>,
@@ -1781,20 +1860,17 @@ fn spawn_evdev_monitor(
     disarm_gen: Arc<AtomicU64>,
     tx: TakeoverSender,
     stop: Arc<AtomicBool>,
+    status: Arc<Mutex<TakeoverMonitorStatus>>,
 ) -> Option<JoinHandle<()>> {
-    let mut devices: Vec<(EvdevDevice, EvdevMonitorState)> = evdev::enumerate()
-        .map(|(_, dev)| dev)
-        .filter(|dev| dev.input_id().bus_type() != BusType::BUS_VIRTUAL)
-        .filter(|dev| {
-            dev.supported_keys().is_some()
-                || dev.supported_relative_axes().is_some()
-                || dev.supported_absolute_axes().is_some()
-        })
-        .map(|dev| {
-            let _ = dev.set_nonblocking(true);
-            (dev, EvdevMonitorState::new())
-        })
-        .collect();
+    let mut devices = EvdevDevices::default();
+    let rescan = move |devices: &mut EvdevDevices| {
+        let found = devices.rescan();
+        if let Ok(mut s) = status.lock() {
+            *s = found;
+        }
+        Instant::now() + EVDEV_RESCAN_INTERVAL
+    };
+    let mut next_scan = rescan(&mut devices);
 
     thread::Builder::new()
         .name("deskdive-wayland-evdev".to_string())
@@ -1806,7 +1882,7 @@ fn spawn_evdev_monitor(
                 let disarmed_since_poll = cur_gen != seen_disarm_gen;
                 seen_disarm_gen = cur_gen;
                 let mut any_event = false;
-                for (dev, state) in &mut devices {
+                for (dev, state) in devices.monitored.values_mut() {
                     if !is_armed || disarmed_since_poll {
                         state.filter.reset();
                     }
@@ -1820,6 +1896,9 @@ fn spawn_evdev_monitor(
                             }
                         }
                     }
+                }
+                if Instant::now() >= next_scan {
+                    next_scan = rescan(&mut devices);
                 }
                 if !any_event {
                     thread::sleep(Duration::from_millis(8));

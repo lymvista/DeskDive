@@ -3,7 +3,10 @@
 
 mod common;
 
-use common::{FakeHttpServer, FakeResponse, JsonVal, TempSandbox, find_rolling_log_file, run_cmd};
+use common::{
+    FakeHttpServer, FakeResponse, JsonVal, TempSandbox, find_rolling_log_file, run_cmd,
+    sample_observation_json,
+};
 use std::fs;
 
 #[test]
@@ -62,6 +65,7 @@ fn tool_codec_three_part_separation_json_and_xml() {
     });
 
     let sb = TempSandbox::new("tool_codec");
+    let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
     let cfg = sb.write(
         "deskdive.toml",
         &format!(
@@ -87,6 +91,8 @@ brain = {{ provider = "p" }}
         .arg("--json")
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--codec")
         .arg("json")
         .arg("--max-turns")
@@ -151,6 +157,8 @@ brain = {{ provider = "p" }}
         .arg("--json")
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--codec")
         .arg("xml")
         .arg("--max-turns")
@@ -245,6 +253,7 @@ brain = {{ provider = "p" }}
     let log_dir = sb.path("logs");
     fs::create_dir_all(&log_dir).expect("create logs dir");
     let log_path = log_dir.join("secret_audit.jsonl");
+    let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
 
     // 1. Resolve from $DESKDIVE_ENV_FILE
     let mut cmd1 = sb.command();
@@ -261,6 +270,8 @@ brain = {{ provider = "p" }}
         .arg(&log_path)
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--task")
         .arg("Check env file");
     let out1 = run_cmd(cmd1);
@@ -275,6 +286,8 @@ brain = {{ provider = "p" }}
         .arg("--json")
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--task")
         .arg("Check process env override");
     let out2 = run_cmd(cmd2);
@@ -294,6 +307,8 @@ brain = {{ provider = "p" }}
         .arg(&log_path)
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--task")
         .arg("Trigger 401");
     let out3 = run_cmd(cmd3);
@@ -414,6 +429,7 @@ hud_scale = 1.0
     let log_dir = sb.path("logs");
     fs::create_dir_all(&log_dir).expect("create logs dir");
     let log_arg = log_dir.join("cli.jsonl");
+    let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
 
     // 1. `run` with global flags -> `dispatch_input`
     let mut cmd_run = sb.command();
@@ -445,6 +461,8 @@ hud_scale = 1.0
         .arg("--log-file")
         .arg(&log_arg)
         .arg("run")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--max-turns")
         .arg("2")
         .arg("Run click");
@@ -494,6 +512,8 @@ hud_scale = 1.0
         .arg("--json")
         .arg("--forget-session")
         .arg("plan")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--task")
         .arg("Plan click");
     let out_plan = run_cmd(cmd_plan);
@@ -518,6 +538,8 @@ hud_scale = 1.0
         .arg(&cfg)
         .arg("--json")
         .arg("guide")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--task")
         .arg("Guide circle");
     let out_guide = run_cmd(cmd_guide);

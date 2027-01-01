@@ -416,6 +416,8 @@ brain = {{ provider = "h" }}
         .arg("--json")
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--max-turns")
         .arg("1")
         .arg("--task")
@@ -455,6 +457,8 @@ brain = {{ provider = "h" }}
         .arg(&cfg_http)
         .arg("run")
         .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
         .arg("--task")
         .arg("Trigger HTTP 401 redaction");
     let out_h2 = run_cmd(cmd_h2);

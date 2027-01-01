@@ -1163,7 +1163,7 @@ duplex = {{ provider = "gem" }}
         .arg("run")
         .arg("--dev")
         .arg("--max-turns")
-        .arg("4")
+        .arg("2")
         .arg("--task")
         .arg("Verify Gemini resume fallback");
 

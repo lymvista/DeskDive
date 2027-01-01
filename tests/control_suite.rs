@@ -2920,6 +2920,134 @@ async fn brain_at(
     result.clone()
 }
 
+/// An inbox in one window that never moves. Each message has its own shade.
+struct Inbox {
+    io: Arc<Harness>,
+    desktop: Arc<FakeDesktop>,
+    control: ControlHandle,
+}
+
+impl Inbox {
+    const ROW: u32 = 40;
+
+    async fn start(rows: &[u8]) -> Self {
+        let io = Arc::new(Harness::default());
+        let desktop = Arc::new(FakeDesktop::new());
+        desktop.set_active_window(Some(WindowInfo {
+            id: "mail".into(),
+            title: "Mail".into(),
+            app: Some("Mail".into()),
+            editable: None,
+            bounds: Some(Rect {
+                x: 240,
+                y: 120,
+                width: 800,
+                height: 480,
+            }),
+        }));
+        Self::paint(&desktop, rows);
+        let control = start_control(
+            config(),
+            desktop.clone(),
+            io.clone(),
+            Some(io.clone()),
+            ModelBundle {
+                decider: Arc::new(NoopDecider),
+                brain: io.clone(),
+                speech: io.clone(),
+                motor: io.clone(),
+                verify: io.clone(),
+                capabilities: io.capabilities,
+            },
+        )
+        .await
+        .unwrap();
+        control.command("open the invoice".into()).await.unwrap();
+        until_inputs(&io, 2).await;
+        Self {
+            io,
+            desktop,
+            control,
+        }
+    }
+
+    fn paint(desktop: &FakeDesktop, rows: &[u8]) {
+        let mut frame = image::RgbaImage::new(1280, 720);
+        for (i, shade) in (0..).zip(rows) {
+            let label = image::RgbaImage::from_pixel(200, 16, image::Rgba([*shade; 4]));
+            image::imageops::replace(&mut frame, &label, 260, 200 + i * i64::from(Self::ROW));
+        }
+        desktop.set_frame(frame).unwrap();
+    }
+
+    fn row(index: u32) -> NormPoint {
+        NormPoint {
+            x: 300. / 1279.,
+            y: f64::from(208 + index * Self::ROW) / 719.,
+        }
+    }
+
+    /// The model answers this long after the frame it was shown.
+    async fn click_after(&self, delay: Duration, index: u32) -> ResultMsg {
+        tokio::time::pause();
+        tokio::time::advance(delay).await;
+        tokio::time::resume();
+        let click = Action::Click {
+            target: Target::Point(Self::row(index)),
+            button: MouseButton::Left,
+            count: 1,
+        };
+        brain_submit(&self.io, &self.control, Update::Ready(click)).await
+    }
+
+    fn clicks(&self) -> Vec<NormPoint> {
+        self.desktop
+            .recorded()
+            .into_iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::Click { point, .. } => Some(point),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn late_click_is_refused_after_the_inbox_under_it_gained_a_row() {
+    let inbox = Inbox::start(&[90, 150, 210]).await;
+    let shown = inbox.control.status().await.unwrap().observation_id;
+    // The invoice is the second row in the frame the model was shown. The answer
+    // hangs, a new message arrives, and the same point is now another message.
+    Inbox::paint(&inbox.desktop, &[30, 90, 150, 210]);
+    let result = inbox.click_after(Duration::from_secs(15), 1).await;
+    assert!(
+        inbox.clicks().is_empty(),
+        "clicked a message the model never saw at that point: {result:?}"
+    );
+    assert!(
+        matches!(&result, ResultMsg::Failed(reason) if reason == "observation_expired"),
+        "{result:?}"
+    );
+    // The refusal comes with the current frame, so the next answer can land.
+    assert_ne!(inbox.control.status().await.unwrap().observation_id, shown);
+    inbox.click_after(Duration::ZERO, 2).await;
+    assert_eq!(inbox.clicks(), [Inbox::row(2)]);
+}
+
+#[tokio::test]
+async fn click_age_limit_spares_quick_answers_and_never_refuses_twice_in_a_row() {
+    let inbox = Inbox::start(&[90, 150, 210]).await;
+    inbox.click_after(Duration::from_secs(5), 1).await;
+    assert_eq!(inbox.clicks(), [Inbox::row(1)]);
+
+    // A model that always needs longer than the limit can still work.
+    let inbox = Inbox::start(&[90, 150, 210]).await;
+    for clicks in [0, 1, 1, 2] {
+        inbox.click_after(Duration::from_secs(15), 1).await;
+        assert_eq!(inbox.clicks().len(), clicks);
+    }
+}
+
 #[tokio::test]
 async fn brain_recovers_after_capture_loss_only_through_bare_inspect_or_wait() {
     use deskdive::models::{

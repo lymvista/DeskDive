@@ -5,7 +5,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     desktop::{FocusMatch, Primitive, TextEntryEvidence, focus::pick_focus_window},
-    models::{Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify, motor::telemetry},
+    models::{
+        Check, Ctx, Decider, Motor, MotorGoal, OsPredicate, Verify,
+        motor::{is_explicit, telemetry},
+    },
 };
 
 use super::owner::session::Location;
@@ -744,6 +747,22 @@ impl Work {
         self.drive(before, goal).await
     }
 
+    /// Preflight pins the window, not what is drawn in it. After a long wait
+    /// the content may have moved, so send the model a current frame instead
+    /// of clicking. A model that is always this slow still gets every second try.
+    async fn check_point_age(&mut self, before: &Observation) -> Result<(), ControlError> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let looked_again = self.policy.expired.swap(false, Relaxed);
+        if looked_again || before.captured_at.elapsed() <= execution::POINT_EVIDENCE_MAX_AGE {
+            return Ok(());
+        }
+        self.last = None;
+        self.capture(self.capture_request.clone()).await?;
+        self.policy.expired.store(true, Relaxed);
+        let attempt = self.attempt.as_ref().expect("admitted step");
+        Err(attempt.refuse(RefusalCode::ObservationExpired))
+    }
+
     /// Refresh the live foreground observation whenever `before` appears to
     /// match the requested window (whether `before` came from cache or from
     /// before async `list_windows()`), updating `Owner`'s progress baseline so
@@ -1195,6 +1214,9 @@ impl Work {
                     _ => "",
                 }
                 .into();
+                if matches!(&action, Action::Click { target, .. } if is_explicit(target)) {
+                    self.check_point_age(&before).await?;
+                }
                 grounded = true;
                 self.drive_fresh(&mut before, motion::goal(action)?, pin)
                     .await?

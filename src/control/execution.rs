@@ -16,12 +16,16 @@ use crate::desktop::{
 };
 
 pub(super) const EXTERNAL_EVIDENCE_MAX_AGE: Duration = Duration::from_millis(250);
+/// A model may think for a few seconds. A click on an older frame needs a new look.
+pub(super) const POINT_EVIDENCE_MAX_AGE: Duration = Duration::from_secs(10);
 
 pub(super) struct Policy {
     pub gate: PolicyGate,
     pub regions: Arc<crate::desktop::RegionMap>,
     pub background: Option<native::BackgroundActions>,
     state: Mutex<PolicyState>,
+    /// The last click was refused for the age of its frame.
+    pub expired: AtomicBool,
     source: EntrySource,
     started: Instant,
 }
@@ -46,6 +50,7 @@ impl Policy {
                 revision: 1,
             },
             state: Mutex::new(PolicyState::for_desktop(source)),
+            expired: AtomicBool::new(false),
             source,
             started: Instant::now(),
         }

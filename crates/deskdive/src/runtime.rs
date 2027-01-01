@@ -33,6 +33,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::poll_fn;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -347,21 +348,42 @@ impl CodecBackend {
 
 pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
     let (mode, dev_mode, task_args) = match &cli.command {
-        Commands::Run(run_args) => {
+        Some(Commands::Run(run_args)) => {
             let task_mode = run_args.task_kind.map(ExecutionMode::from);
             (task_mode, run_args.dev, run_args.task.clone())
         }
-        Commands::Plan(task_args) => (Some(ExecutionMode::Plan), false, task_args.clone()),
-        Commands::Guide(task_args) => (Some(ExecutionMode::Guide), false, task_args.clone()),
-        Commands::Agent(agent_args) => return run_agent_cmd(&cli, agent_args).await,
-        Commands::Mcp(mcp_args) => return run_mcp_cmd(&cli, mcp_args, hud_handle).await,
-        Commands::Connect(conn_args) => return run_connect_cmd(&cli, conn_args, true),
-        Commands::Disconnect(conn_args) => return run_connect_cmd(&cli, conn_args, false),
-        Commands::Stop => return run_stop_cmd(&cli),
-        Commands::Resume => return run_resume_cmd(&cli),
-        Commands::Doctor(doc_args) => return run_doctor_cmd(&cli, doc_args).await,
-        Commands::SelfCheck => return run_self_check_cmd(&cli),
-        Commands::Record(rec_args) => return run_record_cmd(&cli, rec_args).await,
+        Some(Commands::Plan(task_args)) => (Some(ExecutionMode::Plan), false, task_args.clone()),
+        Some(Commands::Guide(task_args)) => (Some(ExecutionMode::Guide), false, task_args.clone()),
+        Some(Commands::Agent(agent_args)) => return run_agent_cmd(&cli, agent_args).await,
+        Some(Commands::Mcp(mcp_args)) => return run_mcp_cmd(&cli, mcp_args, hud_handle).await,
+        Some(Commands::Connect(conn_args)) => return run_connect_cmd(&cli, conn_args, true),
+        Some(Commands::Disconnect(conn_args)) => return run_connect_cmd(&cli, conn_args, false),
+        Some(Commands::Stop) => return run_stop_cmd(&cli),
+        Some(Commands::Resume) => return run_resume_cmd(&cli),
+        Some(Commands::Doctor(doc_args)) => return run_doctor_cmd(&cli, doc_args).await,
+        Some(Commands::SelfCheck) => return run_self_check_cmd(&cli),
+        Some(Commands::Record(rec_args)) => return run_record_cmd(&cli, rec_args).await,
+        None => {
+            if !std::io::stdin().is_terminal() {
+                tracing::warn!(
+                    "no subcommand given on non-TTY stdin; defaulting to `deskdive mcp` (pass `mcp` explicitly in host configs)"
+                );
+                return run_mcp_cmd(
+                    &cli,
+                    &McpArgs {
+                        attach_only: false,
+                        print_config: false,
+                        observation_json: None,
+                    },
+                    hud_handle,
+                )
+                .await;
+            }
+            return Err(
+                "no subcommand given; run `deskdive --help` or pass one of: run, plan, guide, agent, mcp, connect, disconnect, stop, resume, doctor, self-check, record"
+                    .to_string(),
+            );
+        }
     };
 
     let native_wayland = resolve_session_backend(cli.session, cli.forget_session);

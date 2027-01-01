@@ -10,6 +10,7 @@ use deskdive_core::OverlayShape;
 use deskdive_platform::overlay::{
     TRAY_ICON_HEIGHT, TRAY_ICON_WIDTH, compile_time_tray_icon_rgba, rasterize_overlay_shapes,
 };
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use tray_icon::{Icon as TrayRgbaIcon, TrayIcon, TrayIconBuilder};
@@ -160,17 +161,22 @@ pub fn has_graphical_display() -> bool {
 
 pub fn should_run_hud(cli: &Cli) -> bool {
     let (supports_hud, has_fixture) = match &cli.command {
-        Commands::Run(run) => (true, run.task.observation_json.is_some()),
-        Commands::Plan(task) | Commands::Guide(task) => (true, task.observation_json.is_some()),
-        Commands::Mcp(mcp) => (!mcp.print_config, mcp.observation_json.is_some()),
-        Commands::Agent(_)
-        | Commands::Connect(_)
-        | Commands::Disconnect(_)
-        | Commands::Stop
-        | Commands::Resume
-        | Commands::Doctor(_)
-        | Commands::SelfCheck
-        | Commands::Record(_) => (false, false),
+        Some(Commands::Run(run)) => (true, run.task.observation_json.is_some()),
+        Some(Commands::Plan(task) | Commands::Guide(task)) => {
+            (true, task.observation_json.is_some())
+        }
+        Some(Commands::Mcp(mcp)) => (!mcp.print_config, mcp.observation_json.is_some()),
+        Some(
+            Commands::Agent(_)
+            | Commands::Connect(_)
+            | Commands::Disconnect(_)
+            | Commands::Stop
+            | Commands::Resume
+            | Commands::Doctor(_)
+            | Commands::SelfCheck
+            | Commands::Record(_),
+        ) => (false, false),
+        None => (!std::io::stdin().is_terminal(), false),
     };
     cli.hud && supports_hud && !has_fixture && has_graphical_display()
 }

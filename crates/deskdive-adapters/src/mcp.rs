@@ -14,10 +14,11 @@ use deskdive_core::{
     InputOutcome, MAX_BLOCK_STEPS, MAX_RENEWABLE_HOLD_MS, MAX_WORKFLOW_BYTES,
     MAX_WORKFLOW_CHECKPOINTS, MAX_WORKFLOW_CHORD_KEYS, MAX_WORKFLOW_CLICK_COUNT,
     MAX_WORKFLOW_IMAGES, MAX_WORKFLOW_JPEG_BYTES, MAX_WORKFLOW_STEPS, MAX_WORKFLOW_TEXT_SCALARS,
-    MAX_WORKFLOW_WAIT_MS, MouseButton, NormalizedPoint, Observation, ObservationRef, OverlayShape,
-    Owner, OwnerCommand, OwnerEvent, OwnerReject, PixelRect, PostActionMode, ReleaseOutcome,
-    RequestId, RequestScope, RequestState, SemanticAction, SemanticIntent, SemanticsRequest,
-    SessionClock, SessionPhase, StepTiming, Target, WORKFLOW_DEADLINE_SECS,
+    MAX_WORKFLOW_WAIT_MS, MouseButton, NormalizedPoint, NormalizedRect, Observation,
+    ObservationRef, OverlayShape, Owner, OwnerCommand, OwnerEvent, OwnerReject, PixelRect,
+    PostActionMode, ReleaseOutcome, RequestId, RequestScope, RequestState, SemanticAction,
+    SemanticIntent, SemanticsRequest, SessionClock, SessionPhase, StepTiming, Target,
+    WORKFLOW_DEADLINE_SECS,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -27,7 +28,7 @@ use rmcp::model::{
 use rmcp::service::{RequestContext, RoleServer, ServiceExt};
 use rmcp::{ErrorData, transport::io::stdio_pipes};
 use serde_json::{Map, Value, json};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,11 +71,11 @@ struct SentView {
 
 #[derive(Clone, Debug)]
 struct SemanticSelection {
-    view_correlation: String,
+    view_correlation: Option<String>,
     sampled_mono_us: u64,
-    observation_id: u64,
-    scene_revision: u64,
-    node_ids: HashSet<u64>,
+    observation_id: Option<u64>,
+    scene_revision: Option<u64>,
+    nodes: HashMap<u64, Option<PixelRect>>,
 }
 
 struct ActiveActionGuard<'a>(&'a McpRuntimeContext);
@@ -322,6 +323,27 @@ impl DeskDiveMcpServer {
     pub fn new(ctx: Arc<McpRuntimeContext>) -> Self {
         Self { ctx }
     }
+    pub async fn dispatch_tool_call(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> Result<CallToolResult, ErrorData> {
+        if !MCP_TOOL_NAMES.contains(&name) {
+            return Err(ErrorData::invalid_params(
+                format!("unknown tool `{name}`"),
+                None,
+            ));
+        }
+        match name {
+            "desktop_observe" => handle_observe(&self.ctx, args).await,
+            "desktop_act" => handle_act(&self.ctx, args).await,
+            "overlay_annotate" => handle_annotate(&self.ctx, args).await,
+            "session_status" => handle_status(&self.ctx, args).await,
+            "session_resume" => handle_resume(&self.ctx, args).await,
+            "session_stop" => handle_stop(&self.ctx, args).await,
+            _ => Err(ErrorData::invalid_params("unknown tool", None)),
+        }
+    }
 }
 
 impl ServerHandler for DeskDiveMcpServer {
@@ -350,23 +372,8 @@ impl ServerHandler for DeskDiveMcpServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.as_ref();
-        if !MCP_TOOL_NAMES.contains(&name) {
-            return Err(ErrorData::invalid_params(
-                format!("unknown tool `{name}`"),
-                None,
-            ));
-        }
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let res = match name {
-            "desktop_observe" => handle_observe(&self.ctx, args).await?,
-            "desktop_act" => handle_act(&self.ctx, args).await?,
-            "overlay_annotate" => handle_annotate(&self.ctx, args).await?,
-            "session_status" => handle_status(&self.ctx, args).await?,
-            "session_resume" => handle_resume(&self.ctx, args).await?,
-            "session_stop" => handle_stop(&self.ctx, args).await?,
-            _ => return Err(ErrorData::invalid_params("unknown tool", None)),
-        };
+        let res = self.dispatch_tool_call(request.name.as_ref(), args).await?;
         Ok(CallToolResponse::from(res))
     }
 }
@@ -904,13 +911,14 @@ async fn handle_observe(
                 nodes.truncate(12);
             }
         }
-        let (last_obs_id, scene_rev, last_win, last_corr) = {
+        let (has_last_view, last_obs_id, scene_rev, last_win, last_corr) = {
             let lv = ctx
                 .last_view
                 .lock()
                 .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?;
-            lv.as_ref().map_or((0, 1, None, None), |v| {
+            lv.as_ref().map_or((false, 0, 1, None, None), |v| {
                 (
+                    true,
                     v.observation.id,
                     v.observation.scene_revision,
                     v.observation.active_window.clone(),
@@ -919,7 +927,7 @@ async fn handle_observe(
             })
         };
         let win_matches = match (&last_win, &sem.active_window) {
-            (Some(a), Some(b)) => a.app_id == b.app_id && a.surface_id == b.surface_id,
+            (Some(a), Some(b)) => active_windows_match(a, b),
             _ => false,
         };
         let view_corr = if win_matches && !privacy_masked {
@@ -927,15 +935,13 @@ async fn handle_observe(
         } else {
             None
         };
-        if let Some(ref corr) = view_corr
-            && let Ok(mut sel) = ctx.semantic_selection.lock()
-        {
+        if !privacy_masked && let Ok(mut sel) = ctx.semantic_selection.lock() {
             *sel = Some(SemanticSelection {
-                view_correlation: corr.clone(),
+                view_correlation: view_corr.clone(),
                 sampled_mono_us: sem.sampled_mono_us,
-                observation_id: last_obs_id,
-                scene_revision: scene_rev,
-                node_ids: nodes.iter().map(|n| n.node_id).collect(),
+                observation_id: has_last_view.then_some(last_obs_id),
+                scene_revision: has_last_view.then_some(scene_rev),
+                nodes: nodes.iter().map(|n| (n.node_id, n.bounds)).collect(),
             });
         }
         let mut out = json!({
@@ -1020,19 +1026,12 @@ async fn handle_observe(
                 .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
             let delivered = record_masked_obs(&mut owner, obs);
             let env = ctx.next_envelope(&owner);
-            let corr = delivered
-                .encoded
-                .as_ref()
-                .and(delivered.active_window.as_ref())
-                .filter(|w| w.app_id.as_deref().is_some_and(|a| !a.trim().is_empty()))
-                .map(|_| {
-                    stable_correlation_id(
-                        delivered.id ^ (delivered.scene_revision << 16) ^ ctx.clock.now_us(),
-                    )
-                });
-            if delivered.encoded.is_none()
-                && let Ok(mut sel) = ctx.semantic_selection.lock()
-            {
+            let corr = delivered.encoded.as_ref().map(|_| {
+                stable_correlation_id(
+                    delivered.id ^ (delivered.scene_revision << 16) ^ ctx.clock.now_us(),
+                )
+            });
+            if let Ok(mut sel) = ctx.semantic_selection.lock() {
                 *sel = None;
             }
             let cropped = roi.is_some();
@@ -1195,7 +1194,7 @@ async fn handle_act(
         }
     }
 
-    let (is_cropped, current_active_window, current_scene_rev) = {
+    let (is_cropped, mut current_active_window, current_scene_rev) = {
         let lv = ctx
             .last_view
             .lock()
@@ -1232,7 +1231,12 @@ async fn handle_act(
     };
 
     validate_post_action_and_return_obs(&payload, post_action, return_observation)?;
-    validate_node_selection(ctx, &payload, view_correlation.as_deref(), sampled_mono_us)?;
+    let (payload, target_rect, refreshed_win) =
+        resolve_node_targets_and_rect(ctx, payload, view_correlation.as_deref(), sampled_mono_us)
+            .await?;
+    if refreshed_win.is_some() {
+        current_active_window = refreshed_win;
+    }
 
     let mut canonical_obj = obj.clone();
     canonical_obj.remove("envelope");
@@ -1259,7 +1263,7 @@ async fn handle_act(
                 post_action,
                 return_observation,
                 active_window: current_active_window.clone(),
-                target_rect: None,
+                target_rect,
             }),
             ParsedActPayload::Sequence(seq) => owner.handle(OwnerEvent::SubmitSequence {
                 source: deskdive_core::ProposalSource::Mcp,
@@ -2827,14 +2831,124 @@ fn validate_post_action_and_return_obs(
     Ok(())
 }
 
-fn validate_node_selection(
+fn active_windows_match(a: &ActiveWindowInfo, b: &ActiveWindowInfo) -> bool {
+    match (
+        a.app_id.as_deref().filter(|s| !s.trim().is_empty()),
+        b.app_id.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => match (
+            a.title.as_deref().filter(|s| !s.trim().is_empty()),
+            b.title.as_deref().filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(x), Some(y)) => x == y,
+            _ => a.surface_id.is_some() && a.surface_id == b.surface_id,
+        },
+    }
+}
+
+fn node_bounds_to_point_and_rect(
+    bounds: Option<PixelRect>,
+    vt: &deskdive_core::ViewportTransform,
+) -> Result<(NormalizedPoint, NormalizedRect), ErrorData> {
+    let Some(b) = bounds.filter(|r| r.width > 0 && r.height > 0) else {
+        return Err(ErrorData::invalid_params(
+            "node_bounds_unavailable: selected node has no clickable bounding box",
+            None,
+        ));
+    };
+    let (lw, lh) = vt.logical_size();
+    let vx = vt.virtual_x;
+    let vy = vt.virtual_y;
+    let v_right = vx.saturating_add(lw as i32);
+    let v_bottom = vy.saturating_add(lh as i32);
+    if b.x >= v_right
+        || b.x.saturating_add(b.width as i32) <= vx
+        || b.y >= v_bottom
+        || b.y.saturating_add(b.height as i32) <= vy
+    {
+        return Err(ErrorData::invalid_params(
+            "node_outside_viewport: selected node bounds do not intersect active display",
+            None,
+        ));
+    }
+    let fx = f64::from(vx);
+    let fy = f64::from(vy);
+    let fw = f64::from(lw);
+    let fh = f64::from(lh);
+    let cx = f64::from(b.x) + f64::from(b.width) * 0.5;
+    let cy = f64::from(b.y) + f64::from(b.height) * 0.5;
+    let pt = NormalizedPoint {
+        x: ((cx - fx) / fw).clamp(0.0, 1.0),
+        y: ((cy - fy) / fh).clamp(0.0, 1.0),
+    };
+    let x0 = ((f64::from(b.x) - fx) / fw).clamp(0.0, 1.0);
+    let y0 = ((f64::from(b.y) - fy) / fh).clamp(0.0, 1.0);
+    let x1 = ((f64::from(b.x) + f64::from(b.width) - fx) / fw).clamp(0.0, 1.0);
+    let y1 = ((f64::from(b.y) + f64::from(b.height) - fy) / fh).clamp(0.0, 1.0);
+    Ok((
+        pt,
+        NormalizedRect {
+            x: x0,
+            y: y0,
+            width: (x1 - x0).max(0.0),
+            height: (y1 - y0).max(0.0),
+        },
+    ))
+}
+
+fn rewrite_target_node(
+    target: &mut Target,
+    sel: &SemanticSelection,
+    vt: &deskdive_core::ViewportTransform,
+) -> Result<Option<NormalizedRect>, ErrorData> {
+    let Target::Node(id) = *target else {
+        return Ok(None);
+    };
+    let Some(&bounds) = sel.nodes.get(&id) else {
+        return Err(ErrorData::invalid_params("stale_context", None));
+    };
+    let (pt, rect) = node_bounds_to_point_and_rect(bounds, vt)?;
+    *target = Target::Point(pt);
+    Ok(Some(rect))
+}
+
+fn rewrite_action_nodes(
+    action: &mut Action,
+    sel: &SemanticSelection,
+    vt: &deskdive_core::ViewportTransform,
+) -> Result<Option<NormalizedRect>, ErrorData> {
+    match action {
+        Action::Move { target }
+        | Action::Click { target, .. }
+        | Action::Scroll { target, .. }
+        | Action::Inspect {
+            target: Some(target),
+        } => rewrite_target_node(target, sel, vt),
+        Action::Drag { from, to } => {
+            let r1 = rewrite_target_node(from, sel, vt)?;
+            let r2 = rewrite_target_node(to, sel, vt)?;
+            Ok(r1.or(r2))
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn resolve_node_targets_and_rect(
     ctx: &Arc<McpRuntimeContext>,
-    payload: &ParsedActPayload,
+    mut payload: ParsedActPayload,
     view_correlation: Option<&str>,
     sampled_mono_us: Option<u64>,
-) -> Result<(), ErrorData> {
+) -> Result<
+    (
+        ParsedActPayload,
+        Option<NormalizedRect>,
+        Option<ActiveWindowInfo>,
+    ),
+    ErrorData,
+> {
     let mut node_ids = Vec::new();
-    match payload {
+    match &payload {
         ParsedActPayload::Action(a) => collect_action_nodes(a, &mut node_ids),
         ParsedActPayload::Sequence(seq) => {
             for s in &seq.steps {
@@ -2850,31 +2964,101 @@ fn validate_node_selection(
                 None,
             ));
         }
-        return Ok(());
+        return Ok((payload, None, None));
     }
-    let sel_guard = ctx
+    let sel = ctx
         .semantic_selection
         .lock()
-        .map_err(|_| ErrorData::internal_error("semantic mutex poisoned", None))?;
-    let Some(sel) = sel_guard.as_ref() else {
-        return Err(ErrorData::invalid_params("stale_context", None));
-    };
-    let lv_guard = ctx
+        .map_err(|_| ErrorData::internal_error("semantic mutex poisoned", None))?
+        .clone()
+        .ok_or_else(|| ErrorData::invalid_params("stale_context", None))?;
+    let existing_view = ctx
         .last_view
         .lock()
-        .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?;
-    let Some(lv) = lv_guard.as_ref() else {
-        return Err(ErrorData::invalid_params("stale_context", None));
-    };
-    if view_correlation != Some(sel.view_correlation.as_str())
-        || sampled_mono_us != Some(sel.sampled_mono_us)
-        || sel.observation_id != lv.observation.id
-        || sel.scene_revision != lv.observation.scene_revision
-        || !node_ids.iter().all(|id| sel.node_ids.contains(id))
+        .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?
+        .clone();
+    if let (Some(obs_id), Some(rev)) = (sel.observation_id, sel.scene_revision) {
+        let Some(lv) = existing_view.as_ref() else {
+            return Err(ErrorData::invalid_params("stale_context", None));
+        };
+        if obs_id != lv.observation.id || rev != lv.observation.scene_revision {
+            return Err(ErrorData::invalid_params("stale_context", None));
+        }
+    }
+    if let Some(vc) = view_correlation
+        && sel.view_correlation.as_deref() != Some(vc)
     {
         return Err(ErrorData::invalid_params("stale_context", None));
     }
-    Ok(())
+    if let Some(ts) = sampled_mono_us
+        && sel.sampled_mono_us != ts
+    {
+        return Err(ErrorData::invalid_params("stale_context", None));
+    }
+    if !node_ids.iter().all(|id| sel.nodes.contains_key(id)) {
+        return Err(ErrorData::invalid_params("stale_context", None));
+    }
+
+    let (vt, refreshed_win) = if let Some(lv) = existing_view {
+        (lv.observation.transform, None)
+    } else {
+        let perception = Arc::clone(&ctx.perception);
+        let cap_req = CaptureRequest {
+            monitor_id: None,
+            roi: None,
+            max_size: None,
+            min_acquired_at_us: None,
+            include_image: false,
+        };
+        let cap_out = tokio::task::spawn_blocking(move || perception.capture(cap_req))
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("capture task failed: {e}"), None))?;
+        match cap_out {
+            CaptureOutcome::Ok(obs) => {
+                let mut owner = ctx
+                    .owner
+                    .lock()
+                    .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
+                let delivered = record_masked_obs(&mut owner, obs);
+                let win = delivered.active_window.clone();
+                let vt = delivered.transform.clone();
+                if let Ok(mut lv) = ctx.last_view.lock()
+                    && lv.is_none()
+                {
+                    *lv = Some(SentView {
+                        observation: delivered,
+                        cropped: false,
+                        view_correlation: None,
+                    });
+                }
+                (vt, win)
+            }
+            _ => {
+                let vt = ctx
+                    .fixture_observation
+                    .as_ref()
+                    .map_or_else(|| default_obs_ref().transform, |fx| fx.transform.clone());
+                (vt, None)
+            }
+        }
+    };
+
+    let target_rect = match &mut payload {
+        ParsedActPayload::Action(a) => rewrite_action_nodes(a, &sel, &vt)?,
+        ParsedActPayload::Sequence(seq) => {
+            let mut first_rect = None;
+            for s in &mut seq.steps {
+                if let Some(r) = rewrite_action_nodes(s, &sel, &vt)?
+                    && first_rect.is_none()
+                {
+                    first_rect = Some(r);
+                }
+            }
+            first_rect
+        }
+        ParsedActPayload::Semantic(_) => None,
+    };
+    Ok((payload, target_rect, refreshed_win))
 }
 
 fn collect_action_nodes(action: &Action, out: &mut Vec<u64>) {

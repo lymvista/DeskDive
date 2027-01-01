@@ -22,7 +22,7 @@ DeskDive exposes 12 subcommands from a single native Rust binary.
 | `deskdive plan [PROMPT]` | Observe and plan without injecting synthetic input. |
 | `deskdive guide [PROMPT]` | Render guidance overlays without injecting synthetic input. |
 | `deskdive agent <CLI> [ARGS...]` | Launch an installed coding agent CLI with inherited stdio and stdio MCP attachment. |
-| `deskdive mcp` | Serve the 6 DeskDive desktop tools over stdio MCP (`--attach-only`, `--print-config`, `--observation-json`). |
+| `deskdive mcp` | Serve the 6 DeskDive desktop tools over stdio MCP (`--attach-only`, `--print-config`, `--observation-json`). Bare non-TTY `deskdive` falls back to `deskdive mcp` with a stderr warning for older host configs; explicit `["mcp"]` is recommended. |
 | `deskdive connect <HOST>` | Register DeskDive stdio MCP in a host config (`claude-code`, `codex`, `gemini-cli`, `opencode`, `cursor`, `antigravity`, `github-copilot`; `--host-config <PATH>`). |
 | `deskdive disconnect <HOST>` | Remove DeskDive's managed stdio MCP entry from a host config. |
 | `deskdive stop` | Stop an active session over local IPC and release held inputs. |

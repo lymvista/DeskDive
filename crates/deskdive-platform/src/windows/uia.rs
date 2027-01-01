@@ -124,18 +124,19 @@ fn run_query(auto: &UIAutomation, req: &UiaQuery) -> SemanticsOutcome {
     let mut next_id = 1u64;
     let mut partial = false;
 
-    let active_window = auto.get_focused_element().ok().and_then(|el| {
-        let title = el.get_name().unwrap_or_default();
-        if title.is_empty() {
-            None
-        } else {
-            Some(ActiveWindowInfo {
-                app_id: None,
-                title: Some(title),
-                surface_id: Some("win32-uia".to_string()),
-                bounds: None,
-            })
-        }
+    let (fg_title, fg_pid) = crate::windows::win32_ffi::foreground_window_title_pid();
+    let app_id = crate::windows::win32_ffi::process_basename_from_pid(fg_pid);
+    let focused_title = auto
+        .get_focused_element()
+        .ok()
+        .and_then(|el| el.get_name().ok())
+        .filter(|t| !t.is_empty())
+        .or_else(|| (!fg_title.is_empty()).then_some(fg_title));
+    let active_window = (app_id.is_some() || focused_title.is_some()).then(|| ActiveWindowInfo {
+        app_id,
+        title: focused_title,
+        surface_id: Some("win32-uia".to_string()),
+        bounds: None,
     });
 
     let root = auto

@@ -216,6 +216,20 @@ fn mcp_workflow_cap_roi_overlay_status_and_resume() {
         "view_correlation on point target must be rejected"
     );
 
+    let bad_node = client.call_tool(
+        "desktop_act",
+        r#"{"action":{"click":{"target":{"node":999999}}}}"#,
+    );
+    let bad_node_msg = bad_node
+        .get("error")
+        .and_then(|e| e.get("message"))
+        .and_then(JsonVal::as_str)
+        .unwrap_or("");
+    assert!(
+        bad_node_msg.contains("stale_context"),
+        "unobserved node target must return stale_context, got: {bad_node:?}"
+    );
+
     // 6. Source-normalized coordinates with active ROI in desktop_observe:
     //    - source_normalized coords outside ROI (0.9, 0.9) remain valid against full source bounds
     //    - workflow & return_observation are rejected until a full uncropped observation is taken
@@ -1231,5 +1245,51 @@ brain = {{ provider = "ds" }}
             probe.get("status_code").and_then(JsonVal::as_f64),
             Some(f64::from(code))
         );
+    }
+}
+
+#[test]
+fn bare_invocation_on_piped_stdin_serves_mcp_stdio() {
+    let sb = TempSandbox::new("bare_mcp_stdio");
+    let mut client = McpClient::spawn(sb.command());
+    let init = client.initialize();
+    assert!(
+        init.get("result").is_some(),
+        "expected initialize result, got: {init:?}"
+    );
+    let list = client.request("tools/list", "{}");
+    let tools = list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(JsonVal::as_array)
+        .expect("tools/list array");
+    let mut names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(JsonVal::as_str))
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec![
+            "desktop_act",
+            "desktop_observe",
+            "overlay_annotate",
+            "session_resume",
+            "session_status",
+            "session_stop",
+        ]
+    );
+    client.close_stdin();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(status) = client.child.try_wait().expect("try_wait bare mcp") {
+            assert!(status.success(), "bare mcp exited with {status}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "bare mcp did not exit cleanly after EOF"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }

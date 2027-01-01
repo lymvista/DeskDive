@@ -69,7 +69,8 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             .buffer()
             .map_err(|e| format!("WGC frame buffer: {e}"))?;
         let data = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
-        let (title, _pid) = win32_ffi::foreground_window_title_pid();
+        let (title, pid) = win32_ffi::foreground_window_title_pid();
+        let app_id = win32_ffi::process_basename_from_pid(pid);
 
         let mut transform = self.sink.transform.clone();
         transform.width = transform.width.max(w);
@@ -88,16 +89,12 @@ impl GraphicsCaptureApiHandler for WgcHandler {
                     source,
                 },
                 transform,
-                active_window: if title.is_empty() {
-                    None
-                } else {
-                    Some(ActiveWindowInfo {
-                        app_id: None,
-                        title: Some(title),
-                        surface_id: Some("wgc".to_string()),
-                        bounds: None,
-                    })
-                },
+                active_window: (app_id.is_some() || !title.is_empty()).then(|| ActiveWindowInfo {
+                    app_id,
+                    title: (!title.is_empty()).then_some(title),
+                    surface_id: Some("wgc".to_string()),
+                    bounds: None,
+                }),
             });
         }
         Ok(())
@@ -346,7 +343,8 @@ impl WindowsCapture {
         }
 
         let post_us = self.clock.now_us();
-        let (title, _pid) = win32_ffi::foreground_window_title_pid();
+        let (title, pid) = win32_ffi::foreground_window_title_pid();
+        let app_id = win32_ffi::process_basename_from_pid(pid);
 
         Ok(RawFrame {
             width: w,
@@ -364,16 +362,12 @@ impl WindowsCapture {
                 height: h,
                 ..transform
             },
-            active_window: if title.is_empty() {
-                None
-            } else {
-                Some(ActiveWindowInfo {
-                    app_id: None,
-                    title: Some(title),
-                    surface_id: Some("win32-gdi".to_string()),
-                    bounds: None,
-                })
-            },
+            active_window: (app_id.is_some() || !title.is_empty()).then(|| ActiveWindowInfo {
+                app_id,
+                title: (!title.is_empty()).then_some(title),
+                surface_id: Some("win32-gdi".to_string()),
+                bounds: None,
+            }),
         })
     }
 }

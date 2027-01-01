@@ -75,6 +75,7 @@ pub const WM_RBUTTONDOWN: u32 = 0x0204;
 pub const WM_MBUTTONDOWN: u32 = 0x0207;
 
 pub const PM_NOREMOVE: u32 = 0x0000;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -280,6 +281,40 @@ unsafe extern "system" {
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
     pub fn GetCurrentThreadId() -> u32;
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> isize;
+    pub fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> isize;
+    pub fn QueryFullProcessImageNameW(
+        hProcess: isize,
+        dwFlags: u32,
+        lpExeName: *mut u16,
+        lpdwSize: *mut u32,
+    ) -> i32;
+    pub fn CloseHandle(hObject: isize) -> i32;
+}
+
+pub fn process_basename_from_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle == 0 {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let base = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(full.as_str())
+        .trim();
+    (!base.is_empty()).then(|| base.to_string())
 }
 
 pub fn foreground_window_title_pid() -> (String, u32) {

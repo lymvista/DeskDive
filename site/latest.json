@@ -1,13 +1,13 @@
 {
   "schema": 2,
-  "latest_release": "v0.6.0-rc1",
-  "tag": "v0.6.0-rc1",
+  "latest_release": "v0.6.0-rc2",
+  "tag": "v0.6.0-rc2",
   "main_version": "0.6.0-rc2",
   "updated_at": "2027-01-01",
   "prerelease": false,
-  "release_url": "https://github.com/lymvista/DeskDive/releases/tag/v0.6.0-rc1",
-  "checksums_url": "https://github.com/lymvista/DeskDive/releases/download/v0.6.0-rc1/SHA256SUMS",
+  "release_url": "https://github.com/lymvista/DeskDive/releases/tag/v0.6.0-rc2",
+  "checksums_url": "https://github.com/lymvista/DeskDive/releases/download/v0.6.0-rc2/SHA256SUMS",
   "install_sh": "https://deskdive.dev/install.sh",
   "install_ps1": "https://deskdive.dev/install.ps1",
-  "notes": "Official v0.6.0-rc1 release archives. Verify downloads against SHA256SUMS."
+  "notes": "Official v0.6.0-rc2 release archives. Verify downloads against SHA256SUMS."
 }

@@ -316,7 +316,12 @@ async fn run_chat_completions_stream(
 
                 if let Some(choices) = parsed.get("choices").and_then(Value::as_array) {
                     for choice in choices {
-                        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                        if let Some(fr) = choice
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             finish_reason = Some(fr.to_string());
                         }
                         if let Some(delta) = choice.get("delta") {
@@ -416,7 +421,16 @@ async fn run_chat_completions_stream(
     }
 
     if !finished_emitted {
-        flush_tool_calls_and_finish(&mut tool_accs, finish_reason, &tx).await;
+        if finish_reason.is_some() {
+            flush_tool_calls_and_finish(&mut tool_accs, finish_reason, &tx).await;
+        } else {
+            let _ = tx
+                .send(Err(ModelError::Protocol(
+                    "chat completions SSE stream ended before [DONE] or a finish_reason"
+                        .to_string(),
+                )))
+                .await;
+        }
     }
 }
 

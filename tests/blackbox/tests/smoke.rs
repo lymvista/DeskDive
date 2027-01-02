@@ -2063,3 +2063,167 @@ fn ipc_interprocess_try_overwrite_disabled() {
         secondary.stderr_lines()
     );
 }
+
+#[test]
+fn wire_chat_completions_requires_completion_signal_before_eof() {
+    let incomplete_cases = [
+        ("empty_stream", ""),
+        ("comment_only_stream", ": keep-alive\n\n"),
+        (
+            "role_only_stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        ),
+        (
+            "partial_text_stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ans\"},\"finish_reason\":null}]}\n\n",
+        ),
+        (
+            "empty_finish_reason_stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ans\"},\"finish_reason\":\"\"}]}\n\n",
+        ),
+        (
+            "blank_finish_reason_stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ans\"},\"finish_reason\":\"   \"}]}\n\n",
+        ),
+        (
+            "complete_tool_call_without_finish",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"move\\\",\\\"x\\\":0.5,\\\"y\\\":0.5}}\"}}]},\"finish_reason\":null}]}\n\n",
+        ),
+        (
+            "partial_tool_call_stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"click\\\"\"}}]},\"finish_reason\":null}]}\n\n",
+        ),
+    ];
+
+    for (label, body) in incomplete_cases {
+        let payload = body.to_string();
+        let server = FakeHttpServer::start(move |_idx, _req| FakeResponse::sse(payload.clone()));
+        let sb = TempSandbox::new(&format!("chat_eof_fail_{label}"));
+        let obs_path = sb.write("obs.json", &sample_observation_json("null", true));
+        let cfg_path = sb.write(
+            "deskdive.toml",
+            &format!(
+                r#"
+version = 3
+
+[providers.local_vlm]
+kind = "openai-compat"
+endpoint = "{}/v1"
+model = "test-model"
+
+[routing]
+topology = "brain_only"
+brain = {{ provider = "local_vlm" }}
+"#,
+                server.base_url()
+            ),
+        );
+
+        let mut cmd = sb.command();
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .arg("run")
+            .arg("hello")
+            .arg("--observation-json")
+            .arg(&obs_path);
+        let out = run_cmd(cmd);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert!(
+            !out.status.success(),
+            "case `{label}` must exit non-zero on premature EOF; stdout={stdout:?}, stderr={stderr:?}"
+        );
+        assert!(
+            stdout.trim().is_empty(),
+            "case `{label}` must not print partial output on premature EOF; stdout={stdout:?}, stderr={stderr:?}"
+        );
+        assert!(
+            stderr.contains("before [DONE] or a finish_reason"),
+            "case `{label}` must report premature stream EOF on stderr; got: {stderr:?}"
+        );
+        let reqs = server.requests();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "case `{label}` must make exactly one request, got {}",
+            reqs.len()
+        );
+        assert_eq!(reqs[0].target, "/v1/chat/completions");
+    }
+
+    let complete_cases = [
+        (
+            "done_sentinel_only",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done ok\"},\"finish_reason\":null}]}\n\ndata: [DONE]\n\n",
+            "done ok",
+        ),
+        (
+            "finish_reason_without_done",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"reason ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "reason ok",
+        ),
+        (
+            "finish_reason_preserved_across_blank_usage_tail",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"usage tail ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\n",
+            ),
+            "usage tail ok",
+        ),
+    ];
+
+    for (label, body, expected_stdout) in complete_cases {
+        let payload = body.to_string();
+        let server = FakeHttpServer::start(move |_idx, _req| FakeResponse::sse(payload.clone()));
+        let sb = TempSandbox::new(&format!("chat_eof_ok_{label}"));
+        let obs_path = sb.write("obs.json", &sample_observation_json("null", true));
+        let cfg_path = sb.write(
+            "deskdive.toml",
+            &format!(
+                r#"
+version = 3
+
+[providers.local_vlm]
+kind = "openai-compat"
+endpoint = "{}/v1"
+model = "test-model"
+
+[routing]
+topology = "brain_only"
+brain = {{ provider = "local_vlm" }}
+"#,
+                server.base_url()
+            ),
+        );
+
+        let mut cmd = sb.command();
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .arg("run")
+            .arg("hello")
+            .arg("--observation-json")
+            .arg(&obs_path);
+        let out = run_cmd(cmd);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+
+        assert!(
+            out.status.success(),
+            "case `{label}` must succeed; stdout={stdout:?}, stderr={stderr:?}"
+        );
+        assert_eq!(
+            stdout.trim(),
+            expected_stdout,
+            "case `{label}` stdout mismatch"
+        );
+        let reqs = server.requests();
+        assert_eq!(
+            reqs.len(),
+            1,
+            "case `{label}` must make exactly one request, got {}",
+            reqs.len()
+        );
+        assert_eq!(reqs[0].target, "/v1/chat/completions");
+    }
+}

@@ -679,18 +679,48 @@ impl PortalStartError {
     }
 }
 
-fn is_portal_interface_unavailable(err: &ashpd::Error) -> bool {
+fn is_zbus_interface_unavailable(err: &ashpd::zbus::Error, expected_interface: &str) -> bool {
+    use ashpd::zbus::{self, DBusError};
+
+    match err {
+        zbus::Error::InterfaceNotFound => true,
+        zbus::Error::FDO(fdo) => match fdo.as_ref() {
+            zbus::fdo::Error::ZBus(inner) => {
+                is_zbus_interface_unavailable(inner, expected_interface)
+            }
+            other => crate::wayland_portal::is_dbus_interface_unavailable(
+                Some(other.name().as_str()),
+                other.description().unwrap_or_default(),
+                expected_interface,
+            ),
+        },
+        zbus::Error::MethodError(name, desc, _) => {
+            crate::wayland_portal::is_dbus_interface_unavailable(
+                Some(name.as_str()),
+                desc.as_deref().unwrap_or_default(),
+                expected_interface,
+            )
+        }
+        zbus::Error::DBus(dbus_err) => crate::wayland_portal::is_dbus_interface_unavailable(
+            Some(dbus_err.name().as_str()),
+            dbus_err.description().unwrap_or_default(),
+            expected_interface,
+        ),
+        other => crate::wayland_portal::is_dbus_interface_unavailable(
+            None,
+            &other.to_string(),
+            expected_interface,
+        ),
+    }
+}
+
+fn is_portal_interface_unavailable(err: &ashpd::Error, expected_interface: &str) -> bool {
     match err {
         ashpd::Error::PortalNotFound(_)
         | ashpd::Error::RequiresVersion(_, _)
         | ashpd::Error::Portal(ashpd::PortalError::NotFound(_)) => true,
         ashpd::Error::Portal(ashpd::PortalError::ZBus(zbus_err)) | ashpd::Error::Zbus(zbus_err) => {
-            let msg = zbus_err.to_string();
-            msg.contains("UnknownInterface")
-                || msg.contains("UnknownMethod")
-                || msg.contains("UnknownObject")
-                || msg.contains("ServiceUnknown")
-                || msg.contains("No such interface")
+            is_zbus_interface_unavailable(zbus_err, expected_interface)
         }
         _ => false,
     }
@@ -714,10 +744,12 @@ fn classify_portal_error(
     allow_unavailable: bool,
 ) -> PortalStartError {
     let msg = format!("{context}: {err}");
-    if allow_unavailable && is_portal_interface_unavailable(&err) {
-        PortalStartError::InterfaceUnavailable(msg)
-    } else if is_portal_user_cancelled(&err) {
+    if is_portal_user_cancelled(&err) {
         PortalStartError::UserCancelled(msg)
+    } else if allow_unavailable
+        && is_portal_interface_unavailable(&err, crate::wayland_portal::REMOTE_DESKTOP_INTERFACE)
+    {
+        PortalStartError::InterfaceUnavailable(msg)
     } else {
         PortalStartError::Other(msg)
     }
@@ -1256,7 +1288,10 @@ fn run_portal_worker(ctx: PortalWorkerCtx) {
                             first_err
                         }
                         ActivePortalSession::ScreencastOnly { .. } => {
-                            Some("ScreenCast-only session cannot release input".to_string())
+                            let held = held_buttons.lock().map_or(1, |g| g.len())
+                                + held_keysyms.lock().map_or(1, |g| g.len());
+                            (held > 0)
+                                .then(|| "ScreenCast-only session cannot release input".to_string())
                         }
                     };
                     let _ = reply.send(res);

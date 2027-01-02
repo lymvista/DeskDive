@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod overlay;
 pub mod vision;
+pub mod wayland_portal;
 
 #[cfg(target_os = "linux")]
 pub mod linux;

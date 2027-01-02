@@ -6,10 +6,14 @@
 
 mod common;
 
+#[path = "../../../crates/deskdive-platform/src/wayland_portal.rs"]
+mod wayland_portal;
+
 use common::{
     FakeHttpServer, FakeResponse, JsonVal, TempSandbox, find_rolling_log_file, run_cmd,
     sample_observation_json,
 };
+use deskdive_blackbox_tests::workspace_root;
 use std::fs;
 
 fn write_brain_only_config(sb: &TempSandbox, name: &str, base_url: &str) -> std::path::PathBuf {
@@ -648,4 +652,171 @@ fn text_and_shifted_symbol_wire_parsing() {
         .expect("chord");
     assert_eq!(chord.len(), 1);
     assert_eq!(chord[0].as_str(), Some("*"));
+}
+
+#[test]
+fn wayland_portal_unavailable_detection_is_locale_independent_and_fail_closed() {
+    use wayland_portal::{
+        REMOTE_DESKTOP_INTERFACE, SCREENCAST_INTERFACE, is_dbus_interface_unavailable,
+    };
+
+    const INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+
+    // 1. Localized GDBus Properties.GetAll InvalidArgs messages naming the probed portal interface.
+    for (locale, desc) in [
+        ("zh_CN", "无此接口“org.freedesktop.portal.RemoteDesktop”"),
+        (
+            "de_DE",
+            "Keine solche Schnittstelle »org.freedesktop.portal.RemoteDesktop«",
+        ),
+        (
+            "ja_JP",
+            "インターフェース「org.freedesktop.portal.RemoteDesktop」はありません",
+        ),
+        (
+            "fr_FR",
+            "Aucune interface « org.freedesktop.portal.RemoteDesktop »",
+        ),
+        (
+            "ru_RU",
+            "Интерфейс «org.freedesktop.portal.RemoteDesktop» не существует",
+        ),
+        (
+            "zh_CN impl",
+            "无此接口“org.freedesktop.impl.portal.RemoteDesktop”",
+        ),
+        (
+            "en_US",
+            "No such interface “org.freedesktop.portal.RemoteDesktop”",
+        ),
+        ("en_US bare", "No such interface"),
+    ] {
+        assert!(
+            is_dbus_interface_unavailable(Some(INVALID_ARGS), desc, REMOTE_DESKTOP_INTERFACE),
+            "expected unavailable for {locale} structured InvalidArgs: {desc}"
+        );
+        let formatted = format!("{INVALID_ARGS}: {desc}");
+        assert!(
+            is_dbus_interface_unavailable(None, &formatted, REMOTE_DESKTOP_INTERFACE),
+            "expected unavailable for {locale} formatted zbus Display: {formatted}"
+        );
+    }
+
+    // Wrapped zbus/ashpd Display format and ScreenCast interface probing.
+    assert!(is_dbus_interface_unavailable(
+        None,
+        "ZBus Error: org.freedesktop.DBus.Error.InvalidArgs: インターフェース「org.freedesktop.portal.RemoteDesktop」はありません",
+        REMOTE_DESKTOP_INTERFACE,
+    ));
+    assert!(is_dbus_interface_unavailable(
+        Some(INVALID_ARGS),
+        "无此接口“org.freedesktop.portal.ScreenCast”",
+        SCREENCAST_INTERFACE,
+    ));
+
+    // 2. Standard D-Bus missing-interface errors remain unavailable under any locale.
+    for name in [
+        "org.freedesktop.DBus.Error.UnknownInterface",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.UnknownObject",
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+    ] {
+        assert!(
+            is_dbus_interface_unavailable(Some(name), "未知接口", REMOTE_DESKTOP_INTERFACE),
+            "expected unavailable for {name}"
+        );
+        assert!(
+            is_dbus_interface_unavailable(
+                None,
+                &format!("{name}: 未知接口"),
+                REMOTE_DESKTOP_INTERFACE
+            ),
+            "expected unavailable for formatted {name}"
+        );
+    }
+
+    // 3. Unrelated InvalidArgs errors must NOT trigger fallback (fail-closed).
+    for desc in [
+        "Invalid value for cursor_mode",
+        "Invalid restore_token",
+        "",
+        "Invalid argument for org.freedesktop.portal.Settings",
+        "Invalid argument for org.freedesktop.portal.RemoteDesktopExtra",
+        "Invalid argument for org.freedesktop.portal.RemoteDesktop.Start",
+    ] {
+        assert!(
+            !is_dbus_interface_unavailable(Some(INVALID_ARGS), desc, REMOTE_DESKTOP_INTERFACE),
+            "unrelated InvalidArgs must stay fail-closed: {desc:?}"
+        );
+        let formatted = format!("{INVALID_ARGS}: {desc}");
+        assert!(
+            !is_dbus_interface_unavailable(None, &formatted, REMOTE_DESKTOP_INTERFACE),
+            "unrelated formatted InvalidArgs must stay fail-closed: {formatted:?}"
+        );
+    }
+
+    // 4. User cancellation, access denial, and portal-level errors must NOT trigger fallback.
+    for (name, desc) in [
+        (
+            Some("org.freedesktop.portal.Error.Cancelled"),
+            "user cancelled org.freedesktop.portal.RemoteDesktop",
+        ),
+        (
+            Some("org.freedesktop.portal.Error.NotAllowed"),
+            "not allowed",
+        ),
+        (
+            Some("org.freedesktop.portal.Error.WindowDestroyed"),
+            "window destroyed",
+        ),
+        (
+            Some("org.freedesktop.portal.Error.InvalidArgument"),
+            "org.freedesktop.portal.RemoteDesktop",
+        ),
+        (
+            Some("org.freedesktop.DBus.Error.AccessDenied"),
+            "denied org.freedesktop.portal.RemoteDesktop",
+        ),
+        (
+            None,
+            "org.freedesktop.portal.Error.Cancelled: 无此接口“org.freedesktop.portal.RemoteDesktop”",
+        ),
+        (None, "Portal request was cancelled"),
+    ] {
+        assert!(
+            !is_dbus_interface_unavailable(name, desc, REMOTE_DESKTOP_INTERFACE),
+            "cancellation/non-unavailable error must not trigger fallback: ({name:?}, {desc:?})"
+        );
+    }
+
+    // 5. Verify Linux Wayland portal module delegates to this helper, preserves UserCancelled
+    // precedence, and fails closed only when inputs are held on ScreenCast-only release.
+    let wayland_src =
+        fs::read_to_string(workspace_root().join("crates/deskdive-platform/src/linux/wayland.rs"))
+            .expect("read linux/wayland.rs");
+    assert!(
+        wayland_src.contains("crate::wayland_portal::is_dbus_interface_unavailable(")
+            && wayland_src.contains("crate::wayland_portal::REMOTE_DESKTOP_INTERFACE"),
+        "wayland.rs must delegate portal D-Bus error classification to wayland_portal"
+    );
+    let cancel_pos = wayland_src
+        .find("if is_portal_user_cancelled(&err)")
+        .expect("classify_portal_error must check is_portal_user_cancelled first");
+    let unavail_pos = wayland_src
+        .find("else if allow_unavailable")
+        .expect("classify_portal_error must check allow_unavailable after cancellation");
+    assert!(
+        cancel_pos < unavail_pos,
+        "UserCancelled must take precedence over InterfaceUnavailable"
+    );
+    let release_section = wayland_src
+        .split_once("WaylandCmd::Release")
+        .expect("WaylandCmd::Release handler")
+        .1;
+    assert!(
+        release_section.contains("ActivePortalSession::ScreencastOnly")
+            && release_section.contains("(held > 0)")
+            && release_section.contains("ScreenCast-only session cannot release input"),
+        "ScreencastOnly release must allow 0 held inputs while staying fail-closed if held > 0"
+    );
 }

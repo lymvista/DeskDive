@@ -69,7 +69,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             .buffer()
             .map_err(|e| format!("WGC frame buffer: {e}"))?;
         let data = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
-        let (title, pid) = win32_ffi::foreground_window_title_pid();
+        let (title, pid, bounds) = win32_ffi::foreground_window_title_pid_bounds();
         let app_id = win32_ffi::process_basename_from_pid(pid);
 
         let mut transform = self.sink.transform.clone();
@@ -93,7 +93,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
                     app_id,
                     title: (!title.is_empty()).then_some(title),
                     surface_id: Some("wgc".to_string()),
-                    bounds: None,
+                    bounds,
                 }),
             });
         }
@@ -343,7 +343,7 @@ impl WindowsCapture {
         }
 
         let post_us = self.clock.now_us();
-        let (title, pid) = win32_ffi::foreground_window_title_pid();
+        let (title, pid, bounds) = win32_ffi::foreground_window_title_pid_bounds();
         let app_id = win32_ffi::process_basename_from_pid(pid);
 
         Ok(RawFrame {
@@ -366,7 +366,7 @@ impl WindowsCapture {
                 app_id,
                 title: (!title.is_empty()).then_some(title),
                 surface_id: Some("win32-gdi".to_string()),
-                bounds: None,
+                bounds,
             }),
         })
     }

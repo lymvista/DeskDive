@@ -124,7 +124,8 @@ fn run_query(auto: &UIAutomation, req: &UiaQuery) -> SemanticsOutcome {
     let mut next_id = 1u64;
     let mut partial = false;
 
-    let (fg_title, fg_pid) = crate::windows::win32_ffi::foreground_window_title_pid();
+    let (fg_title, fg_pid, bounds) =
+        crate::windows::win32_ffi::foreground_window_title_pid_bounds();
     let app_id = crate::windows::win32_ffi::process_basename_from_pid(fg_pid);
     let focused_title = auto
         .get_focused_element()
@@ -136,7 +137,7 @@ fn run_query(auto: &UIAutomation, req: &UiaQuery) -> SemanticsOutcome {
         app_id,
         title: focused_title,
         surface_id: Some("win32-uia".to_string()),
-        bounds: None,
+        bounds,
     });
 
     let root = auto

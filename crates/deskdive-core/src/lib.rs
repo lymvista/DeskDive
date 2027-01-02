@@ -19,7 +19,7 @@ pub use action::{
     WORKFLOW_ENCODE_TIMEOUT_MS,
 };
 pub use boundaries::{
-    ActiveWindowInfo, NormalizedPoint, NormalizedRect, PixelRect, UserBoundaries,
+    ActiveWindowInfo, NormalizedPoint, NormalizedRect, PixelRect, UserBoundaries, WindowPrivacy,
 };
 pub use clock::{CaptureTimestamp, PositionSource, SessionClock, TimeSpan};
 pub use errors::{AudioError, ModelError, OwnerReject};

@@ -2,7 +2,9 @@ use crate::action::{
     Action, ActionSequence, ExecutionMode, HoldInputs, OverlayShape, PostActionMode,
     SemanticAction, Target,
 };
-use crate::boundaries::{ActiveWindowInfo, NormalizedPoint, NormalizedRect, UserBoundaries};
+use crate::boundaries::{
+    ActiveWindowInfo, NormalizedPoint, NormalizedRect, UserBoundaries, WindowPrivacy,
+};
 use crate::clock::TimeSpan;
 use crate::errors::OwnerReject;
 use crate::ports::{CaptureRequest, InputCommand, InputOutcome, ReleaseOutcome, TakeoverSource};
@@ -317,7 +319,7 @@ pub struct Owner {
     last_mono_us: u64,
     last_answered_turn: Option<u64>,
     native_wayland: bool,
-    latest_observation_private: bool,
+    latest_observation_privacy: WindowPrivacy,
 }
 
 impl Owner {
@@ -359,7 +361,7 @@ impl Owner {
             last_mono_us: 0,
             last_answered_turn: None,
             native_wayland: false,
-            latest_observation_private: false,
+            latest_observation_privacy: WindowPrivacy::Allowed,
         }
     }
 
@@ -475,25 +477,40 @@ impl Owner {
         if self.boundaries.is_empty() {
             return Ok(());
         }
-        let matches_latest_private = self.latest_observation_private
-            && match (
-                active_window.and_then(|w| w.app_id.as_deref()),
-                self.timeline
-                    .latest_observation
-                    .as_ref()
-                    .and_then(|o| o.active_window.as_ref())
-                    .and_then(|w| w.app_id.as_deref()),
-            ) {
-                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                (None, _) => true,
-                _ => false,
-            };
-        if self.boundaries.is_window_private(active_window)
-            || (!self.boundaries.private_apps.is_empty() && matches_latest_private)
-        {
-            return Err(OwnerReject::BoundaryBlocked(
-                "active window is restricted by private_apps".to_string(),
-            ));
+        let latest_app = self
+            .timeline
+            .latest_observation
+            .as_ref()
+            .and_then(|o| o.active_window.as_ref())
+            .and_then(|w| w.app_id.as_deref())
+            .filter(|a| !a.trim().is_empty());
+        let current_app = active_window
+            .and_then(|w| w.app_id.as_deref())
+            .filter(|a| !a.trim().is_empty());
+        let matches_latest = match (current_app, latest_app) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            (None, _) => true,
+            _ => false,
+        };
+        let current_privacy = self.boundaries.window_privacy(active_window);
+        let latest_privacy = if !self.boundaries.private_apps.is_empty() && matches_latest {
+            self.latest_observation_privacy
+        } else {
+            WindowPrivacy::Allowed
+        };
+        match (current_privacy, latest_privacy) {
+            (WindowPrivacy::Restricted, _) | (_, WindowPrivacy::Restricted) => {
+                return Err(OwnerReject::BoundaryBlocked(
+                    "active window is restricted by private_apps".to_string(),
+                ));
+            }
+            (WindowPrivacy::Unverified, _) | (_, WindowPrivacy::Unverified) => {
+                return Err(OwnerReject::BoundaryBlocked(
+                    "active window identity could not be verified while private_apps is configured"
+                        .to_string(),
+                ));
+            }
+            (WindowPrivacy::Allowed, WindowPrivacy::Allowed) => {}
         }
         if let Some(win) = active_window
             && let Some(app) = win.app_id.as_deref()
@@ -912,7 +929,12 @@ impl Owner {
                     });
                     return cmds;
                 };
-                if let Err(reject) = self.check_boundaries(None, None, Some(&action)) {
+                let active_window = self
+                    .timeline
+                    .latest_observation
+                    .as_ref()
+                    .and_then(|o| o.active_window.as_ref());
+                if let Err(reject) = self.check_boundaries(active_window, None, Some(&action)) {
                     self.active_draft = None;
                     self.proposal_stage = ProposalStage::Empty;
                     cmds.push(OwnerCommand::RejectProposal {
@@ -1719,11 +1741,11 @@ impl Owner {
                 target_invalidated,
             } => {
                 self.last_mono_us = self.last_mono_us.max(observation.acquired.mono_us);
-                let is_private = self
+                let privacy = self
                     .boundaries
-                    .is_window_private(observation.active_window.as_ref());
-                self.latest_observation_private = is_private;
-                if is_private {
+                    .window_privacy(observation.active_window.as_ref());
+                self.latest_observation_privacy = privacy;
+                if privacy != WindowPrivacy::Allowed {
                     observation.encoded = None;
                     if let Some(ref mut win) = observation.active_window {
                         win.title = None;
@@ -1801,9 +1823,12 @@ impl Owner {
             }
             OwnerEvent::UpdateBoundaries(boundaries) => {
                 self.boundaries = boundaries;
-                self.latest_observation_private =
-                    self.timeline.latest_observation.as_ref().is_some_and(|o| {
-                        self.boundaries.is_window_private(o.active_window.as_ref())
+                self.latest_observation_privacy = self
+                    .timeline
+                    .latest_observation
+                    .as_ref()
+                    .map_or(WindowPrivacy::Allowed, |o| {
+                        self.boundaries.window_privacy(o.active_window.as_ref())
                     });
             }
             OwnerEvent::SetExecutionMode(mode) => {

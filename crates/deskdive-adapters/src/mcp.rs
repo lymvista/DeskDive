@@ -2012,11 +2012,26 @@ async fn handle_annotate(
         "{:02x?}",
         sha256_bytes(&serde_json::to_vec(&args).unwrap_or_default())
     );
+    let last_view_window = {
+        let lv = ctx
+            .last_view
+            .lock()
+            .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?;
+        lv.as_ref().map(|v| v.observation.active_window.clone())
+    };
     let (cmds, action_epoch) = {
         let mut owner = ctx
             .owner
             .lock()
             .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
+        let active_window = match last_view_window {
+            Some(win) => win,
+            None => owner
+                .timeline
+                .latest_observation
+                .as_ref()
+                .and_then(|o| o.active_window.clone()),
+        };
         let scope = ctx.request_scope(owner.basis.epoch);
         let basis = owner.basis;
         let cmds = owner.handle(OwnerEvent::SubmitAction {
@@ -2028,7 +2043,7 @@ async fn handle_annotate(
             action: Action::Annotate { shapes },
             post_action: PostActionMode::Automatic,
             return_observation: false,
-            active_window: None,
+            active_window,
             target_rect: None,
         });
         (cmds, basis.epoch)

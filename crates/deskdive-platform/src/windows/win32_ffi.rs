@@ -3,7 +3,7 @@
 
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
-use deskdive_core::ViewportTransform;
+use deskdive_core::{PixelRect, ViewportTransform};
 use std::ffi::c_void;
 use std::mem::size_of;
 
@@ -223,6 +223,7 @@ unsafe extern "system" {
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> i32;
     pub fn GetForegroundWindow() -> isize;
+    pub fn GetWindowRect(hWnd: isize, lpRect: *mut RECT) -> i32;
     pub fn GetWindowTextW(hWnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
@@ -365,11 +366,25 @@ pub fn process_basename_from_pid(pid: u32) -> Option<String> {
     (!base.is_empty()).then(|| base.to_string())
 }
 
-pub fn foreground_window_title_pid() -> (String, u32) {
+fn rect_to_pixel_rect(rc: RECT) -> Option<PixelRect> {
+    let width = rc.right.checked_sub(rc.left)?;
+    let height = rc.bottom.checked_sub(rc.top)?;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(PixelRect {
+        x: rc.left,
+        y: rc.top,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+pub fn foreground_window_title_pid_bounds() -> (String, u32, Option<PixelRect>) {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd == 0 {
-            return (String::new(), 0);
+            return (String::new(), 0, None);
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -380,8 +395,19 @@ pub fn foreground_window_title_pid() -> (String, u32) {
         } else {
             String::new()
         };
-        (title, pid)
+        let mut rc = RECT::default();
+        let bounds = if GetWindowRect(hwnd, &mut rc) != 0 {
+            rect_to_pixel_rect(rc)
+        } else {
+            None
+        };
+        (title, pid, bounds)
     }
+}
+
+pub fn foreground_window_title_pid() -> (String, u32) {
+    let (title, pid, _) = foreground_window_title_pid_bounds();
+    (title, pid)
 }
 
 pub fn qpc_now_us() -> Option<u64> {

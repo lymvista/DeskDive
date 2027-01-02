@@ -1347,3 +1347,116 @@ fn bare_invocation_on_piped_stdin_serves_mcp_stdio() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+#[test]
+fn mcp_overlay_annotate_respects_private_apps_and_reports_unverified_identity() {
+    let sb = TempSandbox::new("mcp_private_apps");
+    let circle =
+        r#"{"request_id":"101","shapes":[{"circle":{"center":{"x":0.5,"y":0.5},"radius_px":20}}]}"#;
+    let clear = r#"{"request_id":"102","shapes":[]}"#;
+    let mv = r#"{"request_id":"103","action":{"move":{"target":{"point":{"x":0.5,"y":0.5}}}}}"#;
+    let priv_msg = "blocked by user boundaries: active window is restricted by private_apps";
+    let term =
+        r#"{"app_id":"WindowsTerminal.exe","title":"PowerShell","surface_id":"wgc","bounds":null}"#;
+    let priv_cfg = r#"private_apps = ["1Password"]"#;
+
+    let run = |tag: &str, b_toml: &str, win: Option<&str>, calls: &[(&str, &str)]| {
+        let cfg = sb.write(
+            &format!("{tag}.toml"),
+            &format!(
+                "version = 3\n[providers.p]\nkind = \"openai-compat\"\nendpoint = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[routing]\ntopology = \"brain_only\"\nbrain = {{ provider = \"p\" }}\n[boundaries]\n{b_toml}\n"
+            ),
+        );
+        let mut cmd = sb.command();
+        cmd.args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--session",
+            "x11",
+            "mcp",
+            "--attach-only",
+        ]);
+        if let Some(w) = win {
+            let obs = sb.write(
+                &format!("{tag}.json"),
+                &sample_observation_json("null", true).replace(
+                    r#""active_window": { "app_id": "com.example.App", "title": "Test", "surface_id": "1", "bounds": null }"#,
+                    &format!(r#""active_window": {w}"#),
+                ),
+            );
+            cmd.arg("--observation-json").arg(obs);
+        }
+        let mut c = McpClient::spawn(cmd);
+        let _ = c.initialize();
+        calls
+            .iter()
+            .map(|(t, a)| {
+                let j = mcp_result_json(&c.call_tool(t, a));
+                let s = j.get("status").and_then(JsonVal::as_str).unwrap_or("");
+                let r = j.get("reason").and_then(JsonVal::as_str).unwrap_or("");
+                (s.to_string(), r.to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Non-private Windows WGC window (`bounds: null`) with `private_apps = ["1Password"]` succeeds.
+    let ann_clr = [("overlay_annotate", circle), ("overlay_annotate", clear)];
+    let r = run("term", priv_cfg, Some(term), &ann_clr);
+    assert_eq!((r[0].0.as_str(), r[1].0.as_str()), ("annotated", "cleared"));
+
+    // 2. Listed private app (`1Password.exe`, unrelated title) rejects annotate & act as restricted.
+    let ann_mv = [("overlay_annotate", circle), ("desktop_act", mv)];
+    let op = r#"{"app_id":"1Password.exe","title":"Unlock","surface_id":"wgc","bounds":null}"#;
+    let r = run("1p", priv_cfg, Some(op), &ann_mv);
+    assert_eq!((r[0].0.as_str(), r[0].1.as_str()), ("rejected", priv_msg));
+    assert_eq!(
+        (r[1].0.as_str(), r[1].1.as_str()),
+        ("boundary_blocked", priv_msg)
+    );
+
+    // 3. Private title in another app (redacted on observation arrival) still rejects as restricted.
+    let chr =
+        r#"{"app_id":"chrome.exe","title":"1Password - Vault","surface_id":"wgc","bounds":null}"#;
+    let r = run("chr", priv_cfg, Some(chr), &[("overlay_annotate", circle)]);
+    assert_eq!((r[0].0.as_str(), r[0].1.as_str()), ("rejected", priv_msg));
+
+    // 4. Unverified window (`app_id: null` or no observation) fails closed with unverified reason.
+    let unv = r#"{"app_id":null,"title":"Unknown","surface_id":"wgc","bounds":null}"#;
+    for (tag, win) in [("unv_app", Some(unv)), ("no_obs", None)] {
+        let r = run(tag, priv_cfg, win, &ann_mv);
+        assert_eq!(
+            (r[0].0.as_str(), r[1].0.as_str()),
+            ("rejected", "boundary_blocked")
+        );
+        for (_, reason) in &r {
+            assert!(
+                reason.contains("could not be verified") && reason.contains("private_apps"),
+                "{reason}"
+            );
+            assert!(
+                !reason.contains("active window is restricted by private_apps"),
+                "{reason}"
+            );
+        }
+    }
+
+    // 5. Empty `private_apps = []` allows `overlay_annotate` cleanly.
+    let r = run(
+        "empty",
+        "private_apps = []",
+        Some(term),
+        &[("overlay_annotate", circle)],
+    );
+    assert_eq!(r[0].0.as_str(), "annotated");
+
+    // 6. `blocked_apps` is also enforced on `overlay_annotate` (including `.exe` basenames).
+    let set = r#"{"app_id":"Settings.exe","title":"System","surface_id":"wgc","bounds":null}"#;
+    let r = run(
+        "blk",
+        r#"blocked_apps = ["Settings"]"#,
+        Some(set),
+        &[("overlay_annotate", circle)],
+    );
+    assert_eq!(r[0].0.as_str(), "rejected");
+    assert!(r[0].1.contains("Settings.exe") && r[0].1.contains("restricted by boundaries"));
+}

@@ -43,6 +43,33 @@ pub struct ActiveWindowInfo {
     pub bounds: Option<PixelRect>,
 }
 
+/// Result of evaluating `[boundaries].private_apps` against an active window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowPrivacy {
+    /// `private_apps` is empty, or the window identity was verified and does not match.
+    Allowed,
+    /// The window matched an entry in `private_apps` by `app_id` or `title`.
+    Restricted,
+    /// `private_apps` is non-empty, but active window identity could not be verified.
+    Unverified,
+}
+
+fn strip_exe_suffix(s: &str) -> &str {
+    match s.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case("exe") => stem,
+        _ => s,
+    }
+}
+
+fn app_id_matches(pattern: &str, app_id: &str) -> bool {
+    let p = pattern.trim();
+    let a = app_id.trim();
+    !p.is_empty()
+        && !a.is_empty()
+        && (p.eq_ignore_ascii_case(a)
+            || strip_exe_suffix(p).eq_ignore_ascii_case(strip_exe_suffix(a)))
+}
+
 /// Explicit user-configured boundary table, defaulting to empty.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserBoundaries {
@@ -64,37 +91,48 @@ impl UserBoundaries {
     pub fn is_private_app(&self, app_id: &str) -> bool {
         self.private_apps
             .iter()
-            .any(|pattern| pattern.eq_ignore_ascii_case(app_id))
+            .any(|pattern| app_id_matches(pattern, app_id))
+    }
+
+    /// Evaluates `[boundaries].private_apps` against `win`, distinguishing a matched private
+    /// window (`Restricted`) from an unverified/missing window identity (`Unverified`, fail-closed).
+    pub fn window_privacy(&self, win: Option<&ActiveWindowInfo>) -> WindowPrivacy {
+        if self.private_apps.is_empty() {
+            return WindowPrivacy::Allowed;
+        }
+        let Some(w) = win else {
+            return WindowPrivacy::Unverified;
+        };
+        let app_id = w.app_id.as_deref().filter(|a| !a.trim().is_empty());
+        if app_id.is_some_and(|app| self.is_private_app(app)) {
+            return WindowPrivacy::Restricted;
+        }
+        if w.title.as_deref().is_some_and(|t| {
+            let lower = t.to_ascii_lowercase();
+            self.private_apps.iter().any(|p| {
+                let needle = p.trim();
+                !needle.is_empty() && lower.contains(&needle.to_ascii_lowercase())
+            })
+        }) {
+            return WindowPrivacy::Restricted;
+        }
+        if app_id.is_none() {
+            return WindowPrivacy::Unverified;
+        }
+        WindowPrivacy::Allowed
     }
 
     /// Returns `true` when `private_apps` is non-empty and the window matches a private app
     /// (by `app_id` or case-insensitive `title` substring), OR when `app_id` is unavailable
     /// (fail-closed so unattributed multi-app/title-only captures cannot leak private apps).
     pub fn is_window_private(&self, win: Option<&ActiveWindowInfo>) -> bool {
-        if self.private_apps.is_empty() {
-            return false;
-        }
-        let Some(w) = win else {
-            return true;
-        };
-        let Some(app) = w.app_id.as_deref().filter(|a| !a.trim().is_empty()) else {
-            return true;
-        };
-        if self.is_private_app(app) {
-            return true;
-        }
-        w.title.as_deref().is_some_and(|t| {
-            let lower = t.to_ascii_lowercase();
-            self.private_apps
-                .iter()
-                .any(|p| !p.is_empty() && lower.contains(&p.to_ascii_lowercase()))
-        })
+        self.window_privacy(win) != WindowPrivacy::Allowed
     }
 
     pub fn is_blocked_app(&self, app_id: &str) -> bool {
         self.blocked_apps
             .iter()
-            .any(|pattern| pattern.eq_ignore_ascii_case(app_id))
+            .any(|pattern| app_id_matches(pattern, app_id))
     }
 
     pub fn is_blocked_point(&self, pt: NormalizedPoint) -> bool {

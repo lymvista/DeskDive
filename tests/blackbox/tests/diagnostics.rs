@@ -251,3 +251,38 @@ fn auth_failures_remove_both_secrets_but_preserve_diagnostics_and_timing() {
             .is_some()
     }));
 }
+
+#[test]
+fn versioned_base_url_gets_no_second_version() {
+    for (base, root) in [
+        // Already versioned: Z.ai, Volcengine Ark, Gemini and DeepInfra in OpenAI mode.
+        ("/api/paas/v4", "/api/paas/v4"),
+        ("/api/v3/", "/api/v3"),
+        ("/v1beta/openai/", "/v1beta/openai"),
+        ("/v1/openai", "/v1/openai"),
+        ("/api/paas/v4/chat/completions", "/api/paas/v4"),
+        ("/openai/v1", "/openai/v1"),
+        // No version: `/v1` is still added.
+        ("", "/v1"),
+        ("/openai", "/openai/v1"),
+        ("/proxy/vllm", "/proxy/vllm/v1"),
+    ] {
+        let server = FakeHttpServer::start(move |i, req| {
+            let (path, reply) = [
+                ("/models", r#"{"data":[]}"#),
+                (
+                    "/chat/completions",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ),
+            ][i];
+            assert_eq!(req.target, format!("{root}{path}"), "endpoint {base:?}");
+            (200, reply.into())
+        });
+        let sb = TempSandbox::new("versioned");
+        let endpoint = format!("{}{base}", server.url());
+        let mut run = sb.run(&config("openai-compat", &endpoint, "", "brain"));
+        let args = ["--config", "cfg.toml", "--json", "doctor", "--auth"];
+        output(sb.command().args(args), 0);
+        output(&mut run, 0);
+    }
+}

@@ -162,11 +162,21 @@ impl TurnClient for ChatCompletionsAdapter {
     }
 }
 
+/// True when the base URL already names its API version, so `/v1` must not be added:
+/// `/v1`, `/api/paas/v4`, `/v1beta/openai`.
+fn has_api_version(base: &str) -> bool {
+    let path = base.split_once("://").map_or(base, |(_, rest)| rest);
+    let path = path.strip_suffix("/openai").unwrap_or(path);
+    path.rsplit_once('/')
+        .and_then(|(_, last)| last.strip_prefix('v'))
+        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 pub fn normalize_chat_completions_url(endpoint: &str) -> String {
     let trimmed = trimmed_endpoint(endpoint);
     if trimmed.ends_with("/chat/completions") {
         trimmed.to_string()
-    } else if trimmed.ends_with("/v1") {
+    } else if has_api_version(trimmed) {
         format!("{trimmed}/chat/completions")
     } else {
         format!("{trimmed}/v1/chat/completions")
@@ -1296,7 +1306,7 @@ fn build_http_probe_url(provider: &crate::config::ResolvedProvider) -> String {
                 .iter()
                 .find_map(|end| trimmed.strip_suffix(end))
                 .unwrap_or(trimmed);
-            let version = if root.ends_with("/v1") { "" } else { "/v1" };
+            let version = if has_api_version(root) { "" } else { "/v1" };
             format!("{root}{version}/models")
         }
         K::Gemini if !trimmed.ends_with("/models") => format!("{trimmed}/models"),

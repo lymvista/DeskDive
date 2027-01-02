@@ -91,7 +91,15 @@ fn auth_checks_send_provider_headers_and_report_actual_http_status() {
 #[test]
 fn headless_self_check_fails_capture_even_after_release() {
     let sb = TempSandbox::new("check");
-    let out = output(sb.command().args(["--json", "self-check"]), 1);
+    let out = output(
+        sb.command().args([
+            "--json",
+            "--hud-monitor",
+            "__deskdive_missing_monitor__",
+            "self-check",
+        ]),
+        1,
+    );
     let doc = json(str_out(&out.stdout));
     assert_eq!(doc["capture_ok"], Json::Bool(false));
     assert_eq!(doc["overlay_ok"], Json::Bool(true));

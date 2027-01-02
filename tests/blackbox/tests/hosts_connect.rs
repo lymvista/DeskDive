@@ -105,6 +105,34 @@ fn invalid_or_unmanaged_config_is_never_overwritten() {
     }
 }
 
+#[test]
+fn codex_edits_stay_inside_the_deskdive_tables() {
+    const TAIL: &str = "# My skills\n[[skills.config]]\npath = \"/a/SKILL.md\"\nenabled = false\n\n[profiles.fast]\nmodel = \"gpt-5\"\n";
+    let sb = TempSandbox::new("codex-tables");
+    let path = sb.write("codex.toml", "model = \"gpt-5\"\n");
+    let edit = |action: &str| {
+        let mut cmd = sb.command();
+        cmd.args(["--json", action, "codex", "--host-config"])
+            .arg(&path);
+        let outcome = report(&mut cmd, 0)["outcome"].text().to_owned();
+        (outcome, fs::read_to_string(&path).unwrap())
+    };
+    let own = edit("connect").1;
+
+    // An entry of an older version has no `env_vars`: the line goes back into our own table.
+    if let Some(env) = own.lines().find(|l| l.starts_with("env_vars")) {
+        let current = format!("{own}\n{TAIL}");
+        fs::write(&path, current.replace(&format!("{env}\n"), "")).unwrap();
+        assert_eq!(edit("connect"), ("updated".into(), current));
+    }
+
+    // The table under ours goes with it, the tables of the user stay.
+    let env = "[mcp_servers.deskdive.env]\nRUST_LOG = \"warn\"\n";
+    fs::write(&path, format!("{own}\n{env}\n{TAIL}")).unwrap();
+    let left = format!("model = \"gpt-5\"\n\n{TAIL}");
+    assert_eq!(edit("disconnect"), ("removed".into(), left));
+}
+
 #[cfg(unix)]
 #[test]
 fn refuse_symbolic_and_hard_links() {

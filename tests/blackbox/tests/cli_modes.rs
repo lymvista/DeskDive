@@ -86,6 +86,29 @@ fn configuration_requires_v3_and_rejects_retired_keys() {
 }
 
 #[test]
+fn installer_variables_do_not_break_the_configuration() {
+    let server = FakeHttpServer::start(|_, _| (200, STOP.into()));
+    let sb = TempSandbox::new("installer-env");
+    let cfg = config("openai-compat", &server.url(), "", "brain");
+    for (key, value) in [
+        ("DESKDIVE_VERSION", "v0.6.0-rc4"),
+        ("DESKDIVE_INSTALL_DIR", "/opt/deskdive/bin"),
+        ("DESKDIVE_BASE_URL", "https://mirror.example/deskdive"),
+        ("DESKDIVE_NO_BUILD", "1"),
+    ] {
+        // The documented override still works next to it.
+        let mut cmd = sb.run(&cfg);
+        cmd.env(key, value)
+            .env("DESKDIVE_CONTROL__TASK_KIND", "plan");
+        assert_eq!(report(&mut cmd, 0)["mode"].text(), "plan", "{key}");
+    }
+    // A misspelled override is still reported and not dropped.
+    let mut cmd = sb.run(&cfg);
+    cmd.env("DESKDIVE_CONTROLS__TASK_KIND", "plan");
+    assert!(text(&output(&mut cmd, 1).stderr).contains("controls"));
+}
+
+#[test]
 fn process_secret_beats_env_file_and_echoed_credentials_never_reach_output_or_logs() {
     const FILE: &str = "sk-file-test-secret-11111";
     const PROCESS: &str = "sk-process-test-secret-22222";

@@ -422,6 +422,11 @@ const IGNORED_RUNTIME_ENV_KEYS: &[&str] = &[
     "SESSION",
     "VERIFY_DIR",
     "WORLD_AUDIO_SOURCE",
+    // Read by `scripts/install.sh` and `scripts/install.ps1`; an exported one stays in the shell.
+    "VERSION",
+    "INSTALL_DIR",
+    "BASE_URL",
+    "NO_BUILD",
 ];
 
 /// Loads layered `version = 3` configuration from TOML + `DESKDIVE_` environment variables.

@@ -649,3 +649,70 @@ fn text_and_shifted_symbol_wire_parsing() {
     assert_eq!(chord.len(), 1);
     assert_eq!(chord[0].as_str(), Some("*"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_roi_crossing_the_screen_edge_is_clipped_not_shifted() {
+    use common::{McpClient, mcp_result_json};
+
+    // Needs a real X11 server: CI provides one through `xvfb-run`.
+    let Some(display) = std::env::var_os("DISPLAY") else {
+        eprintln!("skipped: no DISPLAY");
+        return;
+    };
+    let sb = TempSandbox::new("x11_roi_edge");
+    let mut cmd = sb.command();
+    cmd.env("DISPLAY", display)
+        .arg("--session")
+        .arg("x11")
+        .arg("mcp");
+    let mut client = McpClient::spawn(cmd);
+    let _ = client.initialize();
+
+    let num = |v: &JsonVal, path: &[&str]| -> f64 {
+        path.iter()
+            .try_fold(v, |v, key| v.get(key))
+            .and_then(JsonVal::as_f64)
+            .unwrap_or_else(|| panic!("no {path:?} in {v:?}"))
+    };
+    let full = mcp_result_json(&client.call_tool("desktop_observe", "{}"));
+    let (w, h) = (
+        num(&full, &["bounds", "width"]),
+        num(&full, &["bounds", "height"]),
+    );
+
+    // (asked x, y), then the part of the 100x100 crop that is on the screen.
+    for (x, y, shown) in [
+        (-60.0, -70.0, (0.0, 0.0, 40.0, 30.0)),
+        (w - 40.0, h - 30.0, (w - 40.0, h - 30.0, 40.0, 30.0)),
+        (10.0, 20.0, (10.0, 20.0, 100.0, 100.0)),
+    ] {
+        let args = format!(r#"{{"roi":{{"x":{x},"y":{y},"width":100,"height":100}}}}"#);
+        let crop = mcp_result_json(&client.call_tool("desktop_observe", &args));
+        assert_eq!(
+            (num(&crop, &["width"]), num(&crop, &["height"])),
+            (shown.2, shown.3),
+            "image size for {args}"
+        );
+        assert_eq!(
+            (
+                num(&crop, &["roi", "x"]),
+                num(&crop, &["roi", "y"]),
+                num(&crop, &["roi", "width"]),
+                num(&crop, &["roi", "height"]),
+            ),
+            shown,
+            "reported roi for {args}"
+        );
+    }
+
+    let outside = mcp_result_json(&client.call_tool(
+        "desktop_observe",
+        r#"{"roi":{"x":-200,"y":0,"width":100,"height":100}}"#,
+    ));
+    assert_eq!(
+        outside.get("status").and_then(JsonVal::as_str),
+        Some("capture_failed"),
+        "{outside:?}"
+    );
+}

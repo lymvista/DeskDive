@@ -132,8 +132,17 @@ impl VisionPipeline {
             self.encode_cache.clear();
         }
 
+        let mut roi = req.roi;
         let encoded = if req.include_image {
-            match self.encode_observation_image(obs_id, frame, req.roi, req.max_size) {
+            if let Some(asked) = roi {
+                // The observation keeps the crop the image really shows: `view_normalized`
+                // points are mapped through it.
+                match clamp_roi(Some(asked), frame.width, frame.height) {
+                    Ok(shown) => roi = Some(shown),
+                    Err(reason) => return CaptureOutcome::Failed { reason },
+                }
+            }
+            match self.encode_observation_image(obs_id, frame, roi, req.max_size) {
                 Ok(img) => Some(img),
                 Err(reason) => return CaptureOutcome::Failed { reason },
             }
@@ -146,7 +155,7 @@ impl VisionPipeline {
             surface_id: self.surface_id,
             acquired: frame.acquired,
             transform: frame.transform.clone(),
-            roi: req.roi,
+            roi,
             base_observation_id,
             changed_tiles,
             dhash,
@@ -339,16 +348,19 @@ fn clamp_roi(roi: Option<PixelRect>, width: u32, height: u32) -> Result<PixelRec
             height,
         });
     };
-    let x0 = r.x.max(0) as u32;
-    let y0 = r.y.max(0) as u32;
-    if x0 >= width || y0 >= height || r.width == 0 || r.height == 0 {
+    // Intersect with the frame: an edge outside it shrinks the crop and must not shift it.
+    let x0 = i64::from(r.x).max(0);
+    let y0 = i64::from(r.y).max(0);
+    let x1 = (i64::from(r.x) + i64::from(r.width)).min(i64::from(width));
+    let y1 = (i64::from(r.y) + i64::from(r.height)).min(i64::from(height));
+    if x0 >= x1 || y0 >= y1 {
         return Err("roi lies outside frame bounds".to_string());
     }
     Ok(PixelRect {
         x: x0 as i32,
         y: y0 as i32,
-        width: r.width.min(width - x0),
-        height: r.height.min(height - y0),
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
     })
 }
 

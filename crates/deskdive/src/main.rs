@@ -1,6 +1,8 @@
 //! DeskDive binary entrypoint.
 
 mod cli;
+mod commands;
+mod fixture;
 mod hud;
 mod runtime;
 
@@ -34,7 +36,9 @@ fn main() -> ExitCode {
         let exit_code = match rt.block_on(runtime::run_cli(cli, hud_handle)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("error: {err}");
+                if !err.is_empty() {
+                    eprintln!("error: {err}");
+                }
                 ExitCode::FAILURE
             }
         };

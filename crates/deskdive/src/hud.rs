@@ -9,7 +9,7 @@ use cosmic_text::{Attrs, Buffer, Color as CosmicColor, FontSystem, Metrics, Shap
 use deskdive_adapters::OverlayRenderReceipt;
 use deskdive_core::{Cancel, OverlayShape, ViewportTransform};
 use deskdive_platform::overlay::{
-    NativeOverlayTarget, OverlayPresenter, TRAY_ICON_HEIGHT, TRAY_ICON_WIDTH,
+    NativeOverlayTarget, OverlayPresenter, TRAY_ICON_HEIGHT, TRAY_ICON_WIDTH, blend_rgba_tile,
     compile_time_tray_icon_rgba, rasterize_overlay_shapes,
 };
 use std::io::IsTerminal;
@@ -27,6 +27,14 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Icon as WindowRgbaIcon, Window, WindowId, WindowLevel};
+
+fn receipt(presented: bool, error: Option<String>) -> OverlayRenderReceipt {
+    OverlayRenderReceipt { presented, error }
+}
+
+fn failed_receipt(reason: impl Into<String>) -> OverlayRenderReceipt {
+    receipt(false, Some(reason.into()))
+}
 
 pub enum HudCommand {
     Render {
@@ -85,14 +93,10 @@ impl HudHandle {
         shapes: Vec<OverlayShape>,
     ) -> Result<tokio::sync::oneshot::Receiver<OverlayRenderReceipt>, OverlayRenderReceipt> {
         let Some(proxy) = &self.proxy else {
-            return Err(OverlayRenderReceipt {
-                presented: false,
-                error: if shapes.is_empty() {
-                    None
-                } else {
-                    self.unsupported_reason.clone()
-                },
-            });
+            let error = (!shapes.is_empty())
+                .then(|| self.unsupported_reason.clone())
+                .flatten();
+            return Err(receipt(false, error));
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
         if proxy
@@ -103,10 +107,7 @@ impl HudHandle {
             })
             .is_err()
         {
-            return Err(OverlayRenderReceipt {
-                presented: false,
-                error: Some("HUD event loop closed".into()),
-            });
+            return Err(failed_receipt("HUD event loop closed"));
         }
         Ok(rx)
     }
@@ -125,17 +126,11 @@ impl HudHandle {
             match rx.try_recv() {
                 Ok(r) => return r,
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    return OverlayRenderReceipt {
-                        presented: false,
-                        error: Some("HUD event loop closed".into()),
-                    };
+                    return failed_receipt("HUD event loop closed");
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                     if std::time::Instant::now() >= deadline {
-                        return OverlayRenderReceipt {
-                            presented: false,
-                            error: Some("HUD present timed out".into()),
-                        };
+                        return failed_receipt("HUD present timed out");
                     }
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -150,10 +145,7 @@ impl HudHandle {
         cancel: &Cancel,
     ) -> OverlayRenderReceipt {
         if cancel.is_cancelled() {
-            return OverlayRenderReceipt {
-                presented: false,
-                error: Some("HUD present cancelled".into()),
-            };
+            return failed_receipt("HUD present cancelled");
         }
         let rx = match self.send_render(transform, shapes) {
             Ok(rx) => rx,
@@ -161,20 +153,11 @@ impl HudHandle {
         };
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => OverlayRenderReceipt {
-                presented: false,
-                error: Some("HUD present cancelled".into()),
-            },
+            _ = cancel.cancelled() => failed_receipt("HUD present cancelled"),
             res = tokio::time::timeout(Duration::from_millis(500), rx) => match res {
                 Ok(Ok(r)) => r,
-                Ok(Err(_)) => OverlayRenderReceipt {
-                    presented: false,
-                    error: Some("HUD event loop closed".into()),
-                },
-                Err(_) => OverlayRenderReceipt {
-                    presented: false,
-                    error: Some("HUD present timed out".into()),
-                },
+                Ok(Err(_)) => failed_receipt("HUD event loop closed"),
+                Err(_) => failed_receipt("HUD present timed out"),
             },
         }
     }
@@ -247,53 +230,13 @@ pub fn rasterize_hud_overlay(
                     borrowed.set_size(Some(304.0), Some(22.0));
                     borrowed.set_text(text, &attrs, Shaping::Basic, None);
                     borrowed.draw(&mut swash_cache, text_color, |gx, gy, gw, gh, color| {
-                        let px_x = base_x + gx;
-                        let px_y = base_y + gy;
-                        if px_x < 0 || px_y < 0 || gw == 0 || gh == 0 {
-                            return;
-                        }
-                        let a = f32::from(color.a()) / 255.0;
-                        if a <= 0.0 {
-                            return;
-                        }
-                        for dy in 0..(gh as i32) {
-                            let yy = px_y + dy;
-                            if yy < 0 || yy >= h as i32 {
-                                continue;
-                            }
-                            for dx in 0..(gw as i32) {
-                                let xx = px_x + dx;
-                                if xx < 0 || xx >= w as i32 {
-                                    continue;
-                                }
-                                let idx = ((yy as usize) * (w as usize) + (xx as usize)) * 4;
-                                if idx + 3 < data.len() {
-                                    let inv = 1.0 - a;
-                                    let out_a = (a * 255.0 + f32::from(data[idx + 3]) * inv)
-                                        .round()
-                                        .clamp(0.0, 255.0)
-                                        as u8;
-                                    let r = (f32::from(color.r()) * a + f32::from(data[idx]) * inv)
-                                        .round()
-                                        .clamp(0.0, f32::from(out_a))
-                                        as u8;
-                                    let g = (f32::from(color.g()) * a
-                                        + f32::from(data[idx + 1]) * inv)
-                                        .round()
-                                        .clamp(0.0, f32::from(out_a))
-                                        as u8;
-                                    let b = (f32::from(color.b()) * a
-                                        + f32::from(data[idx + 2]) * inv)
-                                        .round()
-                                        .clamp(0.0, f32::from(out_a))
-                                        as u8;
-                                    data[idx] = r;
-                                    data[idx + 1] = g;
-                                    data[idx + 2] = b;
-                                    data[idx + 3] = out_a;
-                                }
-                            }
-                        }
+                        blend_rgba_tile(
+                            data,
+                            (w, h),
+                            (base_x + gx, base_y + gy),
+                            (gw, gh),
+                            [color.r(), color.g(), color.b(), color.a()],
+                        );
                     });
                 }
             }
@@ -379,24 +322,15 @@ impl HudApp {
 
     fn present_frame(&mut self, vt: &ViewportTransform, rgba: &[u8]) -> OverlayRenderReceipt {
         let Some(win) = &self.window else {
-            return OverlayRenderReceipt {
-                presented: false,
-                error: Some("HUD window unavailable".into()),
-            };
+            return failed_receipt("HUD window unavailable");
         };
         if !self.clickthrough_ok {
-            return OverlayRenderReceipt {
-                presented: false,
-                error: Some("HUD overlay click-through unavailable".into()),
-            };
+            return failed_receipt("HUD overlay click-through unavailable");
         }
         let target = match native_overlay_target(win) {
             Ok(t) => t,
             Err(e) => {
-                return OverlayRenderReceipt {
-                    presented: false,
-                    error: Some(e),
-                };
+                return failed_receipt(e);
             }
         };
         let (lw, lh) = vt.logical_size();
@@ -435,10 +369,7 @@ impl HudApp {
                 self.surface_visible = true;
                 #[cfg(target_os = "linux")]
                 win.set_visible(true);
-                OverlayRenderReceipt {
-                    presented: true,
-                    error: None,
-                }
+                receipt(true, None)
             }
             Err(err) => {
                 self.last_geometry = None;
@@ -446,10 +377,7 @@ impl HudApp {
                 #[cfg(target_os = "linux")]
                 win.set_visible(false);
                 tracing::warn!(error = %err, "HUD overlay present failed");
-                OverlayRenderReceipt {
-                    presented: false,
-                    error: Some(err),
-                }
+                failed_receipt(err)
             }
         }
     }
@@ -471,17 +399,11 @@ impl HudApp {
         self.active_frame = None;
         self.last_geometry = None;
         for (_, _, ack) in std::mem::take(&mut self.pending_capture_renders) {
-            let _ = ack.send(OverlayRenderReceipt {
-                presented: false,
-                error: Some("HUD overlay cleared before presentation".into()),
-            });
+            let _ = ack.send(failed_receipt("HUD overlay cleared before presentation"));
         }
         match self.hide_surface() {
             Ok(()) => OverlayRenderReceipt::default(),
-            Err(err) => OverlayRenderReceipt {
-                presented: false,
-                error: Some(err),
-            },
+            Err(err) => failed_receipt(err),
         }
     }
 
@@ -528,10 +450,7 @@ impl HudApp {
                 }
                 r
             } else {
-                OverlayRenderReceipt {
-                    presented: false,
-                    error: Some("HUD rasterization failed".into()),
-                }
+                failed_receipt("HUD rasterization failed")
             }
         };
         let _ = ack.send(receipt);

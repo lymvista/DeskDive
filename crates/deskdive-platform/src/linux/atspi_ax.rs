@@ -2,11 +2,10 @@
 //! `SemanticsRequest.timeout_ms` and `max_candidates` so stalled providers return
 //! partial results cleanly without blocking the hotpath (`P4`).
 
-use atspi::CoordType;
 use atspi::proxy::accessible::AccessibleProxy;
 use atspi::proxy::bus::BusProxy;
 use atspi::proxy::component::ComponentProxy;
-use atspi::zbus;
+use atspi::{CoordType, State, zbus};
 use deskdive_core::{
     ActiveWindowInfo, PixelRect, SemanticsNode, SemanticsOutcome, SemanticsRequest, SessionClock,
 };
@@ -29,11 +28,17 @@ impl WalkState {
     }
 }
 
-pub fn query_semantics(req: &SemanticsRequest, clock: &SessionClock) -> SemanticsOutcome {
+pub fn query_semantics(
+    req: &SemanticsRequest,
+    foreground: Option<ActiveWindowInfo>,
+    expected_pid: Option<u32>,
+    clock: &SessionClock,
+) -> SemanticsOutcome {
     let sampled_mono_us = clock.now_us();
     let timeout = Duration::from_millis(req.timeout_ms.clamp(50, 5_000));
     let max_candidates = req.max_candidates.clamp(1, 128);
     let task_ref = req.task_reference.clone();
+    let fg_for_worker = foreground.clone();
     let shared = Arc::new(Mutex::new(WalkState::new()));
     let shared_worker = Arc::clone(&shared);
 
@@ -43,6 +48,8 @@ pub fn query_semantics(req: &SemanticsRequest, clock: &SessionClock) -> Semantic
         .spawn(move || {
             let outcome = run_atspi_blocking(
                 task_ref.as_deref(),
+                fg_for_worker,
+                expected_pid,
                 max_candidates,
                 timeout,
                 sampled_mono_us,
@@ -54,7 +61,7 @@ pub fn query_semantics(req: &SemanticsRequest, clock: &SessionClock) -> Semantic
     if let Err(err) = spawn_res {
         return SemanticsOutcome {
             sampled_mono_us,
-            active_window: None,
+            active_window: foreground,
             nodes: Vec::new(),
             partial: true,
             error: Some(format!("failed to spawn AT-SPI query worker: {err}")),
@@ -70,7 +77,7 @@ pub fn query_semantics(req: &SemanticsRequest, clock: &SessionClock) -> Semantic
                 .unwrap_or_default();
             SemanticsOutcome {
                 sampled_mono_us,
-                active_window: None,
+                active_window: foreground,
                 nodes,
                 partial: true,
                 error: Some("AT-SPI semantics query timed out".to_string()),
@@ -81,6 +88,8 @@ pub fn query_semantics(req: &SemanticsRequest, clock: &SessionClock) -> Semantic
 
 fn run_atspi_blocking(
     task_reference: Option<&str>,
+    foreground: Option<ActiveWindowInfo>,
+    expected_pid: Option<u32>,
     max_candidates: usize,
     timeout: Duration,
     sampled_mono_us: u64,
@@ -92,7 +101,7 @@ fn run_atspi_blocking(
     else {
         return SemanticsOutcome {
             sampled_mono_us,
-            active_window: None,
+            active_window: foreground,
             nodes: Vec::new(),
             partial: true,
             error: Some("failed to build AT-SPI tokio runtime".to_string()),
@@ -100,6 +109,7 @@ fn run_atspi_blocking(
     };
 
     let deadline = Instant::now() + timeout;
+    let fg_fallback = foreground.clone();
     let query_res = rt.block_on(async {
         tokio::time::timeout(timeout, async {
             let bus = open_a11y_bus(deadline).await?;
@@ -125,8 +135,15 @@ fn run_atspi_blocking(
                 None => return Err("AT-SPI traversal exceeded timeout_ms".to_string()),
             };
 
-            let active_window: Option<ActiveWindowInfo> = None;
+            let active_window: Option<ActiveWindowInfo> = foreground;
             let filter_lower = task_reference.map(|s| s.to_ascii_lowercase());
+            let dbus = match call_budget(deadline, 120) {
+                Some(b) => tokio::time::timeout(b, zbus::fdo::DBusProxy::new(&bus))
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+                None => None,
+            };
 
             let mut join_set = tokio::task::JoinSet::new();
             for app_ref in apps {
@@ -154,7 +171,8 @@ fn run_atspi_blocking(
                 });
             }
 
-            while !walk_done(shared, deadline, max_candidates) {
+            let mut active_target: Option<(String, String)> = None;
+            while active_target.is_none() && !walk_done(shared, deadline, max_candidates) {
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     mark_partial(shared);
                     break;
@@ -169,17 +187,42 @@ fn run_atspi_blocking(
                             let Some(win_name) = win_ref.name_as_str() else {
                                 continue;
                             };
-                            collect_children(
-                                &bus,
-                                win_name,
-                                win_ref.path_as_str(),
-                                filter_lower.as_deref(),
-                                max_candidates,
-                                deadline,
-                                0,
-                                shared,
-                            )
-                            .await;
+                            let Some(b) = call_budget(deadline, 120) else {
+                                mark_partial(shared);
+                                break;
+                            };
+                            let Ok(builder) = AccessibleProxy::builder(&bus)
+                                .destination(win_name.to_string())
+                                .and_then(|bd| bd.path(win_ref.path_as_str().to_string()))
+                                .map(|bd| bd.cache_properties(zbus::proxy::CacheProperties::No))
+                            else {
+                                continue;
+                            };
+                            let Ok(Ok(win_proxy)) = tokio::time::timeout(b, builder.build()).await
+                            else {
+                                continue;
+                            };
+                            let Some(sb) = call_budget(deadline, 120) else {
+                                mark_partial(shared);
+                                break;
+                            };
+                            if tokio::time::timeout(sb, win_proxy.get_state())
+                                .await
+                                .is_ok_and(|r| r.is_ok_and(|st| st.contains(State::Active)))
+                                && matches_foreground_window(
+                                    dbus.as_ref(),
+                                    win_name,
+                                    &win_proxy,
+                                    active_window.as_ref(),
+                                    expected_pid,
+                                    deadline,
+                                )
+                                .await
+                            {
+                                active_target =
+                                    Some((win_name.to_string(), win_ref.path_as_str().to_string()));
+                                break;
+                            }
                         }
                     }
                     Ok(Some(Ok(None))) | Ok(Some(Err(_))) => {
@@ -191,6 +234,22 @@ fn run_atspi_blocking(
                         break;
                     }
                 }
+            }
+            if let Some((win_name, win_path)) = active_target {
+                collect_children(
+                    &bus,
+                    &win_name,
+                    &win_path,
+                    filter_lower.as_deref(),
+                    max_candidates,
+                    deadline,
+                    0,
+                    shared,
+                )
+                .await;
+            } else {
+                // Never attribute background application nodes to the foreground window.
+                mark_partial(shared);
             }
             if !join_set.is_empty() {
                 mark_partial(shared);
@@ -221,7 +280,7 @@ fn run_atspi_blocking(
             let error = if nodes.is_empty() { Some(reason) } else { None };
             SemanticsOutcome {
                 sampled_mono_us,
-                active_window: None,
+                active_window: fg_fallback,
                 nodes,
                 partial: true,
                 error,
@@ -239,7 +298,7 @@ fn run_atspi_blocking(
             };
             SemanticsOutcome {
                 sampled_mono_us,
-                active_window: None,
+                active_window: fg_fallback,
                 nodes,
                 partial: true,
                 error,
@@ -301,6 +360,50 @@ fn mark_partial(shared: &Arc<Mutex<WalkState>>) {
     if let Ok(mut st) = shared.lock() {
         st.partial = true;
     }
+}
+
+async fn matches_foreground_window(
+    dbus: Option<&zbus::fdo::DBusProxy<'_>>,
+    win_name: &str,
+    win_proxy: &AccessibleProxy<'_>,
+    foreground: Option<&ActiveWindowInfo>,
+    expected_pid: Option<u32>,
+    deadline: Instant,
+) -> bool {
+    let Some(fg) = foreground else {
+        return false;
+    };
+    if let Some(pid) = expected_pid {
+        let Some(dbus) = dbus else {
+            return false;
+        };
+        let Ok(bus_name) = zbus::names::BusName::try_from(win_name) else {
+            return false;
+        };
+        let Some(b) = call_budget(deadline, 120) else {
+            return false;
+        };
+        return tokio::time::timeout(b, dbus.get_connection_unix_process_id(bus_name))
+            .await
+            .is_ok_and(|r| r.is_ok_and(|actual| actual == pid));
+    }
+    let Some(b) = call_budget(deadline, 120) else {
+        return false;
+    };
+    let Ok(Ok(name)) = tokio::time::timeout(b, win_proxy.name()).await else {
+        return false;
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    fg.title
+        .as_deref()
+        .is_some_and(|t| t.eq_ignore_ascii_case(name))
+        || fg
+            .app_id
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(name))
 }
 
 #[allow(clippy::too_many_arguments)]

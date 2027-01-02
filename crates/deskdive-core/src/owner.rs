@@ -1,5 +1,5 @@
 use crate::action::{
-    Action, ActionSequence, ExecutionMode, HoldInputs, OverlayShape, PostActionMode,
+    Action, ActionSequence, ExecutionMode, ForegroundPin, HoldInputs, OverlayShape, PostActionMode,
     SemanticAction, Target,
 };
 use crate::boundaries::{ActiveWindowInfo, NormalizedPoint, NormalizedRect, UserBoundaries};
@@ -13,7 +13,7 @@ use crate::request_id::{
 use crate::timeline::{AudioOrigin, Observation, OmniTimeline, PlaybackFact, TimelineEventKind};
 use crate::topology::{ActiveRoute, DraftKey, ProposalBasis, ProposalSource, Topology};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// Session lifecycle state (`P4`: `0 Open`, `1 Paused`, `2 Closed`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -265,23 +265,19 @@ pub enum OwnerCommand {
     SessionClosed,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct InFlightEffect {
     post_action: PostActionMode,
     return_observation: bool,
     is_hold: bool,
-    is_drag: bool,
     release_target: Option<LogicalEffectId>,
-    remaining_steps: usize,
+    steps: usize,
+    completed: usize,
 }
 
-struct DispatchActionArgs {
-    source: ProposalSource,
-    action: Action,
-    post_action: PostActionMode,
-    return_observation: bool,
-    request_id: Option<RequestId>,
-    eff_scope: Option<RequestScope>,
+struct FreshRequest {
+    id: RequestId,
+    scope: RequestScope,
     payload_digest: String,
 }
 
@@ -294,6 +290,7 @@ pub struct Owner {
     pub phase: SessionPhase,
     pub gate: InputGate,
     pub press_edge: PressEdgeState,
+    pub unresolved_release: bool,
     pub basis: ProposalBasis,
     pub boundaries: UserBoundaries,
     pub idempotency: IdempotencyTable,
@@ -309,14 +306,14 @@ pub struct Owner {
     pub last_audio_origin: AudioOrigin,
     staged_draft_action: Option<Action>,
     active_press_effect: Option<LogicalEffectId>,
-    in_flight_effects: HashMap<LogicalEffectId, InFlightEffect>,
+    in_flight_effects: BTreeMap<LogicalEffectId, InFlightEffect>,
     pending_route_switch: Option<ActiveRoute>,
     playback_active: bool,
-    last_decider_advice: Option<(u64, bool)>,
     pending_capture_min_us: Option<u64>,
     last_mono_us: u64,
     last_answered_turn: Option<u64>,
-    native_wayland: bool,
+    foreground_pin: ForegroundPin,
+    session: Option<(String, String)>,
     latest_observation_private: bool,
 }
 
@@ -333,6 +330,7 @@ impl Owner {
             phase: SessionPhase::Open,
             gate: InputGate::Live,
             press_edge: PressEdgeState::Clear,
+            unresolved_release: false,
             basis: ProposalBasis {
                 epoch: 0,
                 observation_gen: 0,
@@ -351,37 +349,51 @@ impl Owner {
             last_audio_origin: AudioOrigin::None,
             staged_draft_action: None,
             active_press_effect: None,
-            in_flight_effects: HashMap::new(),
+            in_flight_effects: BTreeMap::new(),
             pending_route_switch: None,
             playback_active: false,
-            last_decider_advice: None,
             pending_capture_min_us: None,
             last_mono_us: 0,
             last_answered_turn: None,
-            native_wayland: false,
+            foreground_pin: ForegroundPin::default(),
+            session: None,
             latest_observation_private: false,
         }
     }
 
-    pub fn set_native_wayland(&mut self, native_wayland: bool) {
-        self.native_wayland = native_wayland;
+    pub fn set_foreground_pin(&mut self, capability: ForegroundPin) {
+        self.foreground_pin = capability;
     }
 
-    pub fn native_wayland(&self) -> bool {
-        self.native_wayland
+    pub fn foreground_pin(&self) -> ForegroundPin {
+        self.foreground_pin
     }
 
-    pub fn last_decider_advice(&self) -> Option<(u64, bool)> {
-        self.last_decider_advice
+    pub fn action_stale_reason(&self, epoch: u64, stopped: bool) -> Option<&'static str> {
+        if stopped || self.phase == SessionPhase::Closed {
+            Some("session stopped")
+        } else if self.basis.epoch != epoch {
+            Some("action superseded by takeover or stop")
+        } else if self.phase != SessionPhase::Open || self.gate != InputGate::Live {
+            Some("session paused or fenced by physical takeover")
+        } else {
+            None
+        }
     }
 
-    fn alloc_effect_id(&mut self) -> LogicalEffectId {
-        let id = LogicalEffectId(self.next_effect_id);
-        self.next_effect_id = self.next_effect_id.saturating_add(1);
-        id
+    /// Bind the authority to one session for its lifetime, including across rearm.
+    pub fn bind_session(&mut self, instance_id: &str, session_id: &str) -> Result<(), OwnerReject> {
+        if let Some((instance, session)) = &self.session {
+            if instance != instance_id || session != session_id {
+                return Err(OwnerReject::StaleSession);
+            }
+        } else {
+            self.session = Some((instance_id.into(), session_id.into()));
+        }
+        Ok(())
     }
 
-    fn default_scope(source: ProposalSource, epoch: u64) -> RequestScope {
+    fn default_scope(&self, source: ProposalSource) -> RequestScope {
         let client_id = match source {
             ProposalSource::Duplex => "duplex",
             ProposalSource::Brain => "brain",
@@ -389,48 +401,223 @@ impl Owner {
             ProposalSource::Mcp => "mcp",
             ProposalSource::Cli => "cli",
         };
+        let (instance_id, session_id) = self
+            .session
+            .clone()
+            .unwrap_or_else(|| ("local".into(), "default".into()));
         RequestScope {
-            instance_id: "local".to_string(),
-            session_id: "default".to_string(),
-            client_id: client_id.to_string(),
-            turn_id: epoch,
+            instance_id,
+            session_id,
+            client_id: client_id.into(),
+            turn_id: 0,
         }
     }
 
-    fn check_idempotency(
-        &self,
-        source: ProposalSource,
-        request_id: Option<RequestId>,
-        scope: Option<&RequestScope>,
-        payload_digest: &str,
-        cmds: &mut Vec<OwnerCommand>,
-    ) -> Option<RequestScope> {
-        let req_id = request_id?;
-        let eff_scope = scope
-            .cloned()
-            .unwrap_or_else(|| Self::default_scope(source, self.basis.epoch));
-        match self.idempotency.lookup(&eff_scope, req_id, payload_digest) {
-            RequestLookup::Fresh => Some(eff_scope),
-            RequestLookup::Replay(state) => {
-                cmds.push(OwnerCommand::SettleRequest {
-                    request_id: req_id,
-                    state,
-                });
-                None
+    /// Updates cached foreground identity and privacy latch after a semantic-only observation.
+    pub fn record_foreground_privacy(
+        &mut self,
+        active_window: Option<&ActiveWindowInfo>,
+        masked: bool,
+    ) {
+        self.latest_observation_private =
+            masked || self.boundaries.is_window_private(active_window);
+        if let Some(obs) = self.timeline.latest_observation.as_mut() {
+            obs.active_window = active_window.cloned();
+            if self.latest_observation_private {
+                self.boundaries.mask_observation(obs);
             }
+        }
+    }
+
+    /// Runs Stage-1 ledger-independent preflight (phase, gate, route, epoch, boundaries,
+    /// session binding) identically for Fresh, Conflict, Replay, and keyless submissions,
+    /// returning cached settlement only for an exact replay that passes Stage-1.
+    pub fn preflight_exact_replay(&mut self, event: &OwnerEvent) -> Option<Vec<OwnerCommand>> {
+        let (
+            source,
+            basis,
+            request_id,
+            scope,
+            payload_digest,
+            active_window,
+            target_rect,
+            action,
+            sequence,
+        ) = match event {
+            OwnerEvent::SubmitAction {
+                source,
+                basis,
+                request_id,
+                scope,
+                payload_digest,
+                action,
+                active_window,
+                target_rect,
+                ..
+            } => (
+                *source,
+                *basis,
+                *request_id,
+                scope.as_ref(),
+                payload_digest.as_str(),
+                active_window.as_ref(),
+                *target_rect,
+                Some(action),
+                None,
+            ),
+            OwnerEvent::SubmitSequence {
+                source,
+                basis,
+                request_id,
+                scope,
+                payload_digest,
+                sequence,
+                active_window,
+            } => (
+                *source,
+                *basis,
+                *request_id,
+                scope.as_ref(),
+                payload_digest.as_str(),
+                active_window.as_ref(),
+                None,
+                None,
+                Some(sequence),
+            ),
+            OwnerEvent::SubmitSemantic {
+                source,
+                basis,
+                request_id,
+                scope,
+                payload_digest,
+                active_window,
+                ..
+            } => (
+                *source,
+                *basis,
+                *request_id,
+                scope.as_ref(),
+                payload_digest.as_str(),
+                active_window.as_ref(),
+                None,
+                None,
+                None,
+            ),
+            _ => return None,
+        };
+        let reject = |reject| {
+            vec![OwnerCommand::RejectProposal {
+                source,
+                request_id,
+                reject,
+            }]
+        };
+        if let Err(err) = self
+            .check_phase_and_gate()
+            .and_then(|()| self.check_route_authority(source))
+        {
+            return Some(reject(err));
+        }
+        if basis.epoch != self.basis.epoch {
+            return Some(reject(OwnerReject::StaleBasis));
+        }
+        let boundary_res = if let Some(seq) = sequence {
+            self.check_boundaries(active_window, None, None)
+                .and_then(|()| {
+                    seq.steps
+                        .iter()
+                        .try_for_each(|step| self.check_action_points_in_boundaries(step))
+                })
+        } else if action.is_some_and(Action::is_safety_release) {
+            Ok(())
+        } else {
+            self.check_boundaries(active_window, target_rect, action)
+        };
+        if let Err(err) = boundary_res {
+            return Some(reject(err));
+        }
+        let fallback_scope;
+        let scope = match (scope, request_id) {
+            (Some(s), _) => s,
+            (None, Some(_)) => {
+                fallback_scope = self.default_scope(source);
+                &fallback_scope
+            }
+            (None, None) => return None,
+        };
+        if let Err(err) = self.bind_session(&scope.instance_id, &scope.session_id) {
+            return Some(reject(err));
+        }
+        let id = request_id?;
+        match self.idempotency.lookup(scope, id, payload_digest) {
+            RequestLookup::Replay(state) => Some(vec![OwnerCommand::SettleRequest {
+                request_id: id,
+                state,
+            }]),
+            _ => None,
+        }
+    }
+
+    /// Preflight is common to all three submission kinds. Only a fresh request
+    /// proceeds to press reservation, preview or native execution.
+    fn admit(
+        &mut self,
+        source: ProposalSource,
+        basis: ProposalBasis,
+        request_id: Option<RequestId>,
+        scope: Option<RequestScope>,
+        payload_digest: String,
+        validate: impl FnOnce(&Self) -> Result<(), OwnerReject>,
+    ) -> Result<Option<FreshRequest>, Vec<OwnerCommand>> {
+        let reject = |reject| {
+            vec![OwnerCommand::RejectProposal {
+                source,
+                request_id,
+                reject,
+            }]
+        };
+        self.check_phase_and_gate().map_err(reject)?;
+        self.check_route_authority(source).map_err(reject)?;
+        if basis.epoch != self.basis.epoch {
+            return Err(reject(OwnerReject::StaleBasis));
+        }
+        validate(self).map_err(reject)?;
+        let scope = scope.or_else(|| request_id.map(|_| self.default_scope(source)));
+        let Some(scope) = scope else {
+            return if basis == self.basis {
+                Ok(None)
+            } else {
+                Err(reject(OwnerReject::StaleBasis))
+            };
+        };
+        self.bind_session(&scope.instance_id, &scope.session_id)
+            .map_err(reject)?;
+        let Some(id) = request_id else {
+            return if basis == self.basis {
+                Ok(None)
+            } else {
+                Err(reject(OwnerReject::StaleBasis))
+            };
+        };
+        match self.idempotency.lookup(&scope, id, &payload_digest) {
+            RequestLookup::Replay(state) => Err(vec![OwnerCommand::SettleRequest {
+                request_id: id,
+                state,
+            }]),
+            RequestLookup::Fresh | RequestLookup::Conflict { .. } if basis != self.basis => {
+                Err(reject(OwnerReject::StaleBasis))
+            }
+            RequestLookup::Fresh => Ok(Some(FreshRequest {
+                id,
+                scope,
+                payload_digest,
+            })),
             RequestLookup::Conflict {
                 expected_digest,
                 actual_digest,
-            } => {
-                cmds.push(OwnerCommand::RejectProposal {
-                    source,
-                    request_id: Some(req_id),
-                    reject: OwnerReject::IdempotencyConflict(format!(
-                        "expected {expected_digest}, got {actual_digest}"
-                    )),
-                });
-                None
-            }
+            } => Err(reject(OwnerReject::IdempotencyConflict(format!(
+                "expected {expected_digest}, got {actual_digest}"
+            )))),
         }
     }
 
@@ -456,14 +643,12 @@ impl Owner {
 
     fn check_phase_and_gate(&self) -> Result<(), OwnerReject> {
         match self.phase {
-            SessionPhase::Closed => return Err(OwnerReject::ClosedSession),
-            SessionPhase::Paused => return Err(OwnerReject::PausedSession),
-            SessionPhase::Open => {}
+            SessionPhase::Closed => Err(OwnerReject::ClosedSession),
+            _ if self.unresolved_release => Err(OwnerReject::Fenced),
+            SessionPhase::Paused => Err(OwnerReject::PausedSession),
+            SessionPhase::Open if self.gate == InputGate::Fenced => Err(OwnerReject::Fenced),
+            SessionPhase::Open => Ok(()),
         }
-        if self.gate == InputGate::Fenced {
-            return Err(OwnerReject::Fenced);
-        }
-        Ok(())
     }
 
     fn check_boundaries(
@@ -488,12 +673,26 @@ impl Owner {
                 (None, _) => true,
                 _ => false,
             };
-        if self.boundaries.is_window_private(active_window)
-            || (!self.boundaries.private_apps.is_empty() && matches_latest_private)
-        {
-            return Err(OwnerReject::BoundaryBlocked(
-                "active window is restricted by private_apps".to_string(),
-            ));
+        match self.boundaries.classify_window_privacy(active_window) {
+            crate::PrivacyVerdict::MatchedPrivateApp => {
+                return Err(OwnerReject::BoundaryBlocked(
+                    "active window is restricted by private_apps".to_string(),
+                ));
+            }
+            crate::PrivacyVerdict::UnverifiedForeground => {
+                return Err(OwnerReject::BoundaryBlocked(
+                    "foreground window identity unverified while private_apps is configured"
+                        .to_string(),
+                ));
+            }
+            crate::PrivacyVerdict::Clear
+                if !self.boundaries.private_apps.is_empty() && matches_latest_private =>
+            {
+                return Err(OwnerReject::BoundaryBlocked(
+                    "active window is restricted by private_apps".to_string(),
+                ));
+            }
+            crate::PrivacyVerdict::Clear => {}
         }
         if let Some(win) = active_window
             && let Some(app) = win.app_id.as_deref()
@@ -562,15 +761,6 @@ impl Owner {
         Ok(())
     }
 
-    fn is_native_wayland(&self, active_window: Option<&ActiveWindowInfo>) -> bool {
-        if self.native_wayland {
-            return true;
-        }
-        active_window
-            .and_then(|w| w.surface_id.as_deref())
-            .is_some_and(|s| s.eq_ignore_ascii_case("wayland") || s.starts_with("wayland:"))
-    }
-
     fn reset_turn_for_new_proposal(&mut self) {
         if matches!(
             self.turn_outcome,
@@ -579,13 +769,6 @@ impl Owner {
             self.effect_stage = EffectStage::Fresh;
             self.turn_outcome = TurnOutcome::Open;
         }
-    }
-
-    fn current_transform(&self) -> Option<crate::timeline::ViewportTransform> {
-        self.timeline
-            .latest_observation
-            .as_ref()
-            .map(|o| o.transform.clone())
     }
 
     fn fence_press_edge(&mut self) {
@@ -624,10 +807,14 @@ impl Owner {
         expected_press: Option<LogicalEffectId>,
         outcome: ReleaseOutcome,
     ) -> Vec<OwnerCommand> {
-        if self.active_press_effect != expected_press {
-            return Vec::new();
+        // Failure fences the entire session. Only a matching success can advance an edge.
+        if outcome.held_after > 0 || outcome.error.is_some() {
+            self.unresolved_release = true;
+            self.gate = InputGate::Fenced;
+        } else if self.active_press_effect == expected_press {
+            self.complete_release_transition();
         }
-        self.handle(OwnerEvent::EmergencyReleaseComplete(outcome))
+        Vec::new()
     }
 
     pub fn expire_hold(&mut self, effect_id: LogicalEffectId) -> bool {
@@ -649,182 +836,251 @@ impl Owner {
         }
     }
 
-    fn dispatch_single_action(&mut self, args: DispatchActionArgs, cmds: &mut Vec<OwnerCommand>) {
-        let DispatchActionArgs {
-            source,
-            action,
-            post_action,
-            return_observation,
-            request_id,
-            eff_scope,
-            payload_digest,
-        } = args;
+    fn begin_effect(&mut self) -> LogicalEffectId {
         self.reset_turn_for_new_proposal();
-        let effect_id = self.alloc_effect_id();
+        let id = LogicalEffectId(self.next_effect_id);
+        self.next_effect_id = self.next_effect_id.saturating_add(1);
         self.basis.observation_gen = self.basis.observation_gen.saturating_add(1);
+        id
+    }
 
-        let proposed_event = TimelineEventKind::ActionProposed {
-            effect_id,
-            source,
-            action: action.clone(),
-        };
-        self.timeline
-            .push(TimeSpan::instant(self.last_mono_us), proposed_event.clone());
-        cmds.push(OwnerCommand::RecordTimeline(proposed_event));
+    fn dispatch_actions(
+        &mut self,
+        source: ProposalSource,
+        steps: impl IntoIterator<Item = Action>,
+        foreground_pin: bool,
+        mut info: InFlightEffect,
+        request: Option<FreshRequest>,
+        cmds: &mut Vec<OwnerCommand>,
+    ) {
+        let effect_id = self.begin_effect();
+        let observation = self.timeline.latest_observation();
+        let transform = observation.map(|o| o.transform.clone());
+        let observation_mono_us = observation.map(|o| o.acquired.mono_us);
+        let mut only_overlays = true;
+        for action in steps {
+            let event = TimelineEventKind::ActionProposed {
+                effect_id,
+                source,
+                action: action.clone(),
+            };
+            self.timeline
+                .push(TimeSpan::instant(self.last_mono_us), event.clone());
+            cmds.push(OwnerCommand::RecordTimeline(event));
 
-        match self.mode {
-            ExecutionMode::Run => {
+            if self.mode != ExecutionMode::Plan
+                && let Action::Annotate { shapes } = action
+            {
+                info.steps += 1;
+                cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
+            } else if self.mode != ExecutionMode::Run {
+                cmds.push(OwnerCommand::PreviewAction { effect_id, action });
+            } else {
+                only_overlays = false;
                 if action.is_safety_release() {
-                    match self.press_edge {
-                        PressEdgeState::Sending => self.press_edge = PressEdgeState::Crossing,
-                        PressEdgeState::Held => self.press_edge = PressEdgeState::Releasing,
-                        _ => {}
+                    info.release_target = self.active_press_effect;
+                    if info.release_target != Some(effect_id) {
+                        match self.press_edge {
+                            PressEdgeState::Sending => self.press_edge = PressEdgeState::Crossing,
+                            PressEdgeState::Held => self.press_edge = PressEdgeState::Releasing,
+                            _ => {}
+                        }
                     }
                 } else if action.is_hold() || action.is_drag() {
+                    info.is_hold = action.is_hold();
                     self.press_edge = PressEdgeState::Sending;
                     self.active_press_effect = Some(effect_id);
                 }
-
-                if let Action::Annotate { shapes } = action {
-                    cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
-                    self.defer_overlay(effect_id, request_id, eff_scope, payload_digest, 1, cmds);
-                } else {
-                    self.effect_stage = EffectStage::Sent;
-                    self.in_flight_effects.insert(
-                        effect_id,
-                        InFlightEffect {
-                            post_action,
-                            return_observation,
-                            is_hold: action.is_hold(),
-                            is_drag: action.is_drag(),
-                            release_target: action
-                                .is_safety_release()
-                                .then_some(self.active_press_effect)
-                                .flatten(),
-                            remaining_steps: 1,
-                        },
-                    );
-                    if let (Some(req_id), Some(scope)) = (request_id, eff_scope) {
-                        let state = RequestState::Pending {
-                            effect_id,
-                            payload_digest,
-                        };
-                        self.idempotency.insert(scope, req_id, state.clone());
-                        cmds.push(OwnerCommand::SettleRequest {
-                            request_id: req_id,
-                            state,
-                        });
-                    }
-                    cmds.push(OwnerCommand::DispatchInput {
-                        effect_id,
-                        cmd: InputCommand {
-                            effect_id,
-                            action,
-                            transform: self.current_transform(),
-                            foreground_pin: false,
-                        },
-                    });
-                }
-            }
-            ExecutionMode::Plan => {
-                cmds.push(OwnerCommand::PreviewAction { effect_id, action });
-                self.settle_immediate(
+                info.steps += 1;
+                cmds.push(OwnerCommand::DispatchInput {
                     effect_id,
-                    request_id,
-                    eff_scope,
-                    payload_digest,
-                    EffectDisposition::Applied,
-                    cmds,
-                );
-            }
-            ExecutionMode::Guide => {
-                let is_overlay = matches!(action, Action::Annotate { .. });
-                if let Action::Annotate { shapes } = action {
-                    cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
-                } else {
-                    cmds.push(OwnerCommand::PreviewAction { effect_id, action });
-                }
-                if is_overlay {
-                    self.defer_overlay(effect_id, request_id, eff_scope, payload_digest, 1, cmds);
-                } else {
-                    self.settle_immediate(
+                    cmd: InputCommand {
                         effect_id,
-                        request_id,
-                        eff_scope,
-                        payload_digest,
-                        EffectDisposition::Applied,
-                        cmds,
-                    );
-                }
+                        action,
+                        transform: transform.clone(),
+                        observation_mono_us,
+                        foreground_pin,
+                    },
+                });
             }
         }
+        if only_overlays {
+            info.post_action = PostActionMode::ClientManaged;
+            info.return_observation = false;
+        }
+        self.track_effect(effect_id, info, request, cmds);
     }
 
-    fn defer_overlay(
+    fn track_effect(
         &mut self,
         effect_id: LogicalEffectId,
-        request_id: Option<RequestId>,
-        eff_scope: Option<RequestScope>,
-        payload_digest: String,
-        remaining_steps: usize,
+        info: InFlightEffect,
+        request: Option<FreshRequest>,
         cmds: &mut Vec<OwnerCommand>,
     ) {
-        self.effect_stage = EffectStage::Sent;
-        self.in_flight_effects.insert(
-            effect_id,
-            InFlightEffect {
-                post_action: PostActionMode::ClientManaged,
-                return_observation: false,
-                is_hold: false,
-                is_drag: false,
-                release_target: None,
-                remaining_steps,
-            },
-        );
-        if let (Some(req_id), Some(scope)) = (request_id, eff_scope) {
+        if let Some(FreshRequest {
+            id,
+            scope,
+            payload_digest,
+        }) = request
+        {
             let state = RequestState::Pending {
                 effect_id,
                 payload_digest,
             };
-            self.idempotency.insert(scope, req_id, state.clone());
-            cmds.push(OwnerCommand::SettleRequest {
-                request_id: req_id,
-                state,
-            });
+            self.idempotency.insert(scope, id, state.clone());
+            if info.steps > 0 {
+                cmds.push(OwnerCommand::SettleRequest {
+                    request_id: id,
+                    state,
+                });
+            }
+        }
+        if info.steps == 0 {
+            self.finish_effect(effect_id, EffectDisposition::Planned, cmds);
+        } else {
+            self.effect_stage = EffectStage::Sent;
+            self.in_flight_effects.insert(effect_id, info);
         }
     }
 
-    fn settle_immediate(
+    fn finish_effect(
         &mut self,
         effect_id: LogicalEffectId,
-        request_id: Option<RequestId>,
-        eff_scope: Option<RequestScope>,
-        payload_digest: String,
         disposition: EffectDisposition,
         cmds: &mut Vec<OwnerCommand>,
     ) {
-        self.effect_stage = EffectStage::Resolved;
+        let obs_id = self.timeline.latest_observation.as_ref().map(|o| o.id);
+        if let Some((request_id, state)) =
+            self.idempotency
+                .update_by_effect(effect_id, disposition.clone(), obs_id)
+        {
+            cmds.push(OwnerCommand::SettleRequest { request_id, state });
+        }
         self.timeline.blackboard.last_effect = Some(disposition.clone());
-        let settled_event = TimelineEventKind::ActionSettled {
+        let event = TimelineEventKind::ActionSettled {
             effect_id,
-            disposition: disposition.clone(),
+            disposition,
         };
         self.timeline
-            .push(TimeSpan::instant(self.last_mono_us), settled_event.clone());
-        cmds.push(OwnerCommand::RecordTimeline(settled_event));
-        if let (Some(req_id), Some(scope)) = (request_id, eff_scope) {
-            let state = RequestState::Settled {
-                effect_id,
-                payload_digest,
-                disposition,
-                observation_id: self.timeline.latest_observation.as_ref().map(|o| o.id),
+            .push(TimeSpan::instant(self.last_mono_us), event.clone());
+        cmds.push(OwnerCommand::RecordTimeline(event));
+
+        if self.turn_outcome != TurnOutcome::Interrupted && self.in_flight_effects.is_empty() {
+            self.effect_stage = EffectStage::Resolved;
+            if self.turn_outcome == TurnOutcome::FinalPending {
+                self.turn_outcome = TurnOutcome::Answered;
+            }
+        }
+        self.maybe_flush_route_switch(cmds);
+    }
+
+    /// Return the same disposition to the caller, timeline and request table.
+    pub fn settle_input(
+        &mut self,
+        effect_id: LogicalEffectId,
+        outcome: InputOutcome,
+    ) -> (Vec<OwnerCommand>, EffectDisposition, Option<String>) {
+        let mut cmds = Vec::new();
+        let Some(mut info) = self.in_flight_effects.remove(&effect_id) else {
+            // Late DOWN may still require a compensating UP. Never republish,
+            // recapture, dispatch, or advance the current turn for a late reply.
+            if self.active_press_effect == Some(effect_id)
+                && matches!(
+                    self.press_edge,
+                    PressEdgeState::Crossing | PressEdgeState::EarlyUp
+                )
+            {
+                cmds = self.handle(OwnerEvent::DownLanded { effect_id });
+            }
+            let saved = self
+                .idempotency
+                .settled_disposition(effect_id)
+                .or_else(|| {
+                    self.timeline
+                        .entries
+                        .iter()
+                        .rev()
+                        .find_map(|entry| match &entry.kind {
+                            TimelineEventKind::ActionSettled {
+                                effect_id: id,
+                                disposition,
+                            } if *id == effect_id => Some(disposition.clone()),
+                            _ => None,
+                        })
+                })
+                .unwrap_or(EffectDisposition::Interrupted);
+            let reason = match &saved {
+                EffectDisposition::AppliedUnverified { reason, cause, .. } => {
+                    cause.as_ref().unwrap_or(reason).clone()
+                }
+                _ => "effect already settled".into(),
             };
-            self.idempotency.insert(scope, req_id, state.clone());
-            cmds.push(OwnerCommand::SettleRequest {
-                request_id: req_id,
-                state,
+            return (cmds, saved, Some(reason));
+        };
+        let (disposition, reason) = EffectDisposition::after_prefix(&outcome, info.completed);
+        if matches!(outcome, InputOutcome::Applied { .. }) && info.completed + 1 < info.steps {
+            info.completed += 1;
+            self.in_flight_effects.insert(effect_id, info);
+            return (cmds, disposition, reason);
+        }
+
+        if self.active_press_effect == Some(effect_id) {
+            match self.press_edge {
+                PressEdgeState::Sending
+                    if !info.is_hold
+                        || info.completed == 0
+                            && matches!(
+                                outcome,
+                                InputOutcome::Rejected { .. }
+                                    | InputOutcome::UnsupportedForegroundPin { .. }
+                                    | InputOutcome::CancelledBeforeSubmit
+                            ) =>
+                {
+                    self.complete_press_clear()
+                }
+                PressEdgeState::Sending if !matches!(outcome, InputOutcome::Applied { .. }) => {
+                    self.press_edge = PressEdgeState::Releasing;
+                    cmds.push(OwnerCommand::EmergencyRelease);
+                }
+                _ => cmds.extend(self.handle(OwnerEvent::DownLanded { effect_id })),
+            }
+        }
+        if let Some(target) = info.release_target
+            && matches!(outcome, InputOutcome::Applied { .. })
+            && self.active_press_effect == Some(target)
+        {
+            self.complete_release_transition();
+        }
+
+        if matches!(outcome, InputOutcome::WrongTarget { .. }) {
+            self.fence_press_edge();
+            self.retire_effects(&mut cmds);
+            if !cmds.contains(&OwnerCommand::EmergencyRelease) {
+                cmds.push(OwnerCommand::EmergencyRelease);
+            }
+            cmds.push(OwnerCommand::CancelRemoteRequests {
+                reason: "wrong_target".into(),
             });
         }
+        self.finish_effect(effect_id, disposition.clone(), &mut cmds);
+        if (info.post_action == PostActionMode::Automatic || info.return_observation)
+            && matches!(
+                disposition,
+                EffectDisposition::Applied | EffectDisposition::AppliedUnverified { .. }
+            )
+            && self.phase == SessionPhase::Open
+            && self.gate == InputGate::Live
+            && self.capture_barrier != CaptureBarrier::Pending
+        {
+            self.capture_barrier = CaptureBarrier::Pending;
+            self.pending_capture_min_us = Some(self.last_mono_us);
+            cmds.push(OwnerCommand::RequestCapture(CaptureRequest {
+                min_acquired_at_us: self.pending_capture_min_us,
+                ..CaptureRequest::current(None)
+            }));
+        }
+        (cmds, disposition, reason)
     }
 
     /// Pure state transition handler enforcing session ownership, cancellation, and effect invariants.
@@ -912,7 +1168,14 @@ impl Owner {
                     });
                     return cmds;
                 };
-                if let Err(reject) = self.check_boundaries(None, None, Some(&action)) {
+                let active_window = self
+                    .timeline
+                    .latest_observation()
+                    .and_then(|o| o.active_window.clone());
+                if !action.is_safety_release()
+                    && let Err(reject) =
+                        self.check_boundaries(active_window.as_ref(), None, Some(&action))
+                {
                     self.active_draft = None;
                     self.proposal_stage = ProposalStage::Empty;
                     cmds.push(OwnerCommand::RejectProposal {
@@ -935,20 +1198,12 @@ impl Owner {
                 }
                 self.active_draft = None;
                 self.proposal_stage = ProposalStage::Ready;
-                let digest = format!(
-                    "draft:{}:{}:{}",
-                    draft_key.epoch, draft_key.utterance.0, draft_key.revision
-                );
-                self.dispatch_single_action(
-                    DispatchActionArgs {
-                        source,
-                        action,
-                        post_action: PostActionMode::Automatic,
-                        return_observation: false,
-                        request_id: None,
-                        eff_scope: None,
-                        payload_digest: digest,
-                    },
+                self.dispatch_actions(
+                    source,
+                    [action],
+                    false,
+                    InFlightEffect::default(),
+                    None,
                     &mut cmds,
                 );
                 self.proposal_stage = ProposalStage::Empty;
@@ -965,101 +1220,38 @@ impl Owner {
                 active_window,
                 target_rect,
             } => {
-                let eff_scope = if request_id.is_some() {
-                    match self.check_idempotency(
-                        source,
-                        request_id,
-                        scope.as_ref(),
-                        &payload_digest,
-                        &mut cmds,
-                    ) {
-                        Some(s) => Some(s),
-                        None => return cmds,
-                    }
-                } else {
-                    None
-                };
-
-                if action.is_safety_release() {
-                    if self.phase == SessionPhase::Closed {
-                        cmds.push(OwnerCommand::RejectProposal {
-                            source,
-                            request_id,
-                            reject: OwnerReject::ClosedSession,
-                        });
-                        return cmds;
-                    }
-                    self.dispatch_single_action(
-                        DispatchActionArgs {
-                            source,
-                            action,
-                            post_action,
-                            return_observation,
-                            request_id,
-                            eff_scope,
-                            payload_digest,
-                        },
-                        &mut cmds,
-                    );
-                    return cmds;
-                }
-
-                if let Err(reject) = self
-                    .check_phase_and_gate()
-                    .and_then(|()| self.check_route_authority(source))
-                {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject,
-                    });
-                    return cmds;
-                }
-                if basis != self.basis {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject: OwnerReject::StaleBasis,
-                    });
-                    return cmds;
-                }
-                if let Err(reject) = action.validate().and_then(|()| {
-                    self.check_boundaries(active_window.as_ref(), target_rect, Some(&action))
-                }) {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject,
-                    });
-                    return cmds;
-                }
+                let request =
+                    match self.admit(source, basis, request_id, scope, payload_digest, |owner| {
+                        action.validate()?;
+                        if action.is_safety_release() {
+                            return Ok(());
+                        }
+                        owner.check_boundaries(active_window.as_ref(), target_rect, Some(&action))
+                    }) {
+                        Ok(request) => request,
+                        Err(reply) => return reply,
+                    };
                 if self.mode == ExecutionMode::Run
                     && (action.is_hold() || action.is_drag())
                     && self.press_edge != PressEdgeState::Clear
                 {
-                    cmds.push(OwnerCommand::RejectProposal {
+                    return vec![OwnerCommand::RejectProposal {
                         source,
                         request_id,
                         reject: OwnerReject::ReservationBusy,
-                    });
-                    return cmds;
+                    }];
                 }
-
-                self.active_draft = None;
-                self.staged_draft_action = None;
-                self.proposal_stage = ProposalStage::Empty;
-                self.dispatch_single_action(
-                    DispatchActionArgs {
-                        source,
-                        action,
-                        post_action,
-                        return_observation,
-                        request_id,
-                        eff_scope,
-                        payload_digest,
-                    },
-                    &mut cmds,
-                );
+                if !action.is_safety_release() {
+                    self.active_draft = None;
+                    self.staged_draft_action = None;
+                    self.proposal_stage = ProposalStage::Empty;
+                }
+                let info = InFlightEffect {
+                    post_action,
+                    return_observation,
+                    ..Default::default()
+                };
+                self.dispatch_actions(source, [action], false, info, request, &mut cmds);
             }
             OwnerEvent::SubmitSequence {
                 source,
@@ -1070,185 +1262,40 @@ impl Owner {
                 sequence,
                 active_window,
             } => {
-                let eff_scope = if request_id.is_some() {
-                    match self.check_idempotency(
-                        source,
-                        request_id,
-                        scope.as_ref(),
-                        &payload_digest,
-                        &mut cmds,
-                    ) {
-                        Some(s) => Some(s),
-                        None => return cmds,
-                    }
-                } else {
-                    None
-                };
-
-                if let Err(reject) = self
-                    .check_phase_and_gate()
-                    .and_then(|()| self.check_route_authority(source))
-                {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject,
-                    });
-                    return cmds;
-                }
-                if basis != self.basis {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject: OwnerReject::StaleBasis,
-                    });
-                    return cmds;
-                }
-                let is_wayland = self.is_native_wayland(active_window.as_ref());
-                if let Err(reject) = sequence.validate(is_wayland) {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject,
-                    });
-                    return cmds;
-                }
-                for step in &sequence.steps {
-                    if let Err(reject) =
-                        self.check_boundaries(active_window.as_ref(), None, Some(step))
-                    {
-                        cmds.push(OwnerCommand::RejectProposal {
-                            source,
-                            request_id,
-                            reject,
-                        });
-                        return cmds;
-                    }
-                }
-                let has_press = sequence.steps.iter().any(|s| s.is_hold() || s.is_drag());
+                let request =
+                    match self.admit(source, basis, request_id, scope, payload_digest, |owner| {
+                        sequence.validate(owner.foreground_pin)?;
+                        owner.check_boundaries(active_window.as_ref(), None, None)?;
+                        sequence
+                            .steps
+                            .iter()
+                            .try_for_each(|s| owner.check_action_points_in_boundaries(s))
+                    }) {
+                        Ok(request) => request,
+                        Err(reply) => return reply,
+                    };
                 if self.mode == ExecutionMode::Run
-                    && has_press
                     && self.press_edge != PressEdgeState::Clear
+                    && sequence.steps.iter().any(|s| s.is_hold() || s.is_drag())
                 {
-                    cmds.push(OwnerCommand::RejectProposal {
+                    return vec![OwnerCommand::RejectProposal {
                         source,
                         request_id,
                         reject: OwnerReject::ReservationBusy,
-                    });
-                    return cmds;
+                    }];
                 }
-
-                self.reset_turn_for_new_proposal();
-                let effect_id = self.alloc_effect_id();
-                self.basis.observation_gen = self.basis.observation_gen.saturating_add(1);
-                let transform = self.current_transform();
-
-                for step in &sequence.steps {
-                    let ev = TimelineEventKind::ActionProposed {
-                        effect_id,
-                        source,
-                        action: step.clone(),
-                    };
-                    self.timeline
-                        .push(TimeSpan::instant(self.last_mono_us), ev.clone());
-                    cmds.push(OwnerCommand::RecordTimeline(ev));
-                }
-
-                match self.mode {
-                    ExecutionMode::Run => {
-                        if has_press {
-                            self.press_edge = PressEdgeState::Sending;
-                            self.active_press_effect = Some(effect_id);
-                        }
-                        let release_target = sequence
-                            .steps
-                            .last()
-                            .is_some_and(Action::is_safety_release)
-                            .then_some(self.active_press_effect)
-                            .flatten();
-                        self.effect_stage = EffectStage::Sent;
-                        self.in_flight_effects.insert(
-                            effect_id,
-                            InFlightEffect {
-                                post_action: if sequence
-                                    .steps
-                                    .iter()
-                                    .all(|s| matches!(s, Action::Annotate { .. }))
-                                {
-                                    PostActionMode::ClientManaged
-                                } else {
-                                    PostActionMode::Automatic
-                                },
-                                return_observation: sequence.foreground_pin,
-                                is_hold: sequence.steps.iter().any(Action::is_hold),
-                                is_drag: sequence.steps.iter().any(Action::is_drag),
-                                release_target,
-                                remaining_steps: sequence.steps.len(),
-                            },
-                        );
-                        if let (Some(req_id), Some(s)) = (request_id, eff_scope) {
-                            let state = RequestState::Pending {
-                                effect_id,
-                                payload_digest,
-                            };
-                            self.idempotency.insert(s, req_id, state.clone());
-                            cmds.push(OwnerCommand::SettleRequest {
-                                request_id: req_id,
-                                state,
-                            });
-                        }
-                        for step in sequence.steps {
-                            if let Action::Annotate { shapes } = step {
-                                cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
-                            } else {
-                                cmds.push(OwnerCommand::DispatchInput {
-                                    effect_id,
-                                    cmd: InputCommand {
-                                        effect_id,
-                                        action: step,
-                                        transform: transform.clone(),
-                                        foreground_pin: sequence.foreground_pin,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    ExecutionMode::Plan | ExecutionMode::Guide => {
-                        let mut overlay_count = 0usize;
-                        for step in sequence.steps {
-                            if self.mode == ExecutionMode::Guide
-                                && let Action::Annotate { shapes } = step
-                            {
-                                overlay_count += 1;
-                                cmds.push(OwnerCommand::RenderOverlay { effect_id, shapes });
-                            } else {
-                                cmds.push(OwnerCommand::PreviewAction {
-                                    effect_id,
-                                    action: step,
-                                });
-                            }
-                        }
-                        if overlay_count > 0 {
-                            self.defer_overlay(
-                                effect_id,
-                                request_id,
-                                eff_scope,
-                                payload_digest,
-                                overlay_count,
-                                &mut cmds,
-                            );
-                        } else {
-                            self.settle_immediate(
-                                effect_id,
-                                request_id,
-                                eff_scope,
-                                payload_digest,
-                                EffectDisposition::Applied,
-                                &mut cmds,
-                            );
-                        }
-                    }
-                }
+                let info = InFlightEffect {
+                    return_observation: sequence.foreground_pin,
+                    ..Default::default()
+                };
+                self.dispatch_actions(
+                    source,
+                    sequence.steps,
+                    sequence.foreground_pin,
+                    info,
+                    request,
+                    &mut cmds,
+                );
             }
             OwnerEvent::SubmitSemantic {
                 source,
@@ -1259,103 +1306,31 @@ impl Owner {
                 semantic,
                 active_window,
             } => {
-                let eff_scope = if request_id.is_some() {
-                    match self.check_idempotency(
-                        source,
-                        request_id,
-                        scope.as_ref(),
-                        &payload_digest,
-                        &mut cmds,
-                    ) {
-                        Some(s) => Some(s),
-                        None => return cmds,
-                    }
+                let request =
+                    match self.admit(source, basis, request_id, scope, payload_digest, |owner| {
+                        semantic.validate()?;
+                        owner.check_boundaries(active_window.as_ref(), None, None)
+                    }) {
+                        Ok(request) => request,
+                        Err(reply) => return reply,
+                    };
+                let effect_id = self.begin_effect();
+                let mut info = InFlightEffect::default();
+                if self.mode == ExecutionMode::Run {
+                    info.steps = 1;
+                    cmds.push(OwnerCommand::DispatchSemantic {
+                        effect_id,
+                        action: semantic,
+                    });
                 } else {
-                    None
-                };
-
-                if let Err(reject) = self
-                    .check_phase_and_gate()
-                    .and_then(|()| self.check_route_authority(source))
-                {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject,
+                    cmds.push(OwnerCommand::PreviewAction {
+                        effect_id,
+                        action: Action::Inspect {
+                            target: Some(Target::Query(semantic.target)),
+                        },
                     });
-                    return cmds;
                 }
-                if basis != self.basis {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject: OwnerReject::StaleBasis,
-                    });
-                    return cmds;
-                }
-                if let Err(reject) = semantic
-                    .validate()
-                    .and_then(|()| self.check_boundaries(active_window.as_ref(), None, None))
-                {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source,
-                        request_id,
-                        reject,
-                    });
-                    return cmds;
-                }
-
-                self.reset_turn_for_new_proposal();
-                let effect_id = self.alloc_effect_id();
-                self.basis.observation_gen = self.basis.observation_gen.saturating_add(1);
-
-                match self.mode {
-                    ExecutionMode::Run => {
-                        self.effect_stage = EffectStage::Sent;
-                        self.in_flight_effects.insert(
-                            effect_id,
-                            InFlightEffect {
-                                post_action: PostActionMode::Automatic,
-                                return_observation: false,
-                                is_hold: false,
-                                is_drag: false,
-                                release_target: None,
-                                remaining_steps: 1,
-                            },
-                        );
-                        if let (Some(req_id), Some(s)) = (request_id, eff_scope) {
-                            let state = RequestState::Pending {
-                                effect_id,
-                                payload_digest,
-                            };
-                            self.idempotency.insert(s, req_id, state.clone());
-                            cmds.push(OwnerCommand::SettleRequest {
-                                request_id: req_id,
-                                state,
-                            });
-                        }
-                        cmds.push(OwnerCommand::DispatchSemantic {
-                            effect_id,
-                            action: semantic,
-                        });
-                    }
-                    ExecutionMode::Plan | ExecutionMode::Guide => {
-                        cmds.push(OwnerCommand::PreviewAction {
-                            effect_id,
-                            action: Action::Inspect {
-                                target: Some(Target::Query(semantic.target)),
-                            },
-                        });
-                        self.settle_immediate(
-                            effect_id,
-                            request_id,
-                            eff_scope,
-                            payload_digest,
-                            EffectDisposition::Applied,
-                            &mut cmds,
-                        );
-                    }
-                }
+                self.track_effect(effect_id, info, request, &mut cmds);
             }
             OwnerEvent::DownLanded { effect_id } => {
                 if self.active_press_effect == Some(effect_id) {
@@ -1441,19 +1416,7 @@ impl Owner {
                 if self.phase != SessionPhase::Closed {
                     self.phase = SessionPhase::Paused;
                 }
-                self.basis.epoch = self.basis.epoch.saturating_add(1);
-                self.basis.observation_gen = self.basis.observation_gen.saturating_add(1);
-                self.active_draft = None;
-                self.staged_draft_action = None;
-                self.proposal_stage = ProposalStage::Empty;
-                self.active_brain_task = None;
-                self.pending_route_switch = None;
-                if self.turn_outcome != TurnOutcome::Answered {
-                    self.turn_outcome = TurnOutcome::Interrupted;
-                }
-                if self.capture_barrier == CaptureBarrier::Pending {
-                    self.capture_barrier = CaptureBarrier::Failed;
-                }
+                self.retire_effects(&mut cmds);
                 self.fence_press_edge();
                 cmds.push(OwnerCommand::EmergencyRelease);
                 cmds.push(OwnerCommand::CancelRemoteRequests {
@@ -1461,23 +1424,14 @@ impl Owner {
                 });
             }
             OwnerEvent::EmergencyReleaseComplete(outcome) => {
-                if outcome.held_after == 0 && outcome.error.is_none() {
-                    self.complete_release_transition();
-                }
+                return self.settle_matched_emergency_release(self.active_press_effect, outcome);
             }
             OwnerEvent::RearmAuthority => {
-                if self.phase == SessionPhase::Closed {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source: ProposalSource::Cli,
-                        request_id: None,
-                        reject: OwnerReject::ClosedSession,
-                    });
-                } else if self.press_edge != PressEdgeState::Clear {
-                    cmds.push(OwnerCommand::RejectProposal {
-                        source: ProposalSource::Cli,
-                        request_id: None,
-                        reject: OwnerReject::Fenced,
-                    });
+                let reject = if self.press_edge != PressEdgeState::Clear || self.unresolved_release
+                {
+                    OwnerReject::Fenced
+                } else if self.phase == SessionPhase::Closed {
+                    OwnerReject::ClosedSession
                 } else {
                     self.gate = InputGate::Live;
                     if self.phase == SessionPhase::Paused {
@@ -1487,140 +1441,16 @@ impl Owner {
                         self.effect_stage = EffectStage::Fresh;
                         self.turn_outcome = TurnOutcome::Open;
                     }
-                }
-            }
-            OwnerEvent::InputSettled { effect_id, outcome } => {
-                let Some(mut info) = self.in_flight_effects.remove(&effect_id) else {
                     return cmds;
                 };
-                if info.remaining_steps > 1 {
-                    info.remaining_steps -= 1;
-                    let is_err = matches!(
-                        outcome,
-                        InputOutcome::Partial { .. }
-                            | InputOutcome::Uncertain { .. }
-                            | InputOutcome::Rejected { .. }
-                            | InputOutcome::UnsupportedWayland { .. }
-                    );
-                    if !is_err {
-                        self.in_flight_effects.insert(effect_id, info);
-                        return cmds;
-                    }
-                }
-
-                let disposition = match &outcome {
-                    InputOutcome::Applied { .. } => EffectDisposition::Applied,
-                    InputOutcome::Partial { reason, .. } | InputOutcome::Uncertain { reason } => {
-                        EffectDisposition::AppliedUnverified {
-                            reason: reason.clone(),
-                        }
-                    }
-                    InputOutcome::Rejected { reason }
-                    | InputOutcome::UnsupportedWayland { reason } => EffectDisposition::Rejected {
-                        reason: reason.clone(),
-                    },
-                };
-
-                if self.active_press_effect == Some(effect_id) {
-                    if info.is_hold {
-                        match (self.gate, self.press_edge, &outcome) {
-                            (
-                                InputGate::Live,
-                                PressEdgeState::Sending,
-                                InputOutcome::Applied { .. },
-                            ) => {
-                                self.press_edge = PressEdgeState::Held;
-                            }
-                            (
-                                InputGate::Live,
-                                PressEdgeState::Sending,
-                                InputOutcome::Rejected { .. }
-                                | InputOutcome::UnsupportedWayland { .. },
-                            ) => {
-                                self.complete_press_clear();
-                            }
-                            (InputGate::Live, PressEdgeState::Sending, _) => {
-                                self.press_edge = PressEdgeState::Releasing;
-                                cmds.push(OwnerCommand::EmergencyRelease);
-                            }
-                            (_, PressEdgeState::Crossing, _) => {
-                                self.press_edge = PressEdgeState::BothUp;
-                                cmds.push(OwnerCommand::EmergencyRelease);
-                            }
-                            (_, PressEdgeState::EarlyUp, _) => {
-                                self.press_edge = PressEdgeState::Releasing;
-                                cmds.push(OwnerCommand::EmergencyRelease);
-                            }
-                            _ => {}
-                        }
-                    } else if info.is_drag {
-                        match self.press_edge {
-                            PressEdgeState::Sending => self.complete_press_clear(),
-                            PressEdgeState::Crossing => {
-                                self.press_edge = PressEdgeState::BothUp;
-                                cmds.push(OwnerCommand::EmergencyRelease);
-                            }
-                            PressEdgeState::EarlyUp => {
-                                self.press_edge = PressEdgeState::Releasing;
-                                cmds.push(OwnerCommand::EmergencyRelease);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if let Some(target_press) = info.release_target
-                    && matches!(outcome, InputOutcome::Applied { .. })
-                    && self.active_press_effect == Some(target_press)
-                {
-                    self.complete_release_transition();
-                }
-
-                let obs_id = self.timeline.latest_observation.as_ref().map(|o| o.id);
-                if let Some((req_id, state)) =
-                    self.idempotency
-                        .update_by_effect(effect_id, disposition.clone(), obs_id)
-                {
-                    cmds.push(OwnerCommand::SettleRequest {
-                        request_id: req_id,
-                        state,
-                    });
-                }
-
-                self.timeline.blackboard.last_effect = Some(disposition.clone());
-                let settled_ev = TimelineEventKind::ActionSettled {
-                    effect_id,
-                    disposition,
-                };
-                self.timeline
-                    .push(TimeSpan::instant(self.last_mono_us), settled_ev.clone());
-                cmds.push(OwnerCommand::RecordTimeline(settled_ev));
-
-                if self.turn_outcome != TurnOutcome::Interrupted
-                    && self.in_flight_effects.is_empty()
-                {
-                    self.effect_stage = EffectStage::Resolved;
-                    if self.turn_outcome == TurnOutcome::FinalPending {
-                        self.turn_outcome = TurnOutcome::Answered;
-                    }
-                }
-
-                self.maybe_flush_route_switch(&mut cmds);
-
-                if (info.post_action == PostActionMode::Automatic || info.return_observation)
-                    && self.phase == SessionPhase::Open
-                    && self.gate == InputGate::Live
-                    && self.capture_barrier != CaptureBarrier::Pending
-                {
-                    self.capture_barrier = CaptureBarrier::Pending;
-                    self.pending_capture_min_us = Some(self.last_mono_us);
-                    cmds.push(OwnerCommand::RequestCapture(CaptureRequest {
-                        monitor_id: None,
-                        roi: None,
-                        max_size: None,
-                        min_acquired_at_us: Some(self.last_mono_us),
-                        include_image: true,
-                    }));
-                }
+                cmds.push(OwnerCommand::RejectProposal {
+                    source: ProposalSource::Cli,
+                    request_id: None,
+                    reject,
+                });
+            }
+            OwnerEvent::InputSettled { effect_id, outcome } => {
+                return self.settle_input(effect_id, outcome).0;
             }
             OwnerEvent::ResponseAnswered {
                 turn_id,
@@ -1705,12 +1535,7 @@ impl Owner {
                     }
                 }
             }
-            OwnerEvent::DeciderAdvice { revision, allow } => {
-                let current_rev = self.active_draft.map(|d| d.revision);
-                if current_rev == Some(revision) || revision == self.basis.observation_gen {
-                    self.last_decider_advice = Some((revision, allow));
-                }
-            }
+            OwnerEvent::DeciderAdvice { .. } => {}
             OwnerEvent::AuxiliaryStatus(health) => {
                 self.auxiliary_health = health;
             }
@@ -1719,15 +1544,11 @@ impl Owner {
                 target_invalidated,
             } => {
                 self.last_mono_us = self.last_mono_us.max(observation.acquired.mono_us);
-                let is_private = self
+                self.latest_observation_private = self
                     .boundaries
                     .is_window_private(observation.active_window.as_ref());
-                self.latest_observation_private = is_private;
-                if is_private {
-                    observation.encoded = None;
-                    if let Some(ref mut win) = observation.active_window {
-                        win.title = None;
-                    }
+                if self.latest_observation_private {
+                    self.boundaries.mask_observation(&mut observation);
                 }
 
                 if self.capture_barrier == CaptureBarrier::Pending {
@@ -1801,10 +1622,16 @@ impl Owner {
             }
             OwnerEvent::UpdateBoundaries(boundaries) => {
                 self.boundaries = boundaries;
-                self.latest_observation_private =
-                    self.timeline.latest_observation.as_ref().is_some_and(|o| {
-                        self.boundaries.is_window_private(o.active_window.as_ref())
-                    });
+                if let Some(obs) = self.timeline.latest_observation.as_mut() {
+                    // A title-only match was already scrubbed. Keep it protected
+                    // until a fresh observation can establish attribution.
+                    self.latest_observation_private = !self.boundaries.private_apps.is_empty()
+                        && (self.latest_observation_private
+                            || self
+                                .boundaries
+                                .is_window_private(obs.active_window.as_ref()));
+                    self.boundaries.mask_observation(obs);
+                }
             }
             OwnerEvent::SetExecutionMode(mode) => {
                 self.mode = mode;
@@ -1847,16 +1674,8 @@ impl Owner {
             }
             OwnerEvent::CloseSession => {
                 self.phase = SessionPhase::Closed;
-                self.active_draft = None;
-                self.staged_draft_action = None;
-                self.proposal_stage = ProposalStage::Empty;
-                self.active_brain_task = None;
-                self.pending_route_switch = None;
+                self.retire_effects(&mut cmds);
                 self.playback_active = false;
-                if self.capture_barrier == CaptureBarrier::Pending {
-                    self.capture_barrier = CaptureBarrier::Failed;
-                    self.pending_capture_min_us = None;
-                }
                 self.fence_press_edge();
                 cmds.push(OwnerCommand::EmergencyRelease);
                 cmds.push(OwnerCommand::CancelRemoteRequests {
@@ -1868,15 +1687,7 @@ impl Owner {
         cmds
     }
 
-    fn stop_active_work(&mut self, mono_us: u64, reason: &str, cmds: &mut Vec<OwnerCommand>) {
-        if self.phase == SessionPhase::Closed {
-            cmds.push(OwnerCommand::RejectProposal {
-                source: ProposalSource::Cli,
-                request_id: None,
-                reject: OwnerReject::ClosedSession,
-            });
-            return;
-        }
+    fn retire_effects(&mut self, cmds: &mut Vec<OwnerCommand>) {
         self.basis.epoch = self.basis.epoch.saturating_add(1);
         self.basis.observation_gen = self.basis.observation_gen.saturating_add(1);
         self.active_draft = None;
@@ -1891,6 +1702,30 @@ impl Owner {
             self.capture_barrier = CaptureBarrier::Failed;
             self.pending_capture_min_us = None;
         }
+        // An outstanding dispatch may already have reached the device. Publish
+        // the frozen receipt before rearm, even if the native reply never comes.
+        let cut = InputOutcome::Uncertain {
+            reason: "uncertain".into(),
+        };
+        for (id, info) in std::mem::take(&mut self.in_flight_effects) {
+            self.finish_effect(
+                id,
+                EffectDisposition::after_prefix(&cut, info.completed).0,
+                cmds,
+            );
+        }
+    }
+
+    fn stop_active_work(&mut self, mono_us: u64, reason: &str, cmds: &mut Vec<OwnerCommand>) {
+        if self.phase == SessionPhase::Closed {
+            cmds.push(OwnerCommand::RejectProposal {
+                source: ProposalSource::Cli,
+                request_id: None,
+                reject: OwnerReject::ClosedSession,
+            });
+            return;
+        }
+        self.retire_effects(cmds);
         if self.playback_active {
             self.playback_active = false;
             cmds.push(OwnerCommand::HaltPlayback { mono_us });

@@ -1,11 +1,11 @@
 //! Windows desktop capture via `windows-capture` (WGC + QPC `SystemRelativeTime`),
 //! with lean Win32 GDI `BitBlt` fallback for headless/VM/RDP sessions lacking WGC.
 
+use crate::IdleReleaser;
 use crate::vision::{RawFrame, RawPixelFormat};
 use crate::windows::win32_ffi;
 use deskdive_core::{
-    ActiveWindowInfo, CaptureRequest, CaptureTimestamp, PositionSource, SessionClock,
-    ViewportTransform,
+    CaptureRequest, CaptureTimestamp, PositionSource, SessionClock, ViewportTransform,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -17,7 +17,7 @@ use windows_capture::graphics_capture_api::InternalCaptureControl;
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
-    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+    MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings, UnsupportedOptionPolicy,
 };
 
 struct WgcSink {
@@ -69,8 +69,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
             .buffer()
             .map_err(|e| format!("WGC frame buffer: {e}"))?;
         let data = buf.as_nopadding_buffer(&mut self.scratch).to_vec();
-        let (title, pid) = win32_ffi::foreground_window_title_pid();
-        let app_id = win32_ffi::process_basename_from_pid(pid);
+        let active_window = win32_ffi::foreground_active_window();
 
         let mut transform = self.sink.transform.clone();
         transform.width = transform.width.max(w);
@@ -89,12 +88,7 @@ impl GraphicsCaptureApiHandler for WgcHandler {
                     source,
                 },
                 transform,
-                active_window: (app_id.is_some() || !title.is_empty()).then(|| ActiveWindowInfo {
-                    app_id,
-                    title: (!title.is_empty()).then_some(title),
-                    surface_id: Some("wgc".to_string()),
-                    bounds: None,
-                }),
+                active_window,
             });
         }
         Ok(())
@@ -117,7 +111,15 @@ impl Drop for ActiveWgc {
 
 pub struct WindowsCapture {
     clock: SessionClock,
-    wgc: Mutex<Option<ActiveWgc>>,
+    wgc: Arc<Mutex<Option<ActiveWgc>>>,
+    idle: IdleReleaser,
+}
+
+impl Drop for WindowsCapture {
+    fn drop(&mut self) {
+        self.idle.disarm();
+        self.release_resources();
+    }
 }
 
 fn resolve_windows_monitor(
@@ -193,17 +195,37 @@ fn resolve_windows_monitor(
 impl WindowsCapture {
     pub fn new(clock: SessionClock) -> Self {
         win32_ffi::enable_dpi_awareness();
-        Self {
-            clock,
-            wgc: Mutex::new(None),
+        let wgc: Arc<Mutex<Option<ActiveWgc>>> = Arc::new(Mutex::new(None));
+        let wgc_bg = Arc::clone(&wgc);
+        let idle = IdleReleaser::new(
+            "deskdive-wgc-idle",
+            Duration::from_secs(5),
+            move |still_expired| {
+                if let Ok(mut guard) = wgc_bg.lock()
+                    && still_expired()
+                {
+                    *guard = None;
+                }
+            },
+        );
+        Self { clock, wgc, idle }
+    }
+
+    pub fn release_resources(&self) {
+        if let Ok(mut guard) = self.wgc.lock() {
+            *guard = None;
+            self.idle.disarm();
         }
     }
 
     pub fn capture_raw(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
-        if let Ok(frame) = self.capture_wgc(req) {
-            return Ok(frame);
+        match self.capture_wgc(req) {
+            Ok(frame) => Ok(frame),
+            Err(err) => {
+                eprintln!("WGC capture failed; falling back to Win32 GDI: {err}");
+                self.capture_gdi(req)
+            }
         }
-        self.capture_gdi(req)
     }
 
     fn capture_wgc(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
@@ -229,17 +251,22 @@ impl WindowsCapture {
                     clock: self.clock.clone(),
                     qpc_offset_signed: session_us - qpc_us,
                 });
-                let settings = Settings::new(
-                    target,
-                    CursorCaptureSettings::Default,
-                    DrawBorderSettings::Default,
-                    SecondaryWindowSettings::Exclude,
-                    MinimumUpdateIntervalSettings::Default,
-                    DirtyRegionSettings::Default,
-                    ColorFormat::Bgra8,
-                    sink,
-                );
-                let control = WgcHandler::start_free_threaded(settings)
+                let start_with = |border| {
+                    let settings = Settings::new(
+                        target,
+                        CursorCaptureSettings::Default,
+                        border,
+                        SecondaryWindowSettings::Exclude,
+                        MinimumUpdateIntervalSettings::Default,
+                        DirtyRegionSettings::Default,
+                        ColorFormat::Bgra8,
+                        Arc::clone(&sink),
+                    )
+                    .unsupported_option_policy(UnsupportedOptionPolicy::Skip);
+                    WgcHandler::start_free_threaded(settings)
+                };
+                let control = start_with(DrawBorderSettings::WithoutBorder)
+                    .or_else(|_| start_with(DrawBorderSettings::Default))
                     .map_err(|e| format!("WGC start_free_threaded: {e}"))?;
                 *guard = Some(ActiveWgc {
                     transform,
@@ -247,6 +274,7 @@ impl WindowsCapture {
                     control: Some(control),
                 });
             }
+            self.idle.touch();
             Arc::clone(&guard.as_ref().expect("just inserted").latest)
         };
 
@@ -343,8 +371,7 @@ impl WindowsCapture {
         }
 
         let post_us = self.clock.now_us();
-        let (title, pid) = win32_ffi::foreground_window_title_pid();
-        let app_id = win32_ffi::process_basename_from_pid(pid);
+        let active_window = win32_ffi::foreground_active_window();
 
         Ok(RawFrame {
             width: w,
@@ -362,12 +389,7 @@ impl WindowsCapture {
                 height: h,
                 ..transform
             },
-            active_window: (app_id.is_some() || !title.is_empty()).then(|| ActiveWindowInfo {
-                app_id,
-                title: (!title.is_empty()).then_some(title),
-                surface_id: Some("win32-gdi".to_string()),
-                bounds: None,
-            }),
+            active_window,
         })
     }
 }

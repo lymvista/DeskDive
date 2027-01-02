@@ -25,6 +25,10 @@ tracing-appender.workspace = true
 ffmpeg-sidecar.workspace = true
 futures-core.workspace = true
 futures-sink = { version = "0.3", default-features = false }
+sha2 = "=0.11.3"
+hex = "=0.4.3"
+base64 = "=0.23.1"
+percent-encoding = "=2.3.2"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

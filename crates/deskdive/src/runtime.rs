@@ -1,102 +1,90 @@
-use crate::cli::{
-    AgentArgs, Cli, CodecArg, Commands, ConnectArgs, DoctorArgs, McpArgs, RecordArgs,
-    SessionBackendArg,
-};
+use crate::cli::{Cli, CodecArg, Commands, McpArgs, SessionBackendArg};
+use crate::commands::*;
+use crate::fixture::{headless_observation, imported_stop_listener, load_imported};
 use crate::hud::HudHandle;
+use deskdive_adapters::mcp::foreground_window_matches;
 use deskdive_adapters::{
-    ChatCompletionsAdapter, ChatCompletionsConfig, ConfigError, DecodedPayload, DesktopRecorder,
-    DuplexSessionConfig, EffectEvent, GeminiLiveAdapter, GenaiAdapter, GenaiConfig,
-    GenaiProviderKind, HostKind, IncrementalToolDecoder, IpcCommand, JsonToolCodec,
-    LocalDuplexBinaryAdapter, LogOutputFormat, McpRuntimeContext, Memory, MiniCpmORealtimeAdapter,
-    ModelActivityEvent, ObservationEvent, OpenAiRealtimeAdapter, OverlayRenderReceipt,
-    ProviderAuthProbe, ProviderKind, QwenOmniRealtimeAdapter, ResolvedConfig, ResolvedProvider,
+    ChatCompletionsAdapter, ChatCompletionsConfig, DecodedPayload, Desktop, DuplexSessionConfig,
+    EffectEvent, ExecStep, GeminiLiveAdapter, GenaiAdapter, GenaiConfig, GenaiProviderKind,
+    HoldExpiry, IncrementalToolDecoder, JsonToolCodec, LocalDuplexBinaryAdapter, LogOutputFormat,
+    Memory, MiniCpmORealtimeAdapter, ModelActivityEvent, ObservationEvent, OpenAiRealtimeAdapter,
+    OwnerFlow, ProviderKind, QwenOmniRealtimeAdapter, ResolvedConfig, ResolvedProvider,
     SecretResolver, SessionHeaderEvent, ToolCodec, ToolCodecKind, TurnStream, WorkerGuard,
-    XmlTagCodec, connect_host, default_config_path, default_ipc_endpoint, disconnect_host,
-    emit_effect, emit_model_activity, emit_observation, emit_session_header, load_config,
-    overlay_receipt_to_outcome, print_mcp_config_json, probe_provider_auth, probe_system_ffmpeg,
-    resolve_config, send_ipc_command, serve_stdio_mcp, start_ipc_control_listener,
-    start_ipc_stop_listener,
+    XmlTagCodec, capture_for_owner, emit_effect, emit_model_activity, emit_observation,
+    emit_session_header, load_config, overlay_receipt_to_outcome, resolve_config,
+    start_ipc_stop_listener, telemetry_enabled, transcribe_pcm16_wav,
 };
 use deskdive_core::{
     Action, ActionSequence, ActiveWindowInfo, AudioConfig, AudioOrigin, Cancel, CaptureOutcome,
-    CaptureRequest, CaptureTimestamp, DuplexCapabilities, DuplexControl, DuplexFeed,
+    CaptureRequest, DesktopPerception, DraftKey, DuplexCapabilities, DuplexControl, DuplexFeed,
     DuplexFeedItem, DuplexOutput, DuplexOutputEvent, DuplexSession, EchoCancellation,
-    EffectDisposition, ExecutionMode, InputOutcome, LogicalEffectId, MemoryRecord, NormalizedPoint,
+    EffectDisposition, ExecutionMode, ForegroundPin, InputOutcome, LogicalEffectId, MemoryRecord,
     Observation, ObservationRef, OverlayShape, Owner, OwnerCommand, OwnerEvent, PlaybackFact,
-    PositionSource, PromptBlock, PromptProjection, ProposalSource, SemanticAction,
-    SemanticsRequest, SessionClock, TakeoverReceiver, TimeSpan, TimelineEventKind, ToolResult,
+    PositionSource, PostActionMode, PromptBlock, PromptProjection, ProposalSource, SemanticAction,
+    SessionClock, TakeoverReceiver, TimeSpan, TimelineEventKind, ToolDefinitions, ToolResult,
     Topology, TurnClient, TurnContent, TurnEvent, TurnMessage, TurnRequest, TurnRole, TurnRoute,
-    TurnToolCall, TurnUsage, UserBoundaries, ViewportTransform,
+    TurnToolCall, TurnUsage, UtteranceId,
 };
-use deskdive_platform::{AudioPipelineController, PlatformPorts, create_platform_ports};
+use deskdive_platform::{
+    AudioPipelineController, PlatformPorts, create_platform_ports, vision::with_frame_age_limit,
+};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::fs;
 use std::future::poll_fn;
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tracing::Event;
 use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::Writer;
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
-use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::fmt::format::{DefaultFields, Writer};
+use tracing_subscriber::fmt::{FmtContext, FormatEvent};
+use tracing_subscriber::registry::Registry;
 
 struct JsonlEventFormat;
 
-struct JsonlVisitor<'a> {
-    fields: &'a mut Map<String, Value>,
+struct JsonlVisitor<'a>(&'a mut Map<String, Value>);
+
+impl JsonlVisitor<'_> {
+    fn insert(&mut self, field: &Field, value: impl Into<Value>) {
+        self.0.insert(field.name().to_string(), value.into());
+    }
 }
 
 impl Visit for JsonlVisitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.fields.insert(
-            field.name().to_string(),
-            Value::String(format!("{value:?}")),
-        );
+        self.insert(field, format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
-        self.fields
-            .insert(field.name().to_string(), Value::String(value.to_string()));
+        self.insert(field, value);
     }
 
     fn record_u64(&mut self, field: &Field, value: u64) {
-        self.fields
-            .insert(field.name().to_string(), Value::Number(value.into()));
+        self.insert(field, value);
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
-        self.fields
-            .insert(field.name().to_string(), Value::Number(value.into()));
+        self.insert(field, value);
     }
 
     fn record_bool(&mut self, field: &Field, value: bool) {
-        self.fields
-            .insert(field.name().to_string(), Value::Bool(value));
+        self.insert(field, value);
     }
 }
 
-impl<S, N> FormatEvent<S, N> for JsonlEventFormat
-where
-    S: Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-{
+impl FormatEvent<Registry, DefaultFields> for JsonlEventFormat {
     fn format_event(
         &self,
-        _ctx: &FmtContext<'_, S, N>,
+        _ctx: &FmtContext<'_, Registry, DefaultFields>,
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> std::fmt::Result {
         let mut fields = Map::new();
-        let mut visitor = JsonlVisitor {
-            fields: &mut fields,
-        };
-        event.record(&mut visitor);
-
+        event.record(&mut JsonlVisitor(&mut fields));
         let line = json!({
             "level": event.metadata().level().as_str(),
             "target": event.metadata().target(),
@@ -116,24 +104,13 @@ pub fn init_logging(cli: &Cli) -> Result<WorkerGuard, String> {
         None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
     };
 
-    let format: LogOutputFormat = cli.log_format.into();
-    match format {
-        LogOutputFormat::Text => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .with_ansi(false)
-                .try_init();
-        }
-        LogOutputFormat::Jsonl => {
-            let _ = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .event_format(JsonlEventFormat)
-                .try_init();
-        }
-    }
-
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer);
+    let _ = match cli.log_format.into() {
+        LogOutputFormat::Text => subscriber.with_ansi(false).try_init(),
+        LogOutputFormat::Jsonl => subscriber.event_format(JsonlEventFormat).try_init(),
+    };
     Ok(guard)
 }
 
@@ -255,26 +232,13 @@ impl DuplexBackend {
             timeout: Duration::from_secs(timeout_secs),
         };
         match provider.kind {
-            ProviderKind::OpenAiRealtime => OpenAiRealtimeAdapter::new(cfg)
-                .map(Self::OpenAiRealtime)
-                .map_err(|e| e.to_string()),
-            ProviderKind::MiniCpmORealtime => MiniCpmORealtimeAdapter::new(cfg)
-                .map(Self::MiniCpmORealtime)
-                .map_err(|e| e.to_string()),
-            ProviderKind::GeminiLive => GeminiLiveAdapter::new(cfg)
-                .map(Self::GeminiLive)
-                .map_err(|e| e.to_string()),
-            ProviderKind::QwenOmniRealtime => QwenOmniRealtimeAdapter::new(cfg)
-                .map(Self::QwenOmniRealtime)
-                .map_err(|e| e.to_string()),
-            ProviderKind::LocalDuplex => LocalDuplexBinaryAdapter::new(cfg)
-                .map(Self::LocalDuplexBinary)
-                .map_err(|e| e.to_string()),
-            other => Err(format!(
-                "provider `{}` has turn kind `{other:?}` which cannot run as WebSocket DuplexSession",
-                provider.name
-            )),
-        }
+            ProviderKind::OpenAiRealtime => OpenAiRealtimeAdapter::new(cfg).map(Self::OpenAiRealtime),
+            ProviderKind::MiniCpmORealtime => MiniCpmORealtimeAdapter::new(cfg).map(Self::MiniCpmORealtime),
+            ProviderKind::GeminiLive => GeminiLiveAdapter::new(cfg).map(Self::GeminiLive),
+            ProviderKind::QwenOmniRealtime => QwenOmniRealtimeAdapter::new(cfg).map(Self::QwenOmniRealtime),
+            ProviderKind::LocalDuplex => LocalDuplexBinaryAdapter::new(cfg).map(Self::LocalDuplexBinary),
+            other => return Err(format!("provider `{}` has turn kind `{other:?}` which cannot run as WebSocket DuplexSession", provider.name)),
+        }.map_err(|e| e.to_string())
     }
 
     fn capabilities(&self) -> DuplexCapabilities {
@@ -285,6 +249,17 @@ impl DuplexBackend {
             Self::QwenOmniRealtime(a) => a.capabilities(),
             Self::LocalDuplexBinary(a) => a.capabilities(),
         }
+    }
+
+    fn with_resumption_handle(self, handle: Option<String>) -> Self {
+        match self {
+            Self::GeminiLive(a) => Self::GeminiLive(a.with_resumption_handle(handle)),
+            other => other,
+        }
+    }
+
+    fn supports_native_resumption(&self) -> bool {
+        matches!(self, Self::GeminiLive(_))
     }
 
     async fn run(
@@ -303,47 +278,28 @@ impl DuplexBackend {
     }
 }
 
-#[derive(Clone)]
-enum CodecBackend {
-    Json(JsonToolCodec),
-    Xml(XmlTagCodec),
-}
+type Codec = dyn ToolCodec<Decoder = IncrementalToolDecoder> + Send + Sync;
 
-impl CodecBackend {
-    fn new(kind: CodecArg) -> Self {
-        match kind {
-            CodecArg::Json => Self::Json(JsonToolCodec::new()),
-            CodecArg::Xml => Self::Xml(XmlTagCodec::new()),
-        }
-    }
-
-    fn for_provider(cli_override: Option<CodecArg>, provider: Option<&ResolvedProvider>) -> Self {
-        let cfg_kind = provider.and_then(|p| p.tool_codec).map(|k| match k {
+fn codec_for(cli: Option<CodecArg>, provider: &ResolvedProvider) -> &'static Codec {
+    match cli
+        .or(provider.tool_codec.map(|k| match k {
             ToolCodecKind::Json => CodecArg::Json,
             ToolCodecKind::Xml => CodecArg::Xml,
-        });
-        Self::new(cli_override.or(cfg_kind).unwrap_or_default())
+        }))
+        .unwrap_or_default()
+    {
+        CodecArg::Json => &JsonToolCodec,
+        CodecArg::Xml => &XmlTagCodec,
     }
+}
 
-    fn definitions(&self) -> deskdive_core::ToolDefinitions {
-        match self {
-            Self::Json(c) => c.definitions(),
-            Self::Xml(c) => c.definitions(),
-        }
-    }
-
-    fn decoder(&self, view: ObservationRef) -> IncrementalToolDecoder {
-        match self {
-            Self::Json(c) => c.decoder(view),
-            Self::Xml(c) => c.decoder(view),
-        }
-    }
-
-    fn encode_result(&self, result: &ToolResult) -> deskdive_core::EncodedResult {
-        match self {
-            Self::Json(c) => c.encode_result(result),
-            Self::Xml(c) => c.encode_result(result),
-        }
+fn message(role: TurnRole, text: String) -> TurnMessage {
+    TurnMessage {
+        role,
+        content: vec![TurnContent::Text(text)],
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        tool_call_id: None,
     }
 }
 
@@ -387,7 +343,10 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         }
     };
 
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
+    let fixture = load_imported(
+        task_args.observation_json.as_deref(),
+        cli.hud_monitor.as_deref(),
+    )?;
     let (raw_cfg, source_path) = load_config(cli.config.as_deref()).map_err(|e| format!("{e}"))?;
     let secrets = SecretResolver::new();
     let resolved = resolve_config(&raw_cfg, source_path, &secrets).map_err(|e| format!("{e}"))?;
@@ -414,32 +373,42 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         .clone()
         .or_else(|| task_args.prompt.clone())
         .unwrap_or_else(|| "Inspect the current desktop state and report readiness.".to_string());
-    let primary_provider_name = match &resolved.routes.topology {
-        Topology::BrainOnly { brain } | Topology::Split { brain, .. } => brain.provider.as_str(),
-        Topology::FullDuplex { duplex } | Topology::Hybrid { duplex, .. } => {
-            duplex.provider.as_str()
-        }
-    };
     let max_turns = task_args.max_turns.unwrap_or(4).max(1);
-    let is_fixture_mode = task_args.observation_json.is_some();
-
-    let wall_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(0);
-    let clock = SessionClock::new(wall_ms);
-
-    let ports = build_session_ports(native_wayland, clock.clone(), &hud_handle);
-    let mut takeover_rx = ports.input.subscribe_takeover();
-
+    let clock = SessionClock::new(current_wall_ms());
     let mut owner = Owner::new(
         resolved.routes.topology.clone(),
         effective_mode,
         resolved.boundaries.clone(),
     );
-    owner.set_native_wayland(native_wayland);
-
-    let mut memory = open_session_memory(dev_mode, clock.origin_wall_ms())?;
+    let slot = Arc::new(Mutex::new(None::<(Cancel, Arc<HoldExpiry>)>));
+    let for_stop = slot.clone();
+    let stop = move || {
+        let session = for_stop.lock().unwrap_or_else(|e| e.into_inner()).take();
+        session.map_or(0, |(cancel, holds)| {
+            cancel.cancel();
+            holds.emergency_release().held_after
+        })
+    };
+    let session_cancel = Cancel::new();
+    let _ipc_guard;
+    let (desktop, ports, native_wayland, holds) = {
+        let mut pending = slot.lock().map_err(|_| "session mutex poisoned")?;
+        _ipc_guard = if fixture.is_some() {
+            imported_stop_listener(stop)
+        } else {
+            Some(
+                start_ipc_stop_listener(None, stop)
+                    .map_err(|e| format!("failed to acquire desktop control lease: {e}"))?,
+            )
+        };
+        let (desktop, ports, wayland) =
+            session_desktop(&cli, fixture, &clock, &hud_handle, &mut owner);
+        let holds = Arc::new(HoldExpiry::new(desktop.input().cloned()));
+        *pending = Some((session_cancel.clone(), holds.clone()));
+        (desktop, ports, wayland, holds)
+    };
+    let takeover_rx = desktop.input().map(|input| input.subscribe_takeover());
+    let mut memory = open_session_memory(dev_mode || ports.is_none(), clock.origin_wall_ms())?;
 
     let topology_name = match &resolved.routes.topology {
         Topology::BrainOnly { .. } => "brain_only",
@@ -448,105 +417,82 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         Topology::Hybrid { .. } => "hybrid",
     };
 
-    let (initial_obs, has_observed_geometry) = load_or_build_observation(
-        task_args.observation_json.as_deref(),
-        hud.monitor.as_deref(),
-        &clock,
-        &*ports.perception,
-    )?;
-
-    emit_observation(&ObservationEvent {
-        acquired_mono_us: initial_obs.acquired.mono_us,
-        roi: initial_obs.roi,
-        change_ratio: 1.0,
-        encode_duration_ms: 0,
-        image_bytes: initial_obs
-            .encoded
-            .as_ref()
-            .map_or(0, |img| img.bytes.len()),
-        audio_gaps: 0,
-    });
-
-    let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-        observation: initial_obs,
-        target_invalidated: false,
-    });
-    record_owner_timeline_cmds(&obs_cmds, &mut memory, &clock)?;
-
-    let session_cancel = Cancel::new();
-    let ipc_input = Arc::clone(&ports.input);
-    let ipc_cancel = session_cancel.clone();
-    let _ipc_guard = if !is_fixture_mode || std::env::var_os("DESKDIVE_IPC_SOCKET").is_some() {
-        start_ipc_stop_listener(None, move || {
-            ipc_cancel.cancel();
-            ipc_input.emergency_release().held_after
-        })
-        .ok()
-    } else {
-        None
-    };
-
-    let codec = CodecBackend::for_provider(
-        task_args.codec,
-        resolved.providers.get(primary_provider_name),
-    );
-    let report = match &resolved.routes.topology {
-        Topology::BrainOnly { .. } | Topology::Split { .. } => {
-            execute_http_session(
-                &resolved,
-                &mut owner,
-                &mut memory,
-                &clock,
-                task_args.codec,
-                &codec,
-                &ports,
-                &mut takeover_rx,
-                &hud_handle,
-                &session_cancel,
-                is_fixture_mode,
-                has_observed_geometry,
-                effective_mode,
-                topology_name,
-                cli.locale.clone(),
-                native_wayland,
-                hud,
-                prompt,
-                max_turns,
-            )
-            .await?
+    let mut initial_req = CaptureRequest::current(hud.monitor.clone());
+    if ports.is_some() {
+        initial_req = with_frame_age_limit(initial_req, clock.now_us());
+    }
+    let captured = desktop.capture(initial_req);
+    let has_observed_geometry = matches!(captured, CaptureOutcome::Ok(_));
+    let initial = match captured {
+        CaptureOutcome::Ok(mut obs) => {
+            if let Some(monitor) = &hud.monitor {
+                obs.transform.monitor_id.clone_from(monitor);
+            }
+            obs
         }
+        CaptureOutcome::Failed { reason } if ports.is_some() && hud.monitor.is_some() => {
+            return Err(format!("initial capture failed: {reason}"));
+        }
+        _ => headless_observation(hud.monitor.as_deref(), &clock),
+    };
+    if let CaptureOutcome::Ok(delivered) =
+        record_capture(&mut owner, &mut memory, &clock, CaptureOutcome::Ok(initial))?
+    {
+        emit_frame(&delivered, 1.0, None);
+    }
+
+    let decider = resolved.routes.decider.as_ref().and_then(|route| {
+        HttpRoute::new(&resolved, route, task_args.codec)
+            .inspect_err(|err| tracing::warn!(target: "deskdive::decider", error = %err, "decider unavailable"))
+            .ok()
+    });
+    let session = SessionCtx {
+        resolved: &resolved,
+        decider,
+        cli_codec: task_args.codec,
+        ports: ports.as_ref(),
+        report: RunReport {
+            version: resolved.version,
+            mode: effective_mode,
+            topology: topology_name.into(),
+            locale: cli.locale.clone(),
+            native_wayland,
+            hud,
+            text: String::new(),
+            speech: String::new(),
+            reasoning: String::new(),
+            usage: TurnUsage::default(),
+            turns_executed: 0,
+            effects: vec![],
+        },
+        flow: FlowCtx {
+            owner: &mut owner,
+            memory: &mut memory,
+            clock: &clock,
+            desktop: &desktop,
+            holds: &holds,
+            takeover_rx,
+            hud_handle: &hud_handle,
+            session_cancel: &session_cancel,
+            has_observed_geometry,
+            native_wayland,
+            effects_out: Vec::new(),
+            source: ProposalSource::Brain,
+        },
+        prompt,
+        max_turns,
+    };
+    let result = match &resolved.routes.topology {
+        Topology::BrainOnly { .. } | Topology::Split { .. } => execute_http_session(session).await,
         Topology::FullDuplex { .. } | Topology::Hybrid { .. } => {
-            execute_duplex_session(
-                &resolved,
-                &mut owner,
-                &mut memory,
-                &clock,
-                task_args.codec,
-                &codec,
-                &ports,
-                &mut takeover_rx,
-                &hud_handle,
-                &session_cancel,
-                is_fixture_mode,
-                has_observed_geometry,
-                effective_mode,
-                topology_name,
-                cli.locale.clone(),
-                native_wayland,
-                hud,
-                prompt,
-                max_turns,
-            )
-            .await?
+            execute_duplex_session(session).await
         }
     };
-
+    desktop.release_resources();
     hud_handle.clear();
+    let report = result?;
 
-    if cli.json {
-        let json_out = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-        println!("{json_out}");
-    } else {
+    emit_json_or(&cli, &report, || {
         if !report.text.trim().is_empty() {
             println!("{}", report.text.trim());
         } else if !report.speech.trim().is_empty() {
@@ -555,22 +501,26 @@ pub async fn run_cli(cli: Cli, hud_handle: HudHandle) -> Result<(), String> {
         if !report.effects.is_empty() {
             println!("[effects settled: {}]", report.effects.len());
         }
-    }
+    })?;
 
     Ok(())
 }
 
-fn session_pref_path() -> PathBuf {
-    let base = std::env::var_os("XDG_STATE_HOME")
+fn xdg_root(variable: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(variable)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local").join("state"))
+                .map(|h| PathBuf::from(h).join(".local").join(fallback))
         })
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("deskdive").join("session_backend")
+        .unwrap_or_else(std::env::temp_dir)
+        .join("deskdive")
+}
+
+fn session_pref_path() -> PathBuf {
+    xdg_root("XDG_STATE_HOME", "state").join("session_backend")
 }
 
 pub(crate) fn peek_session_backend(explicit: Option<SessionBackendArg>, forget: bool) -> bool {
@@ -649,121 +599,128 @@ impl deskdive_core::DesktopPerception for HudExcludingPerception {
         self.inner.capture(req)
     }
 
-    fn semantics(&self, req: SemanticsRequest) -> deskdive_core::SemanticsOutcome {
+    fn semantics(&self, req: deskdive_core::SemanticsRequest) -> deskdive_core::SemanticsOutcome {
         self.inner.semantics(req)
+    }
+
+    fn release_resources(&self) {
+        self.inner.release_resources();
     }
 }
 
-fn resolve_session_backend(explicit: Option<SessionBackendArg>, forget: bool) -> bool {
+pub(crate) fn resolve_session_backend(explicit: Option<SessionBackendArg>, forget: bool) -> bool {
     let pref_path = session_pref_path();
     if forget {
         let _ = fs::remove_file(&pref_path);
     }
     if let Some(sel) = explicit {
         if let Some(parent) = pref_path.parent() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                if let Some(root) = parent.parent() {
+                    let _ = fs::create_dir_all(root);
+                }
+                let _ = fs::DirBuilder::new().mode(0o700).create(parent);
+                if fs::symlink_metadata(parent).is_ok_and(|m| !m.file_type().is_symlink()) {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
+            }
+            #[cfg(not(unix))]
             let _ = fs::create_dir_all(parent);
         }
         let val = match sel {
             SessionBackendArg::Wayland => "wayland",
             SessionBackendArg::X11 => "x11",
         };
+        #[cfg(unix)]
+        if !fs::symlink_metadata(&pref_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            if let Ok(mut f) = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&pref_path)
+            {
+                let _ = f.write_all(val.as_bytes());
+                let _ = fs::set_permissions(&pref_path, fs::Permissions::from_mode(0o600));
+            }
+        }
+        #[cfg(not(unix))]
         let _ = fs::write(&pref_path, val);
     }
     peek_session_backend(explicit, forget)
 }
 
 fn open_session_memory(dev_mode: bool, origin_wall_ms: i64) -> Result<Memory, String> {
-    let tmp_media = std::env::temp_dir().join("deskdive-dev-media");
-    let tmp_md = std::env::temp_dir().join("deskdive-dev-memory.md");
-    if dev_mode {
-        return Memory::open_in_memory(&tmp_media, &tmp_md, origin_wall_ms)
-            .map_err(|e| e.to_string());
-    }
-    let data_base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local").join("share"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-    let root = data_base.join("deskdive");
-    if fs::create_dir_all(&root).is_ok() {
-        let md = root.join("memory.md");
-        if let Ok(mem) = Memory::open(&root, &md, origin_wall_ms) {
+    if !dev_mode {
+        let root = xdg_root("XDG_DATA_HOME", "share");
+        if let Ok(mem) = Memory::open(&root, root.join("memory.md"), origin_wall_ms) {
             return Ok(mem);
         }
+        tracing::warn!(target: "deskdive::memory", "durable memory unavailable, using in-memory storage");
     }
-    Memory::open_in_memory(&tmp_media, &tmp_md, origin_wall_ms).map_err(|e| e.to_string())
+    let tmp = std::env::temp_dir();
+    Memory::open_in_memory(
+        tmp.join("deskdive-dev-media"),
+        tmp.join("deskdive-dev-memory.md"),
+        origin_wall_ms,
+    )
+    .map_err(|e| e.to_string())
 }
 
-fn load_or_build_observation(
-    fixture_path: Option<&Path>,
-    monitor_override: Option<&str>,
+pub(crate) fn session_desktop(
+    cli: &Cli,
+    fixture: Option<Observation>,
     clock: &SessionClock,
-    perception: &dyn deskdive_core::DesktopPerception,
-) -> Result<(Observation, bool), String> {
-    if let Some(path) = fixture_path {
-        let raw = fs::read_to_string(path).map_err(|e| {
-            format!(
-                "failed to read --observation-json `{}`: {e}",
-                path.display()
-            )
-        })?;
-        let mut obs: Observation = serde_json::from_str(&raw)
-            .map_err(|e| format!("invalid --observation-json `{}`: {e}", path.display()))?;
-        if let Some(m) = monitor_override {
-            obs.transform.monitor_id = m.to_string();
+    hud: &HudHandle,
+    owner: &mut Owner,
+) -> (Desktop, Option<PlatformPorts>, bool) {
+    if let Some(obs) = fixture {
+        let wayland = peek_session_backend(cli.session, cli.forget_session);
+        if wayland {
+            owner.set_foreground_pin(ForegroundPin::Unsupported);
         }
-        return Ok((obs, true));
+        return (Desktop::Imported(Arc::new(obs)), None, wayland);
     }
+    let wayland = resolve_session_backend(cli.session, cli.forget_session);
+    let ports = build_session_ports(wayland, clock.clone(), hud);
+    owner.set_foreground_pin(ports.input.foreground_pin());
+    let desktop = Desktop::Live {
+        input: ports.input.clone(),
+        perception: ports.perception.clone(),
+    };
+    (desktop, Some(ports), wayland)
+}
 
-    if let CaptureOutcome::Ok(mut obs) = perception.capture(CaptureRequest {
-        monitor_id: monitor_override.map(str::to_string),
-        roi: None,
-        max_size: None,
-        min_acquired_at_us: None,
-        include_image: true,
-    }) {
-        if let Some(m) = monitor_override {
-            obs.transform.monitor_id = m.to_string();
-        }
-        return Ok((obs, true));
-    }
+fn record_capture(
+    owner: &mut Owner,
+    memory: &mut Memory,
+    clock: &SessionClock,
+    outcome: CaptureOutcome,
+) -> Result<CaptureOutcome, String> {
+    let (result, cmds) = capture_for_owner(owner, outcome);
+    record_owner_timeline_cmds(&cmds, memory, clock)?;
+    Ok(result)
+}
 
-    Ok((
-        Observation {
-            id: 1,
-            surface_id: 1,
-            acquired: CaptureTimestamp {
-                mono_us: clock.now_us(),
-                bracket_end_us: None,
-                source: PositionSource::Estimated,
-            },
-            transform: ViewportTransform {
-                monitor_id: monitor_override.unwrap_or("primary").to_string(),
-                virtual_x: 0,
-                virtual_y: 0,
-                width: 1920,
-                height: 1080,
-                scale_factor: 1.0,
-            },
-            roi: None,
-            base_observation_id: None,
-            changed_tiles: Vec::new(),
-            dhash: 0,
-            encoded: None,
-            active_window: Some(ActiveWindowInfo {
-                app_id: None,
-                title: Some("headless".to_string()),
-                surface_id: None,
-                bounds: None,
-            }),
-            scene_revision: 1,
-        },
-        false,
-    ))
+fn emit_frame(obs: &Observation, change_ratio: f64, audio: Option<&AudioPipelineController>) {
+    emit_observation(&ObservationEvent {
+        acquired_mono_us: obs.acquired.mono_us,
+        roi: obs.roi,
+        change_ratio,
+        encode_duration_ms: 0,
+        image_bytes: obs.encoded.as_ref().map_or(0, |img| img.bytes.len()),
+        audio_gaps: audio.map_or(0, |ctrl| {
+            let gaps = ctrl
+                .callback_underruns
+                .load(Ordering::Relaxed)
+                .saturating_add(ctrl.ring_drops.load(Ordering::Relaxed));
+            u32::try_from(gaps).unwrap_or(u32::MAX)
+        }),
+    });
 }
 
 fn record_owner_timeline_cmds(
@@ -806,37 +763,109 @@ fn record_owner_timeline_cmds(
                     text,
                     payload_json,
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    tracing::warn!(target: "deskdive::memory", write_failed = memory.cold.is_write_failed(), "timeline persistence failed");
+                    e.to_string()
+                })?;
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_http_session(
-    resolved: &ResolvedConfig,
-    owner: &mut Owner,
-    memory: &mut Memory,
-    clock: &SessionClock,
+struct SessionCtx<'a> {
+    resolved: &'a ResolvedConfig,
+    decider: Option<HttpRoute>,
+    flow: FlowCtx<'a>,
     cli_codec: Option<CodecArg>,
-    codec: &CodecBackend,
-    ports: &PlatformPorts,
-    takeover_rx: &mut TakeoverReceiver,
-    hud_handle: &HudHandle,
-    session_cancel: &Cancel,
-    is_fixture_mode: bool,
-    mut has_observed_geometry: bool,
-    mode: ExecutionMode,
-    topology_name: &str,
-    locale: Option<String>,
-    native_wayland: bool,
-    hud: EffectiveHud,
+    ports: Option<&'a PlatformPorts>,
+    report: RunReport,
     prompt: String,
     max_turns: usize,
-) -> Result<RunReport, String> {
+}
+
+struct FlowCtx<'a> {
+    owner: &'a mut Owner,
+    memory: &'a mut Memory,
+    clock: &'a SessionClock,
+    desktop: &'a Desktop,
+    hud_handle: &'a HudHandle,
+    session_cancel: &'a Cancel,
+    takeover_rx: Option<TakeoverReceiver>,
+    native_wayland: bool,
+    holds: &'a HoldExpiry,
+    has_observed_geometry: bool,
+    effects_out: Vec<SettledEffectReport>,
+    source: ProposalSource,
+}
+
+impl FlowCtx<'_> {
+    fn record_effect(
+        &mut self,
+        effect_id: LogicalEffectId,
+        disposition: EffectDisposition,
+        timings: (Option<u64>, Option<u64>),
+        step: ExecStep,
+    ) {
+        let (kind, action, semantic) = match step {
+            ExecStep::Inject(cmd) => ("dispatch_input", Some(cmd.action), None),
+            ExecStep::Semantic(sem) => ("dispatch_semantic", None, Some(sem)),
+            ExecStep::Preview(action) => ("preview_action", Some(action), None),
+            ExecStep::Overlay(shapes) => {
+                ("render_overlay", Some(Action::Annotate { shapes }), None)
+            }
+            _ => return,
+        };
+        emit_effect(&EffectEvent {
+            proposal_source: self.source,
+            effect_id,
+            frame_to_action_ms: timings.0,
+            takeover_latency_ms: timings.1,
+            disposition: &disposition,
+        });
+        self.effects_out.push(SettledEffectReport {
+            effect_id: effect_id.0,
+            source: self.source,
+            disposition,
+            kind: kind.to_string(),
+            action,
+            sequence: None,
+            semantic,
+        });
+    }
+}
+
+fn system_prompt(mode: ExecutionMode, locale: Option<&str>) -> String {
+    let mut sys_text =
+        format!("You are DeskDive desktop control agent running in `{mode:?}` mode.");
+    if let Some(loc) = locale {
+        sys_text.push_str(&format!(" Respond in operator locale `{loc}`."));
+    }
+    if mode == ExecutionMode::Run {
+        sys_text.push_str(
+            " Use desktop_act with physical input actions (click/move/drag/scroll/text/key/wait) to complete the user's goal directly; do not emit overlay shapes unless guiding visually, and stop without tool calls only once the goal is complete or blocked.",
+        );
+    }
+    sys_text
+}
+
+async fn execute_http_session(ctx: SessionCtx<'_>) -> Result<RunReport, String> {
+    let SessionCtx {
+        resolved,
+        decider,
+        mut flow,
+        cli_codec,
+        ports,
+        mut report,
+        prompt,
+        max_turns,
+    } = ctx;
+    let mode = report.mode;
+    let session_cancel = flow.session_cancel;
+    let native_wayland = flow.native_wayland;
+    let is_fixture_mode = ports.is_none();
     emit_session_header(&SessionHeaderEvent {
         build_revision: env!("CARGO_PKG_VERSION"),
-        effective_routes: topology_name,
+        effective_routes: &report.topology,
         audio_devices: if is_fixture_mode {
             "headless-fixture"
         } else {
@@ -854,295 +883,491 @@ async fn execute_http_session(
         }
     };
 
-    let brain_provider = resolved
-        .providers
-        .get(&brain_route.provider)
-        .ok_or_else(|| format!("missing resolved brain provider `{}`", brain_route.provider))?;
-    let brain_client = TurnBackend::from_resolved(brain_provider, resolved.model_timeout_secs)?;
+    let route = |route: &TurnRoute| HttpRoute::new(resolved, route, cli_codec);
+    let brain = route(brain_route)?;
+    let actor = actor_route.map(route).transpose()?;
 
-    let actor_client = if let Some(ar) = actor_route {
-        let actor_provider = resolved
-            .providers
-            .get(&ar.provider)
-            .ok_or_else(|| format!("missing resolved actor provider `{}`", ar.provider))?;
-        Some((
-            ar,
-            TurnBackend::from_resolved(actor_provider, resolved.model_timeout_secs)?,
-            actor_provider.extra_body.clone(),
-            CodecBackend::for_provider(cli_codec, Some(actor_provider)),
-        ))
-    } else {
-        None
-    };
-
-    let mut sys_text =
-        format!("You are DeskDive desktop control agent running in `{mode:?}` mode.");
-    if let Some(loc) = &locale {
-        sys_text.push_str(&format!(" Respond in operator locale `{loc}`."));
-    }
-
+    let obs = flow
+        .owner
+        .timeline
+        .latest_observation()
+        .ok_or("missing initial observation")?;
     let projection = PromptProjection {
         shared_prefix: vec![PromptBlock {
             label: "system".to_string(),
-            text: sys_text,
+            text: system_prompt(mode, report.locale.as_deref()),
             image: None,
         }],
         route_suffix: vec![PromptBlock {
             label: "user".to_string(),
             text: format!(
                 "Viewport: {}x{}, active mode={mode:?}, wayland={native_wayland}.",
-                owner
-                    .timeline
-                    .latest_observation()
-                    .map_or(1920, |o| o.transform.width),
-                owner
-                    .timeline
-                    .latest_observation()
-                    .map_or(1080, |o| o.transform.height),
+                obs.transform.width, obs.transform.height,
             ),
             image: None,
         }],
-        epoch: owner.basis.epoch,
+        epoch: flow.owner.basis.epoch,
     };
 
-    let mut initial_parts = vec![TurnContent::Text(prompt)];
-    if let Some(obs) = owner.timeline.latest_observation()
-        && let Some(encoded) = &obs.encoded
-    {
-        initial_parts.push(TurnContent::Image(encoded.clone()));
-    }
-    let mut messages = vec![TurnMessage {
-        role: TurnRole::User,
-        content: initial_parts,
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }];
+    let mut messages = vec![user_message(prompt.clone(), obs)];
+    let speech = resolved.routes.speech.as_ref().zip(ports);
+    let speech_ctrl = match speech {
+        Some((_, p)) => open_audio(p, 16_000, 16_000)?,
+        None => None,
+    };
+    let mut world_pcm = Vec::<i16>::new();
+    let mut decode_errors = 0usize;
+    let mut draft_revision = 0u64;
+    let mut last_sent_obs_id = obs.encoded.as_ref().map(|_| obs.id);
 
-    let mut effects_out = Vec::new();
-    let holds = HoldExpiryTracker::new(Arc::clone(&ports.input), is_fixture_mode);
-    let mut final_text = String::new();
-    let mut final_speech = String::new();
-    let mut final_reasoning = String::new();
-    let mut total_usage = TurnUsage::default();
-    let mut turns_executed = 0usize;
-
+    let stale = |owner: &Owner| {
+        owner
+            .action_stale_reason(projection.epoch, session_cancel.is_cancelled())
+            .is_some()
+    };
     for turn_idx in 0..max_turns {
-        if session_cancel.is_cancelled() {
+        if stale(flow.owner) {
             break;
         }
-        turns_executed += 1;
-        let obs_ref = owner
-            .timeline
-            .latest_observation()
-            .map(Observation::as_ref)
-            .ok_or_else(|| "missing observation in timeline".to_string())?;
-
-        let req = TurnRequest {
-            model: brain_route.model.clone(),
-            messages: messages.clone(),
-            projection: Some(projection.clone()),
-            tools: codec.definitions(),
-            extra_body: brain_provider.extra_body.clone(),
+        report.turns_executed += 1;
+        if let (Some(ctrl), Some((route, _))) = (&speech_ctrl, speech) {
+            let provider = resolved
+                .providers
+                .get(&route.provider)
+                .ok_or("missing speech provider")?;
+            poll_world_transcript(
+                ctrl,
+                &mut world_pcm,
+                provider,
+                &route.model,
+                &mut flow,
+                &mut messages,
+            )
+            .await?;
+        }
+        let turn = HttpTurn {
+            projection: Some(&projection),
+            view: flow
+                .owner
+                .timeline
+                .latest_observation()
+                .ok_or("missing observation in timeline")?
+                .as_ref(),
+            cancel: session_cancel,
             draft_key: None,
             speculative: false,
         };
-
-        let mut active_source = ProposalSource::Brain;
-        let mut turn_out = match run_single_turn_with_cancel(
-            &brain_client,
-            "brain",
-            req,
-            codec,
-            obs_ref.clone(),
-            session_cancel.clone(),
-        )
-        .await
-        {
-            Ok(out) => out,
+        let result: Result<_, String> = async {
+            let mut history = messages.clone();
+            if let Some(advice) =
+                request_advisory_decider(decider.as_ref(), &flow, &prompt, &mut report.usage).await
+            {
+                history.push(message(TurnRole::User, advice));
+            }
+            let out = brain.ask("brain", history, &turn).await?;
+            accumulate_usage(&mut report.usage, out.usage);
+            // Split delegates non-empty text-only brain plans across turns using a monotonic DraftKey.
+            if out.decoded.proposals.is_empty()
+                && out.decoded.decode_errors.is_empty()
+                && !out.decoded.visible_text.trim().is_empty()
+                && let Some(actor) = &actor
+            {
+                let mut history = messages.clone();
+                let plan = format!(
+                    "Execute this plan step on the desktop if an action is needed:\n{}",
+                    out.decoded.visible_text
+                );
+                history.push(message(TurnRole::User, plan));
+                draft_revision += 1;
+                let draft_key = DraftKey {
+                    epoch: projection.epoch,
+                    utterance: UtteranceId(turn_idx as u64 + 1),
+                    revision: draft_revision,
+                };
+                let actor_turn = HttpTurn {
+                    draft_key: Some(draft_key),
+                    speculative: true,
+                    ..HttpTurn {
+                        projection: turn.projection,
+                        view: turn.view.clone(),
+                        cancel: turn.cancel,
+                        draft_key: None,
+                        speculative: false,
+                    }
+                };
+                let action = actor.ask("actor", history, &actor_turn).await?;
+                accumulate_usage(&mut report.usage, action.usage);
+                if !action.decoded.proposals.is_empty() {
+                    return Ok((ProposalSource::Actor, action, Some(draft_key)));
+                }
+                if !action.decoded.decode_errors.is_empty() {
+                    return Ok((ProposalSource::Actor, action, None));
+                }
+            }
+            Ok((ProposalSource::Brain, out, None))
+        }
+        .await;
+        let (active_source, turn_out, mut pending_draft_key) = match result {
             Err(_) if session_cancel.is_cancelled() => {
-                let _ = ports.input.emergency_release();
+                flow.holds.emergency_release();
                 break;
             }
-            Err(err) => return Err(err),
+            other => other?,
         };
-        accumulate_usage(&mut total_usage, turn_out.usage);
-
-        // In Split mode, if brain answered with text guidance and no tool calls, delegate to actor once.
-        if turn_out.decoded.proposals.is_empty()
-            && let Some((ar, ac, actor_extra, actor_codec)) = &actor_client
-            && turn_idx == 0
-        {
-            let mut actor_msgs = messages.clone();
-            if !turn_out.decoded.visible_text.trim().is_empty() {
-                actor_msgs.push(TurnMessage {
-                    role: TurnRole::User,
-                    content: vec![TurnContent::Text(format!(
-                        "Execute this plan step on the desktop if an action is needed:\n{}",
-                        turn_out.decoded.visible_text
-                    ))],
-                    reasoning_content: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                });
-            }
-            let actor_req = TurnRequest {
-                model: ar.model.clone(),
-                messages: actor_msgs,
-                projection: Some(projection.clone()),
-                tools: actor_codec.definitions(),
-                extra_body: actor_extra.clone(),
-                draft_key: None,
-                speculative: false,
-            };
-            let actor_out = match run_single_turn_with_cancel(
-                ac,
-                "actor",
-                actor_req,
-                actor_codec,
-                obs_ref.clone(),
-                session_cancel.clone(),
-            )
-            .await
-            {
-                Ok(out) => out,
-                Err(_) if session_cancel.is_cancelled() => {
-                    let _ = ports.input.emergency_release();
-                    break;
-                }
-                Err(err) => return Err(err),
-            };
-            accumulate_usage(&mut total_usage, actor_out.usage);
-            if !actor_out.decoded.proposals.is_empty() {
-                active_source = ProposalSource::Actor;
-                turn_out = actor_out;
-            }
-        }
 
         if !turn_out.decoded.visible_text.is_empty() {
-            final_text = turn_out.decoded.visible_text.clone();
+            report.text.clone_from(&turn_out.decoded.visible_text);
         }
         if !turn_out.decoded.speech_text.is_empty() {
-            final_speech = turn_out.decoded.speech_text.clone();
+            report.speech = turn_out.decoded.speech_text;
         }
         if !turn_out.reasoning.is_empty() {
-            if !final_reasoning.is_empty() {
-                final_reasoning.push('\n');
+            if !report.reasoning.is_empty() {
+                report.reasoning.push('\n');
             }
-            final_reasoning.push_str(&turn_out.reasoning);
+            report.reasoning.push_str(&turn_out.reasoning);
         }
 
-        if turn_out.decoded.proposals.is_empty() {
-            owner.handle(OwnerEvent::ResponseAnswered {
+        if !turn_out.decoded.proposals.is_empty() {
+            decode_errors = 0;
+        } else if let Some((_, detail)) = turn_out.decoded.decode_errors.first() {
+            let decode_limit = resolved.decode_error_limit;
+            decode_errors += 1;
+            if decode_errors >= decode_limit {
+                return Err(format!(
+                    "aborted after {decode_limit} consecutive invalid tool calls: {detail}"
+                ));
+            }
+        } else {
+            flow.owner.handle(OwnerEvent::ResponseAnswered {
                 turn_id: turn_idx as u64,
                 pure_reply: true,
             });
             break;
         }
 
-        messages.push(TurnMessage {
-            role: TurnRole::Assistant,
-            content: if turn_out.decoded.visible_text.is_empty() {
+        let has_visible = !turn_out.decoded.visible_text.trim().is_empty();
+        if !turn_out.raw_tool_calls.is_empty()
+            || has_visible
+            || !turn_out.reasoning.is_empty()
+            || !turn_out.decoded.proposals.is_empty()
+            || !turn_out.decoded.decode_errors.is_empty()
+        {
+            let content = if has_visible {
+                vec![TurnContent::Text(turn_out.decoded.visible_text)]
+            } else if turn_out.raw_tool_calls.is_empty() {
+                vec![TurnContent::Text("[action]".to_string())]
+            } else {
                 Vec::new()
-            } else {
-                vec![TurnContent::Text(turn_out.decoded.visible_text.clone())]
-            },
-            reasoning_content: if turn_out.reasoning.is_empty() {
-                None
-            } else {
-                Some(turn_out.reasoning.clone())
-            },
-            tool_calls: turn_out.raw_tool_calls.clone(),
-            tool_call_id: None,
-        });
+            };
+            messages.push(TurnMessage {
+                role: TurnRole::Assistant,
+                content,
+                reasoning_content: (!turn_out.reasoning.is_empty()).then_some(turn_out.reasoning),
+                tool_calls: turn_out.raw_tool_calls.clone(),
+                tool_call_id: None,
+            });
+        }
 
-        let supports_mm_tool = brain_client.capabilities().multimodal_tool_results;
+        for (call_id, detail) in turn_out.decoded.decode_errors {
+            let err_payload = json!({
+                "ok": false,
+                "error": "invalid_tool_arguments",
+                "detail": detail,
+                "hint": "Fix the arguments to match the tool schema and retry.",
+            })
+            .to_string();
+            push_turn_feedback(
+                &mut messages,
+                &turn_out.raw_tool_calls,
+                call_id,
+                vec![TurnContent::Text(err_payload)],
+            );
+        }
 
-        let mut takeover_event = None;
+        let supports_mm_tool = brain.backend.capabilities().multimodal_tool_results;
+        flow.source = active_source;
         for proposal in turn_out.decoded.proposals {
-            if session_cancel.is_cancelled()
-                || takeover_event.is_some()
-                || owner.phase != deskdive_core::SessionPhase::Open
-            {
+            if stale(flow.owner) {
                 break;
             }
-            if !is_fixture_mode {
-                loop {
-                    match tokio::time::timeout(std::time::Duration::ZERO, takeover_rx.recv()).await
-                    {
-                        Ok(Ok(ev)) => {
-                            let _ = ports.input.emergency_release();
-                            let takeover_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
-                                mono_us: ev.mono_us,
-                                source: ev.source,
-                            });
-                            record_owner_timeline_cmds(&takeover_cmds, memory, clock)?;
-                        }
-                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                        _ => break,
-                    }
-                }
-                if owner.phase != deskdive_core::SessionPhase::Open {
-                    break;
-                }
+            if flow.takeover_rx.is_some()
+                && let Ok(ev) = tokio::time::timeout(
+                    Duration::ZERO,
+                    recv_takeover_or_pending(&mut flow.takeover_rx),
+                )
+                .await
+            {
+                flow.takeover(ev)?;
+                break;
             }
-            let tool_result = apply_proposal_to_owner(
-                owner,
-                memory,
-                clock,
-                ports,
-                hud_handle,
-                session_cancel,
-                takeover_rx,
-                &mut takeover_event,
-                &holds,
-                is_fixture_mode,
-                &mut has_observed_geometry,
-                active_source,
-                proposal,
-                &mut effects_out,
-            )
-            .await?;
-            let encoded = codec.encode_result(&tool_result);
-            let tool_content = if supports_mm_tool {
-                encoded.content
+            let item_draft_key = if active_source == ProposalSource::Actor
+                && matches!(&proposal.payload, DecodedPayload::Action(_))
+                && proposal.post_action == PostActionMode::Automatic
+                && !proposal.return_observation
+            {
+                pending_draft_key.take()
+            } else {
+                None
+            };
+            let result = apply_proposal_to_owner(&mut flow, proposal, item_draft_key).await?;
+            let mut encoded = brain.codec.encode_result(&result);
+            let image_id = result
+                .observation
+                .as_ref()
+                .filter(|o| o.encoded.is_some())
+                .map(|o| o.id);
+            if supports_mm_tool && image_id.is_some() && image_id != last_sent_obs_id {
+                last_sent_obs_id = image_id;
             } else {
                 encoded
                     .content
-                    .into_iter()
-                    .filter(|c| matches!(c, TurnContent::Text(_)))
-                    .collect()
-            };
-            messages.push(TurnMessage {
-                role: TurnRole::Tool,
-                content: tool_content,
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                tool_call_id: Some(encoded.call_id),
-            });
-            if takeover_event.is_some() || owner.phase != deskdive_core::SessionPhase::Open {
+                    .retain(|c| matches!(c, TurnContent::Text(_)));
+            }
+            push_turn_feedback(
+                &mut messages,
+                &turn_out.raw_tool_calls,
+                encoded.call_id,
+                encoded.content,
+            );
+            if stale(flow.owner) {
                 break;
             }
         }
-        if takeover_event.is_some() || owner.phase != deskdive_core::SessionPhase::Open {
+        fold_http_messages(
+            &mut messages,
+            flow.owner,
+            flow.memory,
+            resolved,
+            &prompt,
+            &flow.effects_out,
+        );
+        if stale(flow.owner) {
             break;
         }
     }
 
-    Ok(RunReport {
-        version: resolved.version,
-        mode,
-        topology: topology_name.to_string(),
-        locale,
-        native_wayland,
-        hud,
-        text: final_text,
-        speech: final_speech,
-        reasoning: final_reasoning,
-        effects: effects_out,
-        usage: total_usage,
-        turns_executed,
-    })
+    report.effects = flow.effects_out;
+    Ok(report)
+}
+
+fn push_turn_feedback(
+    messages: &mut Vec<TurnMessage>,
+    raw_tool_calls: &[TurnToolCall],
+    call_id: String,
+    content: Vec<TurnContent>,
+) {
+    let matched = raw_tool_calls.iter().any(|tc| tc.id == call_id);
+    if !matched
+        && let Some(last) = messages
+            .last_mut()
+            .filter(|m| m.role == TurnRole::User && m.tool_call_id.is_none())
+    {
+        last.content.extend(content);
+    } else {
+        messages.push(TurnMessage {
+            role: if matched {
+                TurnRole::Tool
+            } else {
+                TurnRole::User
+            },
+            content,
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: matched.then_some(call_id),
+        });
+    }
+}
+
+fn user_message(text: String, obs: &Observation) -> TurnMessage {
+    let mut msg = message(TurnRole::User, text);
+    if let Some(image) = &obs.encoded {
+        msg.content.push(TurnContent::Image(image.clone()));
+    }
+    msg
+}
+
+// Only bounded text for this observation may cross into a request. The advisor
+// has no tools, cannot commit history and cannot return an executable proposal.
+async fn request_advisory_decider(
+    decider: Option<&HttpRoute>,
+    flow: &FlowCtx<'_>,
+    prompt: &str,
+    usage: &mut TurnUsage,
+) -> Option<String> {
+    let decider = decider?;
+    let obs = flow.owner.timeline.latest_observation()?;
+    let (obs_id, epoch) = (obs.id, flow.owner.basis.epoch);
+    let revision = format!("obs_id={obs_id} epoch={epoch}");
+    let turn = HttpTurn {
+        projection: None,
+        view: obs.as_ref(),
+        cancel: flow.session_cancel,
+        draft_key: None,
+        speculative: false,
+    };
+    let messages = vec![
+        message(
+            TurnRole::System,
+            format!("Give brief text advice only for {revision}. Do not call tools."),
+        ),
+        user_message(prompt.to_owned(), obs),
+    ];
+    let request = decider.request("decider", messages, &turn, ToolDefinitions::default());
+    // Drop a slow stream within one capture interval, independent of the model timeout.
+    let out = tokio::time::timeout(Duration::from_millis(500), request)
+        .await
+        .unwrap_or_else(|_| Err("advisory deadline exceeded".into()))
+        .inspect_err(
+            |e| tracing::warn!(target: "deskdive::decider", error = %e, "advice unavailable"),
+        )
+        .ok()?;
+    accumulate_usage(usage, out.usage);
+    let text = out.decoded.visible_text.trim();
+    if text.is_empty() || !out.decoded.decode_errors.is_empty() || !out.decoded.proposals.is_empty()
+    {
+        tracing::warn!(target: "deskdive::decider", "discarding empty or non-text advice");
+        return None;
+    }
+    if flow
+        .owner
+        .action_stale_reason(epoch, turn.cancel.is_cancelled())
+        .is_some()
+        || flow.owner.timeline.latest_observation()?.id != obs_id
+    {
+        return None;
+    }
+    let hint: String = text.chars().take(256).collect();
+    Some(format!("[Non-authoritative advice for {revision}] {hint}"))
+}
+
+struct HttpTurn<'a> {
+    projection: Option<&'a PromptProjection>,
+    view: ObservationRef,
+    cancel: &'a Cancel,
+    draft_key: Option<DraftKey>,
+    speculative: bool,
+}
+
+struct HttpRoute {
+    backend: TurnBackend,
+    codec: &'static Codec,
+    model: String,
+}
+
+impl HttpRoute {
+    fn new(cfg: &ResolvedConfig, route: &TurnRoute, cli: Option<CodecArg>) -> Result<Self, String> {
+        let provider = cfg
+            .providers
+            .get(&route.provider)
+            .ok_or_else(|| format!("missing resolved provider `{}`", route.provider))?;
+        Ok(Self {
+            backend: TurnBackend::from_resolved(provider, cfg.model_timeout_secs)?,
+            codec: codec_for(cli, provider),
+            model: route.model.clone(),
+        })
+    }
+
+    async fn ask(
+        &self,
+        role: &str,
+        messages: Vec<TurnMessage>,
+        turn: &HttpTurn<'_>,
+    ) -> Result<SingleTurnOutput, String> {
+        self.request(role, messages, turn, self.codec.definitions())
+            .await
+    }
+
+    async fn request(
+        &self,
+        role: &str,
+        messages: Vec<TurnMessage>,
+        turn: &HttpTurn<'_>,
+        tools: ToolDefinitions,
+    ) -> Result<SingleTurnOutput, String> {
+        if turn.cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let request = TurnRequest {
+            model: self.model.clone(),
+            messages,
+            projection: turn.projection.cloned(),
+            tools,
+            extra_body: None,
+            draft_key: turn.draft_key,
+            speculative: turn.speculative,
+        };
+        let started = Instant::now();
+        let mut ttft_ms = None;
+        let mut decoder = self.codec.decoder(turn.view.clone());
+        let mut reasoning = String::new();
+        let mut usage = TurnUsage::default();
+
+        let mut stream: std::pin::Pin<
+            Box<dyn TurnStream<Item = Result<TurnEvent, deskdive_core::ModelError>> + Send>,
+        > = match &self.backend {
+            TurnBackend::ChatCompletions(adapter) => {
+                Box::pin(adapter.start(request, turn.cancel.clone()))
+            }
+            TurnBackend::Genai(adapter) => Box::pin(adapter.start(request, turn.cancel.clone())),
+        };
+
+        while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            let ev = item.map_err(|e| e.to_string())?;
+            if ttft_ms.is_none() && !matches!(ev, TurnEvent::Usage(_) | TurnEvent::Finished { .. })
+            {
+                ttft_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+            }
+            match ev {
+                TurnEvent::ReasoningDelta(delta) => reasoning.push_str(&delta),
+                TurnEvent::TextDelta(delta) => {
+                    decoder.push_text_delta(&delta);
+                }
+                TurnEvent::ToolCallDelta {
+                    index,
+                    id,
+                    name,
+                    arguments_delta,
+                } => {
+                    decoder.push_tool_delta(
+                        index,
+                        id.as_deref(),
+                        name.as_deref(),
+                        &arguments_delta,
+                    );
+                }
+                TurnEvent::ToolCallReady(tc) => decoder.confirm_tool_call(tc),
+                TurnEvent::Usage(u) => usage = u,
+                TurnEvent::Finished { .. } => break,
+            }
+        }
+
+        let (decoded, raw_tool_calls) = decoder.finish_turn();
+        if reasoning.is_empty() {
+            reasoning.clone_from(&decoded.reasoning_text);
+        }
+        let duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+
+        emit_model_activity(&ModelActivityEvent {
+            role,
+            audio_in_to_audio_out_ms: None,
+            barge_in_to_silence_ms: None,
+            position_source: PositionSource::Unknown,
+            http_ttft_ms: ttft_ms,
+            duration_ms,
+            prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            reconnects: 0,
+        });
+
+        Ok(SingleTurnOutput {
+            decoded,
+            reasoning,
+            raw_tool_calls,
+            usage,
+        })
+    }
 }
 
 struct SingleTurnOutput {
@@ -1152,799 +1377,374 @@ struct SingleTurnOutput {
     usage: TurnUsage,
 }
 
-struct HoldExpiryTracker {
-    active_hold: Arc<std::sync::atomic::AtomicU64>,
-    completed: Arc<std::sync::Mutex<Vec<(LogicalEffectId, deskdive_core::ReleaseOutcome)>>>,
-    input: Arc<dyn deskdive_core::DesktopInput>,
-    is_fixture_mode: bool,
-}
-
-impl HoldExpiryTracker {
-    fn new(input: Arc<dyn deskdive_core::DesktopInput>, is_fixture_mode: bool) -> Self {
-        Self {
-            active_hold: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            completed: Arc::new(std::sync::Mutex::new(Vec::new())),
-            input,
-            is_fixture_mode,
-        }
-    }
-
-    fn drain(&self, owner: &mut Owner) {
-        if let Ok(mut queue) = self.completed.lock() {
-            for (eff_id, rel) in queue.drain(..) {
-                let _ = owner.settle_matched_emergency_release(Some(eff_id), rel);
-            }
-        }
-    }
-
-    fn clear(&self) {
-        self.active_hold
-            .store(0, std::sync::atomic::Ordering::Release);
-    }
-
-    fn schedule(&self, effect_id: LogicalEffectId, duration_ms: u64) {
-        self.active_hold
-            .store(effect_id.0, std::sync::atomic::Ordering::Release);
-        let active = Arc::clone(&self.active_hold);
-        let completed = Arc::clone(&self.completed);
-        let input = Arc::clone(&self.input);
-        let is_fixture_mode = self.is_fixture_mode;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(duration_ms)).await;
-            if active
-                .compare_exchange(
-                    effect_id.0,
-                    0,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Acquire,
-                )
-                .is_err()
-            {
-                return;
-            }
-            let rel = if is_fixture_mode {
-                deskdive_core::ReleaseOutcome {
-                    held_after: 0,
-                    elapsed_ms: 0,
-                    error: None,
-                }
-            } else {
-                tokio::task::spawn_blocking(move || input.release_owned_holds())
-                    .await
-                    .unwrap_or_else(|e| deskdive_core::ReleaseOutcome {
-                        held_after: 1,
-                        elapsed_ms: 0,
-                        error: Some(format!("hold expiry release join failed: {e}")),
-                    })
-            };
-            if let Ok(mut queue) = completed.lock() {
-                queue.push((effect_id, rel));
-            }
-        });
-    }
-}
-
-impl Drop for HoldExpiryTracker {
-    fn drop(&mut self) {
-        if self
-            .active_hold
-            .swap(0, std::sync::atomic::Ordering::AcqRel)
-            != 0
-            && !self.is_fixture_mode
-        {
-            let _ = self.input.release_owned_holds();
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn apply_proposal_to_owner(
-    owner: &mut Owner,
-    memory: &mut Memory,
-    clock: &SessionClock,
-    ports: &PlatformPorts,
-    hud_handle: &HudHandle,
-    session_cancel: &Cancel,
-    takeover_rx: &mut TakeoverReceiver,
-    takeover_event: &mut Option<deskdive_core::TakeoverEvent>,
-    holds: &HoldExpiryTracker,
-    is_fixture_mode: bool,
-    has_observed_geometry: &mut bool,
-    source: ProposalSource,
+    ctx: &mut FlowCtx<'_>,
     proposal: deskdive_adapters::DecodedProposal,
-    effects_out: &mut Vec<SettledEffectReport>,
+    draft_key: Option<DraftKey>,
 ) -> Result<ToolResult, String> {
-    holds.drain(owner);
+    ctx.holds.drain(ctx.owner);
     let call_id = proposal.call_id;
-    let basis = owner.basis;
-    let latest_obs = owner.timeline.latest_observation().cloned();
-    let active_window = latest_obs.as_ref().and_then(|o| o.active_window.clone());
-
-    match proposal.payload {
-        DecodedPayload::Observe(query) => {
-            if is_fixture_mode {
-                return Ok(ToolResult {
-                    call_id,
-                    effect_id: None,
-                    ok: latest_obs.is_some(),
-                    summary: if latest_obs.is_some() {
-                        "observation delivered".to_string()
-                    } else {
-                        "no observation available".to_string()
-                    },
-                    disposition: None,
-                    observation: latest_obs,
-                });
-            }
-            let cap_req = CaptureRequest {
-                monitor_id: latest_obs.as_ref().map(|o| o.transform.monitor_id.clone()),
-                roi: query.roi,
-                max_size: None,
-                min_acquired_at_us: None,
-                include_image: true,
-            };
-            let obs = match ports.perception.capture(cap_req) {
-                CaptureOutcome::Ok(o) => {
-                    *has_observed_geometry = true;
-                    let cmds = owner.handle(OwnerEvent::ObservationArrived {
-                        observation: o,
-                        target_invalidated: false,
-                    });
-                    record_owner_timeline_cmds(&cmds, memory, clock)?;
-                    owner.timeline.latest_observation.clone()
-                }
-                CaptureOutcome::Failed { reason } => {
-                    return Ok(ToolResult {
-                        call_id,
-                        effect_id: None,
-                        ok: false,
-                        summary: reason.clone(),
-                        disposition: Some(EffectDisposition::Rejected { reason }),
-                        observation: None,
-                    });
-                }
-                CaptureOutcome::Unchanged { .. } => latest_obs,
-            };
-            Ok(ToolResult {
+    let basis = ctx.owner.basis;
+    let latest = ctx.owner.timeline.latest_observation();
+    let active_window = latest.and_then(|o| o.active_window.clone());
+    let expected_window = if matches!(&proposal.payload, DecodedPayload::Sequence(seq) if seq.foreground_pin)
+        && ctx.desktop.input().is_some()
+    {
+        let Some(window) = active_window.clone() else {
+            let reason =
+                "missing foreground active_window evidence for guarded workflow".to_string();
+            return Ok(ToolResult {
                 call_id,
                 effect_id: None,
-                ok: obs.is_some(),
-                summary: if obs.is_some() {
-                    "observation delivered".to_string()
-                } else {
-                    "no observation available".to_string()
-                },
-                disposition: None,
-                observation: obs,
-            })
-        }
-        DecodedPayload::Action(action) => {
-            let digest = format!("{action:?}");
-            let cmds = owner.handle(OwnerEvent::SubmitAction {
-                source,
-                basis,
-                request_id: None,
-                scope: None,
-                payload_digest: digest,
-                action,
-                post_action: proposal.post_action,
-                return_observation: proposal.return_observation,
-                active_window,
-                target_rect: None,
+                ok: false,
+                summary: reason.clone(),
+                disposition: Some(EffectDisposition::Rejected { reason }),
+                observation: None,
             });
-            settle_owner_commands(
-                owner,
-                memory,
-                clock,
-                ports,
-                hud_handle,
-                session_cancel,
-                takeover_rx,
-                takeover_event,
-                holds,
-                is_fixture_mode,
-                has_observed_geometry,
-                source,
-                call_id,
-                cmds,
-                latest_obs,
-                effects_out,
-            )
-            .await
-        }
-        DecodedPayload::Sequence(sequence) => {
-            let digest = format!("{sequence:?}");
-            let cmds = owner.handle(OwnerEvent::SubmitSequence {
-                source,
-                basis,
-                request_id: None,
-                scope: None,
-                payload_digest: digest,
-                sequence: sequence.clone(),
-                active_window,
-            });
-            let mut res = settle_owner_commands(
-                owner,
-                memory,
-                clock,
-                ports,
-                hud_handle,
-                session_cancel,
-                takeover_rx,
-                takeover_event,
-                holds,
-                is_fixture_mode,
-                has_observed_geometry,
-                source,
-                call_id,
-                cmds,
-                latest_obs,
-                effects_out,
-            )
-            .await?;
-            if let Some(last) = effects_out.last_mut()
-                && last.sequence.is_none()
-            {
-                last.sequence = Some(sequence);
-            }
-            if res.ok {
-                res.summary = "sequence settled".to_string();
-            }
-            Ok(res)
-        }
-        DecodedPayload::Semantic(semantic) => {
-            let digest = format!("{semantic:?}");
-            let cmds = owner.handle(OwnerEvent::SubmitSemantic {
-                source,
-                basis,
-                request_id: None,
-                scope: None,
-                payload_digest: digest,
-                semantic: semantic.clone(),
-                active_window,
-            });
-            let res = settle_owner_commands(
-                owner,
-                memory,
-                clock,
-                ports,
-                hud_handle,
-                session_cancel,
-                takeover_rx,
-                takeover_event,
-                holds,
-                is_fixture_mode,
-                has_observed_geometry,
-                source,
-                call_id,
-                cmds,
-                latest_obs,
-                effects_out,
-            )
-            .await?;
-            if let Some(last) = effects_out.last_mut()
-                && last.semantic.is_none()
-            {
-                last.semantic = Some(semantic);
-            }
-            Ok(res)
-        }
-    }
-}
-
-struct SettlementCtx<'a> {
-    owner: &'a mut Owner,
-    memory: &'a mut Memory,
-    clock: &'a SessionClock,
-    ports: &'a PlatformPorts,
-    holds: &'a HoldExpiryTracker,
-    is_fixture_mode: bool,
-    has_observed_geometry: &'a mut bool,
-}
-
-fn handle_settlement_followups(
-    ctx: &mut SettlementCtx<'_>,
-    effect_id: LogicalEffectId,
-    settle_cmds: &[OwnerCommand],
-    pending_hold: &mut Option<(LogicalEffectId, u64)>,
-    latest_obs: &mut Option<Observation>,
-) -> Result<bool, String> {
-    record_owner_timeline_cmds(settle_cmds, ctx.memory, ctx.clock)?;
-    let released = settle_cmds.contains(&OwnerCommand::EmergencyRelease);
-    if released {
-        ctx.holds.clear();
-        *pending_hold = None;
-        let rel = if ctx.is_fixture_mode {
-            deskdive_core::ReleaseOutcome {
-                held_after: 0,
-                elapsed_ms: 0,
-                error: None,
-            }
-        } else {
-            ctx.ports.input.emergency_release()
         };
-        let _ = ctx
+        Some(window)
+    } else {
+        None
+    };
+    if let (Some(key), DecodedPayload::Action(action)) = (draft_key, &proposal.payload) {
+        let stage_cmds = ctx.owner.handle(OwnerEvent::SpeculativeDraft {
+            source: ctx.source,
+            draft_key: key,
+            action: action.clone(),
+        });
+        if !stage_cmds.is_empty() {
+            return settle_owner_commands(ctx, call_id, stage_cmds, None).await;
+        }
+        if ctx
             .owner
-            .settle_matched_emergency_release(Some(effect_id), rel);
-    }
-    for cmd in settle_cmds {
-        if let OwnerCommand::RequestCapture(cap_req) = cmd
-            && !ctx.is_fixture_mode
-            && let CaptureOutcome::Ok(obs) = ctx.ports.perception.capture(cap_req.clone())
+            .action_stale_reason(key.epoch, ctx.session_cancel.is_cancelled())
+            .is_some()
         {
-            *ctx.has_observed_geometry = true;
-            let obs_cmds = ctx.owner.handle(OwnerEvent::ObservationArrived {
-                observation: obs,
-                target_invalidated: false,
+            let reason = "speculative draft invalidated before promotion".to_string();
+            return Ok(ToolResult {
+                call_id,
+                effect_id: None,
+                ok: false,
+                summary: reason.clone(),
+                disposition: Some(EffectDisposition::Rejected { reason }),
+                observation: None,
             });
-            record_owner_timeline_cmds(&obs_cmds, ctx.memory, ctx.clock)?;
-            *latest_obs = ctx.owner.timeline.latest_observation.clone();
         }
+        let cmds = ctx.owner.handle(OwnerEvent::PromoteDraft {
+            source: ctx.source,
+            draft_key: key,
+        });
+        return settle_owner_commands(ctx, call_id, cmds, None).await;
     }
-    Ok(released)
-}
-
-async fn recv_takeover_or_pending(rx: &mut TakeoverReceiver) -> deskdive_core::TakeoverEvent {
-    loop {
-        match rx.recv().await {
-            Ok(ev) => return ev,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending().await,
+    let event = match &proposal.payload {
+        DecodedPayload::Observe(query) => {
+            let req = CaptureRequest {
+                roi: query.roi,
+                max_size: query.max_size,
+                ..CaptureRequest::full(
+                    query
+                        .monitor_id
+                        .clone()
+                        .or_else(|| latest.map(|o| o.transform.monitor_id.clone())),
+                    query.include_image,
+                )
+            };
+            let (observation, disposition, summary) = match ctx.capture(req)? {
+                CaptureOutcome::Ok(obs) => (Some(obs), None, "observation delivered".into()),
+                CaptureOutcome::Unchanged { .. } => (
+                    ctx.owner.timeline.latest_observation().cloned(),
+                    None,
+                    "observation unchanged".into(),
+                ),
+                CaptureOutcome::Failed { reason } => (
+                    None,
+                    Some(EffectDisposition::Rejected {
+                        reason: reason.clone(),
+                    }),
+                    reason,
+                ),
+            };
+            return Ok(ToolResult {
+                call_id,
+                effect_id: None,
+                ok: observation.is_some(),
+                summary,
+                disposition,
+                observation,
+            });
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn settle_owner_commands(
-    owner: &mut Owner,
-    memory: &mut Memory,
-    clock: &SessionClock,
-    ports: &PlatformPorts,
-    hud_handle: &HudHandle,
-    session_cancel: &Cancel,
-    takeover_rx: &mut TakeoverReceiver,
-    takeover_event: &mut Option<deskdive_core::TakeoverEvent>,
-    holds: &HoldExpiryTracker,
-    is_fixture_mode: bool,
-    has_observed_geometry: &mut bool,
-    source: ProposalSource,
-    call_id: String,
-    cmds: Vec<OwnerCommand>,
-    mut latest_obs: Option<Observation>,
-    effects_out: &mut Vec<SettledEffectReport>,
-) -> Result<ToolResult, String> {
-    record_owner_timeline_cmds(&cmds, memory, clock)?;
-    let mut effect_id_opt: Option<LogicalEffectId> = None;
-    let mut pending_hold: Option<(LogicalEffectId, u64)> = None;
-    let mut ok = true;
-    let mut summary = "settled".to_string();
-    let mut disposition = EffectDisposition::Applied;
-
-    for cmd in cmds {
-        match cmd {
-            OwnerCommand::DispatchInput { effect_id, cmd } => {
-                effect_id_opt = Some(effect_id);
-                if cmd.action.is_safety_release() {
-                    holds.clear();
-                }
-                let hold_duration_ms = match cmd.action {
-                    Action::Hold { duration_ms, .. } => Some(duration_ms),
-                    _ => None,
-                };
-                let frame_to_action_ms = latest_obs
-                    .as_ref()
-                    .map(|o| clock.now_us().saturating_sub(o.acquired.mono_us) / 1000);
-                let outcome = if is_fixture_mode {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
-                } else {
-                    ports.input.inject(cmd.clone())
-                };
-                let settle_cmds = owner.handle(OwnerEvent::InputSettled {
-                    effect_id,
-                    outcome: outcome.clone(),
-                });
-                let released = handle_settlement_followups(
-                    &mut SettlementCtx {
-                        owner,
-                        memory,
-                        clock,
-                        ports,
-                        holds,
-                        is_fixture_mode,
-                        has_observed_geometry,
-                    },
-                    effect_id,
-                    &settle_cmds,
-                    &mut pending_hold,
-                    &mut latest_obs,
-                )?;
-                if cmd.action.is_safety_release() {
-                    pending_hold = None;
-                } else if !released
-                    && matches!(outcome, InputOutcome::Applied { .. })
-                    && let Some(ms) = hold_duration_ms
-                {
-                    pending_hold = Some((effect_id, ms));
-                }
-                let eff_disp = match &outcome {
-                    InputOutcome::Applied { .. } => EffectDisposition::Applied,
-                    InputOutcome::Partial {
-                        submitted,
-                        expected,
-                        reason,
-                    } => {
-                        ok = false;
-                        summary = reason.clone();
-                        EffectDisposition::AppliedUnverified {
-                            reason: format!("partial({submitted}/{expected}): {reason}"),
-                        }
-                    }
-                    InputOutcome::Uncertain { reason } => {
-                        ok = false;
-                        summary = reason.clone();
-                        EffectDisposition::AppliedUnverified {
-                            reason: reason.clone(),
-                        }
-                    }
-                    InputOutcome::Rejected { reason }
-                    | InputOutcome::UnsupportedWayland { reason } => {
-                        ok = false;
-                        summary = reason.clone();
-                        EffectDisposition::Rejected {
-                            reason: reason.clone(),
-                        }
-                    }
-                };
-                disposition = eff_disp.clone();
-                emit_effect(&EffectEvent {
-                    proposal_source: source,
-                    effect_id,
-                    frame_to_action_ms,
-                    takeover_latency_ms: None,
-                    disposition: &eff_disp,
-                });
-                effects_out.push(SettledEffectReport {
-                    effect_id: effect_id.0,
-                    source,
-                    disposition: eff_disp,
-                    kind: "dispatch_input".to_string(),
-                    action: Some(cmd.action),
-                    sequence: None,
-                    semantic: None,
-                });
-                if !matches!(outcome, InputOutcome::Applied { .. }) {
-                    break;
+        DecodedPayload::Action(action) => OwnerEvent::SubmitAction {
+            source: ctx.source,
+            basis,
+            request_id: None,
+            scope: None,
+            payload_digest: format!("{action:?}"),
+            action: action.clone(),
+            post_action: proposal.post_action,
+            return_observation: proposal.return_observation,
+            active_window,
+            target_rect: None,
+        },
+        DecodedPayload::Sequence(sequence) => OwnerEvent::SubmitSequence {
+            source: ctx.source,
+            basis,
+            request_id: None,
+            scope: None,
+            payload_digest: format!("{sequence:?}"),
+            sequence: sequence.clone(),
+            active_window,
+        },
+        DecodedPayload::Semantic(semantic) => OwnerEvent::SubmitSemantic {
+            source: ctx.source,
+            basis,
+            request_id: None,
+            scope: None,
+            payload_digest: format!("{semantic:?}"),
+            semantic: semantic.clone(),
+            active_window,
+        },
+    };
+    let cmds = ctx.owner.handle(event);
+    let start = ctx.effects_out.len();
+    let mut result = settle_owner_commands(ctx, call_id, cmds, expected_window.as_ref()).await?;
+    if let Some(last) = ctx.effects_out[start..].last_mut() {
+        match proposal.payload {
+            DecodedPayload::Sequence(sequence) => {
+                last.sequence = Some(sequence);
+                if result.ok {
+                    result.summary = "sequence settled".into();
                 }
             }
-            OwnerCommand::DispatchSemantic { effect_id, action } => {
-                effect_id_opt = Some(effect_id);
-                let outcome = if is_fixture_mode {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
-                } else {
-                    let sem = ports.perception.semantics(SemanticsRequest {
-                        task_reference: None,
-                        target: None,
-                        max_candidates: 48,
-                        timeout_ms: 800,
-                    });
-                    if let Some(err) = sem.error {
-                        InputOutcome::Rejected { reason: err }
-                    } else {
-                        InputOutcome::Applied {
-                            partial_count: None,
-                        }
-                    }
-                };
-                let settle_cmds = owner.handle(OwnerEvent::InputSettled {
-                    effect_id,
-                    outcome: outcome.clone(),
-                });
-                let _ = handle_settlement_followups(
-                    &mut SettlementCtx {
-                        owner,
-                        memory,
-                        clock,
-                        ports,
-                        holds,
-                        is_fixture_mode,
-                        has_observed_geometry,
-                    },
-                    effect_id,
-                    &settle_cmds,
-                    &mut pending_hold,
-                    &mut latest_obs,
-                )?;
-                let eff_disp = match &outcome {
-                    InputOutcome::Applied { .. } => EffectDisposition::Applied,
-                    InputOutcome::Partial {
-                        submitted,
-                        expected,
-                        reason,
-                    } => {
-                        ok = false;
-                        summary = reason.clone();
-                        EffectDisposition::AppliedUnverified {
-                            reason: format!("partial({submitted}/{expected}): {reason}"),
-                        }
-                    }
-                    InputOutcome::Uncertain { reason } => {
-                        ok = false;
-                        summary = reason.clone();
-                        EffectDisposition::AppliedUnverified {
-                            reason: reason.clone(),
-                        }
-                    }
-                    InputOutcome::Rejected { reason }
-                    | InputOutcome::UnsupportedWayland { reason } => {
-                        ok = false;
-                        summary = reason.clone();
-                        EffectDisposition::Rejected {
-                            reason: reason.clone(),
-                        }
-                    }
-                };
-                disposition = eff_disp.clone();
-                emit_effect(&EffectEvent {
-                    proposal_source: source,
-                    effect_id,
-                    frame_to_action_ms: Some(0),
-                    takeover_latency_ms: None,
-                    disposition: &eff_disp,
-                });
-                effects_out.push(SettledEffectReport {
-                    effect_id: effect_id.0,
-                    source,
-                    disposition: eff_disp,
-                    kind: "dispatch_semantic".to_string(),
-                    action: None,
-                    sequence: None,
-                    semantic: Some(action),
-                });
-                if !matches!(outcome, InputOutcome::Applied { .. }) {
-                    break;
-                }
-            }
-            OwnerCommand::PreviewAction { effect_id, action } => {
-                effect_id_opt = Some(effect_id);
-                summary = "previewed (Plan/Guide mode, zero input injected)".to_string();
-                emit_effect(&EffectEvent {
-                    proposal_source: source,
-                    effect_id,
-                    frame_to_action_ms: Some(0),
-                    takeover_latency_ms: None,
-                    disposition: &EffectDisposition::Applied,
-                });
-                effects_out.push(SettledEffectReport {
-                    effect_id: effect_id.0,
-                    source,
-                    disposition: EffectDisposition::Applied,
-                    kind: "preview_action".to_string(),
-                    action: Some(action),
-                    sequence: None,
-                    semantic: None,
-                });
-            }
-            OwnerCommand::RenderOverlay { effect_id, shapes } => {
-                effect_id_opt = Some(effect_id);
-                let shapes_empty = shapes.is_empty();
-                let vt_opt = if *has_observed_geometry {
-                    latest_obs.as_ref().map(|o| o.transform.clone())
-                } else {
-                    None
-                }
-                .or_else(|| {
-                    shapes_empty.then(|| ViewportTransform {
-                        monitor_id: String::new(),
-                        virtual_x: 0,
-                        virtual_y: 0,
-                        width: 1,
-                        height: 1,
-                        scale_factor: 1.0,
-                    })
-                });
-                let mut hit_takeover = None;
-                if let Some(vt) = vt_opt {
-                    let receipt = if is_fixture_mode {
-                        hud_handle
-                            .render_shapes_async(vt, shapes.clone(), session_cancel)
-                            .await
-                    } else {
-                        tokio::select! {
-                            biased;
-                            _ = session_cancel.cancelled() => OverlayRenderReceipt {
-                                presented: false,
-                                error: Some("HUD present cancelled".into()),
-                            },
-                            ev = recv_takeover_or_pending(takeover_rx) => {
-                                hit_takeover = Some(ev);
-                                OverlayRenderReceipt::default()
-                            }
-                            r = hud_handle.render_shapes_async(vt, shapes.clone(), session_cancel) => r,
-                        }
-                    };
-                    let mut takeover_latency_ms = None;
-                    let (outcome, stop_batch) = if let Some(ev) = hit_takeover {
-                        let t_start = Instant::now();
-                        holds.clear();
-                        pending_hold = None;
-                        let release = ports.input.emergency_release();
-                        let reason = format!("physical takeover via {:?}", ev.source);
-                        let settled_cmds = owner.handle(OwnerEvent::InputSettled {
-                            effect_id,
-                            outcome: InputOutcome::Rejected {
-                                reason: reason.clone(),
-                            },
-                        });
-                        record_owner_timeline_cmds(&settled_cmds, memory, clock)?;
-                        let t_cmds = owner.handle(OwnerEvent::PhysicalTakeover {
-                            mono_us: ev.mono_us,
-                            source: ev.source,
-                        });
-                        record_owner_timeline_cmds(&t_cmds, memory, clock)?;
-                        let r_cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                        record_owner_timeline_cmds(&r_cmds, memory, clock)?;
-                        takeover_latency_ms =
-                            Some(u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX));
-                        *takeover_event = Some(ev);
-                        ok = false;
-                        summary = reason.clone();
-                        disposition = EffectDisposition::Rejected { reason };
-                        (None, true)
-                    } else {
-                        let out = overlay_receipt_to_outcome(shapes_empty, &receipt);
-                        let stop = !matches!(out, InputOutcome::Applied { .. });
-                        (Some(out), stop)
-                    };
-                    if let Some(outcome) = outcome {
-                        let settled_cmds = owner.handle(OwnerEvent::InputSettled {
-                            effect_id,
-                            outcome: outcome.clone(),
-                        });
-                        let _ = handle_settlement_followups(
-                            &mut SettlementCtx {
-                                owner,
-                                memory,
-                                clock,
-                                ports,
-                                holds,
-                                is_fixture_mode,
-                                has_observed_geometry,
-                            },
-                            effect_id,
-                            &settled_cmds,
-                            &mut pending_hold,
-                            &mut latest_obs,
-                        )?;
-                        match outcome {
-                            InputOutcome::Applied { .. } => {
-                                summary =
-                                    format!("rendered {} guidance overlay shapes", shapes.len());
-                                disposition = EffectDisposition::Applied;
-                            }
-                            InputOutcome::Uncertain { reason } => {
-                                ok = false;
-                                summary = format!(
-                                    "overlay unverified ({} shapes): {reason}",
-                                    shapes.len()
-                                );
-                                disposition = EffectDisposition::AppliedUnverified { reason };
-                            }
-                            _ => {}
-                        }
-                    }
-                    emit_effect(&EffectEvent {
-                        proposal_source: source,
-                        effect_id,
-                        frame_to_action_ms: Some(0),
-                        takeover_latency_ms,
-                        disposition: &disposition,
-                    });
-                    effects_out.push(SettledEffectReport {
-                        effect_id: effect_id.0,
-                        source,
-                        disposition: disposition.clone(),
-                        kind: "render_overlay".to_string(),
-                        action: Some(Action::Annotate { shapes }),
-                        sequence: None,
-                        semantic: None,
-                    });
-                    if stop_batch {
-                        break;
-                    }
-                } else {
-                    let reason = "no observed display geometry for overlay".to_string();
-                    let settled_cmds = owner.handle(OwnerEvent::InputSettled {
-                        effect_id,
-                        outcome: InputOutcome::Uncertain {
-                            reason: reason.clone(),
-                        },
-                    });
-                    let _ = handle_settlement_followups(
-                        &mut SettlementCtx {
-                            owner,
-                            memory,
-                            clock,
-                            ports,
-                            holds,
-                            is_fixture_mode,
-                            has_observed_geometry,
-                        },
-                        effect_id,
-                        &settled_cmds,
-                        &mut pending_hold,
-                        &mut latest_obs,
-                    )?;
-                    ok = false;
-                    summary = format!("overlay unverified ({} shapes): {reason}", shapes.len());
-                    disposition = EffectDisposition::AppliedUnverified { reason };
-                    emit_effect(&EffectEvent {
-                        proposal_source: source,
-                        effect_id,
-                        frame_to_action_ms: Some(0),
-                        takeover_latency_ms: None,
-                        disposition: &disposition,
-                    });
-                    effects_out.push(SettledEffectReport {
-                        effect_id: effect_id.0,
-                        source,
-                        disposition: disposition.clone(),
-                        kind: "render_overlay".to_string(),
-                        action: Some(Action::Annotate { shapes }),
-                        sequence: None,
-                        semantic: None,
-                    });
-                    break;
-                };
-            }
-            OwnerCommand::RequestCapture(cap_req) => {
-                if !is_fixture_mode
-                    && let CaptureOutcome::Ok(obs) = ports.perception.capture(cap_req)
-                {
-                    *has_observed_geometry = true;
-                    let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-                        observation: obs,
-                        target_invalidated: false,
-                    });
-                    record_owner_timeline_cmds(&obs_cmds, memory, clock)?;
-                    latest_obs = owner.timeline.latest_observation.clone();
-                }
-            }
-            OwnerCommand::EmergencyRelease => {
-                holds.clear();
-                pending_hold = None;
-                if !is_fixture_mode {
-                    let _ = ports.input.emergency_release();
-                }
-            }
-            OwnerCommand::RejectProposal { reject, .. } => {
-                ok = false;
-                summary = reject.to_string();
-                disposition = EffectDisposition::Rejected {
-                    reason: summary.clone(),
-                };
-            }
+            DecodedPayload::Semantic(semantic) => last.semantic = Some(semantic),
             _ => {}
         }
     }
+    Ok(result)
+}
 
-    if let Some((eff, ms)) = pending_hold
-        && owner.press_edge == deskdive_core::PressEdgeState::Held
-        && owner.active_press_effect() == Some(eff)
-    {
-        holds.schedule(eff, ms);
+async fn recv_takeover_or_pending(
+    rx: &mut Option<TakeoverReceiver>,
+) -> deskdive_core::TakeoverEvent {
+    if let Some(rx) = rx {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => return ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+    std::future::pending().await
+}
+
+impl FlowCtx<'_> {
+    fn takeover(&mut self, ev: deskdive_core::TakeoverEvent) -> Result<(), String> {
+        self.session_cancel.cancel();
+        let res = self.event(OwnerEvent::PhysicalTakeover {
+            mono_us: ev.mono_us,
+            source: ev.source,
+        });
+        self.hud_handle.clear();
+        let desktop = self.desktop.clone();
+        std::thread::Builder::new()
+            .name("deskdive-cap-release".into())
+            .spawn(move || desktop.release_resources())
+            .ok();
+        res
     }
 
+    fn event(&mut self, event: OwnerEvent) -> Result<(), String> {
+        let cmds = self.owner.handle(event);
+        if cmds.contains(&OwnerCommand::EmergencyRelease) {
+            let press = self.owner.active_press_effect();
+            self.owner
+                .settle_matched_emergency_release(press, self.holds.emergency_release());
+        }
+        record_owner_timeline_cmds(&cmds, self.memory, self.clock)
+    }
+
+    async fn send_proposals(
+        &mut self,
+        source: ProposalSource,
+        proposals: Vec<deskdive_adapters::DecodedProposal>,
+        feed: &deskdive_core::DuplexFeedSender,
+    ) -> Result<(), String> {
+        self.source = source;
+        for proposal in proposals {
+            if self.session_cancel.is_cancelled() {
+                break;
+            }
+            let result = apply_proposal_to_owner(self, proposal, None).await?;
+            if self.session_cancel.is_cancelled() {
+                break;
+            }
+            let _ = feed.send(DuplexFeedItem::ToolResult(result)).await;
+        }
+        Ok(())
+    }
+
+    fn capture(&mut self, req: CaptureRequest) -> Result<CaptureOutcome, String> {
+        let req = match self.desktop {
+            Desktop::Live { .. } => with_frame_age_limit(req, self.clock.now_us()),
+            Desktop::Imported(_) => req,
+        };
+        let outcome = record_capture(
+            self.owner,
+            self.memory,
+            self.clock,
+            self.desktop.capture(req),
+        )?;
+        if let CaptureOutcome::Ok(obs) = &outcome {
+            self.has_observed_geometry = true;
+            if self.desktop.input().is_some() {
+                emit_frame(obs, f64::from(!obs.changed_tiles.is_empty()), None);
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn render(
+        &mut self,
+        shapes: &[OverlayShape],
+    ) -> Result<(InputOutcome, Option<u64>), String> {
+        let view = self
+            .owner
+            .timeline
+            .latest_observation()
+            .filter(|_| self.has_observed_geometry || shapes.is_empty());
+        let Some(obs) = view else {
+            return Ok((
+                InputOutcome::Uncertain {
+                    reason: "no observed display geometry for overlay".into(),
+                },
+                None,
+            ));
+        };
+        let receipt = tokio::select! {
+            biased;
+            ev = recv_takeover_or_pending(&mut self.takeover_rx) => {
+                let start = Instant::now();
+                self.takeover(ev)?;
+                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Ok((InputOutcome::CancelledBeforeSubmit, Some(elapsed)));
+            }
+            r = self.hud_handle.render_shapes_async(obs.transform.clone(), shapes.to_vec(), self.session_cancel) => r,
+        };
+        Ok((
+            overlay_receipt_to_outcome(shapes.is_empty(), &receipt),
+            None,
+        ))
+    }
+}
+
+async fn settle_owner_commands(
+    ctx: &mut FlowCtx<'_>,
+    call_id: String,
+    cmds: Vec<OwnerCommand>,
+    expected_window: Option<&ActiveWindowInfo>,
+) -> Result<ToolResult, String> {
+    let mut flow = OwnerFlow::plan(cmds, ctx.owner.basis.epoch, ctx.owner);
+    let mut summary = "settled".to_string();
+    while let Some(step) = flow.next() {
+        let mut timings = (Some(0), None);
+        let outcome = match step {
+            ExecStep::Record(kind) => {
+                record_owner_timeline_cmds(
+                    &[OwnerCommand::RecordTimeline(kind)],
+                    ctx.memory,
+                    ctx.clock,
+                )?;
+                continue;
+            }
+            ExecStep::Capture(req) => {
+                ctx.capture(req)?;
+                continue;
+            }
+            ExecStep::Release(expected) => {
+                ctx.owner
+                    .settle_matched_emergency_release(expected, ctx.holds.emergency_release());
+                continue;
+            }
+            ExecStep::Cancel | ExecStep::Halt => {
+                ctx.session_cancel.cancel();
+                ctx.desktop.release_resources();
+                ctx.hud_handle.clear();
+                continue;
+            }
+            ExecStep::Reject(reject) => {
+                let reason = if ctx.native_wayland
+                    && reject == deskdive_core::OwnerReject::UnsupportedForegroundPin
+                {
+                    "workflow foreground pinning is unsupported on native Wayland".into()
+                } else {
+                    reject.to_string()
+                };
+                summary.clone_from(&reason);
+                flow.disposition = EffectDisposition::Rejected { reason };
+                continue;
+            }
+            ExecStep::Preview(_) => {
+                summary = "previewed (Plan/Guide mode, zero input injected)".into();
+                None
+            }
+            _ if flow.stale(ctx.owner, ctx.session_cancel.is_cancelled()) => {
+                Some(InputOutcome::CancelledBeforeSubmit)
+            }
+            ExecStep::Inject(ref cmd) => {
+                timings.0 = ctx
+                    .owner
+                    .timeline
+                    .latest_observation()
+                    .map(|o| ctx.clock.now_us().saturating_sub(o.acquired.mono_us) / 1000);
+                Some(if !ctx.has_observed_geometry {
+                    InputOutcome::Rejected {
+                        reason: "no observed display geometry; capture unavailable".into(),
+                    }
+                } else if cmd.foreground_pin
+                    && ctx.desktop.input().is_some()
+                    && !foreground_window_matches(ctx.desktop, expected_window).await
+                {
+                    InputOutcome::Rejected {
+                        reason: "foreground window pin lost".into(),
+                    }
+                } else if ctx.session_cancel.is_cancelled() {
+                    InputOutcome::CancelledBeforeSubmit
+                } else {
+                    ctx.holds.inject(cmd.clone(), || {})
+                })
+            }
+            ExecStep::Semantic(ref action) => Some(tokio::task::block_in_place(|| {
+                OwnerFlow::semantic_outcome(ctx.desktop, action)
+            })),
+            ExecStep::Overlay(ref shapes) => {
+                let (result, latency) = ctx.render(shapes).await?;
+                timings.1 = latency;
+                Some(result)
+            }
+        };
+        if let Some(outcome) = outcome {
+            flow.settle(ctx.owner, &step, outcome, ctx.session_cancel.is_cancelled());
+            ctx.holds.drain(ctx.owner);
+        }
+        if let ExecStep::Overlay(shapes) = &step {
+            summary = match &flow.reason {
+                Some(reason) => format!("overlay unverified ({} shapes): {reason}", shapes.len()),
+                None => format!("rendered {} guidance overlay shapes", shapes.len()),
+            };
+        } else if let Some(reason) = &flow.reason {
+            summary.clone_from(reason);
+        }
+        if let Some(id) = flow.effect_id {
+            ctx.record_effect(id, flow.disposition.clone(), timings, step);
+        }
+    }
     Ok(ToolResult {
         call_id,
-        effect_id: effect_id_opt,
-        ok,
+        effect_id: flow.effect_id,
+        ok: flow.reason.is_none(),
         summary,
-        disposition: Some(disposition),
-        observation: latest_obs,
+        disposition: Some(flow.disposition),
+        observation: ctx.owner.timeline.latest_observation().cloned(),
     })
 }
 
@@ -1961,61 +1761,50 @@ fn accumulate_usage(total: &mut TurnUsage, delta: TurnUsage) {
     }
 }
 
-async fn halt_duplex_on_takeover(
-    audio_ctrl: Option<&Arc<AudioPipelineController>>,
-    brain_cancel: &mut Option<Cancel>,
-    duplex_caps: &DuplexCapabilities,
-    feed_tx: &deskdive_core::DuplexFeedSender,
-    duplex_cancel: &Cancel,
-) {
-    if let Some(ctrl) = audio_ctrl {
+async fn interrupt_duplex(
+    audio: Option<&AudioPipelineController>,
+    remote_truncate: bool,
+    feed: &deskdive_core::DuplexFeedSender,
+    shutdown: Option<(Option<Cancel>, &Cancel)>,
+) -> Option<deskdive_core::PlaybackCursor> {
+    let cursor = audio.map(|ctrl| {
         ctrl.halt_playback();
-    }
-    if let Some(bc) = brain_cancel.take() {
-        bc.cancel();
-    }
-    let audio_end_ms = audio_ctrl.and_then(|ctrl| {
-        let cursor = ctrl.playback_cursor();
-        (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
-            .then_some(cursor.played_ms)
+        ctrl.playback_cursor()
     });
-    let _ = tokio::time::timeout(
-        Duration::from_millis(200),
-        feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt {
-            audio_end_ms,
-        })),
-    )
-    .await;
-    let _ = tokio::time::timeout(
-        Duration::from_millis(200),
-        feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)),
-    )
-    .await;
-    duplex_cancel.cancel();
+    let audio_end_ms = cursor
+        .filter(|p| remote_truncate && p.position_source != PositionSource::Unknown)
+        .map(|p| p.played_ms);
+    let send = |control| {
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            feed.send(DuplexFeedItem::Control(control)),
+        )
+    };
+    if let Some((Some(cancel), _)) = &shutdown {
+        cancel.cancel();
+    }
+    let _ = send(DuplexControl::Interrupt { audio_end_ms }).await;
+    if let Some((_, duplex)) = shutdown {
+        let _ = send(DuplexControl::Close).await;
+        duplex.cancel();
+    }
+    cursor
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_duplex_session(
-    resolved: &ResolvedConfig,
-    owner: &mut Owner,
-    memory: &mut Memory,
-    clock: &SessionClock,
-    cli_codec: Option<CodecArg>,
-    codec: &CodecBackend,
-    ports: &PlatformPorts,
-    takeover_rx: &mut TakeoverReceiver,
-    hud_handle: &HudHandle,
-    session_cancel: &Cancel,
-    is_fixture_mode: bool,
-    mut has_observed_geometry: bool,
-    mode: ExecutionMode,
-    topology_name: &str,
-    locale: Option<String>,
-    native_wayland: bool,
-    hud: EffectiveHud,
-    prompt: String,
-    max_turns: usize,
-) -> Result<RunReport, String> {
+async fn execute_duplex_session(ctx: SessionCtx<'_>) -> Result<RunReport, String> {
+    let SessionCtx {
+        resolved,
+        decider,
+        mut flow,
+        cli_codec,
+        ports,
+        mut report,
+        prompt,
+        max_turns,
+    } = ctx;
+    let clock = flow.clock;
+    let session_cancel = flow.session_cancel;
+    let is_fixture_mode = ports.is_none();
     let (duplex_route, brain_route) = match &resolved.routes.topology {
         Topology::FullDuplex { duplex } => (duplex, None),
         Topology::Hybrid { duplex, brain } => (duplex, Some(brain)),
@@ -2033,56 +1822,21 @@ async fn execute_duplex_session(
                 duplex_route.provider
             )
         })?;
-    let brain_provider = match brain_route {
-        Some(br) => Some(
-            resolved
-                .providers
-                .get(&br.provider)
-                .ok_or_else(|| format!("missing resolved brain provider `{}`", br.provider))?,
-        ),
-        None => None,
-    };
-
+    let codec = codec_for(cli_codec, duplex_provider);
     let initial_backend =
         DuplexBackend::from_resolved(duplex_provider, resolved.model_timeout_secs)?;
     let duplex_caps = initial_backend.capabilities();
 
-    let (audio_handles, audio_ctrl): (
-        Option<deskdive_core::AudioHandles>,
-        Option<Arc<AudioPipelineController>>,
-    ) = if is_fixture_mode {
-        (None, None)
-    } else {
-        match ports.audio.open_duplex(AudioConfig {
-            mic_rate_hz: duplex_caps.audio_in_hz,
-            speaker_rate_hz: duplex_caps.audio_out_hz,
-            channels: 1,
-            enable_world_loopback: true,
-        }) {
-            Ok(h) => (Some(h), ports.audio_controller()),
-            Err(err) => {
-                tracing::warn!(
-                    target: "deskdive::audio",
-                    error = %err,
-                    "duplex audio device unavailable; running duplex session without live audio hardware"
-                );
-                (None, None)
-            }
-        }
-    };
-
-    let echo_cancellation = audio_handles
-        .map(|h| h.echo_cancellation)
-        .unwrap_or_else(|| {
-            if is_fixture_mode {
-                EchoCancellation::Unavailable
-            } else {
-                ports.audio.echo_cancellation()
-            }
-        });
+    let audio_ctrl = ports
+        .map(|p| open_audio(p, duplex_caps.audio_in_hz, duplex_caps.audio_out_hz))
+        .transpose()?
+        .flatten();
+    let echo_cancellation = ports.map_or(EchoCancellation::Unavailable, |p| {
+        p.audio.echo_cancellation()
+    });
     let audio_devices_label = if is_fixture_mode {
         "headless-fixture"
-    } else if audio_handles.is_some() {
+    } else if audio_ctrl.is_some() {
         "duplex-native"
     } else {
         "audio-unavailable"
@@ -2095,7 +1849,7 @@ async fn execute_duplex_session(
 
     emit_session_header(&SessionHeaderEvent {
         build_revision: env!("CARGO_PKG_VERSION"),
-        effective_routes: topology_name,
+        effective_routes: &report.topology,
         audio_devices: audio_devices_label,
         echo_cancellation,
         transport_type,
@@ -2106,21 +1860,25 @@ async fn execute_duplex_session(
     let mut duplex_cancel = Cancel::new();
     let mut duplex_task = tokio::spawn(initial_backend.run(feed_rx, out_tx, duplex_cancel.clone()));
 
-    let mut sys_text =
-        format!("You are DeskDive desktop control agent running in `{mode:?}` mode.");
-    if let Some(loc) = &locale {
-        sys_text.push_str(&format!(" Respond in operator locale `{loc}`."));
-    }
+    let mut sys_text = system_prompt(report.mode, report.locale.as_deref());
     if brain_route.is_some() {
         sys_text.push_str(
             " You are the fast Hybrid Duplex route; call `delegate_to_brain` when deep multi-step visual reasoning is needed.",
         );
     }
 
-    if let Some(obs) = owner.timeline.latest_observation().cloned() {
+    let mut summary = format!("{sys_text}\nTask: {prompt}");
+    if let Some(advice) =
+        request_advisory_decider(decider.as_ref(), &flow, &prompt, &mut report.usage).await
+    {
+        summary.push('\n');
+        summary.push_str(&advice);
+    }
+    if let Some(obs) = flow.owner.timeline.latest_observation().cloned() {
         let _ = feed_tx.send(DuplexFeedItem::Observation(obs)).await;
     }
-    let initial_app = owner
+    let initial_app = flow
+        .owner
         .timeline
         .latest_observation()
         .and_then(|o| o.active_window.as_ref())
@@ -2128,18 +1886,11 @@ async fn execute_duplex_session(
     let _ = feed_tx
         .send(DuplexFeedItem::SemanticDiff {
             app_id: initial_app,
-            summary: format!("{sys_text}\nTask: {prompt}"),
+            summary,
             mono_us: clock.now_us(),
         })
         .await;
 
-    let mut effects_out = Vec::new();
-    let holds = HoldExpiryTracker::new(Arc::clone(&ports.input), is_fixture_mode);
-    let mut final_text = String::new();
-    let mut final_speech = String::new();
-    let mut final_reasoning = String::new();
-    let mut total_usage = TurnUsage::default();
-    let mut turns_executed = 0usize;
     let mut turn_had_tool_call = false;
     let mut reconnects = 0u32;
     let mut resumption_handle: Option<String> = None;
@@ -2166,6 +1917,7 @@ async fn execute_duplex_session(
     let mut duplex_finished = false;
     let mut out_closed = false;
     let mut closing_sent = false;
+    let mut voice_stops = deskdive_core::VoiceStopLedger::default();
     let mut capture_rx: Option<tokio::sync::oneshot::Receiver<CaptureOutcome>> = None;
     let mut capture_backoff_until: Option<Instant> = None;
 
@@ -2177,67 +1929,28 @@ async fn execute_duplex_session(
         tokio::select! {
             biased;
             _ = session_cancel.cancelled() => {
-                let release = ports.input.emergency_release();
-                if let Some(ctrl) = &audio_ctrl {
-                    ctrl.halt_playback();
-                }
-                if let Some(bc) = brain_cancel.take() {
-                    bc.cancel();
-                }
-
-                let audio_end_ms = audio_ctrl.as_ref().and_then(|ctrl| {
-                    let cursor = ctrl.playback_cursor();
-                    (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
-                        .then_some(cursor.played_ms)
-                });
-                let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt { audio_end_ms })).await;
-                let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
-                duplex_cancel.cancel();
-
-                let cmds = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                record_owner_timeline_cmds(&cmds, memory, clock)?;
+                let press = flow.owner.active_press_effect();
+                flow.owner.settle_matched_emergency_release(press, flow.holds.emergency_release());
                 break;
             }
-            takeover_res = takeover_rx.recv(), if !is_fixture_mode => {
-                if let Ok(ev) = takeover_res {
-                    let t_start = Instant::now();
-                    let release = ports.input.emergency_release();
-                    if let Some(ctrl) = &audio_ctrl {
-                        ctrl.halt_playback();
-                    }
-                    if let Some(bc) = brain_cancel.take() {
-                        bc.cancel();
-                    }
-
-                    let audio_end_ms = audio_ctrl.as_ref().and_then(|ctrl| {
-                        let cursor = ctrl.playback_cursor();
-                        (duplex_caps.remote_truncate && cursor.position_source != PositionSource::Unknown)
-                            .then_some(cursor.played_ms)
-                    });
-                    let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Interrupt { audio_end_ms })).await;
-                    let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
-                    duplex_cancel.cancel();
-
-                    let cmds1 = owner.handle(OwnerEvent::PhysicalTakeover {
-                        mono_us: ev.mono_us,
-                        source: ev.source,
-                    });
-                    record_owner_timeline_cmds(&cmds1, memory, clock)?;
-                    let cmds2 = owner.handle(OwnerEvent::EmergencyReleaseComplete(release));
-                    record_owner_timeline_cmds(&cmds2, memory, clock)?;
-
-                    let lat_ms = u64::try_from(t_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            ev = recv_takeover_or_pending(&mut flow.takeover_rx) => {
+                let start = Instant::now();
+                let source = ev.source;
+                flow.takeover(ev)?;
+                if telemetry_enabled() {
                     emit_effect(&EffectEvent {
                         proposal_source: ProposalSource::Cli,
                         effect_id: LogicalEffectId(0),
                         frame_to_action_ms: None,
-                        takeover_latency_ms: Some(lat_ms),
+                        takeover_latency_ms: Some(
+                            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        ),
                         disposition: &EffectDisposition::Rejected {
-                            reason: format!("physical takeover via {:?}", ev.source),
+                            reason: format!("physical takeover via {source:?}"),
                         },
                     });
-                    break;
                 }
+                break;
             }
             _ = audio_tick.tick(), if audio_ctrl.is_some() => {
                 if let Some(ctrl) = &audio_ctrl {
@@ -2247,53 +1960,43 @@ async fn execute_duplex_session(
                             first_audio_out_recorded = false;
                             if playback_active {
                                 let barge_started = Instant::now();
-                                ctrl.halt_playback();
                                 playback_active = false;
-                                let cursor = ctrl.playback_cursor();
-                                let audio_end_ms = (duplex_caps.remote_truncate
-                                    && cursor.position_source != PositionSource::Unknown)
-                                    .then_some(cursor.played_ms);
-                                let _ = feed_tx
-                                    .send(DuplexFeedItem::Control(DuplexControl::Interrupt {
-                                        audio_end_ms,
-                                    }))
-                                    .await;
+                                let cursor = interrupt_duplex(Some(ctrl), duplex_caps.remote_truncate, &feed_tx, None)
+                                    .await.expect("active playback has a cursor");
                                 let silence_ms = u64::try_from(barge_started.elapsed().as_millis())
                                     .unwrap_or(u64::MAX);
-                                let pb_cmds = owner.handle(OwnerEvent::PlaybackUpdated(PlaybackFact {
+                                flow.event(OwnerEvent::PlaybackUpdated(PlaybackFact {
                                     item_id: cursor.item_id,
                                     span: TimeSpan::instant(chunk.mono_us),
                                     played_ms: cursor.played_ms,
                                     confidence: cursor.position_source,
                                     interrupted: true,
                                     aligned_text: None,
-                                }));
-                                record_owner_timeline_cmds(&pb_cmds, memory, clock)?;
+                                }))?;
                                 emit_model_activity(&ModelActivityEvent {
                                     role: "duplex",
                                     audio_in_to_audio_out_ms: None,
                                     barge_in_to_silence_ms: Some(silence_ms),
                                     position_source: cursor.position_source,
                                     http_ttft_ms: None,
+                                    duration_ms: None,
                                     prompt_cache_hit_tokens: None,
                                     input_tokens: None,
                                     output_tokens: None,
                                     reconnects,
                                 });
                             }
-                            let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
+                            flow.event(OwnerEvent::AudioDetected {
                                 origin: chunk.origin,
                                 text: None,
                                 mono_us: chunk.mono_us,
-                            });
-                            record_owner_timeline_cmds(&aud_cmds, memory, clock)?;
+                            })?;
                         } else if chunk.origin == AudioOrigin::World {
-                            let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
+                            flow.event(OwnerEvent::AudioDetected {
                                 origin: AudioOrigin::World,
                                 text: None,
                                 mono_us: chunk.mono_us,
-                            });
-                            record_owner_timeline_cmds(&aud_cmds, memory, clock)?;
+                            })?;
                         }
 
                         if chunk.origin == AudioOrigin::Operator || duplex_caps.separate_world_audio {
@@ -2320,56 +2023,21 @@ async fn execute_duplex_session(
                 if let Ok((task_id, res)) = brain_done {
                     match res {
                         Ok(brain_out) => {
-                            accumulate_usage(&mut total_usage, brain_out.usage);
+                            accumulate_usage(&mut report.usage, brain_out.usage);
                             if !brain_out.decoded.visible_text.is_empty() {
-                                final_text = brain_out.decoded.visible_text.clone();
+                                report.text = brain_out.decoded.visible_text.clone();
                             }
                             if !brain_out.reasoning.is_empty() {
-                                if !final_reasoning.is_empty() {
-                                    final_reasoning.push('\n');
+                                if !report.reasoning.is_empty() {
+                                    report.reasoning.push('\n');
                                 }
-                                final_reasoning.push_str(&brain_out.reasoning);
+                                report.reasoning.push_str(&brain_out.reasoning);
                             }
-                            let mut takeover_event = None;
-                            for prop in brain_out.decoded.proposals {
-                                if session_cancel.is_cancelled() || takeover_event.is_some() {
-                                    break;
-                                }
-                                let tool_res = apply_proposal_to_owner(
-                                    owner,
-                                    memory,
-                                    clock,
-                                    ports,
-                                    hud_handle,
-                                    session_cancel,
-                                    takeover_rx,
-                                    &mut takeover_event,
-                                    &holds,
-                                    is_fixture_mode,
-                                    &mut has_observed_geometry,
-                                    ProposalSource::Brain,
-                                    prop,
-                                    &mut effects_out,
-                                )
-                                .await?;
-                                if takeover_event.is_some() {
-                                    break;
-                                }
-                                let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
-                            }
-                            if takeover_event.is_some() {
-                                halt_duplex_on_takeover(
-                                    audio_ctrl.as_ref(),
-                                    &mut brain_cancel,
-                                    &duplex_caps,
-                                    &feed_tx,
-                                    &duplex_cancel,
-                                )
-                                .await;
+                            flow.send_proposals(ProposalSource::Brain, brain_out.decoded.proposals, &feed_tx).await?;
+                            if session_cancel.is_cancelled() {
                                 break;
                             }
-                            let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
-                            record_owner_timeline_cmds(&finish_cmds, memory, clock)?;
+                            flow.event(OwnerEvent::BrainTaskFinished { task_id })?;
                             let _ = feed_tx
                                 .send(DuplexFeedItem::SemanticDiff {
                                     app_id: None,
@@ -2382,8 +2050,7 @@ async fn execute_duplex_session(
                                 .await;
                         }
                         Err(err_msg) => {
-                            let finish_cmds = owner.handle(OwnerEvent::BrainTaskFinished { task_id });
-                            record_owner_timeline_cmds(&finish_cmds, memory, clock)?;
+                            flow.event(OwnerEvent::BrainTaskFinished { task_id })?;
                             let _ = feed_tx
                                 .send(DuplexFeedItem::SemanticDiff {
                                     app_id: None,
@@ -2413,6 +2080,7 @@ async fn execute_duplex_session(
                                     barge_in_to_silence_ms: None,
                                     position_source: pos_src,
                                     http_ttft_ms: None,
+                                    duration_ms: None,
                                     prompt_cache_hit_tokens: None,
                                     input_tokens: None,
                                     output_tokens: None,
@@ -2422,41 +2090,40 @@ async fn execute_duplex_session(
                         }
                     }
                     Some(DuplexOutputEvent::TextDelta { text, .. }) => {
-                        final_text.push_str(&text);
+                        report.text.push_str(&text);
                     }
                     Some(DuplexOutputEvent::ReasoningDelta { text, .. }) => {
-                        if !final_reasoning.is_empty() && !final_reasoning.ends_with('\n') {
-                            final_reasoning.push('\n');
+                        if !report.reasoning.is_empty() && !report.reasoning.ends_with('\n') {
+                            report.reasoning.push('\n');
                         }
-                        final_reasoning.push_str(&text);
+                        report.reasoning.push_str(&text);
                     }
                     Some(DuplexOutputEvent::Transcript { origin, text, is_final }) => {
                         let mono_us = clock.now_us();
-                        let aud_cmds = owner.handle(OwnerEvent::AudioDetected {
+                        flow.event(OwnerEvent::AudioDetected {
                             origin,
                             text: Some(text.clone()),
                             mono_us,
-                        });
-                        record_owner_timeline_cmds(&aud_cmds, memory, clock)?;
+                        })?;
                         if is_final {
-                            let norm = text.trim().to_ascii_lowercase();
-                            if norm == "stop" || norm == "\u{505c}\u{6b62}" {
-                                // Owner strictly verifies `origin.has_command_authority()` so World grants zero authority.
-                                let stop_cmds = owner.handle(OwnerEvent::VoiceStopRequested {
-                                    origin,
-                                    mono_us,
-                                });
-                                record_owner_timeline_cmds(&stop_cmds, memory, clock)?;
-                                if origin.has_command_authority() {
+                            if deskdive_core::is_voice_stop(&text) {
+                                // A remote transcript cannot attest to a local operator audio span.
+                                if voice_stops.consume(
+                                    origin, false, (0, mono_us, mono_us.saturating_add(1)), &text,
+                                ) {
+                                    flow.event(OwnerEvent::VoiceStopRequested { origin, mono_us })?;
                                     if let Some(ctrl) = &audio_ctrl {
                                         ctrl.halt_playback();
+                                    }
+                                    if let Some(cancel) = brain_cancel.take() {
+                                        cancel.cancel();
                                     }
                                     playback_active = false;
                                     let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::Close)).await;
                                     closing_sent = true;
                                 }
                             } else if origin == AudioOrigin::Reply {
-                                final_speech.push_str(&text);
+                                report.speech.push_str(&text);
                             }
                         }
                     }
@@ -2468,9 +2135,9 @@ async fn execute_duplex_session(
                     }) => {
                         turn_had_tool_call = true;
                         if (name == "delegate_to_brain" || name == "ask_brain")
-                            && let (Some(br), Some(bp)) = (brain_route, brain_provider)
+                            && let Some(br) = brain_route
                         {
-                            if brain_rx.is_some() || owner.active_brain_task.is_some() {
+                            if brain_rx.is_some() || flow.owner.active_brain_task.is_some() {
                                 let busy_res = ToolResult {
                                     call_id,
                                     effect_id: None,
@@ -2486,53 +2153,19 @@ async fn execute_duplex_session(
                             }
                             let task_id = next_brain_task_id;
                             next_brain_task_id += 1;
-                            let del_cmds = owner.handle(OwnerEvent::DelegateToBrain { task_id });
-                            record_owner_timeline_cmds(&del_cmds, memory, clock)?;
+                            flow.event(OwnerEvent::DelegateToBrain { task_id })?;
 
-                            let obs_ref = owner
-                                .timeline
-                                .latest_observation()
-                                .map(Observation::as_ref)
-                                .ok_or_else(|| "missing observation for Hybrid brain task".to_string())?;
-                            let brain_backend =
-                                TurnBackend::from_resolved(bp, resolved.model_timeout_secs)?;
-                            let mut content_parts = vec![TurnContent::Text(format!(
-                                "Hybrid Duplex delegated task:\nUser goal: {prompt}\nDelegation args: {arguments_json}"
-                            ))];
-                            if let Some(obs) = owner.timeline.latest_observation()
-                                && let Some(img) = &obs.encoded
-                            {
-                                content_parts.push(TurnContent::Image(img.clone()));
-                            }
-                            let brain_codec = CodecBackend::for_provider(cli_codec, Some(bp));
-                            let brain_req = TurnRequest {
-                                model: br.model.clone(),
-                                messages: vec![TurnMessage {
-                                    role: TurnRole::User,
-                                    content: content_parts,
-                                    reasoning_content: None,
-                                    tool_calls: Vec::new(),
-                                    tool_call_id: None,
-                                }],
-                                projection: None,
-                                tools: brain_codec.definitions(),
-                                extra_body: bp.extra_body.clone(),
-                                draft_key: None,
-                                speculative: false,
-                            };
+                            let obs = flow.owner.timeline.latest_observation().ok_or("missing observation for Hybrid brain task")?;
+                            let task = format!("Hybrid Duplex delegated task:\nUser goal: {prompt}\nDelegation args: {arguments_json}");
+                            let history = vec![user_message(task, obs)];
+                            let view = obs.as_ref();
+                            let brain = HttpRoute::new(resolved, br, cli_codec)?;
                             let b_cancel = Cancel::new();
-                            let b_cancel_clone = b_cancel.clone();
+                            let cancel = b_cancel.clone();
                             let (tx_done, rx_done) = tokio::sync::oneshot::channel();
                             tokio::spawn(async move {
-                                let res = run_single_turn_with_cancel(
-                                    &brain_backend,
-                                    "brain",
-                                    brain_req,
-                                    &brain_codec,
-                                    obs_ref,
-                                    b_cancel_clone,
-                                )
-                                .await;
+                                let turn = HttpTurn { projection: None, view, cancel: &cancel, draft_key: None, speculative: false };
+                                let res = brain.ask("brain", history, &turn).await;
                                 let _ = tx_done.send((task_id, res));
                             });
                             brain_cancel = Some(b_cancel);
@@ -2549,7 +2182,7 @@ async fn execute_duplex_session(
                             continue;
                         }
 
-                        let obs_ref = owner
+                        let obs_ref = flow.owner
                             .timeline
                             .latest_observation()
                             .map(Observation::as_ref)
@@ -2558,42 +2191,8 @@ async fn execute_duplex_session(
                         decoder.push_tool_delta(0, Some(&call_id), Some(&name), &arguments_json);
                         match decoder.finish() {
                             Ok(decoded) if !decoded.proposals.is_empty() => {
-                                let mut takeover_event = None;
-                                for prop in decoded.proposals {
-                                    if session_cancel.is_cancelled() || takeover_event.is_some() {
-                                        break;
-                                    }
-                                    let tool_res = apply_proposal_to_owner(
-                                        owner,
-                                        memory,
-                                        clock,
-                                        ports,
-                                        hud_handle,
-                                        session_cancel,
-                                        takeover_rx,
-                                        &mut takeover_event,
-                                        &holds,
-                                        is_fixture_mode,
-                                        &mut has_observed_geometry,
-                                        ProposalSource::Duplex,
-                                        prop,
-                                        &mut effects_out,
-                                    )
-                                    .await?;
-                                    if takeover_event.is_some() {
-                                        break;
-                                    }
-                                    let _ = feed_tx.send(DuplexFeedItem::ToolResult(tool_res)).await;
-                                }
-                                if takeover_event.is_some() {
-                                    halt_duplex_on_takeover(
-                                        audio_ctrl.as_ref(),
-                                        &mut brain_cancel,
-                                        &duplex_caps,
-                                        &feed_tx,
-                                        &duplex_cancel,
-                                    )
-                                    .await;
+                                flow.send_proposals(ProposalSource::Duplex, decoded.proposals, &feed_tx).await?;
+                                if session_cancel.is_cancelled() {
                                     break;
                                 }
                             }
@@ -2632,12 +2231,11 @@ async fn execute_duplex_session(
                     Some(DuplexOutputEvent::ResponseDone { .. }) => {
                         playback_active = false;
                         playback_item_id += 1;
-                        turns_executed += 1;
-                        let ans_cmds = owner.handle(OwnerEvent::ResponseAnswered {
-                            turn_id: turns_executed as u64,
+                        report.turns_executed += 1;
+                        flow.event(OwnerEvent::ResponseAnswered {
+                            turn_id: report.turns_executed as u64,
                             pure_reply: !turn_had_tool_call,
-                        });
-                        record_owner_timeline_cmds(&ans_cmds, memory, clock)?;
+                        })?;
                         let pos_src = audio_ctrl
                             .as_ref()
                             .map_or(PositionSource::Unknown, |c| c.playback_cursor().position_source);
@@ -2647,13 +2245,14 @@ async fn execute_duplex_session(
                             barge_in_to_silence_ms: None,
                             position_source: pos_src,
                             http_ttft_ms: None,
+                            duration_ms: None,
                             prompt_cache_hit_tokens: None,
                             input_tokens: None,
                             output_tokens: None,
                             reconnects,
                         });
                         let should_close = !closing_sent
-                            && (turns_executed >= max_turns
+                            && (report.turns_executed >= max_turns
                                 || ((is_fixture_mode || audio_ctrl.is_none())
                                     && !turn_had_tool_call
                                     && brain_rx.is_none()));
@@ -2682,25 +2281,37 @@ async fn execute_duplex_session(
                     Ok(Err(deskdive_core::ModelError::Connection(msg)))
                         if !closing_sent
                             && !session_cancel.is_cancelled()
-                            && turns_executed == 0
+                            && report.turns_executed == 0
                             && reconnects == 0
                             && !is_fixture_mode =>
                     {
                         // Recoverable connection drop during live non-fixture session: reconnect once,
                         // falling back cleanly from missing resumption handle to handoff digest.
                         let _ = msg;
+                        // Drain queued resumption updates before reconnecting so a fast drop keeps the latest handle.
+                        while let Ok(Some(ev)) =
+                            tokio::time::timeout(Duration::ZERO, out_rx.recv()).await
+                        {
+                            if let DuplexOutputEvent::SessionResumptionUpdate { handle } = ev {
+                                resumption_handle = handle;
+                            }
+                        }
                         reconnects += 1;
                         let (new_feed_tx, new_feed_rx) = DuplexFeed::channel(128);
                         let (new_out_tx, new_out_rx) = DuplexOutput::channel(128);
                         feed_tx = new_feed_tx;
                         out_rx = new_out_rx;
                         duplex_cancel = Cancel::new();
-                        let re_backend = DuplexBackend::from_resolved(duplex_provider, resolved.model_timeout_secs)?;
+                        let re_backend =
+                            DuplexBackend::from_resolved(duplex_provider, resolved.model_timeout_secs)?
+                                .with_resumption_handle(resumption_handle.clone());
+                        let use_digest =
+                            resumption_handle.is_none() || !re_backend.supports_native_resumption();
                         duplex_task = tokio::spawn(re_backend.run(new_feed_rx, new_out_tx, duplex_cancel.clone()));
                         duplex_finished = false;
                         out_closed = false;
-                        if resumption_handle.is_none() {
-                            let digest = build_duplex_handoff_digest(owner, &prompt);
+                        if use_digest {
+                            let digest = build_duplex_handoff_digest(flow.owner, flow.memory, &prompt);
                             let _ = feed_tx.send(DuplexFeedItem::Control(DuplexControl::HandoffDigest(digest))).await;
                         }
                     }
@@ -2717,24 +2328,13 @@ async fn execute_duplex_session(
                 capture_rx = None;
                 match cap_res {
                     Ok(CaptureOutcome::Ok(obs)) => {
-                        has_observed_geometry = true;
+                        flow.has_observed_geometry = true;
                         capture_backoff_until = None;
-                        emit_observation(&ObservationEvent {
-                            acquired_mono_us: obs.acquired.mono_us,
-                            roi: obs.roi,
-                            change_ratio: if obs.changed_tiles.is_empty() { 0.0 } else { 1.0 },
-                            encode_duration_ms: 0,
-                            image_bytes: obs.encoded.as_ref().map_or(0, |img| img.bytes.len()),
-                            audio_gaps: 0,
-                        });
-                        // Continuous streaming frames NEVER bump `observation_gen`.
-                        let obs_cmds = owner.handle(OwnerEvent::ObservationArrived {
-                            observation: obs.clone(),
-                            target_invalidated: false,
-                        });
-                        record_owner_timeline_cmds(&obs_cmds, memory, clock)?;
-                        let delivered = owner.timeline.latest_observation.clone().unwrap_or(obs);
-                        let _ = feed_tx.send(DuplexFeedItem::Observation(delivered)).await;
+                        // Continuous streaming frames never bump observation_gen.
+                        if let CaptureOutcome::Ok(delivered) = record_capture(flow.owner, flow.memory, clock, CaptureOutcome::Ok(obs))? {
+                            emit_frame(&delivered, if delivered.changed_tiles.is_empty() { 0.0 } else { 1.0 }, audio_ctrl.as_deref());
+                            let _ = feed_tx.send(DuplexFeedItem::Observation(delivered)).await;
+                        }
                     }
                     _ => {
                         capture_backoff_until = Some(Instant::now() + Duration::from_secs(5));
@@ -2743,14 +2343,8 @@ async fn execute_duplex_session(
             }
             _ = capture_tick.tick(), if !is_fixture_mode && capture_rx.is_none() => {
                 if capture_backoff_until.is_none_or(|until| Instant::now() >= until) {
-                    let perception = Arc::clone(&ports.perception);
-                    let cap_req = CaptureRequest {
-                        monitor_id: hud.monitor.clone(),
-                        roi: None,
-                        max_size: None,
-                        min_acquired_at_us: None,
-                        include_image: true,
-                    };
+                    let perception = flow.desktop.clone();
+                    let cap_req = with_frame_age_limit(CaptureRequest::current(report.hud.monitor.clone()), clock.now_us());
                     let (tx, rx) = tokio::sync::oneshot::channel();
                     tokio::task::spawn_blocking(move || {
                         let _ = tx.send(perception.capture(cap_req));
@@ -2761,28 +2355,165 @@ async fn execute_duplex_session(
         }
     }
 
-    duplex_cancel.cancel();
-    if let Some(bc) = brain_cancel.take() {
-        bc.cancel();
+    if session_cancel.is_cancelled() {
+        interrupt_duplex(
+            audio_ctrl.as_deref(),
+            duplex_caps.remote_truncate,
+            &feed_tx,
+            Some((brain_cancel.take(), &duplex_cancel)),
+        )
+        .await;
+    } else {
+        duplex_cancel.cancel();
+        if let Some(bc) = brain_cancel {
+            bc.cancel();
+        }
     }
 
-    Ok(RunReport {
-        version: resolved.version,
-        mode,
-        topology: topology_name.to_string(),
-        locale,
-        native_wayland,
-        hud,
-        text: final_text,
-        speech: final_speech,
-        reasoning: final_reasoning,
-        effects: effects_out,
-        usage: total_usage,
-        turns_executed,
-    })
+    report.effects = flow.effects_out;
+    Ok(report)
 }
 
-fn build_duplex_handoff_digest(owner: &Owner, prompt: &str) -> String {
+fn open_audio(
+    ports: &PlatformPorts,
+    mic_rate_hz: u32,
+    speaker_rate_hz: u32,
+) -> Result<Option<Arc<AudioPipelineController>>, String> {
+    match ports.audio.open_duplex(AudioConfig {
+        mic_rate_hz,
+        speaker_rate_hz,
+        channels: 1,
+        enable_world_loopback: true,
+    }) {
+        Ok(_) => Ok(ports.audio_controller()),
+        Err(e)
+            if cfg!(target_os = "linux")
+                && std::env::var_os("DESKDIVE_WORLD_AUDIO_SOURCE").is_some() =>
+        {
+            Err(e.to_string())
+        }
+        Err(e) => {
+            tracing::warn!(target:"deskdive::audio", error = %e, "live audio unavailable");
+            Ok(None)
+        }
+    }
+}
+
+async fn poll_world_transcript(
+    ctrl: &AudioPipelineController,
+    buf: &mut Vec<i16>,
+    sp: &ResolvedProvider,
+    model: &str,
+    flow: &mut FlowCtx<'_>,
+    messages: &mut [TurnMessage],
+) -> Result<(), String> {
+    while let Some(c) = ctrl.try_recv_processed() {
+        if c.origin == AudioOrigin::World {
+            buf.extend_from_slice(&c.pcm16);
+        }
+    }
+    if buf.len() > 48_000 {
+        buf.drain(..buf.len() - 48_000);
+    }
+    if buf.len() < 6_400 {
+        return Ok(());
+    }
+    let rms = (buf
+        .iter()
+        .map(|&s| (f64::from(s) / 32768.0).powi(2))
+        .sum::<f64>()
+        / buf.len() as f64)
+        .sqrt();
+    if rms < 0.003 {
+        buf.clear();
+        return Ok(());
+    }
+    let pcm = std::mem::take(buf);
+    match transcribe_pcm16_wav(
+        &sp.endpoint,
+        model,
+        sp.api_key.as_ref(),
+        &sp.headers,
+        &pcm,
+        16_000,
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(text) if !text.is_empty() => {
+            flow.event(OwnerEvent::AudioDetected {
+                origin: AudioOrigin::World,
+                text: Some(text.clone()),
+                mono_us: flow.clock.now_us(),
+            })?;
+            if messages.len() > 1
+                && let Some(last) = messages.last_mut()
+                && matches!(last.role, TurnRole::Tool | TurnRole::User)
+            {
+                last.content.push(TurnContent::Text(format!(
+                    "[World audio transcript]: {text}"
+                )));
+            }
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(target: "deskdive::audio", error = %e, "world audio STT failed"),
+    }
+    Ok(())
+}
+
+fn fold_http_messages(
+    messages: &mut Vec<TurnMessage>,
+    owner: &Owner,
+    memory: &mut Memory,
+    resolved: &ResolvedConfig,
+    prompt: &str,
+    effects: &[SettledEffectReport],
+) {
+    let long_history = messages.len() > resolved.context_fold_trigger;
+    let images: Vec<_> = messages
+        .iter_mut()
+        .skip(1)
+        .filter(|m| m.content.iter().any(|c| matches!(c, TurnContent::Image(_))))
+        .collect();
+    if images.len() >= resolved.image_fold_trigger || long_history {
+        for msg in images.into_iter().rev().skip(resolved.image_keep_recent) {
+            msg.content.retain(|c| !matches!(c, TurnContent::Image(_)));
+            if msg.content.is_empty() {
+                msg.content
+                    .push(TurnContent::Text("[earlier screenshot omitted]".into()));
+            }
+        }
+    }
+    let roles: Vec<_> = messages.iter().map(|m| m.role).collect();
+    if let Some(split) = deskdive_core::fold_split_index(
+        &roles,
+        resolved.context_fold_trigger,
+        resolved.context_retain_tail,
+    ) {
+        let obs_id = owner.timeline.latest_observation().map_or(0, |o| o.id);
+        let recent = effects
+            .iter()
+            .rev()
+            .take(5)
+            .rev()
+            .map(|e| format!("#{} {} {:?}", e.effect_id, e.kind, e.disposition))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let digest = format!(
+            "[Context digest: task=\"{prompt}\"; latest_observation_id={obs_id}; settled_effects={}; recent={recent}]",
+            effects.len()
+        );
+        memory.warm.set_handoff_digest(Some(digest.clone()));
+        let roles = deskdive_core::fold_splice_roles(messages[0].role, messages[split].role);
+        let replacement = roles
+            .iter()
+            .zip([digest, "Continue from the latest observation.".into()])
+            .map(|(&role, text)| message(role, text));
+        messages.splice(1..split, replacement);
+    }
+}
+
+fn build_duplex_handoff_digest(owner: &Owner, memory: &mut Memory, prompt: &str) -> String {
     let obs_id = owner.timeline.latest_observation().map_or(0, |o| o.id);
     let last_eff = owner
         .timeline
@@ -2791,657 +2522,16 @@ fn build_duplex_handoff_digest(owner: &Owner, prompt: &str) -> String {
         .as_ref()
         .map(|d| format!("{d:?}"))
         .unwrap_or_else(|| "none".to_string());
-    format!(
+    let digest = format!(
         "Session resumed via handoff digest (no resume handle). Task: {prompt}. Latest observation_id={obs_id}, last_effect={last_eff}."
-    )
+    );
+    memory.warm.set_handoff_digest(Some(digest.clone()));
+    digest
 }
 
-async fn run_single_turn_with_cancel(
-    backend: &TurnBackend,
-    role: &str,
-    request: TurnRequest,
-    codec: &CodecBackend,
-    obs_ref: ObservationRef,
-    cancel: Cancel,
-) -> Result<SingleTurnOutput, String> {
-    let started = Instant::now();
-    let mut ttft_ms: Option<u64> = None;
-    let mut decoder = codec.decoder(obs_ref);
-    let mut reasoning = String::new();
-    let mut raw_calls: BTreeMap<usize, TurnToolCall> = BTreeMap::new();
-    let mut usage = TurnUsage::default();
-
-    let mut stream: std::pin::Pin<
-        Box<dyn TurnStream<Item = Result<TurnEvent, deskdive_core::ModelError>> + Send>,
-    > = match backend {
-        TurnBackend::ChatCompletions(adapter) => Box::pin(adapter.start(request, cancel.clone())),
-        TurnBackend::Genai(adapter) => Box::pin(adapter.start(request, cancel.clone())),
-    };
-
-    while let Some(item) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
-        let ev = item.map_err(|e| e.to_string())?;
-        match ev {
-            TurnEvent::ReasoningDelta(delta) => {
-                if ttft_ms.is_none() {
-                    ttft_ms =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                }
-                reasoning.push_str(&delta);
-            }
-            TurnEvent::TextDelta(delta) => {
-                if ttft_ms.is_none() {
-                    ttft_ms =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                }
-                let _ = decoder.push_text_delta(&delta);
-            }
-            TurnEvent::ToolCallDelta {
-                index,
-                id,
-                name,
-                arguments_delta,
-            } => {
-                if ttft_ms.is_none() {
-                    ttft_ms =
-                        Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-                }
-                decoder.push_tool_delta(index, id.as_deref(), name.as_deref(), &arguments_delta);
-                let acc = raw_calls.entry(index).or_insert_with(|| TurnToolCall {
-                    index: Some(index),
-                    id: String::new(),
-                    name: String::new(),
-                    arguments: String::new(),
-                });
-                if let Some(id) = id {
-                    acc.id = id;
-                }
-                if let Some(name) = name {
-                    acc.name = name;
-                }
-                acc.arguments.push_str(&arguments_delta);
-            }
-            TurnEvent::ToolCallReady(tc) => {
-                let idx = tc.index.unwrap_or(raw_calls.len());
-                raw_calls.insert(idx, tc);
-            }
-            TurnEvent::Usage(u) => {
-                usage = u;
-            }
-            TurnEvent::Finished { .. } => break,
-        }
-    }
-
-    let mut decoded = decoder.finish().map_err(|e| e.to_string())?;
-    let (speech_acc, visible_acc, reasoning_acc) = decoder.accumulated_text();
-    decoded.speech_text = speech_acc.to_string();
-    decoded.visible_text = visible_acc.to_string();
-    if reasoning.is_empty() && !reasoning_acc.is_empty() {
-        reasoning = reasoning_acc.to_string();
-    }
-
-    emit_model_activity(&ModelActivityEvent {
-        role,
-        audio_in_to_audio_out_ms: None,
-        barge_in_to_silence_ms: None,
-        position_source: PositionSource::Unknown,
-        http_ttft_ms: ttft_ms,
-        prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        reconnects: 0,
-    });
-
-    Ok(SingleTurnOutput {
-        decoded,
-        reasoning,
-        raw_tool_calls: raw_calls.into_values().collect(),
-        usage,
-    })
-}
-
-fn load_optional_config(explicit_path: Option<&Path>) -> Result<Option<ResolvedConfig>, String> {
-    match load_config(explicit_path) {
-        Ok((raw_cfg, source_path)) => {
-            let secrets = SecretResolver::new();
-            let resolved =
-                resolve_config(&raw_cfg, source_path, &secrets).map_err(|e| format!("{e}"))?;
-            Ok(Some(resolved))
-        }
-        Err(ConfigError::MissingDefaultConfig(_)) if explicit_path.is_none() => Ok(None),
-        Err(err) => Err(format!("{err}")),
-    }
-}
-
-fn current_wall_ms() -> i64 {
+pub(crate) fn current_wall_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
-}
-
-fn default_mcp_owner(native_wayland: bool, resolved: Option<&ResolvedConfig>) -> Owner {
-    let (topology, mode, boundaries) = match resolved {
-        Some(cfg) => (
-            cfg.routes.topology.clone(),
-            cfg.task_kind,
-            cfg.boundaries.clone(),
-        ),
-        None => (
-            Topology::BrainOnly {
-                brain: TurnRoute {
-                    provider: "mcp-local".to_string(),
-                    model: "mcp-stdio".to_string(),
-                    endpoint: "stdio://local".to_string(),
-                },
-            },
-            ExecutionMode::Run,
-            UserBoundaries::default(),
-        ),
-    };
-    let mut owner = Owner::new(topology, mode, boundaries);
-    owner.set_native_wayland(native_wayland);
-    owner
-}
-
-async fn run_mcp_cmd(cli: &Cli, mcp_args: &McpArgs, hud_handle: HudHandle) -> Result<(), String> {
-    if mcp_args.print_config {
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "deskdive".to_string());
-        let cfg = print_mcp_config_json(&exe);
-        let text = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-        println!("{text}");
-        return Ok(());
-    }
-
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
-    let resolved = load_optional_config(cli.config.as_deref())?;
-    let clock = SessionClock::new(current_wall_ms());
-    let ports = build_session_ports(native_wayland, clock.clone(), &hud_handle);
-    let mut takeover_rx = ports.input.subscribe_takeover();
-
-    let mut owner = default_mcp_owner(native_wayland, resolved.as_ref());
-    let fixture_obs = if let Some(obs_path) = mcp_args.observation_json.as_deref() {
-        let (obs, _) = load_or_build_observation(
-            Some(obs_path),
-            cli.hud_monitor.as_deref(),
-            &clock,
-            &*ports.perception,
-        )?;
-        let _ = owner.handle(OwnerEvent::ObservationArrived {
-            observation: obs.clone(),
-            target_invalidated: false,
-        });
-        Some(obs)
-    } else {
-        None
-    };
-
-    let hud_cb_handle = hud_handle.clone();
-    let on_overlay: deskdive_adapters::OverlayCallback =
-        Arc::new(move |vt, shapes| hud_cb_handle.render_shapes_blocking(vt, shapes));
-    let audio_ctrl = ports.audio_controller();
-    let on_halt_audio: deskdive_adapters::HaltAudioCallback = Arc::new(move || {
-        if let Some(ctrl) = &audio_ctrl {
-            ctrl.halt_playback();
-        }
-    });
-
-    let ctx = McpRuntimeContext::new(
-        owner,
-        clock,
-        Arc::clone(&ports.input),
-        Arc::clone(&ports.perception),
-        on_overlay,
-        on_halt_audio,
-        fixture_obs,
-        mcp_args.attach_only,
-    );
-
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
-    let ctx_for_ipc = Arc::clone(&ctx);
-    let ctx_for_resume = Arc::clone(&ctx);
-    let cancel_for_ipc = cancel_tx.clone();
-    let _ipc_guard = start_ipc_control_listener(
-        None,
-        move || {
-            let rel = ctx_for_ipc.request_stop_externally();
-            let _ = cancel_for_ipc.send(true);
-            rel.held_after
-        },
-        Some(move || ctx_for_resume.request_rearm_from_local_ipc()),
-    )
-    .ok();
-
-    let is_fixture_mode = mcp_args.observation_json.is_some();
-    let takeover_handle = (!is_fixture_mode).then(|| {
-        let ctx_for_takeover = Arc::clone(&ctx);
-        let cancel_for_takeover = cancel_tx.clone();
-        tokio::spawn(async move {
-            loop {
-                match takeover_rx.recv().await {
-                    Ok(ev) if ev.source == deskdive_core::TakeoverSource::Hotkey => {
-                        let _ = ctx_for_takeover.request_pause_from_takeover(ev.mono_us, ev.source);
-                        let _ = ctx_for_takeover.request_stop_externally();
-                        let _ = cancel_for_takeover.send(true);
-                        break;
-                    }
-                    Ok(ev) => {
-                        if ctx_for_takeover.is_takeover_armed() {
-                            let _ =
-                                ctx_for_takeover.request_pause_from_takeover(ev.mono_us, ev.source);
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        })
-    });
-
-    let ctx_for_sig = Arc::clone(&ctx);
-    let cancel_for_sig = cancel_tx;
-    let sig_handle = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = ctx_for_sig.request_stop_externally();
-            let _ = cancel_for_sig.send(true);
-        }
-    });
-
-    let res = serve_stdio_mcp(Arc::clone(&ctx), cancel_rx).await;
-    if let Some(h) = takeover_handle {
-        h.abort();
-    }
-    sig_handle.abort();
-    let _ = ctx.input.emergency_release();
-    hud_handle.clear();
-    res
-}
-
-async fn run_agent_cmd(cli: &Cli, agent_args: &AgentArgs) -> Result<(), String> {
-    if agent_args.cli.trim().is_empty() {
-        return Err("agent CLI executable cannot be empty".to_string());
-    }
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
-    let _resolved = load_optional_config(cli.config.as_deref())?;
-    let clock = SessionClock::new(current_wall_ms());
-    let ports = create_platform_ports(native_wayland, clock);
-
-    let input_for_ipc = Arc::clone(&ports.input);
-    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_for_ipc = Arc::clone(&stop_flag);
-    let ipc_ep = default_ipc_endpoint();
-    let _ipc_guard = start_ipc_stop_listener(Some(&ipc_ep), move || {
-        stop_for_ipc.store(true, std::sync::atomic::Ordering::Release);
-        input_for_ipc.emergency_release().held_after
-    })
-    .ok();
-
-    let exe = std::env::current_exe()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "deskdive".to_string());
-
-    let mut cmd = std::process::Command::new(&agent_args.cli);
-    cmd.args(&agent_args.args)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .env("DESKDIVE_MCP_ATTACH", "1")
-        .env("DESKDIVE_MCP_COMMAND", &exe)
-        .env("DESKDIVE_MCP_ARGS", "mcp --attach-only")
-        .env("DESKDIVE_IPC_SOCKET", &ipc_ep);
-    if let Some(cfg_path) = &cli.config {
-        cmd.env("DESKDIVE_CONFIG", cfg_path);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch `{}`: {e}", agent_args.cli))?;
-
-    let status = tokio::task::spawn_blocking(move || child.wait())
-        .await
-        .map_err(|e| format!("agent wait join error: {e}"))?
-        .map_err(|e| format!("failed waiting on `{}`: {e}", agent_args.cli))?;
-
-    let _ = ports.input.emergency_release();
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{}` exited with status {}",
-            agent_args.cli, status
-        ))
-    }
-}
-
-fn run_connect_cmd(cli: &Cli, conn_args: &ConnectArgs, do_connect: bool) -> Result<(), String> {
-    let host: HostKind = conn_args.host.into();
-    let (outcome, path) = if do_connect {
-        let exe = std::env::current_exe().map_err(|e| format!("cannot locate binary: {e}"))?;
-        connect_host(host, &exe, conn_args.host_config.as_deref())
-            .map_err(|e| format!("connect failed: {e}"))?
-    } else {
-        disconnect_host(host, conn_args.host_config.as_deref())
-            .map_err(|e| format!("disconnect failed: {e}"))?
-    };
-
-    if cli.json {
-        let out = json!({
-            "outcome": outcome,
-            "path": path.display().to_string(),
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!("{outcome:?}: {}", path.display());
-    }
-    Ok(())
-}
-
-fn run_resume_cmd(cli: &Cli) -> Result<(), String> {
-    let reply = send_ipc_command(None, IpcCommand::Resume)
-        .map_err(|err| format!("no active IPC listener ({err})"))?;
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!("{}", reply.message);
-    }
-    if reply.ok { Ok(()) } else { Err(reply.message) }
-}
-
-fn run_stop_cmd(cli: &Cli) -> Result<(), String> {
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
-    match send_ipc_command(None, IpcCommand::Stop) {
-        Ok(reply) => {
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&reply).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!("{} (held_after={})", reply.message, reply.held_after);
-            }
-            if reply.ok { Ok(()) } else { Err(reply.message) }
-        }
-        Err(err) => {
-            let clock = SessionClock::new(current_wall_ms());
-            let ports = create_platform_ports(native_wayland, clock);
-            let rel = ports.input.emergency_release();
-            if cli.json {
-                let out = json!({
-                    "ok": true,
-                    "ipc_connected": false,
-                    "note": err.to_string(),
-                    "held_after": rel.held_after,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!(
-                    "no active IPC listener ({err}); local emergency_release held_after={}",
-                    rel.held_after
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-async fn run_doctor_cmd(cli: &Cli, doc_args: &DoctorArgs) -> Result<(), String> {
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
-    let config_path_checked = cli.config.clone().unwrap_or_else(default_config_path);
-
-    let (config_ok, config_detail, resolved_opt) = match load_optional_config(cli.config.as_deref())
-    {
-        Ok(Some(resolved)) => (
-            true,
-            format!(
-                "version={} providers={}",
-                resolved.version,
-                resolved.providers.len()
-            ),
-            Some(resolved),
-        ),
-        Ok(None) => (
-            true,
-            format!("no default config at `{}`", config_path_checked.display()),
-            None,
-        ),
-        Err(err) => (false, err, None),
-    };
-
-    let mut auth_probes: Vec<ProviderAuthProbe> = Vec::new();
-    let secrets_ok = if doc_args.auth {
-        if let Some(cfg) = &resolved_opt {
-            for provider in cfg.providers.values() {
-                auth_probes.push(probe_provider_auth(provider, Duration::from_secs(5)).await);
-            }
-            auth_probes.iter().all(|p| p.ok)
-        } else {
-            config_ok
-        }
-    } else {
-        true
-    };
-
-    let clock = SessionClock::new(current_wall_ms());
-    let ports = create_platform_ports(native_wayland, clock);
-    let graphical = crate::hud::has_graphical_display();
-    let capture_probe = if graphical {
-        matches!(
-            ports.perception.capture(CaptureRequest {
-                monitor_id: cli.hud_monitor.clone(),
-                roi: None,
-                max_size: None,
-                min_acquired_at_us: None,
-                include_image: false,
-            }),
-            CaptureOutcome::Ok(_) | CaptureOutcome::Unchanged { .. }
-        )
-    } else {
-        false
-    };
-    let aec = ports.audio.echo_cancellation();
-    let ffmpeg = probe_system_ffmpeg();
-
-    let report = json!({
-        "config": {
-            "ok": config_ok,
-            "path": config_path_checked.display().to_string(),
-            "detail": config_detail,
-        },
-        "auth_checked": doc_args.auth,
-        "credentials_ok": secrets_ok,
-        "auth_probes": auth_probes,
-        "display": {
-            "graphical": graphical,
-            "native_wayland": native_wayland,
-            "capture_ready": capture_probe,
-        },
-        "audio": {
-            "echo_cancellation": aec,
-        },
-        "ffmpeg": ffmpeg,
-    });
-
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!("config: ok={config_ok} ({config_detail})");
-        println!(
-            "credentials_ok: {secrets_ok} (auth_checked={})",
-            doc_args.auth
-        );
-        for probe in &auth_probes {
-            println!(
-                "auth_probe[{}]: ok={} detail={}",
-                probe.name, probe.ok, probe.detail
-            );
-        }
-        println!(
-            "display: graphical={graphical} native_wayland={native_wayland} capture_ready={capture_probe}"
-        );
-        println!("audio: echo_cancellation={aec:?}");
-        println!(
-            "ffmpeg: available={} path={}",
-            ffmpeg.available, ffmpeg.path
-        );
-    }
-
-    if !config_ok || (doc_args.auth && !secrets_ok) {
-        return Err("doctor found failing configuration or credential checks".to_string());
-    }
-    Ok(())
-}
-
-fn run_self_check_cmd(cli: &Cli) -> Result<(), String> {
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
-    let clock = SessionClock::new(current_wall_ms());
-    let ports = create_platform_ports(native_wayland, clock);
-
-    let capture_ok = matches!(
-        ports.perception.capture(CaptureRequest {
-            monitor_id: cli.hud_monitor.clone(),
-            roi: None,
-            max_size: None,
-            min_acquired_at_us: None,
-            include_image: true,
-        }),
-        CaptureOutcome::Ok(_)
-    );
-    let overlay_rgba = crate::hud::rasterize_hud_overlay(
-        320,
-        180,
-        0,
-        0,
-        &[OverlayShape::Circle {
-            center: NormalizedPoint { x: 0.5, y: 0.5 },
-            radius_px: 18.0,
-        }],
-    );
-    let tray_rgba = deskdive_platform::overlay::compile_time_tray_icon_rgba();
-    let release = ports.input.emergency_release();
-    let overlay_ok = overlay_rgba.is_some() && !tray_rgba.is_empty();
-    let release_ok = release.held_after == 0 && release.error.is_none();
-
-    let report = json!({
-        "capture_ok": capture_ok,
-        "overlay_ok": overlay_ok,
-        "release_ok": release_ok,
-        "held_after": release.held_after,
-        "native_wayland": native_wayland,
-    });
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "self-check: capture_ok={capture_ok} overlay_ok={overlay_ok} release_ok={release_ok} held_after={}",
-            release.held_after
-        );
-    }
-    if !overlay_ok || !release_ok {
-        return Err("self-check failed overlay or emergency_release verification".to_string());
-    }
-    Ok(())
-}
-
-async fn run_record_cmd(cli: &Cli, rec_args: &RecordArgs) -> Result<(), String> {
-    let native_wayland = resolve_session_backend(cli.session, cli.forget_session);
-    let clock = SessionClock::new(current_wall_ms());
-    let ports = create_platform_ports(native_wayland, clock.clone());
-
-    let output_path = rec_args
-        .output
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("deskdive-recording-{}.mp4", current_wall_ms())));
-    let fps = rec_args.fps.max(1);
-    let duration_secs = rec_args.duration_secs.max(1);
-
-    let fixture_obs = if let Some(path) = rec_args.observation_json.as_deref() {
-        Some(
-            load_or_build_observation(
-                Some(path),
-                cli.hud_monitor.as_deref(),
-                &clock,
-                &*ports.perception,
-            )?
-            .0,
-        )
-    } else {
-        None
-    };
-
-    let mut recorder = DesktopRecorder::start(output_path, fps)
-        .map_err(|e| format!("failed to start system ffmpeg recorder: {e}"))?;
-
-    let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_for_ipc = Arc::clone(&stop_flag);
-    let _ipc_guard = start_ipc_stop_listener(None, move || {
-        stop_for_ipc.store(true, std::sync::atomic::Ordering::Release);
-        0
-    })
-    .ok();
-
-    let total_frames = u64::from(fps).saturating_mul(duration_secs);
-    let interval = Duration::from_millis((1000 / u64::from(fps)).max(10));
-    let mut ticker = tokio::time::interval(interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let mut last_jpeg: Option<Arc<deskdive_core::EncodedImage>> =
-        fixture_obs.as_ref().and_then(|o| o.encoded.clone());
-
-    for _ in 0..total_frames {
-        if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-            break;
-        }
-        ticker.tick().await;
-        if fixture_obs.is_none()
-            && let CaptureOutcome::Ok(obs) = ports.perception.capture(CaptureRequest {
-                monitor_id: cli.hud_monitor.clone(),
-                roi: None,
-                max_size: None,
-                min_acquired_at_us: None,
-                include_image: true,
-            })
-            && let Some(encoded) = obs.encoded
-        {
-            last_jpeg = Some(encoded);
-        }
-        if let Some(encoded) = last_jpeg.as_ref() {
-            recorder
-                .write_jpeg_frame(&encoded.bytes)
-                .map_err(|e| format!("recorder write failed: {e}"))?;
-        }
-    }
-
-    let result = tokio::task::spawn_blocking(move || recorder.finish())
-        .await
-        .map_err(|e| format!("recorder join failed: {e}"))?
-        .map_err(|e| format!("recorder finalization failed: {e}"))?;
-
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
-        );
-    } else {
-        println!(
-            "recorded {} ({} frames, {} bytes) via {}",
-            result.output_path, result.frames_written, result.file_bytes, result.ffmpeg_path
-        );
-    }
-    Ok(())
 }

@@ -179,6 +179,7 @@ macro_rules! define_duplex_adapter {
         pub struct $name {
             config: DuplexSessionConfig,
             capabilities: DuplexCapabilities,
+            resumption_handle: Option<String>,
         }
 
         impl $name {
@@ -188,7 +189,13 @@ macro_rules! define_duplex_adapter {
                 Ok(Self {
                     config,
                     capabilities,
+                    resumption_handle: None,
                 })
+            }
+
+            pub fn with_resumption_handle(mut self, handle: Option<String>) -> Self {
+                self.resumption_handle = handle.filter(|h| !h.trim().is_empty());
+                self
             }
 
             pub fn resolved_url(&self) -> String {
@@ -207,7 +214,16 @@ macro_rules! define_duplex_adapter {
                 output: DuplexOutput,
                 cancel: Cancel,
             ) -> Result<(), ModelError> {
-                run_ws_session($kind, self.config, self.capabilities, feed, output, cancel).await
+                run_ws_session(
+                    $kind,
+                    self.config,
+                    self.capabilities,
+                    self.resumption_handle,
+                    feed,
+                    output,
+                    cancel,
+                )
+                .await
             }
         }
     };
@@ -363,6 +379,37 @@ impl OutboundPriorities {
     }
 }
 
+#[derive(Default)]
+struct ResponseBook {
+    active_response_id: Option<String>,
+    cancelled_responses: HashSet<String>,
+    cancelled_call_ids: HashSet<String>,
+}
+
+impl ResponseBook {
+    fn begin(&mut self, rid: String) {
+        self.active_response_id = Some(rid);
+    }
+
+    fn clear_if(&mut self, rid: Option<&str>) {
+        if self.active_response_id.as_deref() == rid {
+            self.active_response_id = None;
+        }
+    }
+
+    fn cancel(&mut self, rid: String, clear_active: bool, out: &mut Vec<DuplexOutputEvent>) {
+        self.cancelled_responses.insert(rid.clone());
+        if clear_active || self.active_response_id.as_deref() == Some(rid.as_str()) {
+            self.active_response_id = None;
+        }
+        out.push(DuplexOutputEvent::ResponseCancelled { response_id: rid });
+    }
+
+    fn is_cancelled(&self, rid: Option<&str>) -> bool {
+        rid.is_some_and(|r| self.cancelled_responses.contains(r))
+    }
+}
+
 struct ProtocolState {
     kind: DuplexProtocolKind,
     model: String,
@@ -375,10 +422,8 @@ struct ProtocolState {
     first_audio_sent: bool,
     last_vision_sent_at: Option<Instant>,
     last_vision_mono_us: Option<u64>,
-    active_response_id: Option<String>,
+    book: ResponseBook,
     last_assistant_audio_item_id: Option<String>,
-    cancelled_responses: HashSet<String>,
-    cancelled_call_ids: HashSet<String>,
     call_to_response: HashMap<String, String>,
     call_to_name: HashMap<String, String>,
     pending_calls: HashMap<String, (String, String)>,
@@ -395,10 +440,16 @@ struct ProtocolState {
     map_unit_turn_eos: bool,
     map_unit_saw_think_delta: bool,
     map_close_sent: bool,
+    resumption_handle: Option<String>,
 }
 
 impl ProtocolState {
-    fn new(kind: DuplexProtocolKind, cfg: &DuplexSessionConfig, caps: DuplexCapabilities) -> Self {
+    fn new(
+        kind: DuplexProtocolKind,
+        cfg: &DuplexSessionConfig,
+        caps: DuplexCapabilities,
+        resumption_handle: Option<String>,
+    ) -> Self {
         let codec_kind = cfg.tool_codec.unwrap_or(ToolCodecKind::Json);
         let (tool_defs, decoder) = build_codec_parts(codec_kind);
         let session_ready = matches!(
@@ -426,10 +477,8 @@ impl ProtocolState {
             first_audio_sent: false,
             last_vision_sent_at: None,
             last_vision_mono_us: None,
-            active_response_id: None,
+            book: ResponseBook::default(),
             last_assistant_audio_item_id: None,
-            cancelled_responses: HashSet::new(),
-            cancelled_call_ids: HashSet::new(),
             call_to_response: HashMap::new(),
             call_to_name: HashMap::new(),
             pending_calls: HashMap::new(),
@@ -446,12 +495,26 @@ impl ProtocolState {
             map_unit_turn_eos: false,
             map_unit_saw_think_delta: false,
             map_close_sent: false,
+            resumption_handle,
         }
     }
 
     fn reset_decoder(&mut self) {
         let (_, dec) = build_codec_parts(self.codec_kind);
         self.decoder = dec;
+    }
+
+    fn finish_response(
+        &mut self,
+        rid: Option<String>,
+        advance_turn: bool,
+        out: &mut Vec<DuplexOutputEvent>,
+    ) {
+        if advance_turn {
+            self.turn_counter += 1;
+        }
+        self.flush_codec_proposals(rid.clone(), out);
+        out.push(DuplexOutputEvent::ResponseDone { response_id: rid });
     }
 
     fn encode_tool_result(&self, res: &ToolResult) -> deskdive_core::EncodedResult {
@@ -461,22 +524,21 @@ impl ProtocolState {
         }
     }
 
-    fn initial_handshake_message(&self) -> Message {
-        let fn_tools: Vec<Value> = self
-            .tool_defs
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters_schema,
-                })
-            })
-            .collect();
+    fn mapped_tools(&self, f: impl Fn(&ToolDefinition) -> Value) -> Vec<Value> {
+        self.tool_defs.iter().map(f).collect()
+    }
 
+    fn initial_handshake_message(&self) -> Message {
         match self.kind {
             DuplexProtocolKind::OpenAiRealtime | DuplexProtocolKind::QwenOmniRealtime => {
+                let fn_tools = self.mapped_tools(|t| {
+                    json!({
+                        "type": "function",
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters_schema,
+                    })
+                });
                 let fmt = if self.kind == DuplexProtocolKind::OpenAiRealtime {
                     "pcm16"
                 } else {
@@ -491,7 +553,7 @@ impl ProtocolState {
                     session.insert("tool_choice".into(), json!("auto"));
                 }
                 merge_extra_obj(&mut session, &self.extra_body);
-                Message::text(json!({ "type": "session.update", "session": session }).to_string())
+                text_msg(json!({ "type": "session.update", "session": session }))
             }
             DuplexProtocolKind::MiniCpmORealtime => {
                 let mut payload = Map::new();
@@ -499,20 +561,16 @@ impl ProtocolState {
                 payload.insert("use_tts".into(), json!(true));
                 payload.insert("sample_rate".into(), json!(self.caps.audio_in_hz));
                 if self.map_fc_duplex {
-                    let fc_tools: Vec<Value> = self
-                        .tool_defs
-                        .iter()
-                        .map(|t| {
-                            json!({
-                                "type": "function",
-                                "function": {
-                                    "name": t.name,
-                                    "description": t.description,
-                                    "parameters": t.parameters_schema,
-                                }
-                            })
+                    let fc_tools = self.mapped_tools(|t| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": t.name,
+                                "description": t.description,
+                                "parameters": t.parameters_schema,
+                            }
                         })
-                        .collect();
+                    });
                     let mut system = Map::new();
                     system.insert(
                         "segments".into(),
@@ -537,14 +595,12 @@ impl ProtocolState {
                     }
                 }
                 merge_extra_obj(&mut payload, &self.extra_body);
-                Message::text(json!({ "type": "session.init", "payload": payload }).to_string())
+                text_msg(json!({ "type": "session.init", "payload": payload }))
             }
             DuplexProtocolKind::GeminiLive => {
-                let decls: Vec<Value> = self
-                    .tool_defs
-                    .iter()
-                    .map(|t| json!({ "name": t.name, "description": t.description, "parameters": t.parameters_schema }))
-                    .collect();
+                let decls = self.mapped_tools(|t| {
+                    json!({ "name": t.name, "description": t.description, "parameters": t.parameters_schema })
+                });
                 let mut setup = Map::new();
                 setup.insert("model".into(), json!(self.model));
                 setup.insert(
@@ -552,9 +608,15 @@ impl ProtocolState {
                     json!({ "responseModalities": ["AUDIO"] }),
                 );
                 setup.insert("tools".into(), json!([{ "functionDeclarations": decls }]));
-                setup.insert("sessionResumption".into(), json!({}));
+                setup.insert(
+                    "sessionResumption".into(),
+                    match &self.resumption_handle {
+                        Some(handle) => json!({ "handle": handle }),
+                        None => json!({}),
+                    },
+                );
                 merge_extra_obj(&mut setup, &self.extra_body);
-                Message::text(json!({ "setup": setup }).to_string())
+                text_msg(json!({ "setup": setup }))
             }
             DuplexProtocolKind::LocalDuplexBinary => encode_binary_frame(
                 BIN_HELLO,
@@ -613,8 +675,8 @@ impl ProtocolState {
     fn encode_control_item(&mut self, item: OutboundControl) -> Vec<Message> {
         match item {
             OutboundControl::Control(DuplexControl::Interrupt { audio_end_ms }) => {
-                if let Some(rid) = self.active_response_id.take() {
-                    self.cancelled_responses.insert(rid.clone());
+                if let Some(rid) = self.book.active_response_id.take() {
+                    self.book.cancelled_responses.insert(rid.clone());
                     let dropped: Vec<String> = self
                         .call_to_response
                         .iter()
@@ -622,35 +684,28 @@ impl ProtocolState {
                         .map(|(cid, _)| cid.clone())
                         .collect();
                     for cid in dropped {
-                        self.cancelled_call_ids.insert(cid.clone());
+                        self.book.cancelled_call_ids.insert(cid.clone());
                         self.pending_calls.remove(&cid);
                     }
                 }
                 let mut msgs = Vec::new();
                 match self.kind {
                     DuplexProtocolKind::OpenAiRealtime => {
-                        msgs.push(Message::text(
-                            json!({ "type": "response.cancel" }).to_string(),
-                        ));
+                        msgs.push(text_msg(json!({ "type": "response.cancel" })));
                         if self.caps.remote_truncate
                             && let Some(end_ms) = audio_end_ms
                             && let Some(item_id) = &self.last_assistant_audio_item_id
                         {
-                            msgs.push(Message::text(
-                                json!({
-                                    "type": "conversation.item.truncate",
-                                    "item_id": item_id,
-                                    "content_index": 0,
-                                    "audio_end_ms": end_ms,
-                                })
-                                .to_string(),
-                            ));
+                            msgs.push(text_msg(json!({
+                                "type": "conversation.item.truncate",
+                                "item_id": item_id,
+                                "content_index": 0,
+                                "audio_end_ms": end_ms,
+                            })));
                         }
                     }
                     DuplexProtocolKind::QwenOmniRealtime => {
-                        msgs.push(Message::text(
-                            json!({ "type": "response.cancel" }).to_string(),
-                        ));
+                        msgs.push(text_msg(json!({ "type": "response.cancel" })));
                     }
                     DuplexProtocolKind::MiniCpmORealtime => {
                         self.map_audio_buf.clear();
@@ -672,9 +727,7 @@ impl ProtocolState {
             OutboundControl::Control(DuplexControl::Close) => match self.kind {
                 DuplexProtocolKind::MiniCpmORealtime => {
                     self.map_close_sent = true;
-                    vec![Message::text(
-                        json!({ "type": "session.close" }).to_string(),
-                    )]
+                    vec![text_msg(json!({ "type": "session.close" }))]
                 }
                 DuplexProtocolKind::LocalDuplexBinary => {
                     vec![encode_binary_frame(
@@ -705,18 +758,15 @@ impl ProtocolState {
                 match self.kind {
                     DuplexProtocolKind::OpenAiRealtime | DuplexProtocolKind::QwenOmniRealtime => {
                         vec![
-                            Message::text(
-                                json!({
-                                    "type": "conversation.item.create",
-                                    "item": {
-                                        "type": "function_call_output",
-                                        "call_id": enc.call_id,
-                                        "output": enc.json_payload.to_string(),
-                                    }
-                                })
-                                .to_string(),
-                            ),
-                            Message::text(json!({ "type": "response.create" }).to_string()),
+                            text_msg(json!({
+                                "type": "conversation.item.create",
+                                "item": {
+                                    "type": "function_call_output",
+                                    "call_id": enc.call_id,
+                                    "output": enc.json_payload.to_string(),
+                                }
+                            })),
+                            text_msg(json!({ "type": "response.create" })),
                         ]
                     }
                     DuplexProtocolKind::MiniCpmORealtime => {
@@ -727,14 +777,11 @@ impl ProtocolState {
                                 Vec::new()
                             }
                         } else {
-                            let mut msgs = vec![Message::text(
-                                json!({
-                                    "type": "input.tool_result",
-                                    "tool_call_id": enc.call_id,
-                                    "content": enc.json_payload,
-                                })
-                                .to_string(),
-                            )];
+                            let mut msgs = vec![text_msg(json!({
+                                "type": "input.tool_result",
+                                "tool_call_id": enc.call_id,
+                                "content": enc.json_payload,
+                            }))];
                             if !self.first_audio_sent && self.map_saw_fc_unit {
                                 msgs.push(self.build_map_silent_unit_msg());
                             }
@@ -746,18 +793,15 @@ impl ProtocolState {
                             .call_to_name
                             .remove(&enc.call_id)
                             .unwrap_or_else(|| "desktop_act".to_string());
-                        vec![Message::text(
-                            json!({
-                                "toolResponse": {
-                                    "functionResponses": [{
-                                        "id": enc.call_id,
-                                        "name": name,
-                                        "response": enc.json_payload,
-                                    }]
-                                }
-                            })
-                            .to_string(),
-                        )]
+                        vec![text_msg(json!({
+                            "toolResponse": {
+                                "functionResponses": [{
+                                    "id": enc.call_id,
+                                    "name": name,
+                                    "response": enc.json_payload,
+                                }]
+                            }
+                        }))]
                     }
                     DuplexProtocolKind::LocalDuplexBinary => {
                         let img = res
@@ -776,31 +820,25 @@ impl ProtocolState {
     fn encode_text_turn_and_respond(&mut self, text: &str) -> Vec<Message> {
         match self.kind {
             DuplexProtocolKind::OpenAiRealtime | DuplexProtocolKind::QwenOmniRealtime => vec![
-                Message::text(
-                    json!({
-                        "type": "conversation.item.create",
-                        "item": {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{ "type": "input_text", "text": text }],
-                        }
-                    })
-                    .to_string(),
-                ),
-                Message::text(json!({ "type": "response.create" }).to_string()),
+                text_msg(json!({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{ "type": "input_text", "text": text }],
+                    }
+                })),
+                text_msg(json!({ "type": "response.create" })),
             ],
             DuplexProtocolKind::MiniCpmORealtime => {
                 if self.map_fc_duplex {
                     self.map_event_seq += 1;
                     let event_id = format!("ev_{:06}", self.map_event_seq);
-                    vec![Message::text(
-                        json!({
-                            "type": "input.standalone_event",
-                            "content": text,
-                            "event_id": event_id,
-                        })
-                        .to_string(),
-                    )]
+                    vec![text_msg(json!({
+                        "type": "input.standalone_event",
+                        "content": text,
+                        "event_id": event_id,
+                    }))]
                 } else {
                     let _ = text;
                     // Non-FC full_duplex (`fc=0`) has no text input channel on `input.append`
@@ -810,15 +848,12 @@ impl ProtocolState {
                     Vec::new()
                 }
             }
-            DuplexProtocolKind::GeminiLive => vec![Message::text(
-                json!({
-                    "clientContent": {
-                        "turns": [{ "role": "user", "parts": [{ "text": text }] }],
-                        "turnComplete": true,
-                    }
-                })
-                .to_string(),
-            )],
+            DuplexProtocolKind::GeminiLive => vec![text_msg(json!({
+                "clientContent": {
+                    "turns": [{ "role": "user", "parts": [{ "text": text }] }],
+                    "turnComplete": true,
+                }
+            }))],
             DuplexProtocolKind::LocalDuplexBinary => {
                 vec![encode_binary_frame(
                     BIN_SEMANTIC_DIFF,
@@ -841,7 +876,7 @@ impl ProtocolState {
         {
             input.insert("video_frames".into(), json!([frame_b64]));
         }
-        Message::text(json!({ "type": "input.append", "input": input }).to_string())
+        text_msg(json!({ "type": "input.append", "input": input }))
     }
 
     fn build_map_silent_unit_msg(&mut self) -> Message {
@@ -1031,14 +1066,8 @@ impl ProtocolState {
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok())
                     .unwrap_or(self.caps.audio_out_hz);
-                let rid = header
-                    .get("response_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                if rid
-                    .as_ref()
-                    .is_some_and(|r| self.cancelled_responses.contains(r))
-                {
+                let rid = jstr(&header, "response_id").map(str::to_string);
+                if self.book.is_cancelled(rid.as_deref()) {
                     return Vec::new();
                 }
                 let pcm16 = bytes_le_to_i16(payload);
@@ -1096,23 +1125,49 @@ impl ProtocolState {
     }
 
     fn is_cancelled_response(&self, rid: Option<&str>) -> bool {
-        rid.is_some_and(|r| self.cancelled_responses.contains(r))
+        self.book.is_cancelled(rid)
     }
 
-    fn push_audio_b64(&self, b64: &str, rid: Option<String>, out: &mut Vec<DuplexOutputEvent>) {
+    fn push_audio_b64(
+        &self,
+        b64: &str,
+        sample_rate_hz: u32,
+        rid: Option<String>,
+        convert: fn(&[u8]) -> Vec<i16>,
+        out: &mut Vec<DuplexOutputEvent>,
+    ) {
         if self.is_cancelled_response(rid.as_deref()) {
             return;
         }
         if let Ok(bytes) = decode_base64(b64) {
-            let pcm16 = bytes_le_to_i16(&bytes);
+            let pcm16 = convert(&bytes);
             if !pcm16.is_empty() {
                 out.push(DuplexOutputEvent::AudioDelta {
                     pcm16,
-                    sample_rate_hz: self.caps.audio_out_hz,
+                    sample_rate_hz,
                     response_id: rid,
                 });
             }
         }
+    }
+
+    fn push_audio_pcm16_b64(
+        &self,
+        b64: &str,
+        rid: Option<String>,
+        out: &mut Vec<DuplexOutputEvent>,
+    ) {
+        self.push_audio_b64(b64, self.caps.audio_out_hz, rid, bytes_le_to_i16, out);
+    }
+
+    fn push_audio_f32_b64(
+        &self,
+        b64: &str,
+        sample_rate_hz: u32,
+        rid: Option<String>,
+        out: &mut Vec<DuplexOutputEvent>,
+    ) {
+        self.push_audio_b64(b64, sample_rate_hz, rid, f32_le_bytes_to_i16, out);
     }
 
     fn push_text_delta(
@@ -1125,34 +1180,12 @@ impl ProtocolState {
             return;
         }
         let decoded = self.decoder.push_text_delta(delta);
-        if !decoded.reasoning_text.is_empty() {
-            out.push(DuplexOutputEvent::ReasoningDelta {
-                text: decoded.reasoning_text,
-                response_id: rid.clone(),
-            });
-        }
-        if !decoded.visible_text.is_empty() {
-            out.push(DuplexOutputEvent::TextDelta {
-                text: decoded.visible_text,
-                response_id: rid,
-            });
-        }
+        push_delta_pair(decoded.reasoning_text, decoded.visible_text, &rid, out);
     }
 
     fn flush_codec_proposals(&mut self, rid: Option<String>, out: &mut Vec<DuplexOutputEvent>) {
         if let Ok(finished) = self.decoder.finish() {
-            if !finished.reasoning_text.is_empty() {
-                out.push(DuplexOutputEvent::ReasoningDelta {
-                    text: finished.reasoning_text,
-                    response_id: rid.clone(),
-                });
-            }
-            if !finished.visible_text.is_empty() {
-                out.push(DuplexOutputEvent::TextDelta {
-                    text: finished.visible_text,
-                    response_id: rid.clone(),
-                });
-            }
+            push_delta_pair(finished.reasoning_text, finished.visible_text, &rid, out);
             for prop in finished.proposals {
                 if let Some(args_json) = decoded_proposal_to_json(&prop) {
                     out.push(DuplexOutputEvent::ToolCallProposed {
@@ -1175,7 +1208,8 @@ impl ProtocolState {
         rid: Option<String>,
         out: &mut Vec<DuplexOutputEvent>,
     ) {
-        if self.is_cancelled_response(rid.as_deref()) || self.cancelled_call_ids.contains(&call_id)
+        if self.is_cancelled_response(rid.as_deref())
+            || self.book.cancelled_call_ids.contains(&call_id)
         {
             self.pending_calls.remove(&call_id);
             return;
@@ -1197,16 +1231,15 @@ impl ProtocolState {
         header_vals: &[&str],
     ) -> Vec<DuplexOutputEvent> {
         let mut out = Vec::new();
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let resp_id = extract_response_id(val).or_else(|| self.active_response_id.clone());
+        let ev_type = jstr(val, "type").unwrap_or("");
+        let resp_id = extract_response_id(val).or_else(|| self.book.active_response_id.clone());
 
         match ev_type {
             "session.created" | "session.updated" => {
                 self.session_ready = true;
                 if let Some(h) = val
                     .get("session")
-                    .and_then(|s| s.get("resumption_handle"))
-                    .and_then(Value::as_str)
+                    .and_then(|s| jstr(s, "resumption_handle"))
                 {
                     out.push(DuplexOutputEvent::SessionResumptionUpdate {
                         handle: Some(h.to_string()),
@@ -1215,41 +1248,33 @@ impl ProtocolState {
             }
             "response.created" => {
                 if let Some(rid) = extract_response_id(val) {
-                    self.active_response_id = Some(rid);
+                    self.book.begin(rid);
                 }
             }
             "response.cancelled" | "response.interrupted" => {
                 if let Some(rid) = resp_id {
-                    self.cancelled_responses.insert(rid.clone());
-                    if self.active_response_id.as_deref() == Some(&rid) {
-                        self.active_response_id = None;
-                    }
+                    self.book.cancel(rid, false, &mut out);
                     self.reset_decoder();
-                    out.push(DuplexOutputEvent::ResponseCancelled { response_id: rid });
                 }
             }
             "response.audio.delta" | "response.output_audio.delta" => {
-                if let Some(id) = val.get("item_id").and_then(Value::as_str) {
+                if let Some(id) = jstr(val, "item_id") {
                     self.last_assistant_audio_item_id = Some(id.to_string());
                 }
-                if let Some(b64) = val
-                    .get("delta")
-                    .or_else(|| val.get("audio"))
-                    .and_then(Value::as_str)
-                {
-                    self.push_audio_b64(b64, resp_id, &mut out);
+                if let Some(b64) = jstr_keys(val, &["delta", "audio"]) {
+                    self.push_audio_pcm16_b64(b64, resp_id, &mut out);
                 }
             }
             "response.text.delta"
             | "response.output_text.delta"
             | "response.audio_transcript.delta" => {
-                if let Some(d) = val.get("delta").and_then(Value::as_str) {
+                if let Some(d) = jstr(val, "delta") {
                     self.push_text_delta(d, resp_id, &mut out);
                 }
             }
             "conversation.item.input_audio_transcription.completed"
             | "input_audio_buffer.processed" => {
-                if let Some(t) = val.get("transcript").and_then(Value::as_str)
+                if let Some(t) = jstr(val, "transcript")
                     && !t.trim().is_empty()
                 {
                     out.push(DuplexOutputEvent::Transcript {
@@ -1262,65 +1287,45 @@ impl ProtocolState {
             "response.function_call_arguments.delta"
                 if !self.is_cancelled_response(resp_id.as_deref()) =>
             {
-                if let Some(cid) = val
-                    .get("call_id")
-                    .or_else(|| val.get("item_id"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(cid) = jstr_keys(val, &["call_id", "item_id"]) {
                     if let Some(rid) = &resp_id {
                         self.call_to_response.insert(cid.to_string(), rid.clone());
                     }
                     let entry = self.pending_calls.entry(cid.to_string()).or_default();
-                    if let Some(n) = val.get("name").and_then(Value::as_str) {
+                    if let Some(n) = jstr(val, "name") {
                         entry.0 = n.to_string();
                     }
-                    if let Some(d) = val.get("delta").and_then(Value::as_str) {
+                    if let Some(d) = jstr(val, "delta") {
                         entry.1.push_str(d);
                     }
                 }
             }
             "response.function_call_arguments.done" => {
-                let cid = val
-                    .get("call_id")
-                    .or_else(|| val.get("item_id"))
-                    .and_then(Value::as_str)
+                let cid = jstr_keys(val, &["call_id", "item_id"])
                     .unwrap_or("")
                     .to_string();
                 let rid = extract_response_id(val)
                     .or_else(|| self.call_to_response.get(&cid).cloned())
                     .or(resp_id);
                 let (acc_n, acc_a) = self.pending_calls.remove(&cid).unwrap_or_default();
-                let name = val
-                    .get("name")
-                    .and_then(Value::as_str)
+                let name = jstr(val, "name")
                     .filter(|s| !s.is_empty())
                     .map_or(acc_n, str::to_string);
-                let args = val
-                    .get("arguments")
-                    .and_then(Value::as_str)
+                let args = jstr(val, "arguments")
                     .filter(|s| !s.is_empty())
                     .map_or(acc_a, str::to_string);
                 self.emit_tool_call_if_active(cid, name, args, rid, &mut out);
             }
             "response.output_item.done" | "function_call" => {
                 let item = val.get("item").unwrap_or(val);
-                if ev_type == "function_call"
-                    || item.get("type").and_then(Value::as_str) == Some("function_call")
-                {
-                    let cid = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
+                if ev_type == "function_call" || jstr(item, "type") == Some("function_call") {
+                    let cid = jstr_keys(item, &["call_id", "id"])
                         .unwrap_or("")
                         .to_string();
                     let rid = extract_response_id(val)
                         .or_else(|| self.call_to_response.get(&cid).cloned())
                         .or(resp_id);
-                    let name = item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
+                    let name = jstr(item, "name").unwrap_or("").to_string();
                     let args = json_args_string(item.get("arguments"));
                     self.emit_tool_call_if_active(cid, name, args, rid, &mut out);
                 }
@@ -1329,25 +1334,19 @@ impl ProtocolState {
                 let done_rid = extract_response_id(val).or(resp_id);
                 let status = val
                     .get("response")
-                    .and_then(|r| r.get("status"))
-                    .and_then(Value::as_str)
+                    .and_then(|r| jstr(r, "status"))
                     .unwrap_or("completed");
-                if self.active_response_id == done_rid {
-                    self.active_response_id = None;
-                }
+                self.book.clear_if(done_rid.as_deref());
                 if status == "cancelled" || self.is_cancelled_response(done_rid.as_deref()) {
                     if let Some(rid) = done_rid
-                        && self.cancelled_responses.insert(rid.clone())
+                        && self.book.cancelled_responses.insert(rid.clone())
                     {
                         out.push(DuplexOutputEvent::ResponseCancelled { response_id: rid });
                     }
                     self.reset_decoder();
                     return out;
                 }
-                self.flush_codec_proposals(done_rid.clone(), &mut out);
-                out.push(DuplexOutputEvent::ResponseDone {
-                    response_id: done_rid,
-                });
+                self.finish_response(done_rid, false, &mut out);
             }
             "error" => out.push(DuplexOutputEvent::Error(ModelError::Protocol(
                 redact_val_err(val, secrets, header_vals),
@@ -1357,28 +1356,6 @@ impl ProtocolState {
         out
     }
 
-    fn push_minicpm_audio_b64(
-        &self,
-        b64: &str,
-        sample_rate_hz: u32,
-        rid: Option<String>,
-        out: &mut Vec<DuplexOutputEvent>,
-    ) {
-        if self.is_cancelled_response(rid.as_deref()) {
-            return;
-        }
-        if let Ok(bytes) = decode_base64(b64) {
-            let pcm16 = f32_le_bytes_to_i16(&bytes);
-            if !pcm16.is_empty() {
-                out.push(DuplexOutputEvent::AudioDelta {
-                    pcm16,
-                    sample_rate_hz,
-                    response_id: rid,
-                });
-            }
-        }
-    }
-
     fn handle_minicpm_json(
         &mut self,
         val: &Value,
@@ -1386,8 +1363,8 @@ impl ProtocolState {
         header_vals: &[&str],
     ) -> Vec<DuplexOutputEvent> {
         let mut out = Vec::new();
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let resp_id = extract_response_id(val).or_else(|| self.active_response_id.clone());
+        let ev_type = jstr(val, "type").unwrap_or("");
+        let resp_id = extract_response_id(val).or_else(|| self.book.active_response_id.clone());
         let event_sample_rate = val
             .get("sample_rate")
             .and_then(Value::as_u64)
@@ -1405,7 +1382,7 @@ impl ProtocolState {
             | "queue_done" => {}
             "response.created" => {
                 if let Some(rid) = extract_response_id(val) {
-                    self.active_response_id = Some(rid);
+                    self.book.begin(rid);
                 }
             }
             "response.unit.started" => {
@@ -1413,7 +1390,7 @@ impl ProtocolState {
                 self.map_unit_had_tool_call = false;
                 self.map_unit_turn_eos = false;
                 self.map_unit_saw_think_delta = false;
-                self.active_response_id = extract_response_id(val).or_else(|| {
+                self.book.active_response_id = extract_response_id(val).or_else(|| {
                     val.get("unit_index")
                         .and_then(Value::as_i64)
                         .map(|u| format!("minicpm_unit_{u}"))
@@ -1424,12 +1401,7 @@ impl ProtocolState {
             }
             "response.think.delta" => {
                 let text = extract_steps_text(val)
-                    .or_else(|| {
-                        val.get("delta")
-                            .or_else(|| val.get("text"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
+                    .or_else(|| jstr_keys(val, &["delta", "text"]).map(str::to_string))
                     .unwrap_or_default();
                 if !text.is_empty() && !self.is_cancelled_response(resp_id.as_deref()) {
                     self.map_unit_saw_think_delta = true;
@@ -1441,7 +1413,7 @@ impl ProtocolState {
             }
             "response.think.end" => {
                 if !self.map_unit_saw_think_delta
-                    && let Some(full) = val.get("full_text").and_then(Value::as_str)
+                    && let Some(full) = jstr(val, "full_text")
                     && !full.is_empty()
                     && !self.is_cancelled_response(resp_id.as_deref())
                 {
@@ -1452,26 +1424,22 @@ impl ProtocolState {
                 }
             }
             "response.spoken.delta" | "response.spoken.delta.audio" => {
-                if let Some(b64) = val
+                let audio = val
                     .get("audio")
                     .or_else(|| val.get("audio_base64"))
                     .or_else(|| {
                         (ev_type == "response.spoken.delta.audio")
                             .then(|| val.get("delta"))
                             .flatten()
-                    })
-                    .and_then(Value::as_str)
+                    });
+                if let Some(b64) = audio.and_then(Value::as_str)
                     && !b64.is_empty()
                 {
-                    self.push_minicpm_audio_b64(b64, event_sample_rate, resp_id.clone(), &mut out);
+                    self.push_audio_f32_b64(b64, event_sample_rate, resp_id.clone(), &mut out);
                 }
                 if let Some(text) = extract_steps_text(val).or_else(|| {
                     (val.get("audio").is_none() && val.get("audio_base64").is_none())
-                        .then(|| {
-                            val.get("text")
-                                .or_else(|| val.get("delta"))
-                                .and_then(Value::as_str)
-                        })
+                        .then(|| jstr_keys(val, &["text", "delta"]))
                         .flatten()
                         .map(str::to_string)
                 }) {
@@ -1479,71 +1447,50 @@ impl ProtocolState {
                 }
             }
             "response.spoken.end" => {
-                if val.get("reason").and_then(Value::as_str) == Some("turn_eos") {
+                if jstr(val, "reason") == Some("turn_eos") {
                     self.map_unit_turn_eos = true;
                 }
             }
             "response.output.delta" => {
-                let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
+                let kind = jstr(val, "kind").unwrap_or("");
                 if kind == "audio" {
-                    if let Some(b64) = val
-                        .get("audio")
-                        .or_else(|| val.get("audio_base64"))
-                        .and_then(Value::as_str)
+                    if let Some(b64) = jstr_keys(val, &["audio", "audio_base64"])
                         && !b64.is_empty()
                     {
-                        self.push_minicpm_audio_b64(b64, event_sample_rate, resp_id, &mut out);
+                        self.push_audio_f32_b64(b64, event_sample_rate, resp_id, &mut out);
                     }
                 } else if kind == "text" {
-                    if let Some(t) = val
-                        .get("text")
-                        .or_else(|| val.get("delta"))
-                        .and_then(Value::as_str)
-                    {
+                    if let Some(t) = jstr_keys(val, &["text", "delta"]) {
                         self.push_text_delta(t, resp_id, &mut out);
                     }
                 } else if kind == "listen" {
                     let done_rid = extract_response_id(val).or(resp_id);
-                    if self.active_response_id == done_rid {
-                        self.active_response_id = None;
-                    }
-                    self.turn_counter += 1;
-                    self.flush_codec_proposals(done_rid.clone(), &mut out);
-                    out.push(DuplexOutputEvent::ResponseDone {
-                        response_id: done_rid,
-                    });
+                    self.book.clear_if(done_rid.as_deref());
+                    self.finish_response(done_rid, true, &mut out);
                 }
             }
             "response.output_audio.delta"
             | "audio.delta"
             | "response.audio.delta"
             | "output.audio" => {
-                if let Some(b64) = val
-                    .get("audio_base64")
-                    .or_else(|| val.get("audio"))
-                    .or_else(|| val.get("delta"))
-                    .and_then(Value::as_str)
+                if let Some(b64) = jstr_keys(val, &["audio_base64", "audio", "delta"])
                     && !b64.is_empty()
                 {
-                    self.push_minicpm_audio_b64(b64, event_sample_rate, resp_id.clone(), &mut out);
+                    self.push_audio_f32_b64(b64, event_sample_rate, resp_id.clone(), &mut out);
                 }
                 if ev_type == "response.output_audio.delta"
-                    && let Some(t) = val.get("text").and_then(Value::as_str)
+                    && let Some(t) = jstr(val, "text")
                 {
                     self.push_text_delta(t, resp_id, &mut out);
                 }
             }
             "text.delta" | "response.text.delta" | "response.output_text.delta" | "output.text" => {
-                if let Some(t) = val
-                    .get("delta")
-                    .or_else(|| val.get("text"))
-                    .and_then(Value::as_str)
-                {
+                if let Some(t) = jstr_keys(val, &["delta", "text"]) {
                     self.push_text_delta(t, resp_id, &mut out);
                 }
             }
             "transcript" | "input.transcript" => {
-                if let Some(t) = val.get("text").and_then(Value::as_str) {
+                if let Some(t) = jstr(val, "text") {
                     out.push(DuplexOutputEvent::Transcript {
                         origin: AudioOrigin::Operator,
                         text: t.to_string(),
@@ -1552,65 +1499,49 @@ impl ProtocolState {
                 }
             }
             "response.tool_call.begin" => {
-                if let Some(cid) = val
-                    .get("tool_call_id")
-                    .or_else(|| val.get("call_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                if let Some(cid) =
+                    jstr_keys(val, &["tool_call_id", "call_id"]).filter(|s| !s.is_empty())
                 {
                     let entry = self.pending_calls.entry(cid.to_string()).or_default();
-                    if let Some(n) = val
-                        .get("call")
-                        .and_then(|c| c.get("name"))
-                        .and_then(Value::as_str)
-                    {
+                    if let Some(n) = val.get("call").and_then(|c| jstr(c, "name")) {
                         entry.0 = n.to_string();
                     }
                 }
             }
             "response.tool_call.delta" => {
-                if let Some(cid) = val
-                    .get("tool_call_id")
-                    .or_else(|| val.get("call_id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                if let Some(cid) =
+                    jstr_keys(val, &["tool_call_id", "call_id"]).filter(|s| !s.is_empty())
                 {
                     let entry = self.pending_calls.entry(cid.to_string()).or_default();
-                    if let Some(d) = extract_steps_text(val)
-                        .or_else(|| val.get("delta").and_then(Value::as_str).map(str::to_string))
+                    if let Some(d) =
+                        extract_steps_text(val).or_else(|| jstr(val, "delta").map(str::to_string))
                     {
                         entry.1.push_str(&d);
                     }
                 }
             }
             "response.tool_call.done" => {
-                if val
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .is_some_and(|e| !e.is_empty())
-                {
-                    if let Some(cid) = val.get("tool_call_id").and_then(Value::as_str) {
+                if jstr(val, "error").is_some_and(|e| !e.is_empty()) {
+                    if let Some(cid) = jstr(val, "tool_call_id") {
                         self.pending_calls.remove(cid);
                     }
                     return out;
                 }
                 let call = val.get("call").unwrap_or(val);
-                let cid = val
-                    .get("tool_call_id")
-                    .or_else(|| call.get("tool_call_id"))
-                    .or_else(|| call.get("id"))
-                    .or_else(|| val.get("call_id"))
-                    .or_else(|| val.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map_or_else(
-                        || format!("fc_{}", self.emitted_calls.len()),
-                        str::to_string,
-                    );
+                let cid = first_str([
+                    val.get("tool_call_id"),
+                    call.get("tool_call_id"),
+                    call.get("id"),
+                    val.get("call_id"),
+                    val.get("id"),
+                ])
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || format!("fc_{}", self.emitted_calls.len()),
+                    str::to_string,
+                );
                 let (acc_n, _) = self.pending_calls.remove(&cid).unwrap_or_default();
-                let name = call
-                    .get("name")
-                    .and_then(Value::as_str)
+                let name = jstr(call, "name")
                     .filter(|s| !s.is_empty())
                     .map_or(acc_n, str::to_string);
                 let args = json_args_string(call.get("arguments").or_else(|| call.get("args")));
@@ -1624,18 +1555,10 @@ impl ProtocolState {
             | "response.function_call_arguments.done"
             | "response.output_item.done" => {
                 let item = val.get("item").unwrap_or(val);
-                let cid = item
-                    .get("call_id")
-                    .or_else(|| item.get("tool_call_id"))
-                    .or_else(|| item.get("id"))
-                    .and_then(Value::as_str)
+                let cid = jstr_keys(item, &["call_id", "tool_call_id", "id"])
                     .unwrap_or("fc_0")
                     .to_string();
-                let name = item
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let name = jstr(item, "name").unwrap_or("").to_string();
                 let args = json_args_string(item.get("arguments").or_else(|| item.get("args")));
                 if !name.is_empty() {
                     self.map_unit_had_tool_call = true;
@@ -1645,32 +1568,22 @@ impl ProtocolState {
             "response.unit.committed" => {
                 if self.map_unit_had_tool_call || self.map_unit_turn_eos || !self.first_audio_sent {
                     let done_rid = extract_response_id(val).or(resp_id);
-                    self.active_response_id = None;
-                    self.turn_counter += 1;
-                    self.flush_codec_proposals(done_rid.clone(), &mut out);
-                    out.push(DuplexOutputEvent::ResponseDone {
-                        response_id: done_rid,
-                    });
+                    self.book.active_response_id = None;
+                    self.finish_response(done_rid, true, &mut out);
                 }
             }
             "response.done" | "turn.done" => {
                 let done_rid = extract_response_id(val).or(resp_id);
-                self.active_response_id = None;
-                self.turn_counter += 1;
-                self.flush_codec_proposals(done_rid.clone(), &mut out);
-                out.push(DuplexOutputEvent::ResponseDone {
-                    response_id: done_rid,
-                });
+                self.book.active_response_id = None;
+                self.finish_response(done_rid, true, &mut out);
             }
             "response.cancelled" | "session.interrupted" => {
                 let rid = resp_id.unwrap_or_else(|| format!("minicpm_turn_{}", self.turn_counter));
-                self.cancelled_responses.insert(rid.clone());
-                self.active_response_id = None;
+                self.book.cancel(rid, true, &mut out);
                 self.reset_decoder();
-                out.push(DuplexOutputEvent::ResponseCancelled { response_id: rid });
             }
             "session.closed" => {
-                let reason = val.get("reason").and_then(Value::as_str).unwrap_or("");
+                let reason = jstr(val, "reason").unwrap_or("");
                 if !self.map_close_sent
                     && !reason.is_empty()
                     && reason != "client_closed"
@@ -1703,9 +1616,7 @@ impl ProtocolState {
             self.session_ready = true;
         }
         if let Some(resump) = val.get("sessionResumptionUpdate") {
-            let handle = resump
-                .get("newHandle")
-                .and_then(Value::as_str)
+            let handle = jstr(resump, "newHandle")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
@@ -1717,7 +1628,7 @@ impl ProtocolState {
             .and_then(Value::as_array)
         {
             for id in ids.iter().filter_map(Value::as_str) {
-                self.cancelled_call_ids.insert(id.to_string());
+                self.book.cancelled_call_ids.insert(id.to_string());
                 out.push(DuplexOutputEvent::ResponseCancelled {
                     response_id: id.to_string(),
                 });
@@ -1739,14 +1650,11 @@ impl ProtocolState {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if interrupted {
-                self.cancelled_responses.insert(turn_rid.clone());
+                self.book.cancel(turn_rid.clone(), false, &mut out);
                 self.reset_decoder();
-                out.push(DuplexOutputEvent::ResponseCancelled {
-                    response_id: turn_rid.clone(),
-                });
             }
             if let Some(in_tr) = sc.get("inputTranscription")
-                && let Some(text) = in_tr.get("text").and_then(Value::as_str)
+                && let Some(text) = jstr(in_tr, "text")
                 && !text.is_empty()
             {
                 out.push(DuplexOutputEvent::Transcript {
@@ -1766,15 +1674,12 @@ impl ProtocolState {
             {
                 for part in parts {
                     if let Some(inline) = part.get("inlineData")
-                        && inline
-                            .get("mimeType")
-                            .and_then(Value::as_str)
-                            .is_some_and(|m| m.starts_with("audio/"))
-                        && let Some(b64) = inline.get("data").and_then(Value::as_str)
+                        && jstr(inline, "mimeType").is_some_and(|m| m.starts_with("audio/"))
+                        && let Some(b64) = jstr(inline, "data")
                     {
-                        self.push_audio_b64(b64, Some(turn_rid.clone()), &mut out);
+                        self.push_audio_pcm16_b64(b64, Some(turn_rid.clone()), &mut out);
                     }
-                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if let Some(text) = jstr(part, "text") {
                         if part.get("thought").and_then(Value::as_bool) == Some(true) {
                             if !text.is_empty() && !self.is_cancelled_response(Some(&turn_rid)) {
                                 out.push(DuplexOutputEvent::ReasoningDelta {
@@ -1798,10 +1703,7 @@ impl ProtocolState {
             {
                 self.turn_counter += 1;
                 if !interrupted {
-                    self.flush_codec_proposals(Some(turn_rid.clone()), &mut out);
-                    out.push(DuplexOutputEvent::ResponseDone {
-                        response_id: Some(turn_rid),
-                    });
+                    self.finish_response(Some(turn_rid), false, &mut out);
                 }
             }
         }
@@ -1814,22 +1716,14 @@ impl ProtocolState {
     }
 
     fn push_gemini_fc(&mut self, fc: &Value, turn_rid: &str, out: &mut Vec<DuplexOutputEvent>) {
-        let name = fc
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let name = jstr(fc, "name").unwrap_or("").to_string();
         if name.is_empty() {
             return;
         }
-        let cid = fc
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map_or_else(
-                || format!("gemini_call_{}", self.emitted_calls.len() + 1),
-                str::to_string,
-            );
+        let cid = jstr(fc, "id").filter(|s| !s.is_empty()).map_or_else(
+            || format!("gemini_call_{}", self.emitted_calls.len() + 1),
+            str::to_string,
+        );
         self.call_to_name.insert(cid.clone(), name.clone());
         let args = fc
             .get("args")
@@ -1846,18 +1740,18 @@ impl ProtocolState {
         header_vals: &[&str],
     ) -> Vec<DuplexOutputEvent> {
         let mut out = Vec::new();
-        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let ev_type = jstr(val, "type").unwrap_or("");
         let rid = extract_response_id(val);
         match ev_type {
             "hello" | "ready" => self.session_ready = true,
             "text_delta" => {
-                if let Some(t) = val.get("text").and_then(Value::as_str) {
+                if let Some(t) = jstr(val, "text") {
                     self.push_text_delta(t, rid, &mut out);
                 }
             }
             "transcript" => {
-                if let Some(t) = val.get("text").and_then(Value::as_str) {
-                    let origin = match val.get("origin").and_then(Value::as_str) {
+                if let Some(t) = jstr(val, "text") {
+                    let origin = match jstr(val, "origin") {
                         Some("world") => AudioOrigin::World,
                         Some("reply") => AudioOrigin::Reply,
                         _ => AudioOrigin::Operator,
@@ -1870,35 +1764,22 @@ impl ProtocolState {
                 }
             }
             "tool_call" => {
-                let cid = val
-                    .get("call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("local_0")
-                    .to_string();
-                let name = val
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                let cid = jstr(val, "call_id").unwrap_or("local_0").to_string();
+                let name = jstr(val, "name").unwrap_or("").to_string();
                 let args = json_args_string(val.get("arguments"));
                 self.emit_tool_call_if_active(cid, name, args, rid, &mut out);
             }
             "response_cancelled" => {
                 if let Some(r) = rid {
-                    self.cancelled_responses.insert(r.clone());
+                    self.book.cancel(r, false, &mut out);
                     self.reset_decoder();
-                    out.push(DuplexOutputEvent::ResponseCancelled { response_id: r });
                 }
             }
             "response_done" => {
-                self.flush_codec_proposals(rid.clone(), &mut out);
-                out.push(DuplexOutputEvent::ResponseDone { response_id: rid });
+                self.finish_response(rid, false, &mut out);
             }
             "session_resumption" => out.push(DuplexOutputEvent::SessionResumptionUpdate {
-                handle: val
-                    .get("handle")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                handle: jstr(val, "handle").map(str::to_string),
             }),
             "error" => out.push(DuplexOutputEvent::Error(ModelError::Protocol(
                 redact_val_err(val, secrets, header_vals),
@@ -1913,6 +1794,7 @@ async fn run_ws_session(
     kind: DuplexProtocolKind,
     cfg: DuplexSessionConfig,
     caps: DuplexCapabilities,
+    resumption_handle: Option<String>,
     mut feed: DuplexFeed,
     output: DuplexOutput,
     cancel: Cancel,
@@ -1958,14 +1840,14 @@ async fn run_ws_session(
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
                     let msg = redact_secrets_with_values(&e.to_string(), &secret_refs, header_vals.iter().copied());
-                    return Err(map_ws_error(&msg, false));
+                    return Err(map_ws_tungstenite_error(&e, &msg, false));
                 }
                 Err(_) => return Err(ModelError::Timeout("WS connect handshake timed out".to_string())),
             }
         }
     };
 
-    let mut state = ProtocolState::new(kind, &cfg, caps);
+    let mut state = ProtocolState::new(kind, &cfg, caps, resumption_handle);
     let mut outbound = OutboundPriorities::new();
     let init_msg = state.initial_handshake_message();
     send_ws_message_cancellable(&mut ws, init_msg, &cancel, &secret_refs, &header_vals).await?;
@@ -2021,7 +1903,31 @@ async fn run_ws_session(
             }
             ws_item = poll_fn(|cx| Pin::new(&mut ws).poll_next(cx)) => {
                 match ws_item {
-                    Some(Ok(Message::Close(_))) | None => return Ok(()),
+                    Some(Ok(Message::Close(frame))) => {
+                        if feed_closed {
+                            return Ok(());
+                        }
+                        let detail = match frame {
+                            Some(f) => {
+                                let reason = redact_secrets_with_values(
+                                    f.reason.as_ref(),
+                                    &secret_refs,
+                                    header_vals.iter().copied(),
+                                );
+                                format!("unexpected WebSocket close ({:?}): {reason}", f.code)
+                            }
+                            None => "unexpected WebSocket close without frame".into(),
+                        };
+                        return Err(ModelError::Connection(detail));
+                    }
+                    None => {
+                        if feed_closed {
+                            return Ok(());
+                        }
+                        return Err(ModelError::Connection(
+                            "WebSocket stream closed unexpectedly without Close frame".into(),
+                        ));
+                    }
                     Some(Ok(msg)) => {
                         for ev in state.handle_inbound_message(msg, &secret_refs, &header_vals) {
                             if output.send(ev).await.is_err() {
@@ -2032,7 +1938,7 @@ async fn run_ws_session(
                     }
                     Some(Err(e)) => {
                         let msg = redact_secrets_with_values(&e.to_string(), &secret_refs, header_vals.iter().copied());
-                        return Err(map_ws_error(&msg, true));
+                        return Err(map_ws_tungstenite_error(&e, &msg, true));
                     }
                 }
             }
@@ -2121,7 +2027,7 @@ where
             poll_fn(|cx| Pin::new(&mut *ws).poll_flush(cx)).await
         } => res.map_err(|e| {
             let msg = redact_secrets_with_values(&e.to_string(), secret_refs, header_vals.iter().copied());
-            map_ws_error(&msg, true)
+            map_ws_tungstenite_error(&e, &msg, true)
         }),
     }
 }
@@ -2164,20 +2070,33 @@ where
     .await;
 }
 
-fn map_ws_error(msg: &str, connected: bool) -> ModelError {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
-        ModelError::Auth(msg.to_string())
-    } else if lower.contains("429") || lower.contains("rate limit") {
-        ModelError::RateLimited {
-            retry_after_ms: None,
+fn map_ws_tungstenite_error(
+    err: &tokio_tungstenite::tungstenite::Error,
+    msg: &str,
+    connected: bool,
+) -> ModelError {
+    use tokio_tungstenite::tungstenite::Error as WsErr;
+    match err {
+        WsErr::Http(resp) => match resp.status().as_u16() {
+            401 | 403 => ModelError::Auth(msg.to_string()),
+            429 => ModelError::RateLimited {
+                retry_after_ms: None,
+            },
+            _ => ModelError::Protocol(msg.to_string()),
+        },
+        WsErr::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            ModelError::Timeout(msg.to_string())
         }
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        ModelError::Timeout(msg.to_string())
-    } else if !connected || lower.contains("connection") || lower.contains("io error") {
-        ModelError::Connection(msg.to_string())
-    } else {
-        ModelError::Protocol(msg.to_string())
+        WsErr::Io(_)
+        | WsErr::ConnectionClosed
+        | WsErr::AlreadyClosed
+        | WsErr::Tls(_)
+        | WsErr::Url(_)
+        | WsErr::Protocol(
+            tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+        ) => ModelError::Connection(msg.to_string()),
+        _ if !connected => ModelError::Connection(msg.to_string()),
+        _ => ModelError::Protocol(msg.to_string()),
     }
 }
 
@@ -2202,6 +2121,42 @@ fn json_args_string(v: Option<&Value>) -> String {
         Some(Value::String(s)) => s.clone(),
         Some(other) => other.to_string(),
         None => "{}".to_string(),
+    }
+}
+
+fn jstr<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+fn text_msg(value: Value) -> Message {
+    Message::text(value.to_string())
+}
+
+fn jstr_keys<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| v.get(*k)).and_then(Value::as_str)
+}
+
+fn first_str<'a>(vals: impl IntoIterator<Item = Option<&'a Value>>) -> Option<&'a str> {
+    vals.into_iter().flatten().next().and_then(Value::as_str)
+}
+
+fn push_delta_pair(
+    reasoning: String,
+    visible: String,
+    rid: &Option<String>,
+    out: &mut Vec<DuplexOutputEvent>,
+) {
+    if !reasoning.is_empty() {
+        out.push(DuplexOutputEvent::ReasoningDelta {
+            text: reasoning,
+            response_id: rid.clone(),
+        });
+    }
+    if !visible.is_empty() {
+        out.push(DuplexOutputEvent::TextDelta {
+            text: visible,
+            response_id: rid.clone(),
+        });
     }
 }
 
@@ -2262,9 +2217,9 @@ fn extract_steps_text(val: &Value) -> Option<String> {
     let steps = val.get("steps")?.as_array()?;
     let mut buf = String::new();
     for step in steps {
-        let kind = step.get("kind").and_then(Value::as_str).unwrap_or("text");
+        let kind = jstr(step, "kind").unwrap_or("text");
         if kind == "text"
-            && let Some(t) = step.get("text").and_then(Value::as_str)
+            && let Some(t) = jstr(step, "text")
         {
             buf.push_str(t);
         }
@@ -2276,8 +2231,7 @@ fn detect_map_input_mode(cfg: &DuplexSessionConfig) -> String {
     if let Some(explicit) = cfg
         .extra_body
         .as_ref()
-        .and_then(|v| v.get("input_mode"))
-        .and_then(Value::as_str)
+        .and_then(|v| jstr(v, "input_mode"))
         .map(|s| s.trim().to_ascii_lowercase())
         && (explicit == "audio" || explicit == "omni")
     {
@@ -2313,13 +2267,8 @@ fn detect_map_input_mode(cfg: &DuplexSessionConfig) -> String {
 }
 
 fn extract_response_id(val: &Value) -> Option<String> {
-    val.get("response_id")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            val.get("response")
-                .and_then(|r| r.get("id"))
-                .and_then(Value::as_str)
-        })
+    jstr(val, "response_id")
+        .or_else(|| val.get("response").and_then(|r| jstr(r, "id")))
         .map(str::to_string)
 }
 
@@ -2359,8 +2308,10 @@ fn decoded_proposal_to_json(prop: &crate::tool_codec::DecodedProposal) -> Option
             let steps: Vec<Value> = s.steps.iter().map(action_to_tool_json).collect();
             if s.foreground_pin {
                 json!({ "workflow": { "steps": steps, "checkpoints": s.checkpoints } })
+            } else if let Some(timing) = &s.timing {
+                json!({ "update": { "block": { "steps": steps, "timing": timing } } })
             } else {
-                json!({ "update": { "block": { "steps": steps, "timing": s.timing } } })
+                json!({ "update": { "block": steps } })
             }
         }
         crate::tool_codec::DecodedPayload::Semantic(s) => {
@@ -2415,6 +2366,9 @@ fn action_to_tool_json(action: &Action) -> Value {
         }
         Action::Inspect { target } => {
             json!({ "kind": "inspect", "target": target.as_ref().map(target_to_tool_json) })
+        }
+        Action::Annotate { shapes } if shapes.len() == 1 => {
+            serde_json::to_value(&shapes[0]).unwrap_or_else(|_| json!({}))
         }
         other => serde_json::to_value(other).unwrap_or_else(|_| json!({})),
     }

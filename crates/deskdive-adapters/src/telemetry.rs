@@ -65,6 +65,7 @@ pub struct ModelActivityEvent<'a> {
     pub barge_in_to_silence_ms: Option<u64>,
     pub position_source: PositionSource,
     pub http_ttft_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
     /// Preserves measured `Some(0)` vs unreported `None`.
     pub prompt_cache_hit_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
@@ -123,6 +124,7 @@ pub fn emit_model_activity(ev: &ModelActivityEvent<'_>) {
         barge_in_to_silence_ms = ?ev.barge_in_to_silence_ms,
         position_source = ?ev.position_source,
         http_ttft_ms = ?ev.http_ttft_ms,
+        duration_ms = ?ev.duration_ms,
         prompt_cache_hit_tokens = ?ev.prompt_cache_hit_tokens,
         input_tokens = ?ev.input_tokens,
         output_tokens = ?ev.output_tokens,

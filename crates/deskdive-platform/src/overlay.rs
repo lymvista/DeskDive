@@ -2,7 +2,9 @@
 //! Eliminates runtime PNG decoding (`image`, `zune-png` forbidden).
 
 use deskdive_core::OverlayShape;
-use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, LineCap, NonZeroRect, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+};
 
 pub const TRAY_ICON_WIDTH: u32 = 32;
 pub const TRAY_ICON_HEIGHT: u32 = 32;
@@ -53,6 +55,66 @@ pub fn compile_time_tray_icon_rgba() -> Vec<u8> {
     pixmap.take()
 }
 
+fn paint_path(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    fill: Option<&Paint>,
+    stroke_paint: &Paint,
+    stroke: &Stroke,
+) {
+    if let Some(fill) = fill {
+        pixmap.fill_path(path, fill, FillRule::Winding, Transform::identity(), None);
+    }
+    pixmap.stroke_path(path, stroke_paint, stroke, Transform::identity(), None);
+}
+
+/// Blends an RGBA8 glyph tile into a premultiplied RGBA8 HUD framebuffer with source-over.
+pub fn blend_rgba_tile(
+    dst: &mut [u8],
+    size: (u32, u32),
+    origin: (i32, i32),
+    tile: (u32, u32),
+    color: [u8; 4],
+) {
+    let (width, height) = size;
+    let (base_x, base_y) = origin;
+    let (tile_w, tile_h) = tile;
+    if base_x < 0 || base_y < 0 || tile_w == 0 || tile_h == 0 {
+        return;
+    }
+    let a = f32::from(color[3]) / 255.0;
+    if a <= 0.0 {
+        return;
+    }
+    let inv = 1.0 - a;
+    for dy in 0..(tile_h as i32) {
+        let yy = base_y + dy;
+        if yy < 0 || yy >= height as i32 {
+            continue;
+        }
+        for dx in 0..(tile_w as i32) {
+            let xx = base_x + dx;
+            if xx < 0 || xx >= width as i32 {
+                continue;
+            }
+            let idx = ((yy as usize) * (width as usize) + (xx as usize)) * 4;
+            if idx + 3 >= dst.len() {
+                continue;
+            }
+            let out_a = (a * 255.0 + f32::from(dst[idx + 3]) * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let max = f32::from(out_a);
+            for c in 0..3 {
+                dst[idx + c] = (f32::from(color[c]) * a + f32::from(dst[idx + c]) * inv)
+                    .round()
+                    .clamp(0.0, max) as u8;
+            }
+            dst[idx + 3] = out_a;
+        }
+    }
+}
+
 /// Rasterizes `OverlayShape` items onto a transparent RGBA `Pixmap` sized `(width, height)`,
 /// subtracting `(origin_x, origin_y)` from virtual-desktop `Box` bounds.
 pub fn rasterize_overlay_shapes(
@@ -62,7 +124,7 @@ pub fn rasterize_overlay_shapes(
     origin_y: i32,
     shapes: &[OverlayShape],
 ) -> Option<Pixmap> {
-    let mut pixmap = Pixmap::new(width.max(1), height.max(1))?;
+    let mut pixmap = Pixmap::new(width, height)?;
     let w = width as f32;
     let h = height as f32;
 
@@ -70,13 +132,13 @@ pub fn rasterize_overlay_shapes(
     stroke_paint.set_color(Color::from_rgba8(56, 189, 248, 235));
     stroke_paint.anti_alias = true;
 
-    let mut fill_paint = Paint::default();
-    fill_paint.set_color(Color::from_rgba8(14, 165, 233, 56));
-    fill_paint.anti_alias = true;
+    let mut fill = Paint::default();
+    fill.set_color(Color::from_rgba8(14, 165, 233, 56));
+    fill.anti_alias = true;
 
-    let mut badge_paint = Paint::default();
-    badge_paint.set_color(Color::from_rgba8(15, 23, 42, 220));
-    badge_paint.anti_alias = true;
+    let mut badge = Paint::default();
+    badge.set_color(Color::from_rgba8(15, 23, 42, 220));
+    badge.anti_alias = true;
 
     let mut stroke = Stroke {
         width: 3.0,
@@ -89,56 +151,39 @@ pub fn rasterize_overlay_shapes(
             OverlayShape::Circle { center, radius_px } => {
                 let cx = (center.x as f32) * w;
                 let cy = (center.y as f32) * h;
-                let r = (*radius_px as f32).max(4.0);
+                let r = *radius_px as f32;
+                if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 0.0 {
+                    continue;
+                }
                 let mut pb = PathBuilder::new();
-                pb.push_circle(cx, cy, r);
+                pb.push_circle(cx, cy, r.max(4.0));
                 if let Some(path) = pb.finish() {
-                    pixmap.fill_path(
-                        &path,
-                        &fill_paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                    pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                    paint_path(&mut pixmap, &path, Some(&fill), &stroke_paint, &stroke);
                 }
             }
             OverlayShape::Box { bounds } => {
-                if let Some(rect) = Rect::from_xywh(
+                if let Some(rect) = NonZeroRect::from_xywh(
                     bounds.x.saturating_sub(origin_x) as f32,
                     bounds.y.saturating_sub(origin_y) as f32,
-                    bounds.width.max(1) as f32,
-                    bounds.height.max(1) as f32,
+                    bounds.width as f32,
+                    bounds.height as f32,
                 ) {
-                    let path = PathBuilder::from_rect(rect);
-                    pixmap.fill_path(
-                        &path,
-                        &fill_paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                    pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                    let path = PathBuilder::from_rect(rect.to_rect());
+                    paint_path(&mut pixmap, &path, Some(&fill), &stroke_paint, &stroke);
                 }
             }
             OverlayShape::NormalizedRect {
                 top_left,
                 bottom_right,
             } => {
-                let x0 = (top_left.x as f32) * w;
-                let y0 = (top_left.y as f32) * h;
-                let rw = ((bottom_right.x - top_left.x) as f32 * w).abs().max(2.0);
-                let rh = ((bottom_right.y - top_left.y) as f32 * h).abs().max(2.0);
-                if let Some(rect) = Rect::from_xywh(x0, y0, rw, rh) {
-                    let path = PathBuilder::from_rect(rect);
-                    pixmap.fill_path(
-                        &path,
-                        &fill_paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                    pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                if let Some(rect) = NonZeroRect::from_ltrb(
+                    top_left.x as f32 * w,
+                    top_left.y as f32 * h,
+                    bottom_right.x as f32 * w,
+                    bottom_right.y as f32 * h,
+                ) {
+                    let path = PathBuilder::from_rect(rect.to_rect());
+                    paint_path(&mut pixmap, &path, Some(&fill), &stroke_paint, &stroke);
                 }
             }
             OverlayShape::Arrow { from, to } => {
@@ -148,7 +193,10 @@ pub fn rasterize_overlay_shapes(
                 let y1 = (to.y as f32) * h;
                 let dx = x1 - x0;
                 let dy = y1 - y0;
-                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let len = dx.hypot(dy);
+                if !len.is_finite() || len == 0.0 {
+                    continue;
+                }
                 let ux = dx / len;
                 let uy = dy / len;
                 let head = 12.0f32;
@@ -168,23 +216,16 @@ pub fn rasterize_overlay_shapes(
                     y1 - uy * head - py * (head * 0.5),
                 );
                 if let Some(path) = pb.finish() {
-                    pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                    paint_path(&mut pixmap, &path, None, &stroke_paint, &stroke);
                 }
             }
             OverlayShape::Label { at, text } => {
                 let lx = (at.x as f32) * w;
                 let ly = (at.y as f32) * h;
                 let badge_w = ((text.chars().count() as f32) * 8.0 + 16.0).clamp(40.0, 320.0);
-                if let Some(rect) = Rect::from_xywh(lx, ly, badge_w, 24.0) {
-                    let path = PathBuilder::from_rect(rect);
-                    pixmap.fill_path(
-                        &path,
-                        &badge_paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
-                    pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+                if let Some(rect) = NonZeroRect::from_xywh(lx, ly, badge_w, 24.0) {
+                    let path = PathBuilder::from_rect(rect.to_rect());
+                    paint_path(&mut pixmap, &path, Some(&badge), &stroke_paint, &stroke);
                 }
             }
         }
@@ -213,11 +254,77 @@ fn premul_rgba_to_bgra(rgba: &[u8], out: &mut Vec<u8>) {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) const X11_HUD_ATOM_NAME: &[u8] = b"_DESKDIVE_HUD_OVERLAY";
+
+#[cfg(target_os = "linux")]
 struct X11OverlayState {
     conn: x11rb::rust_connection::RustConnection,
+    cm_atom: u32,
+    hud_atom: u32,
     gc: u32,
     gc_win: u32,
     last_rect: Option<(i32, i32, u32, u32)>,
+}
+
+#[cfg(target_os = "linux")]
+fn build_shape_rects_and_unpremul(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    bgra: &mut Vec<u8>,
+) -> Vec<x11rb::protocol::xproto::Rectangle> {
+    use x11rb::protocol::xproto::Rectangle;
+    bgra.clear();
+    bgra.reserve(rgba.len());
+    let mut rects: Vec<Rectangle> = Vec::new();
+    let mut prev_runs: Vec<(u16, u16, usize)> = Vec::new();
+    let mut cur_runs: Vec<(u16, u16, usize)> = Vec::new();
+    for y in 0..h {
+        let row = &rgba[y * w * 4..(y + 1) * w * 4];
+        cur_runs.clear();
+        let mut run_start: Option<usize> = None;
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            let a = px[3];
+            if a >= 16 {
+                let un =
+                    |c: u8| ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8;
+                bgra.extend_from_slice(&[un(px[2]), un(px[1]), un(px[0]), 255]);
+                if run_start.is_none() {
+                    run_start = Some(x);
+                }
+            } else {
+                bgra.extend_from_slice(&[0, 0, 0, 0]);
+                if let Some(sx) = run_start.take() {
+                    cur_runs.push((sx as u16, (x - sx) as u16, usize::MAX));
+                }
+            }
+        }
+        if let Some(sx) = run_start {
+            cur_runs.push((sx as u16, (w - sx) as u16, usize::MAX));
+        }
+        let mut pi = 0usize;
+        for cur in &mut cur_runs {
+            while pi < prev_runs.len() && prev_runs[pi].0 < cur.0 {
+                pi += 1;
+            }
+            if pi < prev_runs.len() && prev_runs[pi].0 == cur.0 && prev_runs[pi].1 == cur.1 {
+                let idx = prev_runs[pi].2;
+                rects[idx].height = rects[idx].height.saturating_add(1);
+                cur.2 = idx;
+                pi += 1;
+            } else {
+                cur.2 = rects.len();
+                rects.push(Rectangle {
+                    x: cur.0 as i16,
+                    y: y as i16,
+                    width: cur.1,
+                    height: 1,
+                });
+            }
+        }
+        std::mem::swap(&mut prev_runs, &mut cur_runs);
+    }
+    rects
 }
 
 /// Presents premultiplied RGBA8 overlay buffers onto native transparent windows.
@@ -310,12 +417,16 @@ impl OverlayPresenter {
             NativeOverlayTarget::X11 { window } => {
                 if let Some(st) = self.x11.as_mut() {
                     use x11rb::protocol::xproto::ConnectionExt;
-                    st.last_rect = None;
+                    let was_mapped = st.last_rect.take().is_some();
                     st.conn
                         .unmap_window(window)
                         .map_err(|e| e.to_string())?
                         .check()
                         .map_err(|e| format!("x11 unmap: {e}"))?;
+                    let _ = st.conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+                    if was_mapped {
+                        std::thread::sleep(std::time::Duration::from_millis(16));
+                    }
                 }
                 Ok(())
             }
@@ -344,16 +455,31 @@ impl OverlayPresenter {
         rgba: &[u8],
     ) -> Result<(), String> {
         use x11rb::connection::{Connection, RequestConnection};
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
         use x11rb::protocol::xproto::{
-            ConfigureWindowAux, ConnectionExt, CreateGCAux, ImageFormat, StackMode,
+            ClipOrdering, ConfigureWindowAux, ConnectionExt, CreateGCAux, ImageFormat, StackMode,
         };
         if window == 0 {
             return Err("X11 overlay window is 0".into());
         }
         if self.x11.is_none() {
-            let (conn, _) = x11rb::connect(None).map_err(|e| format!("x11 overlay: {e}"))?;
+            let (conn, screen_num) =
+                x11rb::connect(None).map_err(|e| format!("x11 overlay: {e}"))?;
+            let cm_name = format!("_NET_WM_CM_S{screen_num}");
+            let cm_atom = conn
+                .intern_atom(false, cm_name.as_bytes())
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(0, |r| r.atom);
+            let hud_atom = conn
+                .intern_atom(false, X11_HUD_ATOM_NAME)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or(0, |r| r.atom);
             self.x11 = Some(X11OverlayState {
                 conn,
+                cm_atom,
+                hud_atom,
                 gc: 0,
                 gc_win: 0,
                 last_rect: None,
@@ -361,6 +487,8 @@ impl OverlayPresenter {
         }
         let X11OverlayState {
             conn,
+            cm_atom,
+            hud_atom,
             gc,
             gc_win,
             last_rect,
@@ -390,6 +518,17 @@ impl OverlayPresenter {
                 .map_err(|e| e.to_string())?
                 .check()
                 .map_err(|e| format!("x11 create_gc: {e}"))?;
+            if *hud_atom != 0 {
+                let _ = conn.change_property(
+                    x11rb::protocol::xproto::PropMode::REPLACE,
+                    window,
+                    *hud_atom,
+                    x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                    32,
+                    1,
+                    &1u32.to_ne_bytes(),
+                );
+            }
             (*gc, *gc_win, *last_rect) = (id, window, None);
         }
         let row_bytes = (w as usize) * 4;
@@ -407,7 +546,36 @@ impl OverlayPresenter {
         let _ = u16::try_from(h).map_err(|_| "X11 overlay height > u16::MAX".to_string())?;
         let _ =
             i16::try_from(h.saturating_sub(1)).map_err(|_| "X11 strip y > i16::MAX".to_string())?;
-        premul_rgba_to_bgra(rgba, &mut self.bgra);
+        let composited = *cm_atom != 0
+            && conn
+                .get_selection_owner(*cm_atom)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .is_some_and(|r| r.owner != 0);
+        if composited {
+            let _ = conn.shape_mask(SO::SET, SK::BOUNDING, window, 0, 0, x11rb::NONE);
+            premul_rgba_to_bgra(rgba, &mut self.bgra);
+        } else {
+            let rects =
+                build_shape_rects_and_unpremul(rgba, w as usize, h as usize, &mut self.bgra);
+            if rects.is_empty() {
+                *last_rect = None;
+                let _ = conn.unmap_window(window).ok().and_then(|c| c.check().ok());
+                return Ok(());
+            }
+            conn.shape_rectangles(
+                SO::SET,
+                SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                window,
+                0,
+                0,
+                &rects,
+            )
+            .map_err(|e| e.to_string())?
+            .check()
+            .map_err(|e| format!("x11 shape_rectangles: {e}"))?;
+        }
         let rect = (x, y, w, h);
         if *last_rect != Some(rect) {
             let aux = ConfigureWindowAux::new()

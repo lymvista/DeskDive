@@ -132,3 +132,129 @@ fn refuse_symbolic_and_hard_links() {
         }
     }
 }
+
+#[test]
+fn opencode_rejects_whitespace_xdg_and_preserves_valid_fallbacks() {
+    let sb = TempSandbox::new("opencode-xdg");
+    let default_path = sb.path(".config/opencode/opencode.json");
+
+    // Whitespace-only XDG_CONFIG_HOME fails closed without creating the default profile.
+    for value in ["  ", "\t"] {
+        let out = output(
+            sb.command()
+                .env("XDG_CONFIG_HOME", value)
+                .args(["connect", "opencode", "--json"]),
+            1,
+        );
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("XDG_CONFIG_HOME"), "{stderr}");
+        assert!(stderr.contains("absolute path"), "{stderr}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(!default_path.exists());
+    }
+
+    // Unset XDG_CONFIG_HOME connects to the default profile.
+    let added = report(
+        sb.command()
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["connect", "opencode", "--json"]),
+        0,
+    );
+    assert_eq!(Path::new(added["path"].text()), default_path);
+    assert_eq!(added["outcome"].text(), "added");
+    let default_bytes = fs::read(&default_path).unwrap();
+
+    // Whitespace-only XDG_CONFIG_HOME fails closed on both connect and disconnect,
+    // leaving an existing default profile byte-for-byte unchanged.
+    for value in ["  ", "\t"] {
+        for action in ["connect", "disconnect"] {
+            let out = output(
+                sb.command()
+                    .env("XDG_CONFIG_HOME", value)
+                    .args([action, "opencode", "--json"]),
+                1,
+            );
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains("XDG_CONFIG_HOME"), "{stderr}");
+            assert!(stderr.contains("absolute path"), "{stderr}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(fs::read(&default_path).unwrap(), default_bytes);
+        }
+    }
+
+    // Explicit --host-config overrides a whitespace-only XDG_CONFIG_HOME cleanly.
+    let explicit = sb.path("explicit/opencode.json");
+    for (action, expected) in [("connect", "added"), ("disconnect", "removed")] {
+        let res = report(
+            sb.command()
+                .env("XDG_CONFIG_HOME", "  ")
+                .args([action, "opencode", "--json", "--host-config"])
+                .arg(&explicit),
+            0,
+        );
+        assert_eq!(Path::new(res["path"].text()), explicit);
+        assert_eq!(res["outcome"].text(), expected);
+        assert_eq!(fs::read(&default_path).unwrap(), default_bytes);
+    }
+
+    // Valid absolute XDG_CONFIG_HOME with spaces and Unicode works without touching default.
+    let xdg_unicode = sb.path("xdg 中文 dir");
+    let unicode_target = xdg_unicode.join("opencode").join("opencode.json");
+    for (action, expected) in [("connect", "added"), ("disconnect", "removed")] {
+        let res = report(
+            sb.command()
+                .env("XDG_CONFIG_HOME", &xdg_unicode)
+                .args([action, "opencode", "--json"]),
+            0,
+        );
+        assert_eq!(Path::new(res["path"].text()), unicode_target);
+        assert_eq!(res["outcome"].text(), expected);
+        assert_eq!(fs::read(&default_path).unwrap(), default_bytes);
+    }
+
+    // Strictly empty XDG_CONFIG_HOME="" and unset XDG_CONFIG_HOME both use the default profile.
+    let removed_empty = report(
+        sb.command()
+            .env("XDG_CONFIG_HOME", "")
+            .args(["disconnect", "opencode", "--json"]),
+        0,
+    );
+    assert_eq!(Path::new(removed_empty["path"].text()), default_path);
+    assert_eq!(removed_empty["outcome"].text(), "removed");
+
+    let added_empty = report(
+        sb.command()
+            .env("XDG_CONFIG_HOME", "")
+            .args(["connect", "opencode", "--json"]),
+        0,
+    );
+    assert_eq!(Path::new(added_empty["path"].text()), default_path);
+    assert_eq!(added_empty["outcome"].text(), "added");
+
+    let removed_unset = report(
+        sb.command()
+            .env_remove("XDG_CONFIG_HOME")
+            .args(["disconnect", "opencode", "--json"]),
+        0,
+    );
+    assert_eq!(Path::new(removed_unset["path"].text()), default_path);
+    assert_eq!(removed_unset["outcome"].text(), "removed");
+
+    // Sibling host env overrides share the same strict non-empty absolute-path check.
+    for (host, var, default_rel) in [
+        ("claude-code", "CLAUDE_CONFIG_DIR", ".claude.json"),
+        ("codex", "CODEX_HOME", ".codex/config.toml"),
+        ("github-copilot", "COPILOT_HOME", ".copilot/mcp-config.json"),
+    ] {
+        for action in ["connect", "disconnect"] {
+            let out = output(
+                sb.command().env(var, "  ").args([action, host, "--json"]),
+                1,
+            );
+            let stderr = text(&out.stderr);
+            assert!(stderr.contains(var), "{stderr}");
+            assert!(stderr.contains("absolute path"), "{stderr}");
+            assert!(!sb.path(default_rel).exists());
+        }
+    }
+}

@@ -97,7 +97,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
-          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libpulse-dev libclang-dev xvfb xauth
+          sudo apt-get install -y libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libpulse-dev libclang-dev xvfb xauth ffmpeg
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
       - run: cargo build --locked --bin deskdive
@@ -121,6 +121,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-${{ runner.os }}
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+          fi
+          ffmpeg -version | head -n 1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
       - run: cargo build --locked --bin deskdive
@@ -142,6 +148,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ci-${{ runner.os }}
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            choco install ffmpeg -y --no-progress
+          fi
+          if ! command -v ffmpeg >/dev/null 2>&1 && [ -x /c/ProgramData/chocolatey/bin/ffmpeg.exe ]; then
+            echo "C:\ProgramData\chocolatey\bin" >> "$GITHUB_PATH"
+            export PATH="/c/ProgramData/chocolatey/bin:$PATH"
+          fi
+          ffmpeg -version | head -n 1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path tests/blackbox/Cargo.toml --all-targets -- -D warnings
       - run: cargo build --locked --bin deskdive

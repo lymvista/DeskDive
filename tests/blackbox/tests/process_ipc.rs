@@ -1,6 +1,7 @@
 pub mod common;
 
 use common::{ws_server::FakeWsServer, *};
+#[cfg(unix)]
 use std::io::Write;
 use std::process::Stdio;
 use std::sync::mpsc;

@@ -541,9 +541,21 @@ fn edit_codex_toml(
         if !managed {
             return Ok(None);
         }
+        // The tables under ours go too: `[mcp_servers.deskdive.env]` without a `command` is a
+        // server that Codex refuses, and then it does not start at all.
         let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
-        kept.extend_from_slice(&lines[..start]);
-        kept.extend_from_slice(&lines[end..]);
+        let mut idx = 0;
+        while idx < lines.len() {
+            if idx == start || lines[idx].trim().starts_with("[mcp_servers.deskdive.") {
+                idx = find_toml_section_end(&lines, idx);
+                while lines.get(idx).is_some_and(|l| l.trim().is_empty()) {
+                    idx += 1;
+                }
+            } else {
+                kept.push(lines[idx]);
+                idx += 1;
+            }
+        }
         let trimmed_out = kept.join("\n").trim().to_string();
         let out = if trimmed_out.is_empty() {
             String::new()
@@ -554,12 +566,18 @@ fn edit_codex_toml(
     }
 }
 
+/// The line after the last key of the table at `start`. Any next header ends it, `[[array]]`
+/// included; blank lines and comments above that header belong to the next table.
 fn find_toml_section_end(lines: &[&str], start: usize) -> usize {
+    let mut end = start + 1;
     for (idx, line) in lines.iter().enumerate().skip(start + 1) {
         let t = line.trim();
-        if t.starts_with('[') && !t.starts_with("[[") {
-            return idx;
+        if t.starts_with('[') {
+            break;
+        }
+        if !t.is_empty() && !t.starts_with('#') {
+            end = idx + 1;
         }
     }
-    lines.len()
+    end
 }

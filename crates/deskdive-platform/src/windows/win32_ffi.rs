@@ -25,7 +25,6 @@ pub const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
 pub const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
 pub const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
 pub const MOUSEEVENTF_WHEEL: u32 = 0x0800;
-pub const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 pub const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 pub const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
@@ -39,27 +38,12 @@ pub const DIB_RGB_COLORS: u32 = 0;
 pub const VK_LBUTTON: u16 = 0x01;
 pub const VK_RBUTTON: u16 = 0x02;
 pub const VK_MBUTTON: u16 = 0x04;
-pub const VK_BACK: u16 = 0x08;
-pub const VK_TAB: u16 = 0x09;
-pub const VK_RETURN: u16 = 0x0D;
 pub const VK_SHIFT: u16 = 0x10;
 pub const VK_CONTROL: u16 = 0x11;
 pub const VK_MENU: u16 = 0x12;
 pub const VK_ESCAPE: u16 = 0x1B;
-pub const VK_SPACE: u16 = 0x20;
-pub const VK_PRIOR: u16 = 0x21;
-pub const VK_NEXT: u16 = 0x22;
-pub const VK_END: u16 = 0x23;
-pub const VK_HOME: u16 = 0x24;
-pub const VK_LEFT: u16 = 0x25;
-pub const VK_UP: u16 = 0x26;
-pub const VK_RIGHT: u16 = 0x27;
-pub const VK_DOWN: u16 = 0x28;
-pub const VK_DELETE: u16 = 0x2E;
-pub const VK_LWIN: u16 = 0x5B;
-pub const VK_RWIN: u16 = 0x5C;
 
-pub const DESKDIVE_WIN_EXTRA_INFO: usize = 0x4445_534B_4449_5645;
+pub const DESKDIVE_WIN_EXTRA_INFO: usize = deskdive_core::SYNTHETIC_INPUT_MARKER as usize;
 
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 
@@ -217,12 +201,51 @@ pub struct BITMAPINFO {
     pub bmiColors: [RGBQUAD; 1],
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    pub fn ShellExecuteW(
+        hwnd: isize,
+        operation: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> isize;
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     pub fn GetAsyncKeyState(vKey: i32) -> i16;
     pub fn GetCursorPos(lpPoint: *mut POINT) -> i32;
+    pub fn EnumWindows(
+        callback: unsafe extern "system" fn(isize, isize) -> i32,
+        data: isize,
+    ) -> i32;
+    pub fn IsWindowVisible(hwnd: isize) -> i32;
+    pub fn SetForegroundWindow(hwnd: isize) -> i32;
+    pub fn CreateWindowExW(
+        ex: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *const c_void,
+    ) -> isize;
+    pub fn DestroyWindow(hwnd: isize) -> i32;
+    pub fn OpenClipboard(hwnd: isize) -> i32;
+    pub fn CloseClipboard() -> i32;
+    pub fn EmptyClipboard() -> i32;
+    pub fn SetClipboardData(format: u32, handle: isize) -> isize;
+    pub fn GetClipboardData(format: u32) -> isize;
     pub fn GetForegroundWindow() -> isize;
+    pub fn GetWindowRect(hWnd: isize, lpRect: *mut RECT) -> i32;
     pub fn GetWindowTextW(hWnd: isize, lpString: *mut u16, nMaxCount: i32) -> i32;
     pub fn GetWindowThreadProcessId(hWnd: isize, lpdwProcessId: *mut u32) -> u32;
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
@@ -323,6 +346,11 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    pub fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
+    pub fn GlobalLock(mem: isize) -> *mut c_void;
+    pub fn GlobalUnlock(mem: isize) -> i32;
+    pub fn GlobalFree(mem: isize) -> isize;
+    pub fn GlobalSize(mem: isize) -> usize;
     pub fn QueryPerformanceCounter(lpPerformanceCount: *mut i64) -> i32;
     pub fn QueryPerformanceFrequency(lpFrequency: *mut i64) -> i32;
     pub fn GetCurrentThreadId() -> u32;
@@ -365,23 +393,54 @@ pub fn process_basename_from_pid(pid: u32) -> Option<String> {
     (!base.is_empty()).then(|| base.to_string())
 }
 
-pub fn foreground_window_title_pid() -> (String, u32) {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd == 0 {
-            return (String::new(), 0);
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        let mut buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        let title = if len > 0 {
-            String::from_utf16_lossy(&buf[..len as usize])
-        } else {
-            String::new()
-        };
-        (title, pid)
+pub fn window_title(hwnd: isize) -> String {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+pub fn foreground_window_identity() -> Option<(isize, u32, deskdive_core::ActiveWindowInfo)> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return None;
     }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    let app_id = process_basename_from_pid(pid);
+    let title = window_title(hwnd);
+    if app_id.is_none() && title.is_empty() {
+        return None;
+    }
+    let mut rect = RECT::default();
+    let bounds = if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        Some(deskdive_core::PixelRect {
+            x: rect.left,
+            y: rect.top,
+            width: (rect.right - rect.left) as u32,
+            height: (rect.bottom - rect.top) as u32,
+        })
+    } else {
+        None
+    };
+    Some((
+        hwnd,
+        pid,
+        deskdive_core::ActiveWindowInfo {
+            app_id,
+            title: (!title.is_empty()).then_some(title),
+            surface_id: Some(format!("hwnd:{hwnd:#x}")),
+            bounds,
+        },
+    ))
+}
+
+pub fn foreground_active_window() -> Option<deskdive_core::ActiveWindowInfo> {
+    foreground_window_identity().map(|(_, _, info)| info)
 }
 
 pub fn qpc_now_us() -> Option<u64> {

@@ -19,6 +19,53 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use crate::linux::audio::ActiveAudio;
+#[cfg(target_os = "macos")]
+use crate::macos::audio::ActiveAudio;
+#[cfg(target_os = "windows")]
+use crate::windows::audio::ActiveAudio;
+use deskdive_core::{AudioConfig, AudioDevice, AudioHandles};
+
+type RunningAudio = (ActiveAudio, Arc<AudioPipelineController>);
+
+#[derive(Default)]
+pub struct NativeAudioDevice {
+    active: Mutex<Option<RunningAudio>>,
+}
+
+impl NativeAudioDevice {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn controller(&self) -> Option<Arc<AudioPipelineController>> {
+        self.active
+            .lock()
+            .ok()?
+            .as_ref()
+            .map(|(_, controller)| controller.clone())
+    }
+}
+
+impl AudioDevice for NativeAudioDevice {
+    fn open_duplex(&self, cfg: AudioConfig) -> Result<AudioHandles, AudioError> {
+        let mut active = self
+            .active
+            .lock()
+            .map_err(|_| AudioError::StreamFailed("audio device lock poisoned".into()))?;
+        *active = None;
+        let (handles, streams, controller) = ActiveAudio::open(cfg)?;
+        *active = Some((streams, controller));
+        Ok(handles)
+    }
+
+    fn echo_cancellation(&self) -> EchoCancellation {
+        self.controller()
+            .map_or(EchoCancellation::Software, |c| c.echo_cancellation)
+    }
+}
+
 pub const DSP_SAMPLE_RATE_HZ: u32 = 16_000;
 pub const TEN_MS_SAMPLES_16K: usize = 160;
 pub const VAD_FRAME_SAMPLES_16K: usize = VAD_FRAME_SAMPLES; // 256 samples = 16 ms @ 16 kHz
@@ -67,98 +114,153 @@ pub struct RtCallbackHandles {
     pub ring_drops: Arc<AtomicU64>,
 }
 
-impl RtCallbackHandles {
-    /// Real-time safe mic input push (never allocates, logs, locks, or blocks).
-    #[inline]
-    pub fn push_mic_interleaved(&mut self, samples: &[f32], channels: usize) {
-        if channels <= 1 {
-            let pushed = self.mic_prod.push_slice(samples);
-            if pushed < samples.len() {
-                self.ring_drops
-                    .fetch_add((samples.len() - pushed) as u64, Ordering::Relaxed);
-            }
-            return;
-        }
-        let inv = 1.0 / (channels as f32);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod streams {
+    use super::*;
+    use cpal::traits::{DeviceTrait, StreamTrait};
+    use cpal::{Device, SampleFormat, Stream, SupportedStreamConfig};
+    use std::convert::identity;
+
+    fn push_input<T: Copy>(
+        prod: &mut HeapProd<f32>,
+        drops: &AtomicU64,
+        samples: &[T],
+        channels: usize,
+        convert: impl Fn(T) -> f32,
+    ) {
+        let channels = channels.max(1);
+        let gain = 1.0 / channels as f32;
         for frame in samples.chunks_exact(channels) {
-            let mut sum = 0.0f32;
-            for &s in frame {
-                sum += s;
-            }
-            if self.mic_prod.try_push(sum * inv).is_err() {
-                self.ring_drops.fetch_add(1, Ordering::Relaxed);
+            let sum: f32 = frame.iter().copied().map(&convert).sum();
+            if prod.try_push(sum * gain).is_err() {
+                drops.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
-    /// Real-time safe `World` loopback push (never allocates, logs, locks, or blocks).
-    #[inline]
-    pub fn push_world_interleaved(&mut self, samples: &[f32], channels: usize) {
-        if channels <= 1 {
-            let pushed = self.world_prod.push_slice(samples);
-            if pushed < samples.len() {
-                self.ring_drops
-                    .fetch_add((samples.len() - pushed) as u64, Ordering::Relaxed);
+    struct Speaker<'a> {
+        samples: &'a mut HeapCons<f32>,
+        reference: &'a mut HeapProd<f32>,
+        clock: &'a PlaybackClockState,
+        underruns: &'a AtomicU64,
+    }
+
+    impl Speaker<'_> {
+        /// Tap the post-gain reference including silence, but count only played samples.
+        fn render<T: Copy>(
+            &mut self,
+            out: &mut [T],
+            channels: usize,
+            volume: f32,
+            convert: impl Fn(f32) -> T,
+        ) {
+            let generation = self.clock.generation.load(Ordering::Acquire);
+            let halted = self.clock.halted.load(Ordering::Acquire);
+            if halted {
+                self.samples.clear();
             }
-            return;
-        }
-        let inv = 1.0 / (channels as f32);
-        for frame in samples.chunks_exact(channels) {
-            let mut sum = 0.0f32;
-            for &s in frame {
-                sum += s;
+            let gain = volume.clamp(0.0, 1.0);
+            let mut played = 0;
+            for frame in out.chunks_exact_mut(channels.max(1)) {
+                let sample = if halted {
+                    0.0
+                } else if let Some(s) = self.samples.try_pop() {
+                    played += 1;
+                    (s * gain).clamp(-1.0, 1.0)
+                } else {
+                    self.underruns.fetch_add(1, Ordering::Relaxed);
+                    0.0
+                };
+                frame.fill(convert(sample));
+                let _ = self.reference.try_push(sample);
             }
-            if self.world_prod.try_push(sum * inv).is_err() {
-                self.ring_drops.fetch_add(1, Ordering::Relaxed);
+            if played > 0 && self.clock.generation.load(Ordering::Acquire) == generation {
+                self.clock
+                    .played_device_samples
+                    .fetch_add(played, Ordering::Release);
             }
         }
     }
 
-    /// Real-time safe speaker render pull that taps the ACTUAL post-volume, post-mix,
-    /// underrun-zeroed speaker PCM into `render_ref_prod` for AEC3, and advances
-    /// played sample counts honestly (excluding underrun zeros and cancelled items).
-    #[inline]
-    pub fn pull_speaker_interleaved(&mut self, out: &mut [f32], channels: usize, volume: f32) {
-        let ch = channels.max(1);
-        let frames = out.len() / ch;
-        let active_gen = self.clock_state.generation.load(Ordering::Acquire);
-        let halted = self.clock_state.halted.load(Ordering::Acquire);
+    fn start(stream: Result<Stream, cpal::Error>, role: &str) -> Result<Stream, AudioError> {
+        let failed = |e| AudioError::StreamFailed(format!("{role} stream: {e}"));
+        let stream = stream.map_err(failed)?;
+        stream.play().map_err(failed)?;
+        Ok(stream)
+    }
 
-        if halted {
-            out.fill(0.0);
-            self.playback_cons.clear();
-            for _ in 0..frames {
-                let _ = self.render_ref_prod.try_push(0.0);
-            }
-            return;
+    pub fn input(
+        device: &Device,
+        config: SupportedStreamConfig,
+        mut prod: HeapProd<f32>,
+        drops: Arc<AtomicU64>,
+        role: &str,
+    ) -> Result<Stream, AudioError> {
+        let channels = config.channels() as usize;
+        let fmt = config.sample_format();
+        if !matches!(fmt, SampleFormat::F32 | SampleFormat::I16) {
+            return Err(AudioError::UnsupportedConfig(format!(
+                "{role} format {fmt:?}"
+            )));
         }
+        start(
+            device.build_input_stream_raw(
+                config.into(),
+                fmt,
+                move |data, _| {
+                    if let Some(samples) = data.as_slice::<f32>() {
+                        push_input(&mut prod, &drops, samples, channels, identity);
+                    } else if let Some(samples) = data.as_slice::<i16>() {
+                        push_input(&mut prod, &drops, samples, channels, |s| {
+                            f32::from(s) / 32768.0
+                        });
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            role,
+        )
+    }
 
-        let gain = volume.clamp(0.0, 1.0);
-        let mut played_frames = 0u64;
-        for frame in out.chunks_exact_mut(ch) {
-            if let Some(sample) = self.playback_cons.try_pop() {
-                let scaled = (sample * gain).clamp(-1.0, 1.0);
-                for slot in frame.iter_mut() {
-                    *slot = scaled;
-                }
-                let _ = self.render_ref_prod.try_push(scaled);
-                played_frames += 1;
-            } else {
-                for slot in frame.iter_mut() {
-                    *slot = 0.0;
-                }
-                // Underrun silence STILL goes into AEC reference (actual speaker output),
-                // and is NEVER counted toward `played_samples`!
-                let _ = self.render_ref_prod.try_push(0.0);
-                self.callback_underruns.fetch_add(1, Ordering::Relaxed);
-            }
+    pub fn duplex(
+        mic: &Device,
+        mic_cfg: SupportedStreamConfig,
+        output: &Device,
+        out_cfg: SupportedStreamConfig,
+        mut rt: RtCallbackHandles,
+    ) -> Result<(Stream, Stream, HeapProd<f32>), AudioError> {
+        let mic = input(mic, mic_cfg, rt.mic_prod, rt.ring_drops, "mic")?;
+        let channels = out_cfg.channels() as usize;
+        let fmt = out_cfg.sample_format();
+        if !matches!(fmt, SampleFormat::F32 | SampleFormat::I16) {
+            return Err(AudioError::UnsupportedConfig(format!(
+                "output format {fmt:?}"
+            )));
         }
-
-        if played_frames > 0 && self.clock_state.generation.load(Ordering::Acquire) == active_gen {
-            self.clock_state
-                .played_device_samples
-                .fetch_add(played_frames, Ordering::Release);
-        }
+        let output = start(
+            output.build_output_stream_raw(
+                out_cfg.into(),
+                fmt,
+                move |data, _| {
+                    let mut speaker = Speaker {
+                        samples: &mut rt.playback_cons,
+                        reference: &mut rt.render_ref_prod,
+                        clock: &rt.clock_state,
+                        underruns: &rt.callback_underruns,
+                    };
+                    if let Some(samples) = data.as_slice_mut::<f32>() {
+                        speaker.render(samples, channels, 1.0, identity);
+                    } else if let Some(samples) = data.as_slice_mut::<i16>() {
+                        speaker.render(samples, channels, 1.0, |s| (s * 32767.0).round() as i16);
+                    }
+                },
+                |_| {},
+                None,
+            ),
+            "output",
+        )?;
+        Ok((mic, output, rt.world_prod))
     }
 }
 

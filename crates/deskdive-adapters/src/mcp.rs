@@ -6,19 +6,23 @@
 //! of `stdout`; shutdown completes within a bounded timeout even when `stdin` stays
 //! open or `stdout` stalls.
 
+use crate::action_wire::{
+    ParsedActPayload, WireDecodeError, checked_object, decode_coordinates, decode_options,
+    decode_overlay_shape, decode_payload, decode_pixel_rect, node_bounds_to_point_and_rect,
+};
 use crate::memory::sha256_bytes;
-use crate::tool_codec::{CoordinateUnit, encode_base64, normalize_point};
+use crate::tool_codec::encode_base64;
+use crate::{Desktop, ExecStep, HoldExpiry, OwnerFlow, capture_for_owner};
 use deskdive_core::{
     Action, ActionEnvelope, ActionSequence, ActiveWindowInfo, CaptureOutcome, CaptureRequest,
-    CoordinateSpace, DesktopInput, DesktopPerception, EffectDisposition, ExecutionMode, HoldInputs,
-    InputOutcome, MAX_BLOCK_STEPS, MAX_RENEWABLE_HOLD_MS, MAX_WORKFLOW_BYTES,
+    CoordinateSpace, DesktopInput, DesktopPerception, EffectDisposition, InputCommand,
+    InputOutcome, LogicalEffectId, MAX_BLOCK_STEPS, MAX_RENEWABLE_HOLD_MS, MAX_WORKFLOW_BYTES,
     MAX_WORKFLOW_CHECKPOINTS, MAX_WORKFLOW_CHORD_KEYS, MAX_WORKFLOW_CLICK_COUNT,
     MAX_WORKFLOW_IMAGES, MAX_WORKFLOW_JPEG_BYTES, MAX_WORKFLOW_STEPS, MAX_WORKFLOW_TEXT_SCALARS,
-    MAX_WORKFLOW_WAIT_MS, MouseButton, NormalizedPoint, NormalizedRect, Observation,
-    ObservationRef, OverlayShape, Owner, OwnerCommand, OwnerEvent, OwnerReject, PixelRect,
-    PostActionMode, ReleaseOutcome, RequestId, RequestScope, RequestState, SemanticAction,
-    SemanticIntent, SemanticsRequest, SessionClock, SessionPhase, StepTiming, Target,
-    ViewportTransform, WORKFLOW_DEADLINE_SECS,
+    MAX_WORKFLOW_WAIT_MS, NormalizedRect, Observation, ObservationRef, OverlayShape, Owner,
+    OwnerCommand, OwnerEvent, OwnerReject, PixelRect, PostActionMode, ReleaseOutcome, RequestId,
+    RequestScope, RequestState, SemanticsRequest, SessionClock, SessionPhase, Target,
+    ViewportTransform,
 };
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -30,7 +34,7 @@ use rmcp::{ErrorData, transport::io::stdio_pipes};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -73,6 +77,7 @@ pub type HaltAudioCallback = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Debug)]
 struct SentView {
     observation: Observation,
+    expired_node_ids: Vec<u64>,
     cropped: bool,
     view_correlation: Option<String>,
 }
@@ -89,24 +94,18 @@ struct SemanticSelection {
 struct ActiveActionGuard<'a>(&'a McpRuntimeContext);
 
 impl<'a> ActiveActionGuard<'a> {
-    fn new(ctx: &'a McpRuntimeContext) -> Self {
-        if let Ok(owner) = ctx.owner.lock() {
-            ctx.active_actions.fetch_add(1, Ordering::AcqRel);
-            ctx.sync_takeover_armed_locked(&owner);
-        } else {
-            ctx.active_actions.fetch_add(1, Ordering::AcqRel);
-        }
+    fn new(ctx: &'a McpRuntimeContext, owner: &Owner) -> Self {
+        ctx.active_actions.fetch_add(1, Ordering::AcqRel);
+        ctx.sync_takeover_armed_locked(owner);
         Self(ctx)
     }
 }
 
 impl Drop for ActiveActionGuard<'_> {
     fn drop(&mut self) {
+        self.0.active_actions.fetch_sub(1, Ordering::AcqRel);
         if let Ok(owner) = self.0.owner.lock() {
-            self.0.active_actions.fetch_sub(1, Ordering::AcqRel);
             self.0.sync_takeover_armed_locked(&owner);
-        } else {
-            self.0.active_actions.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -125,17 +124,17 @@ pub struct McpRuntimeContext {
     pub session_id: String,
     pub owner: Arc<Mutex<Owner>>,
     pub clock: SessionClock,
-    pub input: Arc<dyn DesktopInput>,
-    pub perception: Arc<dyn DesktopPerception>,
+    pub desktop: Desktop,
+    holds: Arc<HoldExpiry>,
     pub on_overlay: OverlayCallback,
     pub on_halt_audio: HaltAudioCallback,
-    pub fixture_observation: Option<Observation>,
     pub attach_only: bool,
+    pub native_wayland: bool,
     last_view: Mutex<Option<SentView>>,
     semantic_selection: Mutex<Option<SemanticSelection>>,
     pending_commands: Mutex<VecDeque<Value>>,
     stop_tx: watch::Sender<bool>,
-    stopped: Arc<AtomicBool>,
+    stopped: AtomicBool,
     epoch_notify: tokio::sync::Notify,
     seq_counter: AtomicU64,
     active_actions: AtomicUsize,
@@ -154,34 +153,66 @@ impl McpRuntimeContext {
         fixture_observation: Option<Observation>,
         attach_only: bool,
     ) -> Arc<Self> {
+        let desktop = match fixture_observation {
+            Some(obs) => Desktop::Imported(Arc::new(obs)),
+            None => Desktop::Live { input, perception },
+        };
+        Self::from_desktop(
+            owner,
+            clock,
+            desktop,
+            on_overlay,
+            on_halt_audio,
+            attach_only,
+        )
+    }
+
+    pub fn from_desktop(
+        mut owner: Owner,
+        clock: SessionClock,
+        desktop: Desktop,
+        on_overlay: OverlayCallback,
+        on_halt_audio: HaltAudioCallback,
+        attach_only: bool,
+    ) -> Arc<Self> {
+        if let Desktop::Imported(obs) = &desktop {
+            capture_for_owner(&mut owner, CaptureOutcome::Ok((**obs).clone()));
+        }
         let now_us = clock.now_us();
         let initial_view = owner
             .timeline
             .latest_observation
             .clone()
             .map(|obs| SentView {
-                cropped: obs.roi.is_some(),
+                cropped: is_cropped_obs(&obs),
                 view_correlation: None,
                 observation: obs,
+                expired_node_ids: Vec::new(),
             });
         let (stop_tx, _) = watch::channel(false);
-        input.set_takeover_armed(false);
+        if let Some(input) = desktop.input() {
+            input.set_takeover_armed(false);
+        }
         Arc::new(Self {
             instance_id: format!("pid-{}", std::process::id()),
-            session_id: format!("mcp-{now_us}"),
+            session_id: format!(
+                "mcp-{}-{}-{now_us}",
+                std::process::id(),
+                clock.origin_wall_ms()
+            ),
             owner: Arc::new(Mutex::new(owner)),
             clock,
-            input,
-            perception,
+            holds: Arc::new(HoldExpiry::new(desktop.input().cloned())),
+            desktop,
             on_overlay,
             on_halt_audio,
-            fixture_observation,
             attach_only,
+            native_wayland: false,
             last_view: Mutex::new(initial_view),
             semantic_selection: Mutex::new(None),
             pending_commands: Mutex::new(VecDeque::new()),
             stop_tx,
-            stopped: Arc::new(AtomicBool::new(false)),
+            stopped: AtomicBool::new(false),
             epoch_notify: tokio::sync::Notify::new(),
             seq_counter: AtomicU64::new(1),
             active_actions: AtomicUsize::new(0),
@@ -193,10 +224,59 @@ impl McpRuntimeContext {
         self.stop_tx.subscribe()
     }
 
+    fn lock_owner(&self) -> Result<MutexGuard<'_, Owner>, ErrorData> {
+        self.owner
+            .lock()
+            .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))
+    }
+
+    fn lock_owner_ipc(&self) -> Result<MutexGuard<'_, Owner>, String> {
+        self.owner
+            .lock()
+            .map_err(|_| "owner mutex poisoned".to_string())
+    }
+
+    fn lock_view(&self) -> Result<MutexGuard<'_, Option<SentView>>, ErrorData> {
+        self.last_view
+            .lock()
+            .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))
+    }
+
+    fn lock_semantic_selection(
+        &self,
+    ) -> Result<MutexGuard<'_, Option<SemanticSelection>>, ErrorData> {
+        self.semantic_selection
+            .lock()
+            .map_err(|_| ErrorData::internal_error("semantic mutex poisoned", None))
+    }
+
+    fn update_view(
+        &self,
+        obs: &Observation,
+        correlation: Option<String>,
+        automatic: bool,
+    ) -> Result<(), ErrorData> {
+        // A post-action capture invalidates all coordinates. Keep only IDs for
+        // diagnosing refused follow-ups, never for dispatch.
+        let expired_node_ids = self
+            .lock_semantic_selection()?
+            .take()
+            .filter(|_| automatic)
+            .map(|s| s.nodes.into_keys().collect())
+            .unwrap_or_default();
+        *self.lock_view()? = Some(SentView {
+            observation: obs.clone(),
+            expired_node_ids,
+            cropped: is_cropped_obs(obs),
+            view_correlation: correlation,
+        });
+        Ok(())
+    }
+
     fn is_takeover_armed_locked(&self, owner: &Owner) -> bool {
-        owner.phase == SessionPhase::Open
-            && owner.gate == deskdive_core::InputGate::Live
-            && !self.stopped.load(Ordering::Acquire)
+        owner
+            .action_stale_reason(owner.basis.epoch, self.stopped.load(Ordering::Acquire))
+            .is_none()
             && (self.active_actions.load(Ordering::Acquire) > 0
                 || owner.press_edge != deskdive_core::PressEdgeState::Clear)
     }
@@ -208,15 +288,13 @@ impl McpRuntimeContext {
     }
 
     fn sync_takeover_armed_locked(&self, owner: &Owner) {
-        self.input
-            .set_takeover_armed(self.is_takeover_armed_locked(owner));
+        if let Some(input) = self.desktop.input() {
+            input.set_takeover_armed(self.is_takeover_armed_locked(owner));
+        }
     }
 
     pub fn request_rearm_from_local_ipc(&self) -> Result<String, String> {
-        let mut owner = self
-            .owner
-            .lock()
-            .map_err(|_| "owner mutex poisoned".to_string())?;
+        let mut owner = self.lock_owner_ipc()?;
         if self.releases_in_flight.load(Ordering::Acquire) > 0 {
             return Err("fenced: emergency release still in progress".to_string());
         }
@@ -236,24 +314,35 @@ impl McpRuntimeContext {
         }
         self.releases_in_flight.fetch_add(1, Ordering::AcqRel);
         let _rel_guard = CounterGuard(&self.releases_in_flight);
-        let expected_press = if let Ok(mut owner) = self.owner.lock() {
-            let expected = owner.active_press_effect();
-            let _ = owner.handle(event);
+        let plan = self.owner.lock().ok().map(|mut owner| {
+            let cmds = owner.handle(event);
             self.sync_takeover_armed_locked(&owner);
-            expected
-        } else {
-            None
-        };
+            OwnerFlow::plan(cmds, owner.basis.epoch, &owner)
+        });
+        // Fence and close both require release even if the Owner lock was poisoned.
+        let mut expected = None;
+        for step in plan.into_iter().flatten() {
+            match step {
+                ExecStep::Release(press) => expected = press,
+                ExecStep::Record(_) | ExecStep::Cancel | ExecStep::Halt => {}
+                _ => tracing::error!("unexpected work after the session was fenced"),
+            }
+        }
         self.epoch_notify.notify_waiters();
+        let release = self.holds.emergency_release();
         (self.on_halt_audio)();
-        let release = self.input.emergency_release();
         if let Ok(mut owner) = self.owner.lock() {
-            let _ = owner.settle_matched_emergency_release(expected_press, release.clone());
+            owner.settle_matched_emergency_release(expected, release.clone());
             self.sync_takeover_armed_locked(&owner);
         }
         if stop_stdio {
             let _ = self.stop_tx.send(true);
         }
+        let perception = self.desktop.clone();
+        std::thread::Builder::new()
+            .name("deskdive-cap-release".into())
+            .spawn(move || perception.release_resources())
+            .ok();
         release
     }
 
@@ -266,7 +355,7 @@ impl McpRuntimeContext {
     }
 
     pub fn request_stop_externally(&self) -> ReleaseOutcome {
-        self.finish_fence_and_release(OwnerEvent::SessionStop, true)
+        self.finish_fence_and_release(OwnerEvent::CloseSession, true)
     }
 
     pub fn queue_hud_command(&self, cmd: Value) {
@@ -275,7 +364,87 @@ impl McpRuntimeContext {
         }
     }
 
-    fn request_scope(&self, epoch: u64) -> RequestScope {
+    fn current_owner(&self, epoch: u64) -> Result<MutexGuard<'_, Owner>, ErrorData> {
+        let owner = self.lock_owner()?;
+        if let Some(reason) = owner.action_stale_reason(epoch, self.stopped.load(Ordering::Acquire))
+        {
+            return Err(ErrorData::invalid_params(reason, None));
+        }
+        Ok(owner)
+    }
+
+    async fn capture(&self, req: CaptureRequest) -> CaptureOutcome {
+        let desktop = self.desktop.clone();
+        tokio::task::spawn_blocking(move || desktop.capture(req))
+            .await
+            .unwrap_or_else(|e| CaptureOutcome::Failed {
+                reason: format!("capture task failed: {e}"),
+            })
+    }
+
+    async fn compensate(&self, press: Option<LogicalEffectId>) -> Result<(), ErrorData> {
+        self.releases_in_flight.fetch_add(1, Ordering::AcqRel);
+        let _guard = CounterGuard(&self.releases_in_flight);
+        if self.lock_owner()?.active_press_effect() == press {
+            let holds = self.holds.clone();
+            let release = tokio::task::spawn_blocking(move || holds.emergency_release())
+                .await
+                .unwrap_or_else(|e| ReleaseOutcome::join_failed("compensating release", e));
+            let mut owner = self.lock_owner()?;
+            owner.settle_matched_emergency_release(press, release);
+            self.sync_takeover_armed_locked(&owner);
+        }
+        Ok(())
+    }
+
+    fn immediate_reply(&self, cmds: &[OwnerCommand]) -> Option<CallToolResult> {
+        match cmds {
+            [
+                OwnerCommand::RejectProposal {
+                    reject, request_id, ..
+                },
+            ] => {
+                let status = match reject {
+                    OwnerReject::IdempotencyConflict(_) => "idempotency_conflict",
+                    OwnerReject::UnsupportedForegroundPin if self.native_wayland => {
+                        "unsupported_wayland"
+                    }
+                    OwnerReject::UnsupportedForegroundPin => "unsupported_foreground_pin",
+                    OwnerReject::StaleSession => "stale_session",
+                    OwnerReject::BoundaryBlocked(_) => "boundary_blocked",
+                    OwnerReject::PausedSession
+                    | OwnerReject::ClosedSession
+                    | OwnerReject::Fenced => "blocked",
+                    _ => "rejected",
+                };
+                Some(err_json(json!({
+                    "status": status,
+                    "request_id": request_id.map(|r| r.0.to_string()),
+                    "reason": reject.to_string(),
+                    "native_wayland": self.native_wayland,
+                })))
+            }
+            [OwnerCommand::SettleRequest { request_id, state }] => {
+                let mut data = json!({
+                    "request_id": request_id.0.to_string(),
+                    "replayed": true,
+                    "utility": 0,
+                    "state": state,
+                });
+                if let RequestState::Settled {
+                    disposition: EffectDisposition::Planned,
+                    ..
+                } = state
+                {
+                    data["status"] = json!("planned");
+                }
+                Some(ok_json(data))
+            }
+            _ => None,
+        }
+    }
+
+    fn request_scope(&self) -> RequestScope {
         RequestScope {
             instance_id: self.instance_id.clone(),
             session_id: self.session_id.clone(),
@@ -284,7 +453,8 @@ impl McpRuntimeContext {
             } else {
                 "mcp".to_string()
             },
-            turn_id: epoch,
+            // Stdio has one session scope. Takeover changes authority, never the request key.
+            turn_id: 0,
         }
     }
 
@@ -303,20 +473,6 @@ impl McpRuntimeContext {
             "command_id": format!("mcp-{seq}"),
             "observation_id": obs_id,
             "scene_revision": scene_rev,
-        })
-    }
-
-    fn current_view_ref(&self) -> Option<ObservationRef> {
-        if let Ok(guard) = self.last_view.lock()
-            && let Some(v) = guard.as_ref()
-        {
-            return Some(v.observation.as_ref());
-        }
-        self.owner.lock().ok().and_then(|o| {
-            o.timeline
-                .latest_observation
-                .as_ref()
-                .map(Observation::as_ref)
         })
     }
 }
@@ -344,8 +500,8 @@ impl DeskDiveMcpServer {
         }
         match name {
             "desktop_observe" => handle_observe(&self.ctx, args).await,
-            "desktop_act" => handle_act(&self.ctx, args).await,
-            "overlay_annotate" => handle_annotate(&self.ctx, args).await,
+            "desktop_act" => handle_act(&self.ctx, args, false).await,
+            "overlay_annotate" => handle_act(&self.ctx, args, true).await,
             "session_status" => handle_status(&self.ctx, args).await,
             "session_resume" => handle_resume(&self.ctx, args).await,
             "session_stop" => handle_stop(&self.ctx, args).await,
@@ -401,7 +557,6 @@ pub async fn serve_stdio_mcp(
     let running = tokio::select! {
         biased;
         _ = wait_watch_true(&mut stop_rx) => {
-            let _ = ctx.request_stop_externally();
             return Ok(());
         }
         _ = wait_watch_true(&mut cancel_rx) => {
@@ -429,8 +584,7 @@ pub async fn serve_stdio_mcp(
     tokio::select! {
         biased;
         _ = wait_watch_true(&mut stop_rx) => {
-            // Ensure held input is already released before touching stdout/shutdown.
-            let _ = ctx.input.emergency_release();
+            // stop_tx is published only after the matched release completes.
             tokio::time::sleep(Duration::from_millis(25)).await;
             ct.cancel();
             let _ = tokio::time::timeout(DEFAULT_SHUTDOWN_TIMEOUT, &mut done_rx).await;
@@ -464,180 +618,89 @@ fn build_six_tools() -> Vec<Tool> {
     let text = json!({"type":"string","minLength":1});
     let num = json!({"type":"integer","minimum":0});
     let pos = json!({"type":"integer","minimum":1});
-    let point = json!({
-        "type":"object","required":["x","y"],
-        "properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1}}
-    });
-    let target = json!({
-        "type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{"point":point,"query":text,"node":{"type":"integer","minimum":0}}
-    });
-    let rect = json!({
-        "type":"object","required":["x","y","width","height"],
-        "properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":pos,"height":pos}
-    });
-    let envelope = json!({
-        "type":"object","required":["session_id","generation_id","seq","command_id","scene_revision"],
-        "properties":{
-            "session_id":text,"generation_id":num,"seq":num,"command_id":text,
-            "observation_id":{"type":["integer","null"]},"scene_revision":num
-        }
-    });
-    let source_ref = json!({
-        "type":"object",
-        "properties":{"surface_id":num,"observation_id":num}
-    });
+    let point = json!({"type":"object","required":["x","y"],"properties":{"x":{"type":"number","minimum":0,"maximum":1},"y":{"type":"number","minimum":0,"maximum":1}}});
+    let target = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,"properties":{"point":point,"query":text,"node":{"type":"integer","minimum":0}}});
+    let rect = json!({"type":"object","required":["x","y","width","height"],"properties":{"x":{"type":"integer"},"y":{"type":"integer"},"width":pos,"height":pos}});
+    let envelope = json!({"type":"object","required":["session_id","generation_id","seq","command_id","scene_revision"],"properties":{"session_id":text,"generation_id":num,"seq":num,"command_id":text,"observation_id":{"type":["integer","null"]},"scene_revision":num}});
+    let source_ref = json!({"type":"object","required":["surface_id"],"additionalProperties":false,"properties":{"surface_id":num}});
     let circle = json!({"type":"object","required":["center","radius_px"],"properties":{"center":point,"radius_px":{"type":"number","exclusiveMinimum":0}}});
     let box_shape = json!({"type":"object","required":["bounds"],"properties":{"bounds":rect}});
     let arrow =
         json!({"type":"object","required":["from","to"],"properties":{"from":point,"to":point}});
     let label =
         json!({"type":"object","required":["at","text"],"properties":{"at":point,"text":text}});
-    let shape = json!({
-        "type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{
-            "circle":circle,
-            "box":box_shape,
-            "normalized_rect":{"type":"object","required":["top_left","bottom_right"],"properties":{"top_left":point,"bottom_right":point},"additionalProperties":false},
-            "arrow":arrow,
-            "label":label
-        }
-    });
-    let action = json!({
-        "type":"object","minProperties":1,"maxProperties":1,
-        "properties":{
-            "text":{"type":"string"},
+    let normalized_rect = json!({"type":"object","required":["top_left","bottom_right"],"properties":{"top_left":point,"bottom_right":point},"additionalProperties":false});
+    let shape = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
+        "properties":{"circle":circle,"box":box_shape,"normalized_rect":normalized_rect,"arrow":arrow,"label":label}});
+    let button = json!({"type":"string","enum":["left","right","middle"]});
+    let action = json!({"type":"object","minProperties":1,"maxProperties":1,
+        "properties":{"text":{"type":"string"},
             "key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","items":text,"minItems":1}}},
-            "click":{"type":"object","required":["target"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":255}}},
+            "click":{"type":"object","required":["target"],"properties":{"target":target,"button":button,"count":{"type":"integer","minimum":1,"maximum":255}}},
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
             "drag":{"type":"object","required":["from","to"],"properties":{"from":target,"to":target}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer"}}},
             "inspect":{"type":"object","properties":{"target":target}},
             "wait":{"type":"object","properties":{"secs":num,"nanos":num,"ms":num,"duration_ms":num}},
-            "hold":{"type":"object","required":["duration_ms","inputs"],"properties":{
-                "duration_ms":{"type":"integer","minimum":1,"maximum":MAX_RENEWABLE_HOLD_MS},
-                "inputs":{"type":"object"}
-            }},
-            "release":{"type":"object"},
-            "release_all":{"type":"object"},
-            "circle":circle,"box":box_shape,"arrow":arrow,"label":label
-        }
-    });
-    let elementary = json!({
-        "type":"object","minProperties":1,"maxProperties":1,
+            "hold":{"type":"object","required":["duration_ms","inputs"],"properties":{"duration_ms":{"type":"integer","minimum":1,"maximum":MAX_RENEWABLE_HOLD_MS},"inputs":{"type":"object"}}},
+            "release":{"type":"object"},"release_all":{"type":"object"},
+            "circle":circle,"box":box_shape,"normalized_rect":normalized_rect,"arrow":arrow,"label":label}});
+    let elementary = json!({"type":"object","minProperties":1,"maxProperties":1,
         "properties":{
             "move":{"type":"object","required":["target"],"properties":{"target":target}},
-            "click":{"type":"object","required":["target"],"properties":{"target":target,"button":{"type":"string","enum":["left","right","middle"]},"count":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_CLICK_COUNT}}},
+            "click":{"type":"object","required":["target"],"properties":{"target":target,"button":button,"count":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_CLICK_COUNT}}},
             "scroll":{"type":"object","required":["target","delta"],"properties":{"target":target,"delta":{"type":"integer","minimum":-20,"maximum":20,"not":{"const":0}}}},
             "type_text":{"type":"object","required":["text"],"properties":{"text":{"type":"string","minLength":1,"maxLength":MAX_WORKFLOW_TEXT_SCALARS}}},
             "press_key":{"type":"object","required":["chord"],"properties":{"chord":{"type":"array","minItems":1,"maxItems":MAX_WORKFLOW_CHORD_KEYS,"items":{"type":"string"}}}},
-            "wait":{"type":"object","required":["ms"],"properties":{"ms":{"type":"integer","minimum":0,"maximum":MAX_WORKFLOW_WAIT_MS}}}
-        }
-    });
+            "wait":{"type":"object","required":["ms"],"properties":{"ms":{"type":"integer","minimum":0,"maximum":MAX_WORKFLOW_WAIT_MS}}}}});
     let legacy_block =
         json!({"type":"array","items":elementary,"minItems":1,"maxItems":MAX_BLOCK_STEPS});
-    let block = json!({
-        "oneOf":[
-            legacy_block,
-            {
-                "type":"object","required":["steps","timing"],"additionalProperties":false,
-                "properties":{
-                    "steps":legacy_block,
-                    "timing":{
-                        "type":"array","minItems":1,"maxItems":MAX_BLOCK_STEPS,
-                        "items":{
-                            "type":"object","required":["expiry_ms"],"additionalProperties":false,
-                            "properties":{
-                                "offset_ms":{"type":"integer","minimum":0,"default":0},
-                                "expiry_ms":{"type":"integer","minimum":1,"maximum":12000}
-                            }
-                        }
-                    }
-                }
-            }
-        ]
-    });
-    let workflow = json!({
-        "type":"object","required":["steps"],"additionalProperties":false,
-        "properties":{
-            "steps":{"type":"array","minItems":1,"maxItems":MAX_WORKFLOW_STEPS,"items":elementary},
-            "checkpoints":{"type":"array","items":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_STEPS - 1},"maxItems":MAX_WORKFLOW_CHECKPOINTS,"uniqueItems":true}
-        }
-    });
-    let update = json!({
-        "type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
-        "properties":{
-            "ready":action,
-            "block":block,
-            "semantic_action":{
-                "type":"object","required":["intent","target","expected_effect"],"additionalProperties":false,
-                "properties":{
-                    "intent":{"type":"string","enum":["open_url","launch_app","focus_window","clipboard_paste"]},
-                    "target":text,
-                    "expected_effect":text
-                }
-            }
-        }
-    });
+    let block = json!({"oneOf":[legacy_block,
+        {"type":"object","required":["steps","timing"],"additionalProperties":false,
+            "properties":{"steps":legacy_block,
+                "timing":{"type":"array","minItems":1,"maxItems":MAX_BLOCK_STEPS,
+                    "items":{"type":"object","required":["expiry_ms"],"additionalProperties":false,
+                        "properties":{"offset_ms":{"type":"integer","minimum":0,"default":0},"expiry_ms":{"type":"integer","minimum":1,"maximum":12000}}}}}}]});
+    let workflow = json!({"type":"object","required":["steps"],"additionalProperties":false,
+        "properties":{"steps":{"type":"array","minItems":1,"maxItems":MAX_WORKFLOW_STEPS,"items":elementary},
+            "checkpoints":{"type":"array","items":{"type":"integer","minimum":1,"maximum":MAX_WORKFLOW_STEPS - 1},"maxItems":MAX_WORKFLOW_CHECKPOINTS,"uniqueItems":true}}});
+    let update = json!({"type":"object","minProperties":1,"maxProperties":1,"additionalProperties":false,
+        "properties":{"ready":action,"block":block,
+            "semantic_action":{"type":"object","required":["intent","target","expected_effect"],"additionalProperties":false,
+                "properties":{"intent":{"type":"string","enum":["open_url","launch_app","focus_window","clipboard_paste"]},"target":text,"expected_effect":text}}}});
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
 
     vec![
         tool_from_json(
             "desktop_observe",
             "Capture a HUD-free JPEG. Optional roi crops virtual desktop pixels before max_size scaling. Keep using full source bounds for normalized desktop_act points.",
-            json!({
-                "type":"object","additionalProperties":false,
-                "properties":{
-                    "monitor_id":text,
-                    "include_image":{"type":"boolean","default":true},
-                    "task_reference":text,
-                    "source":source_ref,
-                    "max_size":{"type":"array","items":pos,"minItems":2,"maxItems":2},
-                    "roi":rect,
-                    "since_observation_id":num
-                }
-            }),
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"monitor_id":text,"include_image":{"type":"boolean","default":true},"task_reference":text,"source":source_ref,
+                    "max_size":{"type":"array","items":pos,"minItems":2,"maxItems":2},"roi":rect,"since_observation_id":num}}),
         ),
         tool_from_json(
             "desktop_act",
             "Submit one action, update or guarded workflow using the latest delivered observation.",
-            json!({
-                "type":"object","additionalProperties":false,
+            json!({"type":"object","additionalProperties":false,
                 "oneOf":[{"required":["action"]},{"required":["update"]},{"required":["workflow"]}],
-                "properties":{
-                    "envelope":envelope,
-                    "action":action,
-                    "update":update,
-                    "workflow":workflow,
+                "properties":{"envelope":envelope,"action":action,"update":update,"workflow":workflow,
                     "coordinates":{"type":["string","object"],"properties":{"view_normalized":id_schema}},
-                    "view_correlation":{"type":"string"},
-                    "sampled_mono_us":id_schema,
-                    "request_id":id_schema,
+                    "view_correlation":{"type":"string"},"sampled_mono_us":id_schema,"request_id":id_schema,
                     "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic"},
-                    "return_observation":{"type":"boolean","default":false}
-                }
-            }),
+                    "return_observation":{"type":"boolean","default":false}}}),
         ),
         tool_from_json(
             "overlay_annotate",
             "Append shapes on the captured desktop, including in Guide. An empty list clears the canvas.",
-            json!({
-                "type":"object","required":["shapes"],"additionalProperties":false,
-                "properties":{"envelope":envelope,"base_revision":num,"request_id":id_schema,"shapes":{"type":"array","items":shape}}
-            }),
+            json!({"type":"object","required":["shapes"],"additionalProperties":false,
+                "properties":{"envelope":envelope,"base_revision":num,"request_id":id_schema,"shapes":{"type":"array","items":shape}}}),
         ),
         tool_from_json(
             "session_status",
             "Read session state, look up a result, or take a HUD command addressed to this client.",
-            json!({
-                "type":"object","additionalProperties":false,
-                "properties":{
-                    "get_result":id_schema,
-                    "wait_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS,"default":0},
-                    "take_command":{"type":"boolean","const":true},
-                    "request_id":id_schema
-                }
-            }),
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"get_result":id_schema,"wait_ms":{"type":"integer","minimum":0,"maximum":MAX_WAIT_MS,"default":0},
+                    "take_command":{"type":"boolean","const":true},"request_id":id_schema}}),
         ),
         tool_from_json(
             "session_resume",
@@ -682,16 +745,38 @@ fn image_reply(meta: &Value, images_b64: Vec<String>, failed: bool) -> CallToolR
     }
 }
 
-fn reject_unknown_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), ErrorData> {
-    for k in obj.keys() {
-        if !allowed.contains(&k.as_str()) {
-            return Err(ErrorData::invalid_params(
-                format!("unknown parameter `{k}`"),
-                None,
-            ));
-        }
+impl From<WireDecodeError> for ErrorData {
+    fn from(error: WireDecodeError) -> Self {
+        Self::invalid_params(error.to_string(), None)
     }
-    Ok(())
+}
+
+fn opt_bool(
+    obj: &Map<String, Value>,
+    key: &str,
+    default: bool,
+    err: &'static str,
+) -> Result<bool, ErrorData> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ErrorData::invalid_params(err, None)),
+    }
+}
+
+fn opt_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    err: &'static str,
+) -> Result<Option<&'a str>, ErrorData> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(v) => v
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| ErrorData::invalid_params(err, None)),
+    }
 }
 
 fn parse_request_id(val: &Value) -> Result<RequestId, ErrorData> {
@@ -707,47 +792,14 @@ fn parse_request_id(val: &Value) -> Result<RequestId, ErrorData> {
     Ok(RequestId(n))
 }
 
-fn parse_optional_envelope(v: Option<&Value>) -> Result<Option<ActionEnvelope>, ErrorData> {
-    let Some(val) = v else {
-        return Ok(None);
-    };
-    let env: ActionEnvelope = serde_json::from_value(val.clone())
-        .map_err(|e| ErrorData::invalid_params(format!("invalid envelope: {e}"), None))?;
-    Ok(Some(env))
-}
-
-fn parse_pixel_rect(v: &Value) -> Result<PixelRect, ErrorData> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("rect must be an object", None))?;
-    reject_unknown_keys(obj, &["x", "y", "width", "height"])?;
-    let x = obj
-        .get("x")
-        .and_then(Value::as_i64)
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| ErrorData::invalid_params("invalid rect.x", None))?;
-    let y = obj
-        .get("y")
-        .and_then(Value::as_i64)
-        .and_then(|n| i32::try_from(n).ok())
-        .ok_or_else(|| ErrorData::invalid_params("invalid rect.y", None))?;
-    let width = obj
-        .get("width")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&w| w > 0)
-        .ok_or_else(|| ErrorData::invalid_params("rect.width must be >= 1", None))?;
-    let height = obj
-        .get("height")
-        .and_then(Value::as_u64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|&h| h > 0)
-        .ok_or_else(|| ErrorData::invalid_params("rect.height must be >= 1", None))?;
-    Ok(PixelRect {
-        x,
-        y,
-        width,
-        height,
+fn is_cropped_obs(obs: &Observation) -> bool {
+    obs.roi.is_some_and(|r| {
+        r != PixelRect {
+            x: obs.transform.virtual_x,
+            y: obs.transform.virtual_y,
+            width: obs.transform.width,
+            height: obs.transform.height,
+        }
     })
 }
 
@@ -778,11 +830,8 @@ async fn handle_observe(
     ctx: &Arc<McpRuntimeContext>,
     args: Value,
 ) -> Result<CallToolResult, ErrorData> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("Expected an arguments object", None))?;
-    reject_unknown_keys(
-        obj,
+    let obj = checked_object(
+        &args,
         &[
             "monitor_id",
             "include_image",
@@ -800,43 +849,28 @@ async fn handle_observe(
         ));
     }
 
-    let include_image = match obj.get("include_image") {
-        None => true,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| ErrorData::invalid_params("include_image must be boolean", None))?,
-    };
-    let monitor_id = match obj.get("monitor_id") {
+    let include_image = opt_bool(obj, "include_image", true, "include_image must be boolean")?;
+    let monitor_id = match opt_str(obj, "monitor_id", "monitor_id must be string")? {
         None => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| ErrorData::invalid_params("monitor_id must be string", None))?;
-            if s.trim().is_empty() {
-                return Err(ErrorData::invalid_params(
-                    "monitor_id cannot be empty",
-                    None,
-                ));
-            }
-            Some(s.to_string())
+        Some(s) if s.trim().is_empty() => {
+            return Err(ErrorData::invalid_params(
+                "monitor_id cannot be empty",
+                None,
+            ));
         }
+        Some(s) => Some(s.to_string()),
     };
-    let task_reference = match obj.get("task_reference") {
+    let task_reference = match opt_str(obj, "task_reference", "task_reference must be string")? {
         None => None,
-        Some(v) => {
-            let s = v
-                .as_str()
-                .ok_or_else(|| ErrorData::invalid_params("task_reference must be string", None))?;
-            if include_image || s.trim().is_empty() {
-                return Err(ErrorData::invalid_params(
-                    "A nonblank task_reference requires include_image=false",
-                    None,
-                ));
-            }
-            Some(s.to_string())
+        Some(s) if include_image || s.trim().is_empty() => {
+            return Err(ErrorData::invalid_params(
+                "A nonblank task_reference requires include_image=false",
+                None,
+            ));
         }
+        Some(s) => Some(s.to_string()),
     };
-    let roi = obj.get("roi").map(parse_pixel_rect).transpose()?;
+    let roi = obj.get("roi").map(decode_pixel_rect).transpose()?;
     let max_size = match obj.get("max_size") {
         None => None,
         Some(v) => {
@@ -865,8 +899,22 @@ async fn handle_observe(
             })
         })
         .transpose()?;
-    if obj.contains_key("source")
-        && (roi.is_none() || monitor_id.is_some() || since_observation_id.is_some())
+    let source_id = obj
+        .get("source")
+        .map(|value| {
+            checked_object(value, &["surface_id"])?
+                .get("surface_id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("source surface_id must be an unsigned integer", None)
+                })
+        })
+        .transpose()?;
+    if source_id.is_some()
+        && (!include_image
+            || roi.is_none()
+            || monitor_id.is_some()
+            || since_observation_id.is_some())
     {
         return Err(ErrorData::invalid_params(
             "A source crop requires only roi and optional max_size",
@@ -874,11 +922,8 @@ async fn handle_observe(
         ));
     }
 
-    {
-        let owner = ctx
-            .owner
-            .lock()
-            .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
+    let epoch = {
+        let owner = ctx.lock_owner()?;
         if owner.phase != SessionPhase::Open {
             return Ok(err_json(json!({
                 "status": "blocked",
@@ -886,11 +931,34 @@ async fn handle_observe(
                 "reason": "session is paused or closed"
             })));
         }
-    }
+        owner.basis.epoch
+    };
 
     if !include_image {
+        let clipped_obs = if roi.is_some() {
+            match ctx
+                .capture(CaptureRequest {
+                    roi,
+                    max_size,
+                    include_image: false,
+                    ..CaptureRequest::current(monitor_id)
+                })
+                .await
+            {
+                CaptureOutcome::Ok(obs) => Some(obs),
+                CaptureOutcome::Failed { reason } => {
+                    return Ok(err_json(json!({
+                        "status": "capture_failed",
+                        "reason": reason
+                    })));
+                }
+                CaptureOutcome::Unchanged { .. } => None,
+            }
+        } else {
+            None
+        };
         let mut sem = query_semantics_async(
-            ctx,
+            &ctx.desktop,
             SemanticsRequest {
                 task_reference: task_reference.clone(),
                 target: None,
@@ -899,59 +967,52 @@ async fn handle_observe(
             },
         )
         .await?;
+        let privacy_masked = {
+            let mut owner = ctx.current_owner(epoch)?;
+            let masked = owner.boundaries.mask_semantics(&mut sem);
+            if masked || sem.active_window.is_some() {
+                owner.record_foreground_privacy(sem.active_window.as_ref(), masked);
+            }
+            masked
+        };
         let mut nodes = sem.nodes;
-        let privacy_masked = ctx
-            .owner
-            .lock()
-            .is_ok_and(|o| o.boundaries.is_window_private(sem.active_window.as_ref()));
-        if privacy_masked {
-            nodes.clear();
-            if let Some(ref mut w) = sem.active_window {
-                w.title = None;
-            }
-            if let Ok(mut sel) = ctx.semantic_selection.lock() {
-                *sel = None;
-            }
-        } else if let Some(ref query) = task_reference {
+        if let Some(ref query) = task_reference {
             let needle = query.to_ascii_lowercase();
             nodes.retain(|n| n.name.to_ascii_lowercase().contains(&needle));
-            if nodes.len() > 12 {
-                nodes.truncate(12);
+            nodes.truncate(12);
+        }
+        let (view_corr, observation_id, scene_revision) = {
+            let mut view = ctx.lock_view()?;
+            let last = view.as_ref();
+            let corr = last
+                .filter(|v| {
+                    !privacy_masked
+                        && v.observation
+                            .active_window
+                            .as_ref()
+                            .zip(sem.active_window.as_ref())
+                            .is_some_and(|(a, b)| active_windows_match(a, b))
+                })
+                .and_then(|v| v.view_correlation.clone());
+            let out_ids = (
+                corr,
+                last.map(|v| v.observation.id),
+                last.map(|v| v.observation.scene_revision),
+            );
+            if (privacy_masked || sem.active_window.is_some())
+                && let Some(v) = view.as_mut()
+            {
+                v.observation.active_window = sem.active_window.clone();
             }
-        }
-        let (has_last_view, last_obs_id, scene_rev, last_win, last_corr) = {
-            let lv = ctx
-                .last_view
-                .lock()
-                .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?;
-            lv.as_ref().map_or((false, 0, 1, None, None), |v| {
-                (
-                    true,
-                    v.observation.id,
-                    v.observation.scene_revision,
-                    v.observation.active_window.clone(),
-                    v.view_correlation.clone(),
-                )
-            })
+            out_ids
         };
-        let win_matches = match (&last_win, &sem.active_window) {
-            (Some(a), Some(b)) => active_windows_match(a, b),
-            _ => false,
-        };
-        let view_corr = if win_matches && !privacy_masked {
-            last_corr
-        } else {
-            None
-        };
-        if !privacy_masked && let Ok(mut sel) = ctx.semantic_selection.lock() {
-            *sel = Some(SemanticSelection {
-                view_correlation: view_corr.clone(),
-                sampled_mono_us: sem.sampled_mono_us,
-                observation_id: has_last_view.then_some(last_obs_id),
-                scene_revision: has_last_view.then_some(scene_rev),
-                nodes: nodes.iter().map(|n| (n.node_id, n.bounds)).collect(),
-            });
-        }
+        *ctx.lock_semantic_selection()? = (!privacy_masked).then(|| SemanticSelection {
+            view_correlation: view_corr.clone(),
+            sampled_mono_us: sem.sampled_mono_us,
+            observation_id,
+            scene_revision,
+            nodes: nodes.iter().map(|n| (n.node_id, n.bounds)).collect(),
+        });
         let mut out = json!({
             "sampled_mono_us": sem.sampled_mono_us.to_string(),
             "active_window": sem.active_window,
@@ -959,6 +1020,15 @@ async fn handle_observe(
             "partial": sem.partial,
             "error": sem.error,
         });
+        if let Some(obs) = clipped_obs {
+            out["roi"] = json!(obs.roi);
+            out["bounds"] = json!({
+                "x": obs.transform.virtual_x,
+                "y": obs.transform.virtual_y,
+                "width": obs.transform.width,
+                "height": obs.transform.height,
+            });
+        }
         if privacy_masked {
             out["privacy_masked"] = json!(true);
         }
@@ -968,47 +1038,36 @@ async fn handle_observe(
         return Ok(ok_json(out));
     }
 
-    let cap_req = CaptureRequest {
-        monitor_id: monitor_id.clone(),
-        roi,
-        max_size,
-        min_acquired_at_us: None,
-        include_image: true,
-    };
-
-    let perception = Arc::clone(&ctx.perception);
-    let cap_outcome = tokio::task::spawn_blocking(move || perception.capture(cap_req))
-        .await
-        .map_err(|e| ErrorData::internal_error(format!("capture task failed: {e}"), None))?;
-    let outcome = match cap_outcome {
-        CaptureOutcome::Ok(obs) => CaptureOutcome::Ok(obs),
-        CaptureOutcome::Unchanged { observation_id } => {
-            CaptureOutcome::Unchanged { observation_id }
-        }
-        CaptureOutcome::Failed { reason } => {
-            if let Some(mut fx) = ctx.fixture_observation.clone() {
-                if let Some(m) = monitor_id.clone() {
-                    fx.transform.monitor_id = m;
-                }
-                if let Some(r) = roi {
-                    fx.roi = Some(r);
-                }
-                CaptureOutcome::Ok(fx)
-            } else {
-                return Ok(err_json(json!({
-                    "status": "capture_failed",
-                    "reason": reason
-                })));
-            }
-        }
-    };
-
+    if let Some(id) = source_id
+        && ctx
+            .lock_view()?
+            .as_ref()
+            .is_none_or(|v| v.observation.surface_id != id)
+    {
+        return Err(ErrorData::invalid_params(
+            "source surface_id mismatch",
+            None,
+        ));
+    }
+    let captured = ctx
+        .capture(CaptureRequest {
+            roi,
+            max_size,
+            ..CaptureRequest::current(monitor_id)
+        })
+        .await;
+    if let (Some(id), CaptureOutcome::Ok(obs)) = (source_id, &captured)
+        && id != obs.surface_id
+    {
+        return Err(ErrorData::invalid_params(
+            "source surface_id mismatch",
+            None,
+        ));
+    }
+    let mut owner = ctx.current_owner(epoch)?;
+    let (outcome, _) = capture_for_owner(&mut owner, captured);
     match outcome {
         CaptureOutcome::Unchanged { observation_id } => {
-            let mut owner = ctx
-                .owner
-                .lock()
-                .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
             let mut env = ctx.next_envelope(&owner);
             env["observation_id"] = json!(observation_id);
             let last_corr = ctx
@@ -1016,7 +1075,6 @@ async fn handle_observe(
                 .lock()
                 .ok()
                 .and_then(|g| g.as_ref().and_then(|v| v.view_correlation.clone()));
-            let _ = &mut *owner;
             let mut meta = json!({
                 "status": "unchanged",
                 "observation_id": observation_id,
@@ -1027,29 +1085,15 @@ async fn handle_observe(
             }
             Ok(ok_json(meta))
         }
-        CaptureOutcome::Ok(obs) => {
-            let mut owner = ctx
-                .owner
-                .lock()
-                .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-            let delivered = record_masked_obs(&mut owner, obs);
+        CaptureOutcome::Ok(delivered) => {
             let env = ctx.next_envelope(&owner);
             let corr = delivered.encoded.as_ref().map(|_| {
                 stable_correlation_id(
                     delivered.id ^ (delivered.scene_revision << 16) ^ ctx.clock.now_us(),
                 )
             });
-            if let Ok(mut sel) = ctx.semantic_selection.lock() {
-                *sel = None;
-            }
-            let cropped = roi.is_some();
-            if let Ok(mut lv) = ctx.last_view.lock() {
-                *lv = Some(SentView {
-                    observation: delivered.clone(),
-                    cropped,
-                    view_correlation: corr.clone(),
-                });
-            }
+            ctx.update_view(&delivered, corr.clone(), false)?;
+            drop(owner);
 
             let mut meta = json!({
                 "observation_id": delivered.id,
@@ -1087,56 +1131,56 @@ async fn handle_observe(
     }
 }
 
-enum ParsedActPayload {
-    Action(Action),
-    Sequence(ActionSequence),
-    Semantic(SemanticAction),
+fn canonical_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = Map::with_capacity(map.len());
+            for key in keys {
+                out.insert(key.clone(), canonical_json_value(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json_value).collect()),
+        other => other.clone(),
+    }
 }
 
 async fn handle_act(
     ctx: &Arc<McpRuntimeContext>,
     args: Value,
+    annotate: bool,
 ) -> Result<CallToolResult, ErrorData> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("Expected an arguments object", None))?;
-    reject_unknown_keys(
-        obj,
-        &[
-            "envelope",
-            "action",
-            "update",
-            "workflow",
-            "coordinates",
-            "view_correlation",
-            "sampled_mono_us",
-            "request_id",
-            "post_action",
-            "return_observation",
-        ],
+    let obj = checked_object(
+        &args,
+        if annotate {
+            &["envelope", "base_revision", "request_id", "shapes"]
+        } else {
+            &[
+                "envelope",
+                "action",
+                "update",
+                "workflow",
+                "coordinates",
+                "view_correlation",
+                "sampled_mono_us",
+                "request_id",
+                "post_action",
+                "return_observation",
+            ]
+        },
     )?;
 
-    let variant_count = ["action", "update", "workflow"]
-        .iter()
-        .filter(|&&k| obj.contains_key(k))
-        .count();
-    if variant_count != 1 {
-        return Err(ErrorData::invalid_params(
-            "Expected exactly one of `action`, `update`, or `workflow`",
-            None,
-        ));
-    }
-
     let request_id = obj.get("request_id").map(parse_request_id).transpose()?;
-    let envelope = parse_optional_envelope(obj.get("envelope"))?;
-    let view_correlation = obj
-        .get("view_correlation")
-        .map(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .ok_or_else(|| ErrorData::invalid_params("view_correlation must be string", None))
-        })
-        .transpose()?;
+    let envelope = obj
+        .get("envelope")
+        .cloned()
+        .map(serde_json::from_value::<ActionEnvelope>)
+        .transpose()
+        .map_err(|e| ErrorData::invalid_params(format!("invalid envelope: {e}"), None))?;
+    let view_correlation =
+        opt_str(obj, "view_correlation", "view_correlation must be string")?.map(str::to_string);
     let sampled_mono_us = obj
         .get("sampled_mono_us")
         .map(|v| {
@@ -1147,38 +1191,31 @@ async fn handle_act(
                 })
         })
         .transpose()?;
-    let post_action = match obj.get("post_action") {
-        None => PostActionMode::Automatic,
-        Some(v) => match v.as_str() {
-            Some("automatic") => PostActionMode::Automatic,
-            Some("client_managed") => PostActionMode::ClientManaged,
-            _ => {
-                return Err(ErrorData::invalid_params(
-                    "post_action must be `automatic` or `client_managed`",
-                    None,
-                ));
-            }
-        },
-    };
-    let return_observation = match obj.get("return_observation") {
-        None => false,
-        Some(v) => v
-            .as_bool()
-            .ok_or_else(|| ErrorData::invalid_params("return_observation must be boolean", None))?,
-    };
-    let coordinates = parse_mcp_coordinates(obj.get("coordinates"))?;
+    let (post_action, return_observation) = decode_options(&args)?;
+    let coordinates = decode_coordinates(obj.get("coordinates"))?;
 
-    let observed_view = ctx.current_view_ref();
+    let (mut basis, observed_view, is_cropped, mut current_active_window, current_scene_rev) = {
+        let owner = ctx.lock_owner()?;
+        let view = ctx.lock_view()?;
+        let last = view.as_ref();
+        let obs = last
+            .map(|v| &v.observation)
+            .or(owner.timeline.latest_observation.as_ref());
+        (
+            owner.basis,
+            obs.map(Observation::as_ref),
+            last.is_some_and(|v| v.cropped),
+            obs.and_then(|o| o.active_window.clone()),
+            obs.map_or(1, |o| o.scene_revision),
+        )
+    };
+    let scope = ctx.request_scope();
     let view_ref = observed_view.clone().unwrap_or_else(default_obs_ref);
-    if let CoordinateSpace::ViewNormalized { view_id } = coordinates
-        && (request_id.is_none() || view_id != view_ref.observation_id)
+    if let Some(ref env) = envelope
+        && env.session_id != ctx.session_id
     {
-        return Err(ErrorData::invalid_params(
-            "view_normalized coordinates require request_id and matching latest observation_id",
-            None,
-        ));
+        return Err(ErrorData::invalid_params("stale_context", None));
     }
-
     let is_workflow = obj.contains_key("workflow");
     if is_workflow {
         let raw_bytes = serde_json::to_vec(&args)
@@ -1203,24 +1240,123 @@ async fn handle_act(
         }
     }
 
-    let (is_cropped, mut current_active_window, current_scene_rev) = {
-        let lv = ctx
-            .last_view
-            .lock()
-            .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?;
-        match lv.as_ref() {
-            Some(v) => (
-                v.cropped,
-                v.observation.active_window.clone(),
-                v.observation.scene_revision,
-            ),
-            None => (false, None, 1),
-        }
+    // Structural decode and current Owner/boundary checks run before any idempotency replay (P2).
+    let mut canonical_obj = obj.clone();
+    if !annotate {
+        canonical_obj.remove("envelope");
+    }
+    let canonical = canonical_json_value(&Value::Object(canonical_obj));
+    let digest = format!(
+        "{:02x?}",
+        sha256_bytes(&serde_json::to_vec(&canonical).unwrap_or_default())
+    );
+    let mut payload = if annotate {
+        let shapes = obj
+            .get("shapes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ErrorData::invalid_params("`shapes` array is required", None))?
+            .iter()
+            .map(|item| decode_overlay_shape(&view_ref, item))
+            .collect::<Result<Vec<_>, _>>()?;
+        ParsedActPayload::Action(Action::Annotate { shapes })
+    } else {
+        decode_payload(&view_ref, coordinates, &args)?
     };
-    if let Some(env) = &envelope
-        && (env.session_id != ctx.session_id || env.scene_revision != current_scene_rev)
+    validate_post_action_and_return_obs(&payload, post_action, return_observation)?;
+    let node_ids = referenced_nodes(&payload);
+    if node_ids.is_empty() && (view_correlation.is_some() || sampled_mono_us.is_some()) {
+        return Err(ErrorData::invalid_params(
+            "Unexpected semantic reference for non-node target",
+            None,
+        ));
+    }
+
+    let mut target_rect = None;
+    let mut nodes_resolved = false;
+    let live_sel = if node_ids.is_empty() {
+        None
+    } else {
+        ctx.lock_semantic_selection()?.clone()
+    };
+    if let Some(sel) = live_sel
+        && view_correlation
+            .as_ref()
+            .is_none_or(|vc| sel.view_correlation.as_ref() == Some(vc))
+        && sampled_mono_us.is_none_or(|ts| sel.sampled_mono_us == ts)
+        && node_ids.iter().all(|id| sel.nodes.contains_key(id))
     {
-        return Err(ErrorData::invalid_params("stale_context", None));
+        let (rect, window) = resolve_node_targets_and_rect(ctx, &mut payload, &sel).await?;
+        target_rect = rect;
+        current_active_window = window.or(current_active_window);
+        nodes_resolved = true;
+    }
+
+    {
+        let mut owner = ctx.lock_owner()?;
+        ctx.holds.drain(&mut owner);
+        if let Some(reason) =
+            owner.action_stale_reason(basis.epoch, ctx.stopped.load(Ordering::Acquire))
+        {
+            return Ok(err_json(json!({
+                "status": "blocked",
+                "phase": owner.phase,
+                "reason": reason
+            })));
+        }
+        let ev = match &payload {
+            ParsedActPayload::Action(action) => OwnerEvent::SubmitAction {
+                source: deskdive_core::ProposalSource::Mcp,
+                basis,
+                request_id,
+                scope: Some(scope.clone()),
+                payload_digest: digest.clone(),
+                action: action.clone(),
+                post_action,
+                return_observation,
+                active_window: current_active_window.clone(),
+                target_rect,
+            },
+            ParsedActPayload::Sequence(seq) => OwnerEvent::SubmitSequence {
+                source: deskdive_core::ProposalSource::Mcp,
+                basis,
+                request_id,
+                scope: Some(scope.clone()),
+                payload_digest: digest.clone(),
+                sequence: seq.clone(),
+                active_window: current_active_window.clone(),
+            },
+            ParsedActPayload::Semantic(sem) => OwnerEvent::SubmitSemantic {
+                source: deskdive_core::ProposalSource::Mcp,
+                basis,
+                request_id,
+                scope: Some(scope.clone()),
+                payload_digest: digest.clone(),
+                semantic: sem.clone(),
+                active_window: current_active_window.clone(),
+            },
+        };
+        if let Some(cmds) = owner.preflight_exact_replay(&ev)
+            && let Some(reply) = ctx.immediate_reply(&cmds)
+        {
+            return Ok(reply);
+        }
+    }
+
+    if let Some(env) = envelope {
+        let view_stale = env.scene_revision != current_scene_rev
+            || env.observation_id != observed_view.as_ref().map(|v| v.observation_id);
+        if view_stale {
+            return Err(ErrorData::invalid_params("stale_context", None));
+        }
+        basis.observation_gen = env.generation_id;
+    }
+    if let CoordinateSpace::ViewNormalized { view_id } = coordinates
+        && (request_id.is_none() || view_id != view_ref.observation_id)
+    {
+        return Err(ErrorData::invalid_params(
+            "view_normalized coordinates require request_id and matching latest observation_id",
+            None,
+        ));
     }
     if (is_workflow || return_observation) && is_cropped {
         return Err(ErrorData::invalid_params(
@@ -1228,46 +1364,41 @@ async fn handle_act(
             None,
         ));
     }
-
-    let payload = if let Some(act_val) = obj.get("action") {
-        ParsedActPayload::Action(parse_mcp_action(&view_ref, coordinates, act_val)?)
-    } else if let Some(upd_val) = obj.get("update") {
-        parse_mcp_update(&view_ref, coordinates, upd_val)?
-    } else if let Some(wf_val) = obj.get("workflow") {
-        ParsedActPayload::Sequence(parse_mcp_workflow(&view_ref, coordinates, wf_val)?)
-    } else {
-        unreachable!()
-    };
-
-    validate_post_action_and_return_obs(&payload, post_action, return_observation)?;
-    let (payload, target_rect, refreshed_win) =
-        resolve_node_targets_and_rect(ctx, payload, view_correlation.as_deref(), sampled_mono_us)
-            .await?;
-    if refreshed_win.is_some() {
-        current_active_window = refreshed_win;
+    if !node_ids.is_empty() && !nodes_resolved {
+        let selection = ctx.lock_semantic_selection()?.clone();
+        let Some(sel) = selection else {
+            if view_correlation.is_some() || sampled_mono_us.is_some() {
+                return Err(ErrorData::invalid_params("stale_context", None));
+            }
+            return reject_expired_nodes(ctx, basis.epoch, &node_ids, request_id).await;
+        };
+        if view_correlation.is_some_and(|vc| sel.view_correlation.as_ref() != Some(&vc))
+            || sampled_mono_us.is_some_and(|ts| sel.sampled_mono_us != ts)
+            || !node_ids.iter().all(|id| sel.nodes.contains_key(id))
+        {
+            return Err(ErrorData::invalid_params("stale_context", None));
+        }
+        let (rect, window) = resolve_node_targets_and_rect(ctx, &mut payload, &sel).await?;
+        target_rect = rect;
+        current_active_window = window.or(current_active_window);
+    }
+    if is_workflow && ctx.desktop.input().is_some() && current_active_window.is_none() {
+        return Err(ErrorData::invalid_params(
+            "missing foreground active_window evidence for guarded workflow",
+            None,
+        ));
     }
 
-    let mut canonical_obj = obj.clone();
-    canonical_obj.remove("envelope");
-    let digest = format!(
-        "{:02x?}",
-        sha256_bytes(&serde_json::to_vec(&Value::Object(canonical_obj)).unwrap_or_default())
-    );
-
-    let (cmds, scope, native_wayland, exec_mode, action_epoch) = {
-        let mut owner = ctx
-            .owner
-            .lock()
-            .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-        let scope = ctx.request_scope(owner.basis.epoch);
-        let basis = owner.basis;
+    let (mut flow, guard) = {
+        let mut owner = ctx.lock_owner()?;
+        ctx.holds.drain(&mut owner);
         let cmds = match &payload {
             ParsedActPayload::Action(action) => owner.handle(OwnerEvent::SubmitAction {
                 source: deskdive_core::ProposalSource::Mcp,
                 basis,
                 request_id,
                 scope: Some(scope.clone()),
-                payload_digest: digest.clone(),
+                payload_digest: digest,
                 action: action.clone(),
                 post_action,
                 return_observation,
@@ -1279,7 +1410,7 @@ async fn handle_act(
                 basis,
                 request_id,
                 scope: Some(scope.clone()),
-                payload_digest: digest.clone(),
+                payload_digest: digest,
                 sequence: seq.clone(),
                 active_window: current_active_window.clone(),
             }),
@@ -1288,346 +1419,147 @@ async fn handle_act(
                 basis,
                 request_id,
                 scope: Some(scope.clone()),
-                payload_digest: digest.clone(),
+                payload_digest: digest,
                 semantic: sem.clone(),
                 active_window: current_active_window.clone(),
             }),
         };
-        let nw = owner.native_wayland();
-        let mode = owner.mode;
-        let ep = owner.basis.epoch;
-        (cmds, scope, nw, mode, ep)
+        if let Some(reply) = ctx.immediate_reply(&cmds) {
+            return Ok(reply);
+        }
+        let has_dispatch = cmds.iter().any(|cmd| {
+            matches!(
+                cmd,
+                OwnerCommand::DispatchInput { .. } | OwnerCommand::DispatchSemantic { .. }
+            )
+        });
+        (
+            OwnerFlow::plan(cmds, basis.epoch, &owner),
+            has_dispatch.then(|| ActiveActionGuard::new(ctx, &owner)),
+        )
     };
 
-    // Check immediate replay / conflict / rejection before executing anything.
-    for cmd in &cmds {
-        if let OwnerCommand::RejectProposal { reject, .. } = cmd {
-            let status_label = match reject {
-                OwnerReject::IdempotencyConflict(_) => "idempotency_conflict",
-                OwnerReject::UnsupportedWaylandWorkflow => "unsupported_wayland",
-                OwnerReject::BoundaryBlocked(_) => "boundary_blocked",
-                OwnerReject::PausedSession | OwnerReject::Fenced => "blocked",
-                _ => "rejected",
-            };
-            return Ok(err_json(json!({
-                "status": status_label,
-                "request_id": request_id.map(|r| r.0.to_string()),
-                "reason": reject.to_string(),
-                "native_wayland": native_wayland,
-            })));
-        }
-        if let OwnerCommand::SettleRequest {
-            request_id: rid,
-            state,
-        } = cmd
-            && !cmds.iter().any(|c| {
-                matches!(
-                    c,
-                    OwnerCommand::DispatchInput { .. }
-                        | OwnerCommand::DispatchSemantic { .. }
-                        | OwnerCommand::PreviewAction { .. }
-                        | OwnerCommand::RenderOverlay { .. }
-                )
-            })
-        {
-            return Ok(ok_json(json!({
-                "request_id": rid.0.to_string(),
-                "replayed": true,
-                "state": state,
-            })));
-        }
-    }
-
-    if exec_mode == ExecutionMode::Plan {
-        return Ok(ok_json(json!({
-            "status": "planned",
-            "executed": false,
-            "request_id": request_id.map(|r| r.0.to_string()),
-            "steps": cmds.len(),
-        })));
-    }
-
-    // Execute dispatched commands (supports timed `update.block`, guarded `workflow` w/ checkpoints & foreground pin, and single actions).
-    let (timing, checkpoints, foreground_pin, deadline) = match &payload {
-        ParsedActPayload::Sequence(seq) => (
-            seq.timing.clone(),
-            seq.checkpoints.clone(),
-            seq.foreground_pin,
-            seq.deadline,
-        ),
-        _ => (
-            None,
-            Vec::new(),
-            false,
-            Duration::from_secs(WORKFLOW_DEADLINE_SECS),
-        ),
+    let sequence = match &payload {
+        ParsedActPayload::Sequence(seq) => Some(seq),
+        _ => None,
     };
-
     let started = Instant::now();
     let mut settled_count = 0usize;
-    let mut last_disposition = EffectDisposition::Applied;
-    let mut last_reason: Option<String> = None;
-    let mut checkpoint_images: Vec<(u8, String, Value)> = Vec::new();
-    let mut dispatch_idx = 0usize;
-
-    let has_dispatch = cmds.iter().any(|c| {
-        matches!(
-            c,
-            OwnerCommand::DispatchInput { .. } | OwnerCommand::DispatchSemantic { .. }
-        )
-    });
-    let _active_guard = has_dispatch.then(|| ActiveActionGuard::new(ctx));
-    let mut pending_hold: Option<(deskdive_core::LogicalEffectId, u64)> = None;
-
-    for cmd in cmds {
-        match cmd {
-            OwnerCommand::RenderOverlay { effect_id, shapes } => {
-                if let Some(reason) = ctx
-                    .owner
-                    .lock()
-                    .ok()
-                    .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
-                {
-                    last_disposition = settle_input_and_compensate(
-                        ctx,
-                        effect_id,
-                        InputOutcome::Rejected {
-                            reason: reason.to_string(),
-                        },
-                        &mut last_reason,
-                    )
-                    .await;
-                    break;
+    let mut checkpoint_images = Vec::new();
+    let mut post_view = None;
+    let mut receipt = OverlayRenderReceipt::default();
+    while let Some(step) = flow.next() {
+        let step_no = settled_count + 1;
+        let mut submitted = true;
+        let outcome = match step {
+            // MCP reports the Owner's in-memory timeline and request table directly.
+            ExecStep::Record(_) => continue,
+            ExecStep::Release(press) => {
+                ctx.compensate(press).await?;
+                continue;
+            }
+            ExecStep::Capture(req) => {
+                if ctx.current_owner(flow.epoch).is_err() {
+                    continue;
                 }
-                let shapes_empty = shapes.is_empty();
-                let receipt = run_overlay_async(ctx, observed_view.clone(), shapes).await;
-                let (disp, interrupted) = settle_overlay_for_epoch(
+                let captured = ctx.capture(req).await;
+                let mut owner = ctx.lock_owner()?;
+                if !flow.stale(&owner, ctx.stopped.load(Ordering::Acquire))
+                    && let (CaptureOutcome::Ok(obs), _) = capture_for_owner(&mut owner, captured)
+                {
+                    ctx.update_view(&obs, None, true)?;
+                    post_view = Some(obs);
+                }
+                continue;
+            }
+            ExecStep::Cancel => {
+                ctx.epoch_notify.notify_waiters();
+                continue;
+            }
+            ExecStep::Halt => {
+                (ctx.on_halt_audio)();
+                continue;
+            }
+            ExecStep::Reject(_) => continue,
+            ExecStep::Preview(_) => {
+                settled_count += 1;
+                continue;
+            }
+            _ if ctx.current_owner(flow.epoch).is_err() => InputOutcome::CancelledBeforeSubmit,
+            ExecStep::Overlay(ref shapes) => {
+                receipt = run_overlay_async(ctx, observed_view.clone(), shapes.clone()).await;
+                overlay_receipt_to_outcome(shapes.is_empty(), &receipt)
+            }
+            ExecStep::Semantic(ref action) => {
+                let desktop = ctx.desktop.clone();
+                let action = action.clone();
+                tokio::task::spawn_blocking(move || OwnerFlow::semantic_outcome(&desktop, &action))
+                    .await
+                    .unwrap_or_else(|e| InputOutcome::Rejected {
+                        reason: format!("semantics task failed: {e}"),
+                    })
+            }
+            ExecStep::Inject(ref cmd) => {
+                if let Some(refused) = preflight_step(
                     ctx,
-                    effect_id,
-                    action_epoch,
-                    shapes_empty,
-                    &receipt,
-                    &mut last_reason,
-                );
-                last_disposition = disp;
-                settled_count += 1;
-                if interrupted || !matches!(last_disposition, EffectDisposition::Applied) {
-                    break;
-                }
-            }
-            OwnerCommand::PreviewAction { .. } => {
-                settled_count += 1;
-            }
-            OwnerCommand::DispatchSemantic { effect_id, action } => {
-                if let Some(reason) = ctx
-                    .owner
-                    .lock()
-                    .ok()
-                    .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
+                    sequence,
+                    step_no,
+                    started,
+                    current_active_window.as_ref(),
+                )
+                .await
                 {
-                    last_disposition = settle_input_and_compensate(
-                        ctx,
-                        effect_id,
-                        InputOutcome::Rejected {
-                            reason: reason.to_string(),
-                        },
-                        &mut last_reason,
-                    )
-                    .await;
-                    break;
-                }
-                let mut outcome = if ctx.fixture_observation.is_some() {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
+                    submitted = false;
+                    refused
                 } else {
-                    let sem = query_semantics_async(
-                        ctx,
-                        SemanticsRequest {
-                            task_reference: Some(action.target.clone()),
-                            target: None,
-                            max_candidates: 12,
-                            timeout_ms: 800,
-                        },
-                    )
-                    .await?;
-                    if let Some(err) = sem.error {
-                        InputOutcome::Rejected { reason: err }
-                    } else {
-                        InputOutcome::Applied {
-                            partial_count: None,
-                        }
-                    }
-                };
-                if matches!(outcome, InputOutcome::Applied { .. })
-                    && let Some(reason) = ctx
-                        .owner
-                        .lock()
-                        .ok()
-                        .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
-                {
-                    outcome = InputOutcome::Rejected {
-                        reason: reason.to_string(),
-                    };
-                }
-                last_disposition =
-                    settle_input_and_compensate(ctx, effect_id, outcome, &mut last_reason).await;
-                settled_count += 1;
-            }
-            OwnerCommand::DispatchInput { effect_id, cmd } => {
-                let step_no = dispatch_idx + 1;
-                dispatch_idx += 1;
-
-                let mut reject_reason: Option<String> = None;
-                if let Some(ref timings) = timing
-                    && let Some(t) = timings.get(step_no - 1)
-                {
-                    let target_offset = Duration::from_millis(t.offset_ms);
-                    let elapsed = started.elapsed();
-                    if elapsed < target_offset {
-                        tokio::select! {
-                            _ = tokio::time::sleep(target_offset - elapsed) => {}
-                            _ = ctx.epoch_notify.notified() => {}
-                        }
-                    }
-                    if started.elapsed() > Duration::from_millis(t.expiry_ms) {
-                        reject_reason = Some(format!(
-                            "block step {step_no} expired at {} ms",
-                            t.expiry_ms
-                        ));
-                    }
-                }
-                if reject_reason.is_none() && foreground_pin && started.elapsed() >= deadline {
-                    reject_reason = Some("workflow 12s deadline exceeded".to_string());
-                }
-                if reject_reason.is_none()
-                    && foreground_pin
-                    && step_no > 1
-                    && ctx.fixture_observation.is_none()
-                    && !foreground_window_matches(ctx, current_active_window.as_ref()).await
-                {
-                    reject_reason = Some("foreground window pin lost".to_string());
-                }
-                if reject_reason.is_none()
-                    && let Some(reason) = ctx.owner.lock().ok().and_then(|o| {
-                        stale_action_reason(ctx, &o, action_epoch, cmd.action.is_safety_release())
-                    })
-                {
-                    reject_reason = Some(reason.to_string());
-                }
-
-                if let Some(reason) = reject_reason {
-                    last_disposition = settle_input_and_compensate(
-                        ctx,
-                        effect_id,
-                        InputOutcome::Rejected { reason },
-                        &mut last_reason,
-                    )
-                    .await;
-                    break;
-                }
-
-                let is_safety_release = cmd.action.is_safety_release();
-                let hold_duration_ms = match cmd.action {
-                    Action::Hold { duration_ms, .. } => Some(duration_ms),
-                    _ => None,
-                };
-                let mut outcome = if let Action::Wait { duration } = cmd.action {
-                    tokio::select! {
-                        _ = tokio::time::sleep(duration) => {}
-                        _ = ctx.epoch_notify.notified() => {}
-                    }
-                    if let Some(reason) = ctx
-                        .owner
-                        .lock()
-                        .ok()
-                        .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
-                    {
-                        InputOutcome::Rejected {
-                            reason: reason.to_string(),
-                        }
-                    } else {
-                        InputOutcome::Applied {
-                            partial_count: None,
-                        }
-                    }
-                } else if ctx.fixture_observation.is_some() {
-                    InputOutcome::Applied {
-                        partial_count: None,
-                    }
-                } else {
-                    let input = Arc::clone(&ctx.input);
-                    tokio::task::spawn_blocking(move || input.inject(cmd))
-                        .await
-                        .map_err(|e| {
-                            ErrorData::internal_error(
-                                format!("input inject task failed: {e}"),
-                                None,
-                            )
-                        })?
-                };
-
-                if !is_safety_release
-                    && matches!(outcome, InputOutcome::Applied { .. })
-                    && ctx.owner.lock().is_ok_and(|o| {
-                        o.basis.epoch != action_epoch || ctx.stopped.load(Ordering::Acquire)
-                    })
-                {
-                    outcome = InputOutcome::Uncertain {
-                        reason: "interrupted by takeover or stop".to_string(),
-                    };
-                }
-                let applied = matches!(outcome, InputOutcome::Applied { .. });
-                if is_safety_release {
-                    pending_hold = None;
-                } else if applied && let Some(ms) = hold_duration_ms {
-                    pending_hold = Some((effect_id, ms));
-                }
-                last_disposition =
-                    settle_input_and_compensate(ctx, effect_id, outcome, &mut last_reason).await;
-                settled_count += 1;
-
-                let is_err = !matches!(last_disposition, EffectDisposition::Applied);
-                if is_err {
-                    break;
-                }
-
-                if foreground_pin
-                    && let Ok(cp) = u8::try_from(step_no)
-                    && checkpoints.contains(&cp)
-                    && checkpoint_images.len() < MAX_WORKFLOW_IMAGES - 1
-                    && let Some((meta, b64)) =
-                        capture_workflow_image(ctx, false, Some(MAX_WORKFLOW_JPEG_BYTES)).await
-                {
-                    checkpoint_images.push((cp, b64, meta));
+                    inject_step(ctx, flow.epoch, cmd).await
                 }
             }
-            _ => {}
+        };
+        if submitted && !matches!(outcome, InputOutcome::CancelledBeforeSubmit) {
+            settled_count += 1;
+        }
+        {
+            let mut owner = ctx.lock_owner()?;
+            flow.settle(
+                &mut owner,
+                &step,
+                outcome,
+                ctx.stopped.load(Ordering::Acquire),
+            );
+            ctx.holds.drain(&mut owner);
+            ctx.sync_takeover_armed_locked(&owner);
+        }
+        if flow.disposition == EffectDisposition::Applied
+            && let Ok(cp) = u8::try_from(step_no)
+            && sequence.is_some_and(|seq| seq.foreground_pin && seq.checkpoints.contains(&cp))
+            && checkpoint_images.len() < MAX_WORKFLOW_IMAGES - 1
+            && let CaptureOutcome::Ok(mut obs) = ctx.capture(CaptureRequest::current(None)).await
+        {
+            ctx.lock_owner()?.boundaries.mask_observation(&mut obs);
+            if ctx.current_owner(flow.epoch).is_ok()
+                && let Some((meta, b64)) = workflow_image(&obs, false)
+            {
+                checkpoint_images.push((cp, b64, meta));
+            }
         }
     }
-    if let Some((hold_eff, ms)) = pending_hold
-        && ctx.owner.lock().is_ok_and(|o| {
-            o.press_edge == deskdive_core::PressEdgeState::Held
-                && o.active_press_effect() == Some(hold_eff)
-        })
-    {
-        let ctx_exp = Arc::clone(ctx);
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            let should_release = ctx_exp
-                .owner
-                .lock()
-                .is_ok_and(|mut o| o.expire_hold(hold_eff));
-            if should_release {
-                release_and_settle_matched(&ctx_exp, Some(hold_eff), true).await;
-            }
-        });
-    }
-    drop(_active_guard);
+    drop(guard);
 
+    if annotate {
+        let count = obj["shapes"].as_array().map_or(0, Vec::len);
+        return Ok(annotation_reply(request_id, count, flow, receipt));
+    }
+
+    let session_open = ctx.current_owner(flow.epoch).is_ok();
+    let last_disposition = flow.disposition;
     let (status_str, failed) = match &last_disposition {
+        EffectDisposition::Planned => ("planned", false),
+        EffectDisposition::Refused { .. } => ("refused", true),
         EffectDisposition::Applied => ("executed", false),
-        EffectDisposition::AppliedUnverified { .. } => ("applied_unverified", false),
+        EffectDisposition::AppliedUnverified { safety_failure, .. } => {
+            ("applied_unverified", safety_failure.is_some())
+        }
         EffectDisposition::Blocked { .. } => ("blocked", true),
         EffectDisposition::Rejected { .. } => ("failed", true),
         EffectDisposition::Interrupted | EffectDisposition::Cancelled => ("interrupted", true),
@@ -1637,9 +1569,10 @@ async fn handle_act(
         "status": status_str,
         "steps_settled": settled_count,
         "disposition": last_disposition,
-        "retryable": false,
+        "retryable": last_disposition.retryable(),
+        "utility": last_disposition.utility(),
     });
-    if let Some(reason) = last_reason {
+    if let Some(reason) = flow.reason {
         data["reason"] = json!(reason);
     }
     if let Some(rid) = request_id {
@@ -1663,12 +1596,10 @@ async fn handle_act(
         data["checkpoints"] = Value::Array(cp_meta);
     }
 
-    let session_open = ctx
-        .owner
-        .lock()
-        .is_ok_and(|o| o.phase == SessionPhase::Open && !ctx.stopped.load(Ordering::Acquire));
     if return_observation && !failed && session_open && images_out.len() < MAX_WORKFLOW_IMAGES {
-        if let Some((obs_meta, b64)) = capture_workflow_image(ctx, true, None).await {
+        if let Some(obs) = post_view
+            && let Some((obs_meta, b64)) = workflow_image(&obs, true)
+        {
             data["observation"] = obs_meta;
             images_out.push(b64);
         } else {
@@ -1689,88 +1620,95 @@ async fn handle_act(
     }
 }
 
-fn outcome_to_disposition(
-    outcome: &InputOutcome,
-    reason_out: &mut Option<String>,
-) -> EffectDisposition {
-    match outcome {
-        InputOutcome::Applied { .. } => EffectDisposition::Applied,
-        InputOutcome::Partial {
-            submitted,
-            expected,
-            reason,
-        } => {
-            let msg = format!("partial({submitted}/{expected}): {reason}");
-            *reason_out = Some(msg.clone());
-            EffectDisposition::AppliedUnverified { reason: msg }
-        }
-        InputOutcome::Uncertain { reason } => {
-            *reason_out = Some(reason.clone());
-            EffectDisposition::AppliedUnverified {
-                reason: reason.clone(),
-            }
-        }
-        InputOutcome::Rejected { reason } | InputOutcome::UnsupportedWayland { reason } => {
-            *reason_out = Some(reason.clone());
-            EffectDisposition::Rejected {
-                reason: reason.clone(),
-            }
-        }
-    }
-}
-
 async fn query_semantics_async(
-    ctx: &Arc<McpRuntimeContext>,
+    desktop: &Desktop,
     req: SemanticsRequest,
 ) -> Result<deskdive_core::SemanticsOutcome, ErrorData> {
-    let perception = Arc::clone(&ctx.perception);
-    tokio::task::spawn_blocking(move || perception.semantics(req))
+    let desktop = desktop.clone();
+    tokio::task::spawn_blocking(move || desktop.semantics(req))
         .await
         .map_err(|e| ErrorData::internal_error(format!("semantics task failed: {e}"), None))
 }
 
-fn stale_action_reason(
-    ctx: &McpRuntimeContext,
-    owner: &Owner,
-    action_epoch: u64,
-    is_safety_release: bool,
-) -> Option<&'static str> {
-    if is_safety_release {
-        return (owner.phase == SessionPhase::Closed).then_some("session closed");
-    }
-    if ctx.stopped.load(Ordering::Acquire) || owner.phase == SessionPhase::Closed {
-        Some("session stopped")
-    } else if owner.basis.epoch != action_epoch {
-        Some("action superseded by takeover or stop")
-    } else if owner.phase != SessionPhase::Open || owner.gate != deskdive_core::InputGate::Live {
-        Some("session paused or fenced by physical takeover")
-    } else {
-        None
-    }
-}
-
-fn record_masked_obs(owner: &mut Owner, mut obs: Observation) -> Observation {
-    if let Some(prev) = owner.timeline.latest_observation.as_ref()
-        && obs.id <= prev.id
-    {
-        obs.id = prev.id.saturating_add(1);
-    }
-    let _ = owner.handle(OwnerEvent::ObservationArrived {
-        observation: obs.clone(),
-        target_invalidated: false,
-    });
-    owner.timeline.latest_observation.clone().unwrap_or(obs)
-}
-
-async fn foreground_window_matches(
+async fn preflight_step(
     ctx: &Arc<McpRuntimeContext>,
+    seq: Option<&ActionSequence>,
+    step: usize,
+    started: Instant,
+    window: Option<&ActiveWindowInfo>,
+) -> Option<InputOutcome> {
+    let seq = seq?;
+    if let Some(t) = seq.timing.as_ref().and_then(|t| t.get(step - 1)) {
+        if let Some(delay) = Duration::from_millis(t.offset_ms).checked_sub(started.elapsed()) {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = ctx.epoch_notify.notified() => return Some(InputOutcome::CancelledBeforeSubmit),
+            }
+        }
+        if started.elapsed() > Duration::from_millis(t.expiry_ms) {
+            return Some(InputOutcome::Rejected {
+                reason: format!("block step {step} expired at {} ms", t.expiry_ms),
+            });
+        }
+    }
+    if seq.foreground_pin {
+        if started.elapsed() >= seq.deadline {
+            return Some(InputOutcome::Rejected {
+                reason: "workflow 12s deadline exceeded".into(),
+            });
+        }
+        if !foreground_window_matches(&ctx.desktop, window).await {
+            return Some(InputOutcome::Rejected {
+                reason: "foreground window pin lost".into(),
+            });
+        }
+    }
+    None
+}
+
+async fn inject_step(ctx: &Arc<McpRuntimeContext>, epoch: u64, cmd: &InputCommand) -> InputOutcome {
+    if let Action::Wait { duration } = cmd.action {
+        let interrupted = ctx.epoch_notify.notified();
+        if ctx.current_owner(epoch).is_err() {
+            return InputOutcome::CancelledBeforeSubmit;
+        }
+        return tokio::select! {
+            _ = tokio::time::sleep(duration) => InputOutcome::Applied { partial_count: None },
+            _ = interrupted => InputOutcome::CancelledBeforeSubmit,
+        };
+    }
+    let ctx = ctx.clone();
+    let cmd = cmd.clone();
+    tokio::task::spawn_blocking(move || {
+        if ctx.current_owner(epoch).is_err() {
+            return InputOutcome::CancelledBeforeSubmit;
+        }
+        let callback = Arc::downgrade(&ctx);
+        ctx.holds.inject(cmd, move || {
+            if let Some(ctx) = callback.upgrade()
+                && let Ok(mut owner) = ctx.owner.lock()
+            {
+                ctx.holds.drain(&mut owner);
+                ctx.sync_takeover_armed_locked(&owner);
+            }
+        })
+    })
+    .await
+    .unwrap_or_else(|e| InputOutcome::Uncertain {
+        reason: format!("input inject task failed: {e}"),
+    })
+}
+
+/// Recheck a guarded workflow against fresh desktop evidence at each dispatch.
+pub async fn foreground_window_matches(
+    desktop: &Desktop,
     expected: Option<&ActiveWindowInfo>,
 ) -> bool {
     let Some(exp) = expected else {
-        return true;
+        return false;
     };
     let Ok(sem) = query_semantics_async(
-        ctx,
+        desktop,
         SemanticsRequest {
             task_reference: None,
             target: None,
@@ -1786,122 +1724,13 @@ async fn foreground_window_matches(
         Some(cur) => {
             cur.app_id == exp.app_id && cur.surface_id == exp.surface_id && cur.bounds == exp.bounds
         }
-        None => true,
+        None => false,
     }
 }
 
-async fn release_and_settle_matched(
-    ctx: &Arc<McpRuntimeContext>,
-    expected_press: Option<deskdive_core::LogicalEffectId>,
-    owned_only: bool,
-) {
-    let should_release = ctx
-        .owner
-        .lock()
-        .is_ok_and(|o| o.active_press_effect() == expected_press);
-    if !should_release {
-        return;
-    }
-    ctx.releases_in_flight.fetch_add(1, Ordering::AcqRel);
-    let _rel_guard = CounterGuard(&ctx.releases_in_flight);
-    let rel = if ctx.fixture_observation.is_some() {
-        ReleaseOutcome {
-            held_after: 0,
-            elapsed_ms: 0,
-            error: None,
-        }
-    } else {
-        let input = Arc::clone(&ctx.input);
-        tokio::task::spawn_blocking(move || {
-            if owned_only {
-                input.release_owned_holds()
-            } else {
-                input.emergency_release()
-            }
-        })
-        .await
-        .unwrap_or_else(|e| ReleaseOutcome {
-            held_after: 1,
-            elapsed_ms: 0,
-            error: Some(format!("compensating release join failed: {e}")),
-        })
-    };
-    if let Ok(mut owner) = ctx.owner.lock() {
-        let _ = owner.settle_matched_emergency_release(expected_press, rel);
-        ctx.sync_takeover_armed_locked(&owner);
-    }
-}
-
-async fn settle_input_and_compensate(
-    ctx: &Arc<McpRuntimeContext>,
-    effect_id: deskdive_core::LogicalEffectId,
-    outcome: InputOutcome,
-    reason_out: &mut Option<String>,
-) -> EffectDisposition {
-    let (need_release, expected_press) = if let Ok(mut owner) = ctx.owner.lock() {
-        let expected = owner.active_press_effect();
-        let cmds = owner.handle(OwnerEvent::InputSettled {
-            effect_id,
-            outcome: outcome.clone(),
-        });
-        ctx.sync_takeover_armed_locked(&owner);
-        (cmds.contains(&OwnerCommand::EmergencyRelease), expected)
-    } else {
-        (false, None)
-    };
-    if need_release {
-        release_and_settle_matched(ctx, expected_press, false).await;
-    }
-    outcome_to_disposition(&outcome, reason_out)
-}
-
-async fn capture_workflow_image(
-    ctx: &Arc<McpRuntimeContext>,
-    record_view: bool,
-    max_bytes: Option<usize>,
-) -> Option<(Value, String)> {
-    let perception = Arc::clone(&ctx.perception);
-    let cap_req = CaptureRequest {
-        monitor_id: None,
-        roi: None,
-        max_size: None,
-        min_acquired_at_us: None,
-        include_image: true,
-    };
-    let mut obs = match tokio::task::spawn_blocking(move || perception.capture(cap_req))
-        .await
-        .ok()
-    {
-        Some(CaptureOutcome::Ok(o)) => o,
-        _ => ctx.fixture_observation.clone()?,
-    };
-    let delivered = if let Ok(mut owner) = ctx.owner.lock() {
-        if record_view {
-            record_masked_obs(&mut owner, obs)
-        } else {
-            if owner
-                .boundaries
-                .is_window_private(obs.active_window.as_ref())
-            {
-                obs.encoded = None;
-                if let Some(ref mut win) = obs.active_window {
-                    win.title = None;
-                }
-            }
-            obs
-        }
-    } else {
-        return None;
-    };
-    if record_view && let Ok(mut lv) = ctx.last_view.lock() {
-        *lv = Some(SentView {
-            observation: delivered.clone(),
-            cropped: false,
-            view_correlation: None,
-        });
-    }
+fn workflow_image(delivered: &Observation, record_view: bool) -> Option<(Value, String)> {
     let encoded = delivered.encoded.as_ref()?;
-    if max_bytes.is_some_and(|lim| encoded.bytes.len() > lim) {
+    if !record_view && encoded.bytes.len() > MAX_WORKFLOW_JPEG_BYTES {
         return None;
     }
     let mut meta = json!({
@@ -1956,191 +1785,46 @@ pub fn overlay_receipt_to_outcome(
     }
 }
 
-fn settle_overlay_for_epoch(
-    ctx: &McpRuntimeContext,
-    effect_id: deskdive_core::LogicalEffectId,
-    action_epoch: u64,
-    shapes_empty: bool,
-    receipt: &OverlayRenderReceipt,
-    reason_out: &mut Option<String>,
-) -> (EffectDisposition, bool) {
-    let mut outcome = overlay_receipt_to_outcome(shapes_empty, receipt);
-    let mut interrupted = false;
-    if let Ok(mut owner) = ctx.owner.lock() {
-        interrupted = owner.basis.epoch != action_epoch
-            || owner.phase != SessionPhase::Open
-            || ctx.stopped.load(Ordering::Acquire);
-        if interrupted && matches!(outcome, InputOutcome::Applied { .. }) {
-            outcome = InputOutcome::Uncertain {
-                reason: "interrupted by takeover or stop".into(),
-            };
-        }
-        let _ = owner.handle(OwnerEvent::InputSettled {
-            effect_id,
-            outcome: outcome.clone(),
-        });
-        ctx.sync_takeover_armed_locked(&owner);
-    }
-    (outcome_to_disposition(&outcome, reason_out), interrupted)
-}
-
-async fn handle_annotate(
-    ctx: &Arc<McpRuntimeContext>,
-    args: Value,
-) -> Result<CallToolResult, ErrorData> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("Expected an arguments object", None))?;
-    reject_unknown_keys(obj, &["envelope", "base_revision", "request_id", "shapes"])?;
-    let _envelope = parse_optional_envelope(obj.get("envelope"))?;
-    let _base_revision = obj.get("base_revision").and_then(Value::as_u64);
-    let request_id = obj.get("request_id").map(parse_request_id).transpose()?;
-    let shapes_arr = obj
-        .get("shapes")
-        .and_then(Value::as_array)
-        .ok_or_else(|| ErrorData::invalid_params("`shapes` array is required", None))?;
-
-    let observed_view = ctx.current_view_ref();
-    let view_ref = observed_view.clone().unwrap_or_else(default_obs_ref);
-    let mut shapes = Vec::with_capacity(shapes_arr.len());
-    for item in shapes_arr {
-        shapes.push(parse_overlay_shape(&view_ref, item)?);
-    }
-    let shape_count = shapes.len();
-
-    let digest = format!(
-        "{:02x?}",
-        sha256_bytes(&serde_json::to_vec(&args).unwrap_or_default())
-    );
-    let (cmds, action_epoch) = {
-        let mut owner = ctx
-            .owner
-            .lock()
-            .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-        let scope = ctx.request_scope(owner.basis.epoch);
-        let basis = owner.basis;
-        let cmds = owner.handle(OwnerEvent::SubmitAction {
-            source: deskdive_core::ProposalSource::Mcp,
-            basis,
-            request_id,
-            scope: Some(scope),
-            payload_digest: digest,
-            action: Action::Annotate { shapes },
-            post_action: PostActionMode::Automatic,
-            return_observation: false,
-            active_window: None,
-            target_rect: None,
-        });
-        (cmds, basis.epoch)
+fn annotation_reply(
+    request_id: Option<RequestId>,
+    shapes: usize,
+    flow: OwnerFlow,
+    receipt: OverlayRenderReceipt,
+) -> CallToolResult {
+    let request_id = request_id.map(|r| r.0.to_string());
+    let disp = flow.disposition;
+    let status = match (&disp, shapes, flow.interrupted) {
+        (EffectDisposition::Planned, _, _) => "planned",
+        (EffectDisposition::Applied, n, false) if n > 0 && receipt.presented => "annotated",
+        (_, 1.., false) => "applied_unverified",
+        (EffectDisposition::Refused { .. }, _, _) => "refused",
+        (EffectDisposition::Applied, 0, _) => "cleared",
+        (_, 0, _) => "applied_unverified",
+        (_, _, true) => "interrupted",
     };
-
-    for cmd in &cmds {
-        if let OwnerCommand::RejectProposal { reject, .. } = cmd {
-            return Ok(err_json(json!({
-                "status": if matches!(reject, OwnerReject::IdempotencyConflict(_)) {
-                    "idempotency_conflict"
-                } else {
-                    "rejected"
-                },
-                "reason": reject.to_string(),
-            })));
-        }
-        if let OwnerCommand::SettleRequest {
-            request_id: rid,
-            state,
-        } = cmd
-            && !cmds.iter().any(|c| {
-                matches!(
-                    c,
-                    OwnerCommand::RenderOverlay { .. } | OwnerCommand::PreviewAction { .. }
-                )
-            })
-        {
-            return Ok(ok_json(json!({
-                "request_id": rid.0.to_string(),
-                "replayed": true,
-                "state": state,
-            })));
-        }
+    if matches!(disp, EffectDisposition::Refused { .. }) {
+        return err_json(json!({
+            "status": status, "reason": flow.reason, "disposition": disp, "request_id": request_id,
+        }));
     }
-
-    let Some((effect_id, render_shapes)) = cmds.into_iter().find_map(|c| match c {
-        OwnerCommand::RenderOverlay { effect_id, shapes } => Some((effect_id, shapes)),
-        _ => None,
-    }) else {
-        return Ok(ok_json(json!({
-            "status": "planned",
-            "shapes": shape_count,
-            "presented": false,
-            "request_id": request_id.map(|r| r.0.to_string()),
-        })));
-    };
-    if let Some(reason) = ctx
-        .owner
-        .lock()
-        .ok()
-        .and_then(|o| stale_action_reason(ctx, &o, action_epoch, false))
-    {
-        let mut reason_out = None;
-        let _ = settle_input_and_compensate(
-            ctx,
-            effect_id,
-            InputOutcome::Rejected {
-                reason: reason.to_string(),
-            },
-            &mut reason_out,
-        )
-        .await;
-        return Ok(err_json(json!({
-            "status": "rejected",
-            "reason": reason,
-            "request_id": request_id.map(|r| r.0.to_string()),
-        })));
-    }
-    let shapes_empty = render_shapes.is_empty();
-    let receipt = run_overlay_async(ctx, observed_view, render_shapes).await;
-    let mut reason_out = None;
-    let (disp, interrupted) = settle_overlay_for_epoch(
-        ctx,
-        effect_id,
-        action_epoch,
-        shapes_empty,
-        &receipt,
-        &mut reason_out,
-    );
-    let status = if shapes_empty {
-        if matches!(disp, EffectDisposition::Applied) {
-            "cleared"
-        } else {
-            "applied_unverified"
-        }
-    } else if interrupted {
-        "interrupted"
-    } else {
-        "annotated"
-    };
     let mut out = json!({
-        "status": status,
-        "shapes": shape_count,
-        "presented": receipt.presented,
-        "disposition": disp,
-        "request_id": request_id.map(|r| r.0.to_string()),
+        "status": status, "shapes": shapes, "presented": receipt.presented, "request_id": request_id,
     });
-    if let Some(err) = receipt.error.or(reason_out) {
+    if disp != EffectDisposition::Planned {
+        out["disposition"] = json!(disp);
+    }
+    if let Some(err) = receipt.error.or(flow.reason) {
         out["presentation_error"] = json!(err);
     }
-    Ok(ok_json(out))
+    ok_json(out)
 }
 
 async fn handle_status(
     ctx: &Arc<McpRuntimeContext>,
     args: Value,
 ) -> Result<CallToolResult, ErrorData> {
-    let obj = args
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("Expected an arguments object", None))?;
-    reject_unknown_keys(
-        obj,
+    let obj = checked_object(
+        &args,
         &["get_result", "wait_ms", "take_command", "request_id"],
     )?;
 
@@ -2162,11 +1846,8 @@ async fn handle_status(
         let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             let found = {
-                let owner = ctx
-                    .owner
-                    .lock()
-                    .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-                let scope = ctx.request_scope(owner.basis.epoch);
+                let owner = ctx.lock_owner()?;
+                let scope = ctx.request_scope();
                 owner.idempotency.get(&scope, req_id).cloned()
             };
             match found {
@@ -2219,11 +1900,13 @@ async fn handle_status(
         let req_id = parse_request_id(req_id_val)?;
 
         let (replay, conflict) = {
-            let mut owner = ctx
-                .owner
-                .lock()
-                .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-            let scope = ctx.request_scope(owner.basis.epoch);
+            let mut owner = ctx.lock_owner()?;
+            if let Some(reason) =
+                owner.action_stale_reason(owner.basis.epoch, ctx.stopped.load(Ordering::Acquire))
+            {
+                return Ok(err_json(json!({"status":"blocked", "reason": reason})));
+            }
+            let scope = ctx.request_scope();
             match owner.idempotency.lookup(&scope, req_id, "take_command") {
                 deskdive_core::RequestLookup::Fresh => {
                     let cmd = ctx
@@ -2251,6 +1934,7 @@ async fn handle_status(
             return Ok(ok_json(json!({
                 "request_id": req_id.0.to_string(),
                 "replayed": true,
+                "utility": 0,
                 "state": state,
             })));
         }
@@ -2270,10 +1954,7 @@ async fn handle_status(
         ));
     }
 
-    let owner = ctx
-        .owner
-        .lock()
-        .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
+    let owner = ctx.lock_owner()?;
     let obs_id = owner.timeline.latest_observation.as_ref().map(|o| o.id);
     let scene_rev = owner
         .timeline
@@ -2288,7 +1969,7 @@ async fn handle_status(
         "mode": owner.mode,
         "gate": owner.gate,
         "active_route": owner.active_route,
-        "native_wayland": owner.native_wayland(),
+        "native_wayland": ctx.native_wayland,
         "observation_id": obs_id,
         "scene_revision": scene_rev,
         "generation_id": owner.basis.observation_gen,
@@ -2307,10 +1988,7 @@ async fn handle_resume(
             None,
         ));
     }
-    let mut owner = ctx
-        .owner
-        .lock()
-        .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
+    let mut owner = ctx.lock_owner()?;
     // Strictly read-only local control check (never clears pause/stop/fence).
     let cmds = owner.handle(OwnerEvent::SessionResumeCheck);
     for cmd in cmds {
@@ -2363,580 +2041,6 @@ fn default_obs_ref() -> ObservationRef {
         },
         roi: None,
     }
-}
-
-fn parse_mcp_coordinates(val: Option<&Value>) -> Result<CoordinateSpace, ErrorData> {
-    let Some(v) = val else {
-        return Ok(CoordinateSpace::SourceNormalized);
-    };
-    if let Some(s) = v.as_str() {
-        return match s {
-            "source_normalized" => Ok(CoordinateSpace::SourceNormalized),
-            _ => Err(ErrorData::invalid_params(
-                format!("unsupported coordinate space `{s}`"),
-                None,
-            )),
-        };
-    }
-    if let Some(view_id) = v.get("view_normalized").and_then(|x| {
-        x.as_u64()
-            .or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok()))
-    }) {
-        return Ok(CoordinateSpace::ViewNormalized { view_id });
-    }
-    Err(ErrorData::invalid_params("invalid coordinates value", None))
-}
-
-fn parse_point_obj(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    v: &Value,
-) -> Result<NormalizedPoint, ErrorData> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("point must be {x, y}", None))?;
-    let xv = obj
-        .get("x")
-        .ok_or_else(|| ErrorData::invalid_params("missing point.x", None))?;
-    let yv = obj
-        .get("y")
-        .ok_or_else(|| ErrorData::invalid_params("missing point.y", None))?;
-    let x = xv
-        .as_f64()
-        .ok_or_else(|| ErrorData::invalid_params("point.x must be number", None))?;
-    let y = yv
-        .as_f64()
-        .ok_or_else(|| ErrorData::invalid_params("point.y must be number", None))?;
-    let is_int = (xv.is_i64() || xv.is_u64()) && (yv.is_i64() || yv.is_u64());
-    normalize_point(view, space, CoordinateUnit::Auto, x, y, is_int)
-        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))
-}
-
-fn parse_mcp_target(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    v: &Value,
-) -> Result<Target, ErrorData> {
-    if let Some(s) = v.as_str() {
-        return Ok(Target::Query(s.to_string()));
-    }
-    if let Some(n) = v.as_u64() {
-        return Ok(Target::Node(n));
-    }
-    let obj = v
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("target must be object", None))?;
-    if let Some(pt) = obj.get("point") {
-        return Ok(Target::Point(parse_point_obj(view, space, pt)?));
-    }
-    if let Some(q) = obj.get("query").and_then(Value::as_str) {
-        return Ok(Target::Query(q.to_string()));
-    }
-    if let Some(n) = obj
-        .get("node")
-        .or_else(|| obj.get("node_id"))
-        .and_then(Value::as_u64)
-    {
-        return Ok(Target::Node(n));
-    }
-    if obj.contains_key("x") && obj.contains_key("y") {
-        return Ok(Target::Point(parse_point_obj(view, space, v)?));
-    }
-    Err(ErrorData::invalid_params("invalid target object", None))
-}
-
-fn parse_button(v: Option<&Value>) -> Result<MouseButton, ErrorData> {
-    match v.and_then(Value::as_str) {
-        None | Some("left") => Ok(MouseButton::Left),
-        Some("right") => Ok(MouseButton::Right),
-        Some("middle") => Ok(MouseButton::Middle),
-        Some(other) => Err(ErrorData::invalid_params(
-            format!("invalid mouse button `{other}`"),
-            None,
-        )),
-    }
-}
-
-fn parse_mcp_action(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    val: &Value,
-) -> Result<Action, ErrorData> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("action must be an object", None))?;
-    if let Some(kind) = obj.get("kind").and_then(Value::as_str) {
-        return parse_action_variant(view, space, kind, val);
-    }
-    if obj.len() != 1 {
-        return Err(ErrorData::invalid_params(
-            "action object must contain exactly one action key",
-            None,
-        ));
-    }
-    let (key, inner) = obj.iter().next().expect("checked len == 1");
-    parse_action_variant(view, space, key, inner)
-}
-
-fn parse_action_variant(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    kind: &str,
-    inner: &Value,
-) -> Result<Action, ErrorData> {
-    match kind {
-        "move" => {
-            let t = inner.get("target").unwrap_or(inner);
-            Ok(Action::Move {
-                target: parse_mcp_target(view, space, t)?,
-            })
-        }
-        "click" => {
-            let t = inner.get("target").unwrap_or(inner);
-            let button = parse_button(inner.get("button"))?;
-            let count = inner
-                .get("count")
-                .and_then(Value::as_u64)
-                .map(|c| u8::try_from(c).unwrap_or(u8::MAX))
-                .unwrap_or(1);
-            Ok(Action::Click {
-                target: parse_mcp_target(view, space, t)?,
-                button,
-                count,
-            })
-        }
-        "drag" => {
-            let from = inner
-                .get("from")
-                .ok_or_else(|| ErrorData::invalid_params("drag requires `from`", None))?;
-            let to = inner
-                .get("to")
-                .ok_or_else(|| ErrorData::invalid_params("drag requires `to`", None))?;
-            Ok(Action::Drag {
-                from: parse_mcp_target(view, space, from)?,
-                to: parse_mcp_target(view, space, to)?,
-            })
-        }
-        "scroll" => {
-            let t = inner.get("target").unwrap_or(inner);
-            let delta = inner
-                .get("delta")
-                .and_then(Value::as_i64)
-                .and_then(|n| i32::try_from(n).ok())
-                .ok_or_else(|| ErrorData::invalid_params("scroll requires integer delta", None))?;
-            Ok(Action::Scroll {
-                target: parse_mcp_target(view, space, t)?,
-                delta,
-            })
-        }
-        "text" | "type_text" => {
-            let s = inner
-                .as_str()
-                .or_else(|| inner.get("text").and_then(Value::as_str))
-                .or_else(|| inner.get("value").and_then(Value::as_str))
-                .ok_or_else(|| ErrorData::invalid_params("text action requires string", None))?;
-            Ok(Action::Text {
-                value: s.to_string(),
-            })
-        }
-        "key" | "press_key" => {
-            let chord_arr = inner
-                .get("chord")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    ErrorData::invalid_params("key action requires `chord` array", None)
-                })?;
-            let chord: Vec<String> = chord_arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            if chord.is_empty() {
-                return Err(ErrorData::invalid_params("key chord cannot be empty", None));
-            }
-            Ok(Action::Key { chord })
-        }
-        "hold" => {
-            let duration_ms = inner
-                .get("duration_ms")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| ErrorData::invalid_params("hold requires duration_ms", None))?;
-            let inputs_val = inner
-                .get("inputs")
-                .ok_or_else(|| ErrorData::invalid_params("hold requires inputs", None))?;
-            let inputs = if let Some(keys_obj) = inputs_val.get("keys") {
-                let keys: Vec<String> = keys_obj
-                    .get("keys")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if keys.is_empty() {
-                    return Err(ErrorData::invalid_params("hold.inputs.keys empty", None));
-                }
-                HoldInputs::Keys {
-                    keys,
-                    modifier: keys_obj
-                        .get("modifier")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                }
-            } else if let Some(btn_obj) = inputs_val.get("button") {
-                let button = parse_button(btn_obj.get("button"))?;
-                let anchor_val = btn_obj.get("anchor").ok_or_else(|| {
-                    ErrorData::invalid_params("hold button requires anchor", None)
-                })?;
-                HoldInputs::Button {
-                    button,
-                    anchor: parse_point_obj(view, space, anchor_val)?,
-                }
-            } else {
-                return Err(ErrorData::invalid_params("invalid hold inputs", None));
-            };
-            Ok(Action::Hold {
-                inputs,
-                duration_ms,
-            })
-        }
-        "release" => Ok(Action::Release),
-        "release_all" => Ok(Action::ReleaseAll),
-        "wait" => {
-            let ms = if let Some(ms) = inner
-                .get("ms")
-                .or_else(|| inner.get("duration_ms"))
-                .and_then(Value::as_u64)
-            {
-                ms
-            } else {
-                let secs = inner.get("secs").and_then(Value::as_u64).unwrap_or(0);
-                let nanos = inner.get("nanos").and_then(Value::as_u64).unwrap_or(0);
-                secs.saturating_mul(1000).saturating_add(nanos / 1_000_000)
-            };
-            Ok(Action::Wait {
-                duration: Duration::from_millis(ms),
-            })
-        }
-        "inspect" => {
-            let target = inner
-                .get("target")
-                .map(|t| parse_mcp_target(view, space, t))
-                .transpose()?;
-            Ok(Action::Inspect { target })
-        }
-        "circle" | "box" | "arrow" | "label" => {
-            let wrapped = json!({ kind: inner });
-            Ok(Action::Annotate {
-                shapes: vec![parse_overlay_shape(view, &wrapped)?],
-            })
-        }
-        other => Err(ErrorData::invalid_params(
-            format!("unsupported action `{other}`"),
-            None,
-        )),
-    }
-}
-
-fn parse_overlay_shape(view: &ObservationRef, val: &Value) -> Result<OverlayShape, ErrorData> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("shape must be object", None))?;
-    if obj.len() != 1 {
-        return Err(ErrorData::invalid_params(
-            "shape must have exactly one shape key",
-            None,
-        ));
-    }
-    let (key, inner) = obj.iter().next().expect("checked len == 1");
-    match key.as_str() {
-        "circle" => {
-            let c = inner
-                .get("center")
-                .ok_or_else(|| ErrorData::invalid_params("circle requires center", None))?;
-            let radius_px = inner
-                .get("radius_px")
-                .and_then(Value::as_f64)
-                .filter(|&r| r > 0.0)
-                .ok_or_else(|| ErrorData::invalid_params("circle requires radius_px > 0", None))?;
-            Ok(OverlayShape::Circle {
-                center: parse_point_obj(view, CoordinateSpace::SourceNormalized, c)?,
-                radius_px,
-            })
-        }
-        "box" => {
-            let b = inner
-                .get("bounds")
-                .ok_or_else(|| ErrorData::invalid_params("box requires bounds", None))?;
-            Ok(OverlayShape::Box {
-                bounds: parse_pixel_rect(b)?,
-            })
-        }
-        "normalized_rect" => {
-            let tl = inner.get("top_left").ok_or_else(|| {
-                ErrorData::invalid_params("normalized_rect requires top_left", None)
-            })?;
-            let br = inner.get("bottom_right").ok_or_else(|| {
-                ErrorData::invalid_params("normalized_rect requires bottom_right", None)
-            })?;
-            Ok(OverlayShape::NormalizedRect {
-                top_left: parse_point_obj(view, CoordinateSpace::SourceNormalized, tl)?,
-                bottom_right: parse_point_obj(view, CoordinateSpace::SourceNormalized, br)?,
-            })
-        }
-        "arrow" => {
-            let f = inner
-                .get("from")
-                .ok_or_else(|| ErrorData::invalid_params("arrow requires from", None))?;
-            let t = inner
-                .get("to")
-                .ok_or_else(|| ErrorData::invalid_params("arrow requires to", None))?;
-            Ok(OverlayShape::Arrow {
-                from: parse_point_obj(view, CoordinateSpace::SourceNormalized, f)?,
-                to: parse_point_obj(view, CoordinateSpace::SourceNormalized, t)?,
-            })
-        }
-        "label" => {
-            let at = inner
-                .get("at")
-                .ok_or_else(|| ErrorData::invalid_params("label requires at", None))?;
-            let text = inner
-                .get("text")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ErrorData::invalid_params("label requires non-empty text", None))?;
-            Ok(OverlayShape::Label {
-                at: parse_point_obj(view, CoordinateSpace::SourceNormalized, at)?,
-                text: text.to_string(),
-            })
-        }
-        other => Err(ErrorData::invalid_params(
-            format!("unknown overlay shape `{other}`"),
-            None,
-        )),
-    }
-}
-
-fn parse_mcp_update(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    val: &Value,
-) -> Result<ParsedActPayload, ErrorData> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("update must be object", None))?;
-    if obj.len() != 1 {
-        return Err(ErrorData::invalid_params(
-            "update must contain exactly one of ready, block, semantic_action",
-            None,
-        ));
-    }
-    if let Some(ready) = obj.get("ready") {
-        return Ok(ParsedActPayload::Action(parse_mcp_action(
-            view, space, ready,
-        )?));
-    }
-    if let Some(sem) = obj.get("semantic_action") {
-        let sem_obj = sem
-            .as_object()
-            .ok_or_else(|| ErrorData::invalid_params("semantic_action must be object", None))?;
-        reject_unknown_keys(sem_obj, &["intent", "target", "expected_effect"])?;
-        let intent_str = sem_obj
-            .get("intent")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ErrorData::invalid_params("missing semantic_action.intent", None))?;
-        let intent = match intent_str {
-            "open_url" => SemanticIntent::OpenUrl,
-            "launch_app" => SemanticIntent::LaunchApp,
-            "focus_window" => SemanticIntent::FocusWindow,
-            "clipboard_paste" => SemanticIntent::ClipboardPaste,
-            other => {
-                return Err(ErrorData::invalid_params(
-                    format!("unsupported semantic intent `{other}`"),
-                    None,
-                ));
-            }
-        };
-        let target = sem_obj
-            .get("target")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ErrorData::invalid_params("missing semantic_action.target", None))?
-            .to_string();
-        let expected_effect = sem_obj
-            .get("expected_effect")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                ErrorData::invalid_params("missing semantic_action.expected_effect", None)
-            })?
-            .to_string();
-        return Ok(ParsedActPayload::Semantic(SemanticAction {
-            intent,
-            target,
-            expected_effect,
-        }));
-    }
-    if let Some(block) = obj.get("block") {
-        let (steps_val, timing_val) = if block.is_array() {
-            (block, None)
-        } else {
-            let bo = block
-                .as_object()
-                .ok_or_else(|| ErrorData::invalid_params("block must be array or object", None))?;
-            reject_unknown_keys(bo, &["steps", "timing"])?;
-            let steps = bo
-                .get("steps")
-                .ok_or_else(|| ErrorData::invalid_params("block requires steps", None))?;
-            let timing = bo
-                .get("timing")
-                .ok_or_else(|| ErrorData::invalid_params("block object requires timing", None))?;
-            (steps, Some(timing))
-        };
-        let steps_arr = steps_val
-            .as_array()
-            .filter(|a| !a.is_empty() && a.len() <= MAX_BLOCK_STEPS)
-            .ok_or_else(|| {
-                ErrorData::invalid_params("block steps must contain 1..=3 steps", None)
-            })?;
-        let mut steps = Vec::with_capacity(steps_arr.len());
-        for s in steps_arr {
-            steps.push(parse_elementary_step(view, space, s)?);
-        }
-        let timing = if let Some(tv) = timing_val {
-            let t_arr = tv
-                .as_array()
-                .filter(|a| a.len() == steps.len())
-                .ok_or_else(|| {
-                    ErrorData::invalid_params("block timing length must match steps length", None)
-                })?;
-            let mut list = Vec::with_capacity(t_arr.len());
-            let mut prev_offset = 0u64;
-            for t in t_arr {
-                let to = t.as_object().ok_or_else(|| {
-                    ErrorData::invalid_params("timing entry must be object", None)
-                })?;
-                reject_unknown_keys(to, &["offset_ms", "expiry_ms"])?;
-                let offset_ms = to.get("offset_ms").and_then(Value::as_u64).unwrap_or(0);
-                let expiry_ms = to
-                    .get("expiry_ms")
-                    .and_then(Value::as_u64)
-                    .filter(|&e| (1..=12_000).contains(&e))
-                    .ok_or_else(|| {
-                        ErrorData::invalid_params("timing.expiry_ms must be 1..=12000", None)
-                    })?;
-                if offset_ms < prev_offset {
-                    return Err(ErrorData::invalid_params(
-                        "timing.offset_ms must be monotonic non-decreasing",
-                        None,
-                    ));
-                }
-                prev_offset = offset_ms;
-                list.push(StepTiming {
-                    offset_ms,
-                    expiry_ms,
-                });
-            }
-            Some(list)
-        } else {
-            None
-        };
-        return Ok(ParsedActPayload::Sequence(ActionSequence {
-            steps,
-            timing,
-            checkpoints: Vec::new(),
-            foreground_pin: false,
-            deadline: Duration::from_secs(WORKFLOW_DEADLINE_SECS),
-        }));
-    }
-    Err(ErrorData::invalid_params("invalid update payload", None))
-}
-
-fn parse_mcp_workflow(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    val: &Value,
-) -> Result<ActionSequence, ErrorData> {
-    let wf = val
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("workflow must be object", None))?;
-    reject_unknown_keys(wf, &["steps", "checkpoints"])?;
-    let steps_arr = wf
-        .get("steps")
-        .and_then(Value::as_array)
-        .filter(|a| !a.is_empty() && a.len() <= MAX_WORKFLOW_STEPS)
-        .ok_or_else(|| {
-            ErrorData::invalid_params("workflow.steps must contain 1..=12 steps", None)
-        })?;
-    let mut steps = Vec::with_capacity(steps_arr.len());
-    for s in steps_arr {
-        steps.push(parse_elementary_step(view, space, s)?);
-    }
-    let checkpoints = if let Some(cp_val) = wf.get("checkpoints") {
-        let arr = cp_val
-            .as_array()
-            .filter(|a| a.len() <= MAX_WORKFLOW_CHECKPOINTS)
-            .ok_or_else(|| ErrorData::invalid_params("checkpoints max 3 entries", None))?;
-        let mut cps = Vec::with_capacity(arr.len());
-        let mut prev = 0u8;
-        for c in arr {
-            let n = c
-                .as_u64()
-                .and_then(|v| u8::try_from(v).ok())
-                .filter(|&v| v > prev && usize::from(v) < steps.len())
-                .ok_or_else(|| {
-                    ErrorData::invalid_params(
-                        "checkpoints must be strictly increasing 1-based step numbers before last step",
-                        None,
-                    )
-                })?;
-            prev = n;
-            cps.push(n);
-        }
-        cps
-    } else {
-        Vec::new()
-    };
-
-    let seq = ActionSequence {
-        steps,
-        timing: None,
-        checkpoints,
-        foreground_pin: true,
-        deadline: Duration::from_secs(WORKFLOW_DEADLINE_SECS),
-    };
-    seq.validate(false)
-        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-    Ok(seq)
-}
-
-fn parse_elementary_step(
-    view: &ObservationRef,
-    space: CoordinateSpace,
-    val: &Value,
-) -> Result<Action, ErrorData> {
-    let obj = val
-        .as_object()
-        .ok_or_else(|| ErrorData::invalid_params("step must be object", None))?;
-    if obj.len() != 1 {
-        return Err(ErrorData::invalid_params(
-            "elementary step must have exactly one key",
-            None,
-        ));
-    }
-    let (k, inner) = obj.iter().next().expect("checked len == 1");
-    if !matches!(
-        k.as_str(),
-        "move" | "click" | "scroll" | "type_text" | "press_key" | "wait"
-    ) {
-        return Err(ErrorData::invalid_params(
-            format!("unsupported elementary step `{k}`"),
-            None,
-        ));
-    }
-    parse_action_variant(view, space, k, inner)
 }
 
 fn validate_post_action_and_return_obs(
@@ -3008,56 +2112,6 @@ fn active_windows_match(a: &ActiveWindowInfo, b: &ActiveWindowInfo) -> bool {
     }
 }
 
-fn node_bounds_to_point_and_rect(
-    bounds: Option<PixelRect>,
-    vt: &deskdive_core::ViewportTransform,
-) -> Result<(NormalizedPoint, NormalizedRect), ErrorData> {
-    let Some(b) = bounds.filter(|r| r.width > 0 && r.height > 0) else {
-        return Err(ErrorData::invalid_params(
-            "node_bounds_unavailable: selected node has no clickable bounding box",
-            None,
-        ));
-    };
-    let (lw, lh) = vt.logical_size();
-    let vx = vt.virtual_x;
-    let vy = vt.virtual_y;
-    let v_right = vx.saturating_add(lw as i32);
-    let v_bottom = vy.saturating_add(lh as i32);
-    if b.x >= v_right
-        || b.x.saturating_add(b.width as i32) <= vx
-        || b.y >= v_bottom
-        || b.y.saturating_add(b.height as i32) <= vy
-    {
-        return Err(ErrorData::invalid_params(
-            "node_outside_viewport: selected node bounds do not intersect active display",
-            None,
-        ));
-    }
-    let fx = f64::from(vx);
-    let fy = f64::from(vy);
-    let fw = f64::from(lw);
-    let fh = f64::from(lh);
-    let cx = f64::from(b.x) + f64::from(b.width) * 0.5;
-    let cy = f64::from(b.y) + f64::from(b.height) * 0.5;
-    let pt = NormalizedPoint {
-        x: ((cx - fx) / fw).clamp(0.0, 1.0),
-        y: ((cy - fy) / fh).clamp(0.0, 1.0),
-    };
-    let x0 = ((f64::from(b.x) - fx) / fw).clamp(0.0, 1.0);
-    let y0 = ((f64::from(b.y) - fy) / fh).clamp(0.0, 1.0);
-    let x1 = ((f64::from(b.x) + f64::from(b.width) - fx) / fw).clamp(0.0, 1.0);
-    let y1 = ((f64::from(b.y) + f64::from(b.height) - fy) / fh).clamp(0.0, 1.0);
-    Ok((
-        pt,
-        NormalizedRect {
-            x: x0,
-            y: y0,
-            width: (x1 - x0).max(0.0),
-            height: (y1 - y0).max(0.0),
-        },
-    ))
-}
-
 fn rewrite_target_node(
     target: &mut Target,
     sel: &SemanticSelection,
@@ -3095,21 +2149,9 @@ fn rewrite_action_nodes(
     }
 }
 
-async fn resolve_node_targets_and_rect(
-    ctx: &Arc<McpRuntimeContext>,
-    mut payload: ParsedActPayload,
-    view_correlation: Option<&str>,
-    sampled_mono_us: Option<u64>,
-) -> Result<
-    (
-        ParsedActPayload,
-        Option<NormalizedRect>,
-        Option<ActiveWindowInfo>,
-    ),
-    ErrorData,
-> {
+fn referenced_nodes(payload: &ParsedActPayload) -> Vec<u64> {
     let mut node_ids = Vec::new();
-    match &payload {
+    match payload {
         ParsedActPayload::Action(a) => collect_action_nodes(a, &mut node_ids),
         ParsedActPayload::Sequence(seq) => {
             for s in &seq.steps {
@@ -3118,26 +2160,69 @@ async fn resolve_node_targets_and_rect(
         }
         ParsedActPayload::Semantic(_) => {}
     }
-    if node_ids.is_empty() {
-        if view_correlation.is_some() || sampled_mono_us.is_some() {
-            return Err(ErrorData::invalid_params(
-                "Unexpected semantic reference for non-node target",
-                None,
-            ));
-        }
-        return Ok((payload, None, None));
-    }
-    let sel = ctx
-        .semantic_selection
-        .lock()
-        .map_err(|_| ErrorData::internal_error("semantic mutex poisoned", None))?
+    node_ids
+}
+
+// A bare node from the previous selection can still have a more precise refusal.
+// Use fresh, privacy-checked semantics for diagnostics only. Never return a target.
+async fn reject_expired_nodes(
+    ctx: &McpRuntimeContext,
+    epoch: u64,
+    ids: &[u64],
+    request_id: Option<RequestId>,
+) -> Result<CallToolResult, ErrorData> {
+    let stale = || ErrorData::invalid_params("stale_context", None);
+    let view = ctx
+        .lock_view()?
         .clone()
-        .ok_or_else(|| ErrorData::invalid_params("stale_context", None))?;
-    let existing_view = ctx
-        .last_view
-        .lock()
-        .map_err(|_| ErrorData::internal_error("view mutex poisoned", None))?
-        .clone();
+        .filter(|v| ids.iter().all(|id| v.expired_node_ids.contains(id)))
+        .ok_or_else(stale)?;
+    drop(ctx.current_owner(epoch)?);
+    let mut sem = query_semantics_async(
+        &ctx.desktop,
+        SemanticsRequest {
+            task_reference: None,
+            target: None,
+            max_candidates: 64,
+            timeout_ms: 200,
+        },
+    )
+    .await
+    .map_err(|_| stale())?;
+    let owner = ctx.current_owner(epoch)?;
+    if sem.error.is_some()
+        || owner.timeline.latest_observation().map(|o| o.id) != Some(view.observation.id)
+        || owner.boundaries.mask_semantics(&mut sem)
+        || sem.active_window.is_none()
+        || sem.active_window != view.observation.active_window
+    {
+        return Err(stale());
+    }
+    for id in ids {
+        let node = sem
+            .nodes
+            .iter()
+            .find(|n| n.node_id == *id)
+            .ok_or_else(stale)?;
+        let (point, _) = node_bounds_to_point_and_rect(node.bounds, &view.observation.transform)?;
+        if owner.boundaries.is_blocked_point(point) {
+            return Ok(err_json(json!({
+                "status": "boundary_blocked",
+                "request_id": request_id.map(|r| r.0.to_string()),
+                "reason": "point lies in blocked_region",
+                "native_wayland": ctx.native_wayland,
+            })));
+        }
+    }
+    Err(stale())
+}
+
+async fn resolve_node_targets_and_rect(
+    ctx: &Arc<McpRuntimeContext>,
+    payload: &mut ParsedActPayload,
+    sel: &SemanticSelection,
+) -> Result<(Option<NormalizedRect>, Option<ActiveWindowInfo>), ErrorData> {
+    let existing_view = ctx.lock_view()?.clone();
     if let (Some(obs_id), Some(rev)) = (sel.observation_id, sel.scene_revision) {
         let Some(lv) = existing_view.as_ref() else {
             return Err(ErrorData::invalid_params("stale_context", None));
@@ -3146,70 +2231,35 @@ async fn resolve_node_targets_and_rect(
             return Err(ErrorData::invalid_params("stale_context", None));
         }
     }
-    if let Some(vc) = view_correlation
-        && sel.view_correlation.as_deref() != Some(vc)
-    {
-        return Err(ErrorData::invalid_params("stale_context", None));
-    }
-    if let Some(ts) = sampled_mono_us
-        && sel.sampled_mono_us != ts
-    {
-        return Err(ErrorData::invalid_params("stale_context", None));
-    }
-    if !node_ids.iter().all(|id| sel.nodes.contains_key(id)) {
-        return Err(ErrorData::invalid_params("stale_context", None));
-    }
-
     let (vt, refreshed_win) = if let Some(lv) = existing_view {
         (lv.observation.transform, None)
     } else {
-        let perception = Arc::clone(&ctx.perception);
-        let cap_req = CaptureRequest {
-            monitor_id: None,
-            roi: None,
-            max_size: None,
-            min_acquired_at_us: None,
-            include_image: false,
-        };
-        let cap_out = tokio::task::spawn_blocking(move || perception.capture(cap_req))
-            .await
-            .map_err(|e| ErrorData::internal_error(format!("capture task failed: {e}"), None))?;
-        match cap_out {
-            CaptureOutcome::Ok(obs) => {
-                let mut owner = ctx
-                    .owner
-                    .lock()
-                    .map_err(|_| ErrorData::internal_error("owner mutex poisoned", None))?;
-                let delivered = record_masked_obs(&mut owner, obs);
-                let win = delivered.active_window.clone();
-                let vt = delivered.transform.clone();
-                if let Ok(mut lv) = ctx.last_view.lock()
-                    && lv.is_none()
-                {
-                    *lv = Some(SentView {
-                        observation: delivered,
-                        cropped: false,
-                        view_correlation: None,
-                    });
-                }
-                (vt, win)
-            }
-            _ => {
-                let vt = ctx
-                    .fixture_observation
-                    .as_ref()
-                    .map_or_else(|| default_obs_ref().transform, |fx| fx.transform.clone());
-                (vt, None)
-            }
+        let capture = ctx.capture(CaptureRequest::full(None, false)).await;
+        let mut owner = ctx.lock_owner()?;
+        if ctx.lock_view()?.is_some() {
+            return Err(ErrorData::invalid_params("stale_context", None));
         }
+        let (outcome, _) = capture_for_owner(&mut owner, capture);
+        let CaptureOutcome::Ok(delivered) = outcome else {
+            return Err(ErrorData::invalid_params("stale_context", None));
+        };
+        let win = delivered.active_window.clone();
+        let vt = delivered.transform.clone();
+        *ctx.lock_view()? = Some(SentView {
+            observation: delivered,
+            expired_node_ids: Vec::new(),
+            cropped: false,
+            view_correlation: None,
+        });
+        (vt, win)
     };
 
-    let target_rect = match &mut payload {
-        ParsedActPayload::Action(a) => rewrite_action_nodes(a, &sel, &vt)?,
+    let target_rect = match payload {
+        ParsedActPayload::Action(a) => rewrite_action_nodes(a, sel, &vt)?,
         ParsedActPayload::Sequence(seq) => {
             let mut first_rect = None;
             for s in &mut seq.steps {
-                if let Some(r) = rewrite_action_nodes(s, &sel, &vt)?
+                if let Some(r) = rewrite_action_nodes(s, sel, &vt)?
                     && first_rect.is_none()
                 {
                     first_rect = Some(r);
@@ -3219,7 +2269,7 @@ async fn resolve_node_targets_and_rect(
         }
         ParsedActPayload::Semantic(_) => None,
     };
-    Ok((payload, target_rect, refreshed_win))
+    Ok((target_rect, refreshed_win))
 }
 
 fn collect_action_nodes(action: &Action, out: &mut Vec<u64>) {

@@ -1,8 +1,8 @@
 use crate::config::append_query_params;
 use crate::secrets::{ResolvedSecret, redact_secrets_with_values};
-use crate::tool_codec::encode_base64;
+use crate::tool_codec::{accumulate_tool_call, encode_base64};
 use deskdive_core::{
-    Cancel, ModelError, PromptProjection, TurnCapabilities, TurnClient, TurnContent, TurnEvent,
+    Cancel, ModelError, PromptBlock, TurnCapabilities, TurnClient, TurnContent, TurnEvent,
     TurnMessage, TurnRequest, TurnRole, TurnToolCall, TurnUsage,
 };
 use eventsource_stream::Eventsource;
@@ -17,11 +17,13 @@ use genai::chat::{
 };
 use genai::resolver::{AuthData, Endpoint};
 use genai::{Client as GenaiClient, ServiceTarget};
+use reqwest::StatusCode;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -29,15 +31,15 @@ use tokio::sync::mpsc;
 
 /// Self-contained stream backed by a bounded `mpsc` channel and an inline driver future.
 /// Requires no `tokio::spawn` and cancels cooperatively when dropped or signalled via [`Cancel`].
-pub struct TurnEventStream {
+pub struct TurnEventStream<'a> {
     rx: mpsc::Receiver<Result<TurnEvent, ModelError>>,
-    driver: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    driver: Option<Pin<Box<dyn Future<Output = ()> + Send + 'a>>>,
 }
 
-impl TurnEventStream {
+impl<'a> TurnEventStream<'a> {
     fn new(
         rx: mpsc::Receiver<Result<TurnEvent, ModelError>>,
-        driver: Pin<Box<dyn Future<Output = ()> + Send>>,
+        driver: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
     ) -> Self {
         Self {
             rx,
@@ -46,7 +48,7 @@ impl TurnEventStream {
     }
 }
 
-impl Stream for TurnEventStream {
+impl Stream for TurnEventStream<'_> {
     type Item = Result<TurnEvent, ModelError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -87,20 +89,10 @@ pub struct ChatCompletionsConfig {
 
 impl fmt::Debug for ChatCompletionsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_headers: BTreeMap<&str, &str> = self
-            .headers
-            .keys()
-            .map(|k| (k.as_str(), "[REDACTED]"))
-            .collect();
         f.debug_struct("ChatCompletionsConfig")
-            .field("endpoint", &self.endpoint)
             .field("model", &self.model)
-            .field("api_key", &self.api_key)
-            .field("extra_body", &self.extra_body)
-            .field("headers", &redacted_headers)
-            .field("query_params", &self.query_params)
             .field("timeout", &self.timeout)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -111,10 +103,21 @@ impl fmt::Debug for ChatCompletionsConfig {
 /// 2. Streamed `tool_calls[i].index` correlation across interleaved deltas.
 /// 3. Explicit endpoint + model + `extra_body` merge (zero Ollama fallback).
 /// 4. Honest cache-hit telemetry (`Some(0)` preserved distinctly from `None`).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ChatCompletionsAdapter {
     http: reqwest::Client,
     config: ChatCompletionsConfig,
+    seen_reasoning: AtomicBool,
+}
+
+impl Clone for ChatCompletionsAdapter {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            config: self.config.clone(),
+            seen_reasoning: AtomicBool::new(self.seen_reasoning.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl ChatCompletionsAdapter {
@@ -123,7 +126,11 @@ impl ChatCompletionsAdapter {
             .timeout(config.timeout)
             .build()
             .map_err(|e| ModelError::Connection(e.to_string()))?;
-        Ok(Self { http, config })
+        Ok(Self {
+            http,
+            config,
+            seen_reasoning: AtomicBool::new(false),
+        })
     }
 
     pub fn resolved_url(&self) -> String {
@@ -150,18 +157,13 @@ impl TurnClient for ChatCompletionsAdapter {
         cancel: Cancel,
     ) -> impl Stream<Item = Result<TurnEvent, ModelError>> + Send {
         let (tx, rx) = mpsc::channel(64);
-        let http = self.http.clone();
-        let cfg = self.config.clone();
-
-        let driver = Box::pin(async move {
-            run_chat_completions_stream(http, cfg, request, cancel, tx).await;
-        });
+        let driver = Box::pin(run_chat_completions_stream(self, request, cancel, tx));
         TurnEventStream::new(rx, driver)
     }
 }
 
 pub fn normalize_chat_completions_url(endpoint: &str) -> String {
-    let trimmed = endpoint.trim().trim_end_matches('/');
+    let trimmed = trimmed_endpoint(endpoint);
     if trimmed.ends_with("/chat/completions") {
         trimmed.to_string()
     } else if trimmed.ends_with("/v1") {
@@ -171,31 +173,51 @@ pub fn normalize_chat_completions_url(endpoint: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct StreamedToolAcc {
-    id: String,
-    name: String,
-    arguments: String,
+fn trimmed_endpoint(endpoint: &str) -> &str {
+    endpoint.trim().trim_end_matches('/')
+}
+
+type TurnTx = mpsc::Sender<Result<TurnEvent, ModelError>>;
+
+struct Redactor<'a>(&'a [&'a ResolvedSecret], &'a [&'a str]);
+
+impl Redactor<'_> {
+    fn msg(&self, text: &str) -> String {
+        redact_secrets_with_values(text, self.0, self.1.iter().copied())
+    }
+}
+
+async fn cancellable<T>(cancel: &Cancel, tx: &TurnTx, fut: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = tx.send(Err(ModelError::Cancelled)).await;
+            None
+        }
+        out = fut => Some(out),
+    }
+}
+
+fn map_http_status(status: StatusCode, retry_after_ms: Option<u64>, body: &str) -> ModelError {
+    match status.as_u16() {
+        401 | 403 => ModelError::Auth(format!("HTTP {status}: {body}")),
+        429 => ModelError::RateLimited { retry_after_ms },
+        _ => ModelError::Protocol(format!("HTTP {status}: {body}")),
+    }
 }
 
 async fn run_chat_completions_stream(
-    http: reqwest::Client,
-    cfg: ChatCompletionsConfig,
+    adapter: &ChatCompletionsAdapter,
     request: TurnRequest,
     cancel: Cancel,
     tx: mpsc::Sender<Result<TurnEvent, ModelError>>,
 ) {
-    let url = append_query_params(
-        &normalize_chat_completions_url(&cfg.endpoint),
-        &cfg.query_params,
-    );
-    let model_name = if request.model.trim().is_empty() {
-        cfg.model.clone()
-    } else {
-        request.model.clone()
-    };
-
-    let mut body = build_chat_completions_body(&model_name, &request, cfg.extra_body.as_ref());
+    let cfg = &adapter.config;
+    let reasoning = adapter.seen_reasoning.load(Ordering::Relaxed)
+        || request
+            .messages
+            .iter()
+            .any(|m| m.reasoning_content.is_some());
+    let mut body = build_chat_completions_body(cfg, project_messages(request), reasoning);
     if let Some(obj) = body.as_object_mut() {
         obj.insert("stream".to_string(), Value::Bool(true));
         if !obj.contains_key("stream_options") {
@@ -206,8 +228,9 @@ async fn run_chat_completions_stream(
         }
     }
 
-    let mut req_builder = http
-        .post(&url)
+    let mut req_builder = adapter
+        .http
+        .post(adapter.resolved_url())
         .header("Accept", "text/event-stream")
         .header("Content-Type", "application/json")
         .json(&body);
@@ -227,23 +250,23 @@ async fn run_chat_completions_stream(
 
     let secret_refs: Vec<&ResolvedSecret> = cfg.api_key.iter().collect();
     let header_secret_vals: Vec<&str> = cfg.headers.values().map(String::as_str).collect();
+    let red = Redactor(&secret_refs, &header_secret_vals);
 
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = tx.send(Err(ModelError::Cancelled)).await;
-            return;
-        }
-        res = req_builder.send() => match res {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = redact_secrets_with_values(&e.to_string(), &secret_refs, header_secret_vals.iter().copied());
-                let _ = tx.send(Err(if e.is_timeout() {
+    let Some(res) = cancellable(&cancel, &tx, req_builder.send()).await else {
+        return;
+    };
+    let resp = match res {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = red.msg(&e.to_string());
+            let _ = tx
+                .send(Err(if e.is_timeout() {
                     ModelError::Timeout(msg)
                 } else {
                     ModelError::Connection(msg)
-                })).await;
-                return;
-            }
+                }))
+                .await;
+            return;
         }
     };
 
@@ -256,29 +279,21 @@ async fn run_chat_completions_stream(
             .and_then(|s| s.parse::<u64>().ok())
             .map(|s| s.saturating_mul(1000));
         let err_body = resp.text().await.unwrap_or_default();
-        let safe_body =
-            redact_secrets_with_values(&err_body, &secret_refs, header_secret_vals.iter().copied());
-        let err = match status.as_u16() {
-            401 | 403 => ModelError::Auth(format!("HTTP {status}: {safe_body}")),
-            429 => ModelError::RateLimited { retry_after_ms },
-            _ => ModelError::Protocol(format!("HTTP {status}: {safe_body}")),
-        };
+        let safe_body = red.msg(&err_body);
+        let err = map_http_status(status, retry_after_ms, &safe_body);
         let _ = tx.send(Err(err)).await;
         return;
     }
 
     let mut sse = Box::pin(resp.bytes_stream().eventsource());
-    let mut tool_accs: BTreeMap<usize, StreamedToolAcc> = BTreeMap::new();
+    let mut tool_accs: BTreeMap<usize, TurnToolCall> = BTreeMap::new();
     let mut finish_reason: Option<String> = None;
     let mut finished_emitted = false;
 
     loop {
-        let next_ev = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = tx.send(Err(ModelError::Cancelled)).await;
-                return;
-            }
-            item = poll_fn(|cx| sse.as_mut().poll_next(cx)) => item,
+        let next = poll_fn(|cx| sse.as_mut().poll_next(cx));
+        let Some(next_ev) = cancellable(&cancel, &tx, next).await else {
+            return;
         };
 
         match next_ev {
@@ -305,18 +320,19 @@ async fn run_chat_completions_stream(
                 };
 
                 if let Some(err_obj) = parsed.get("error") {
-                    let msg = redact_secrets_with_values(
-                        &err_obj.to_string(),
-                        &secret_refs,
-                        header_secret_vals.iter().copied(),
-                    );
+                    let msg = red.msg(&err_obj.to_string());
                     let _ = tx.send(Err(ModelError::Protocol(msg))).await;
                     return;
                 }
 
                 if let Some(choices) = parsed.get("choices").and_then(Value::as_array) {
                     for choice in choices {
-                        if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                        if let Some(fr) = choice
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
                             finish_reason = Some(fr.to_string());
                         }
                         if let Some(delta) = choice.get("delta") {
@@ -325,12 +341,15 @@ async fn run_chat_completions_stream(
                                 .or_else(|| delta.get("reasoning"))
                                 .and_then(Value::as_str)
                                 && !reasoning.is_empty()
-                                && tx
+                            {
+                                adapter.seen_reasoning.store(true, Ordering::Relaxed);
+                                if tx
                                     .send(Ok(TurnEvent::ReasoningDelta(reasoning.to_string())))
                                     .await
                                     .is_err()
-                            {
-                                return;
+                                {
+                                    return;
+                                }
                             }
 
                             if let Some(content) = delta.get("content").and_then(Value::as_str)
@@ -363,26 +382,23 @@ async fn run_chat_completions_stream(
                                         .map(str::to_string);
                                     let args_delta = func
                                         .and_then(|f| f.get("arguments"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
+                                        .map(tool_argument_text)
+                                        .unwrap_or_default();
 
-                                    let acc = tool_accs.entry(idx).or_default();
-                                    if let Some(id) = &id_opt {
-                                        acc.id = id.clone();
-                                    }
-                                    if let Some(name) = &name_opt {
-                                        acc.name = name.clone();
-                                    }
-                                    if !args_delta.is_empty() {
-                                        acc.arguments.push_str(args_delta);
-                                    }
+                                    accumulate_tool_call(
+                                        &mut tool_accs,
+                                        idx,
+                                        id_opt.as_deref(),
+                                        name_opt.as_deref(),
+                                        &args_delta,
+                                    );
 
                                     if tx
                                         .send(Ok(TurnEvent::ToolCallDelta {
                                             index: idx,
                                             id: id_opt,
                                             name: name_opt,
-                                            arguments_delta: args_delta.to_string(),
+                                            arguments_delta: args_delta,
                                         }))
                                         .await
                                         .is_err()
@@ -403,11 +419,7 @@ async fn run_chat_completions_stream(
                 }
             }
             Some(Err(e)) => {
-                let msg = redact_secrets_with_values(
-                    &e.to_string(),
-                    &secret_refs,
-                    header_secret_vals.iter().copied(),
-                );
+                let msg = red.msg(&e.to_string());
                 let _ = tx.send(Err(ModelError::Connection(msg))).await;
                 return;
             }
@@ -416,32 +428,25 @@ async fn run_chat_completions_stream(
     }
 
     if !finished_emitted {
-        flush_tool_calls_and_finish(&mut tool_accs, finish_reason, &tx).await;
+        if finish_reason.is_some() {
+            flush_tool_calls_and_finish(&mut tool_accs, finish_reason, &tx).await;
+        } else {
+            let _ = tx
+                .send(Err(ModelError::Protocol(
+                    "SSE stream ended before [DONE] or finish_reason".into(),
+                )))
+                .await;
+        }
     }
 }
 
 async fn flush_tool_calls_and_finish(
-    tool_accs: &mut BTreeMap<usize, StreamedToolAcc>,
+    tool_accs: &mut BTreeMap<usize, TurnToolCall>,
     finish_reason: Option<String>,
     tx: &mpsc::Sender<Result<TurnEvent, ModelError>>,
 ) {
-    let accs = std::mem::take(tool_accs);
-    for (idx, acc) in accs {
-        let call_id = if acc.id.is_empty() {
-            format!("call_{idx}")
-        } else {
-            acc.id
-        };
-        if tx
-            .send(Ok(TurnEvent::ToolCallReady(TurnToolCall {
-                index: Some(idx),
-                id: call_id,
-                name: acc.name,
-                arguments: acc.arguments,
-            })))
-            .await
-            .is_err()
-        {
+    for call in std::mem::take(tool_accs).into_values() {
+        if tx.send(Ok(TurnEvent::ToolCallReady(call))).await.is_err() {
             return;
         }
     }
@@ -481,21 +486,58 @@ fn extract_openai_usage(usage: &Value) -> TurnUsage {
     }
 }
 
+// Keep the committed history in the shared prefix on every provider. Route hints
+// are user context, even on providers that lift system messages out of history.
+fn project_messages(mut request: TurnRequest) -> TurnRequest {
+    if let Some(proj) = request.projection.take() {
+        let message = |block: PromptBlock, prefix: bool| {
+            let role = if prefix && block.label.eq_ignore_ascii_case("system") {
+                TurnRole::System
+            } else {
+                TurnRole::User
+            };
+            let mut content = Vec::new();
+            if !block.text.is_empty() {
+                content.push(TurnContent::Text(block.text));
+            }
+            content.extend(block.image.map(TurnContent::Image));
+            TurnMessage {
+                role,
+                content,
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }
+        };
+        request.messages.splice(
+            ..0,
+            proj.shared_prefix.into_iter().map(|b| message(b, true)),
+        );
+        request
+            .messages
+            .extend(proj.route_suffix.into_iter().map(|b| message(b, false)));
+    }
+    request
+}
+
 fn build_chat_completions_body(
-    model: &str,
-    request: &TurnRequest,
-    adapter_extra_body: Option<&Value>,
+    cfg: &ChatCompletionsConfig,
+    request: TurnRequest,
+    reasoning: bool,
 ) -> Value {
-    let mut messages_json = Vec::new();
-    if let Some(proj) = &request.projection {
-        append_projection_messages(proj, &mut messages_json);
-    }
-    for msg in &request.messages {
-        messages_json.push(turn_message_to_openai_json(msg));
-    }
+    let model = if request.model.trim().is_empty() {
+        cfg.model.clone()
+    } else {
+        request.model
+    };
+    let messages_json = request
+        .messages
+        .iter()
+        .map(|m| turn_message_to_openai_json(m, reasoning))
+        .collect();
 
     let mut root = Map::new();
-    root.insert("model".to_string(), Value::String(model.to_string()));
+    root.insert("model".to_string(), Value::String(model));
     root.insert("messages".to_string(), Value::Array(messages_json));
 
     if !request.tools.0.is_empty() {
@@ -517,103 +559,86 @@ fn build_chat_completions_body(
         root.insert("tools".to_string(), Value::Array(tools_json));
     }
 
-    if let Some(extra) = adapter_extra_body {
+    if let Some(extra) = &cfg.extra_body {
         merge_json_objects(&mut root, extra);
     }
     if let Some(extra) = &request.extra_body {
         merge_json_objects(&mut root, extra);
     }
+    if request.tools.0.is_empty() {
+        remove_tool_options(&mut root);
+    }
 
     Value::Object(root)
 }
 
-fn append_projection_messages(proj: &PromptProjection, out: &mut Vec<Value>) {
-    for block in &proj.shared_prefix {
-        out.push(prompt_block_to_openai_json(block));
-    }
-    for block in &proj.route_suffix {
-        out.push(prompt_block_to_openai_json(block));
-    }
-}
-
-fn prompt_block_to_openai_json(block: &deskdive_core::PromptBlock) -> Value {
-    let role = if block.label.eq_ignore_ascii_case("system") {
-        "system"
-    } else {
-        "user"
-    };
-    if let Some(img) = &block.image {
-        let data_url = format!("data:{};base64,{}", img.mime, encode_base64(&img.bytes));
-        let mut parts = Vec::new();
-        if !block.text.is_empty() {
-            parts.push(json!({ "type": "text", "text": block.text }));
-        }
-        parts.push(json!({
-            "type": "image_url",
-            "image_url": { "url": data_url }
-        }));
-        json!({ "role": role, "content": parts })
-    } else {
-        json!({ "role": role, "content": block.text })
+// A provider shared with the advisor may supply tool settings in extra_body.
+fn remove_tool_options(body: &mut Map<String, Value>) {
+    for key in [
+        "tools",
+        "tool_choice",
+        "functions",
+        "function_call",
+        "toolConfig",
+    ] {
+        body.remove(key);
     }
 }
 
-fn turn_message_to_openai_json(msg: &TurnMessage) -> Value {
-    let role = match msg.role {
-        TurnRole::System => "system",
-        TurnRole::User => "user",
-        TurnRole::Assistant => "assistant",
-        TurnRole::Tool => "tool",
-    };
-
-    let has_images = msg
-        .content
-        .iter()
-        .any(|c| matches!(c, TurnContent::Image(_)));
-
-    let content_val = if has_images {
-        let parts: Vec<Value> = msg
-            .content
+fn openai_content(content: &[TurnContent], has_calls: bool) -> Value {
+    if content.iter().any(|p| matches!(p, TurnContent::Image(_))) {
+        return content
             .iter()
-            .map(|part| match part {
+            .map(|p| match p {
                 TurnContent::Text(t) => json!({ "type": "text", "text": t }),
                 TurnContent::Image(img) => {
-                    let data_url =
-                        format!("data:{};base64,{}", img.mime, encode_base64(&img.bytes));
-                    json!({
-                        "type": "image_url",
-                        "image_url": { "url": data_url }
-                    })
+                    let url = format!("data:{};base64,{}", img.mime, encode_base64(&img.bytes));
+                    json!({ "type": "image_url", "image_url": { "url": url } })
                 }
             })
             .collect();
-        Value::Array(parts)
+    }
+    let text = joined_text(content);
+    if has_calls && text.is_empty() {
+        Value::Null
     } else {
-        let combined: String = msg
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                TurnContent::Text(t) => Some(t.as_str()),
-                TurnContent::Image(_) => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        if combined.is_empty() && !msg.tool_calls.is_empty() {
-            Value::Null
-        } else {
-            Value::String(combined)
-        }
-    };
+        Value::String(text)
+    }
+}
 
-    let mut obj = Map::new();
-    obj.insert("role".to_string(), Value::String(role.to_string()));
-    obj.insert("content".to_string(), content_val);
+fn joined_text(content: &[TurnContent]) -> String {
+    content
+        .iter()
+        .filter_map(|p| match p {
+            TurnContent::Text(t) => Some(t.as_str()),
+            TurnContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 
-    if let Some(reasoning) = &msg.reasoning_content {
-        obj.insert(
-            "reasoning_content".to_string(),
-            Value::String(reasoning.clone()),
-        );
+// Preserve non-string wire values for validation. Only normalize when replaying history.
+fn tool_argument_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn normalize_tool_arguments(raw: &str) -> &str {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(_)) => raw,
+        _ => "{}",
+    }
+}
+
+fn turn_message_to_openai_json(msg: &TurnMessage, reasoning: bool) -> Value {
+    let mut obj = json!({"role":msg.role});
+    obj["content"] = openai_content(&msg.content, !msg.tool_calls.is_empty());
+    if msg.reasoning_content.is_some()
+        || (reasoning && msg.role == TurnRole::Assistant && !msg.tool_calls.is_empty())
+    {
+        obj["reasoning_content"] = json!(msg.reasoning_content.as_deref().unwrap_or(""));
     }
     if !msg.tool_calls.is_empty() {
         let calls: Vec<Value> = msg
@@ -625,21 +650,17 @@ fn turn_message_to_openai_json(msg: &TurnMessage) -> Value {
                     "type": "function",
                     "function": {
                         "name": tc.name,
-                        "arguments": tc.arguments,
+                        "arguments": normalize_tool_arguments(&tc.arguments),
                     }
                 })
             })
             .collect();
-        obj.insert("tool_calls".to_string(), Value::Array(calls));
+        obj["tool_calls"] = Value::Array(calls);
     }
-    if let Some(tool_call_id) = &msg.tool_call_id {
-        obj.insert(
-            "tool_call_id".to_string(),
-            Value::String(tool_call_id.clone()),
-        );
+    if let Some(id) = &msg.tool_call_id {
+        obj["tool_call_id"] = json!(id);
     }
-
-    Value::Object(obj)
+    obj
 }
 
 fn merge_json_objects(target: &mut Map<String, Value>, patch: &Value) {
@@ -691,21 +712,10 @@ pub struct GenaiConfig {
 
 impl fmt::Debug for GenaiConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let redacted_headers: BTreeMap<&str, &str> = self
-            .headers
-            .keys()
-            .map(|k| (k.as_str(), "[REDACTED]"))
-            .collect();
         f.debug_struct("GenaiConfig")
-            .field("kind", &self.kind)
-            .field("endpoint", &self.endpoint)
             .field("model", &self.model)
-            .field("api_key", &self.api_key)
-            .field("extra_body", &self.extra_body)
-            .field("headers", &redacted_headers)
-            .field("query_params", &self.query_params)
             .field("timeout", &self.timeout)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -728,12 +738,8 @@ impl fmt::Debug for GenaiAdapter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GenaiAdapter")
             .field("kind", &self.kind)
-            .field("normalized_endpoint", &self.normalized_endpoint)
             .field("model", &self.model)
-            .field("api_key", &self.api_key)
-            .field("extra_body", &self.extra_body)
-            .field("header_secret_count", &self.header_secret_values.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -853,6 +859,7 @@ struct RawUsageSnapshot {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     prompt_cache_hit_tokens: Option<u64>,
+    saw_terminal: bool,
 }
 
 #[derive(Debug, Default)]
@@ -918,6 +925,30 @@ impl ChatFrameSink for RawUsageFrameSink {
             }
         }
 
+        // Track explicit terminal wire frames so genai-synthesized End on premature EOF is rejected.
+        if matches!(
+            json.get("type").and_then(Value::as_str),
+            Some(
+                "message_stop"
+                    | "response.completed"
+                    | "response.incomplete"
+                    | "response.failed"
+                    | "response.done"
+            )
+        ) || json
+            .get("candidates")
+            .and_then(Value::as_array)
+            .is_some_and(|cands| {
+                cands.iter().any(|c| {
+                    c.get("finishReason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.trim().is_empty())
+                })
+            })
+        {
+            snap.saw_terminal = true;
+        }
+
         // Gemini: usageMetadata -> cachedContentTokenCount
         if let Some(meta) = json.get("usageMetadata") {
             if let Some(v) = meta.get("promptTokenCount").and_then(Value::as_u64) {
@@ -958,6 +989,7 @@ async fn run_genai_stream(
     };
     let secret_refs: Vec<&ResolvedSecret> = api_key.iter().collect();
     let extra_secret_strs: Vec<&str> = header_secret_values.iter().map(String::as_str).collect();
+    let red = Redactor(&secret_refs, &extra_secret_strs);
 
     let service_target = ServiceTarget {
         endpoint: Endpoint::from_owned(endpoint),
@@ -965,6 +997,7 @@ async fn run_genai_stream(
         model: ModelIden::new(adapter_kind, model_name),
     };
 
+    let request = project_messages(request);
     let chat_req = build_genai_request(&request);
     let sink = Arc::new(RawUsageFrameSink::default());
 
@@ -974,26 +1007,24 @@ async fn run_genai_stream(
         .with_capture_reasoning_content(true)
         .with_raw_frame_sink_arc(sink.clone());
 
-    if let Some(extra) = request.extra_body.or(default_extra_body) {
+    if let Some(mut extra) = request.extra_body.or(default_extra_body) {
+        if request.tools.0.is_empty()
+            && let Some(body) = extra.as_object_mut()
+        {
+            remove_tool_options(body);
+        }
         options = options.with_extra_body(extra);
     }
 
-    let stream_res = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = tx.send(Err(ModelError::Cancelled)).await;
-            return;
-        }
-        res = client.exec_chat_stream(service_target, chat_req, Some(&options)) => res,
+    let exec = client.exec_chat_stream(service_target, chat_req, Some(&options));
+    let Some(stream_res) = cancellable(&cancel, &tx, exec).await else {
+        return;
     };
 
     let mut chat_stream = match stream_res {
         Ok(res) => Box::pin(res.stream),
         Err(e) => {
-            let msg = redact_secrets_with_values(
-                &e.to_string(),
-                &secret_refs,
-                extra_secret_strs.iter().copied(),
-            );
+            let msg = red.msg(&e.to_string());
             let _ = tx.send(Err(ModelError::Connection(msg))).await;
             return;
         }
@@ -1003,12 +1034,9 @@ async fn run_genai_stream(
     let mut next_tool_index = 0usize;
 
     loop {
-        let next_ev = tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = tx.send(Err(ModelError::Cancelled)).await;
-                return;
-            }
-            item = poll_fn(|cx| chat_stream.as_mut().poll_next(cx)) => item,
+        let next = poll_fn(|cx| chat_stream.as_mut().poll_next(cx));
+        let Some(next_ev) = cancellable(&cancel, &tx, next).await else {
+            return;
         };
 
         match next_ev {
@@ -1043,16 +1071,12 @@ async fn run_genai_stream(
                         next_tool_index += 1;
                         i
                     });
-                let args_delta = match &tc.fn_arguments {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
                 if tx
                     .send(Ok(TurnEvent::ToolCallDelta {
                         index: idx,
                         id: Some(tc.call_id),
                         name: Some(tc.fn_name),
-                        arguments_delta: args_delta,
+                        arguments_delta: tool_argument_text(&tc.fn_arguments),
                     }))
                     .await
                     .is_err()
@@ -1061,19 +1085,28 @@ async fn run_genai_stream(
                 }
             }
             Some(Ok(ChatStreamEvent::End(end))) => {
+                let raw_snap = sink.snapshot();
+                let has_stop_reason = end
+                    .captured_stop_reason
+                    .as_ref()
+                    .is_some_and(|r| !r.raw().trim().is_empty());
+                if !has_stop_reason && !raw_snap.saw_terminal {
+                    let _ = tx
+                        .send(Err(ModelError::Protocol(
+                            "model stream ended before completion event".into(),
+                        )))
+                        .await;
+                    return;
+                }
                 if let Some(calls) = end.captured_tool_calls() {
                     for (pos, tc) in calls.into_iter().enumerate() {
                         let idx = call_id_to_index.get(&tc.call_id).copied().unwrap_or(pos);
-                        let arguments = match &tc.fn_arguments {
-                            Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
                         if tx
                             .send(Ok(TurnEvent::ToolCallReady(TurnToolCall {
                                 index: Some(idx),
                                 id: tc.call_id.clone(),
                                 name: tc.fn_name.clone(),
-                                arguments,
+                                arguments: tool_argument_text(&tc.fn_arguments),
                             })))
                             .await
                             .is_err()
@@ -1083,7 +1116,6 @@ async fn run_genai_stream(
                     }
                 }
 
-                let raw_snap = sink.snapshot();
                 let genai_usage = end.captured_usage.as_ref();
                 let input_tokens = raw_snap.input_tokens.or_else(|| {
                     genai_usage
@@ -1119,19 +1151,15 @@ async fn run_genai_stream(
                 return;
             }
             Some(Err(e)) => {
-                let msg = redact_secrets_with_values(
-                    &e.to_string(),
-                    &secret_refs,
-                    extra_secret_strs.iter().copied(),
-                );
+                let msg = red.msg(&e.to_string());
                 let _ = tx.send(Err(ModelError::Protocol(msg))).await;
                 return;
             }
             None => {
                 let _ = tx
-                    .send(Ok(TurnEvent::Finished {
-                        finish_reason: None,
-                    }))
+                    .send(Err(ModelError::Protocol(
+                        "model stream ended before completion event".into(),
+                    )))
                     .await;
                 return;
             }
@@ -1143,31 +1171,6 @@ fn build_genai_request(request: &TurnRequest) -> ChatRequest {
     let mut system_parts = Vec::new();
     let mut chat_messages = Vec::new();
     let mut call_id_to_name: HashMap<String, String> = HashMap::new();
-
-    if let Some(proj) = &request.projection {
-        for block in proj.shared_prefix.iter().chain(proj.route_suffix.iter()) {
-            if block.label.eq_ignore_ascii_case("system") {
-                if !block.text.is_empty() {
-                    system_parts.push(block.text.clone());
-                }
-            } else {
-                let mut parts = Vec::new();
-                if !block.text.is_empty() {
-                    parts.push(ContentPart::from_text(block.text.clone()));
-                }
-                if let Some(img) = &block.image {
-                    parts.push(ContentPart::from_binary_base64(
-                        img.mime.clone(),
-                        encode_base64(&img.bytes),
-                        None,
-                    ));
-                }
-                if !parts.is_empty() {
-                    chat_messages.push(ChatMessage::user(MessageContent::from_parts(parts)));
-                }
-            }
-        }
-    }
 
     for msg in &request.messages {
         for tc in &msg.tool_calls {
@@ -1208,8 +1211,9 @@ fn build_genai_request(request: &TurnRequest) -> ChatRequest {
                     })
                     .collect();
                 for tc in &msg.tool_calls {
-                    let fn_arguments = serde_json::from_str(&tc.arguments)
-                        .unwrap_or_else(|_| Value::String(tc.arguments.clone()));
+                    let fn_arguments =
+                        serde_json::from_str(normalize_tool_arguments(&tc.arguments))
+                            .expect("normalized tool arguments are a JSON object");
                     parts.push(ContentPart::ToolCall(GenaiToolCall {
                         call_id: tc.id.clone(),
                         fn_name: tc.name.clone(),
@@ -1223,15 +1227,7 @@ fn build_genai_request(request: &TurnRequest) -> ChatRequest {
             }
             TurnRole::Tool => {
                 let call_id = msg.tool_call_id.clone().unwrap_or_default();
-                let text = msg
-                    .content
-                    .iter()
-                    .filter_map(|p| match p {
-                        TurnContent::Text(t) => Some(t.as_str()),
-                        TurnContent::Image(_) => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let text = joined_text(&msg.content);
                 let mut resp = GenaiToolResponse::new(call_id.clone(), text);
                 if let Some(fn_name) = call_id_to_name.get(&call_id) {
                     resp = resp.with_fn_name(fn_name.clone());
@@ -1288,34 +1284,22 @@ fn provider_kind_label(kind: crate::config::ProviderKind) -> &'static str {
 
 fn build_http_probe_url(provider: &crate::config::ResolvedProvider) -> String {
     use crate::config::ProviderKind as K;
-    let trimmed = provider.endpoint.trim().trim_end_matches('/');
+    let trimmed = trimmed_endpoint(&provider.endpoint);
     let base = match provider.kind {
-        K::OpenAiCompat | K::OpenAiResponses => {
-            let root = trimmed
-                .strip_suffix("/chat/completions")
-                .or_else(|| trimmed.strip_suffix("/responses"))
+        K::OpenAiCompat | K::OpenAiResponses | K::Anthropic => {
+            let suffixes: &[&str] = if provider.kind == K::Anthropic {
+                &["/messages"]
+            } else {
+                &["/chat/completions", "/responses"]
+            };
+            let root = suffixes
+                .iter()
+                .find_map(|end| trimmed.strip_suffix(end))
                 .unwrap_or(trimmed);
-            if root.ends_with("/v1") {
-                format!("{root}/models")
-            } else {
-                format!("{root}/v1/models")
-            }
+            let version = if root.ends_with("/v1") { "" } else { "/v1" };
+            format!("{root}{version}/models")
         }
-        K::Anthropic => {
-            let root = trimmed.strip_suffix("/messages").unwrap_or(trimmed);
-            if root.ends_with("/v1") {
-                format!("{root}/models")
-            } else {
-                format!("{root}/v1/models")
-            }
-        }
-        K::Gemini => {
-            if trimmed.ends_with("/models") {
-                trimmed.to_string()
-            } else {
-                format!("{trimmed}/models")
-            }
-        }
+        K::Gemini if !trimmed.ends_with("/models") => format!("{trimmed}/models"),
         _ => trimmed.to_string(),
     };
     append_query_params(&base, &provider.query_params)
@@ -1343,6 +1327,7 @@ pub async fn probe_provider_auth(
     }
     let secret_refs: Vec<&ResolvedSecret> = provider.api_key.iter().collect();
     let header_vals: Vec<&str> = provider.headers.values().map(String::as_str).collect();
+    let red = Redactor(&secret_refs, &header_vals);
     let has_hdr = |name: &str| {
         provider
             .headers
@@ -1385,11 +1370,7 @@ pub async fn probe_provider_auth(
                 make_res(false, Some(code), format!("WS HTTP {code} rejected"))
             }
             Ok(Err(err)) => {
-                let msg = redact_secrets_with_values(
-                    &err.to_string(),
-                    &secret_refs,
-                    header_vals.iter().copied(),
-                );
+                let msg = red.msg(&err.to_string());
                 make_res(false, None, msg)
             }
             Err(_) => make_res(false, None, "WS probe timed out".to_string()),
@@ -1444,12 +1425,86 @@ pub async fn probe_provider_auth(
             }
         }
         Err(err) => {
-            let msg = redact_secrets_with_values(
-                &err.to_string(),
-                &secret_refs,
-                header_vals.iter().copied(),
-            );
+            let msg = red.msg(&err.to_string());
             make_res(false, None, msg)
         }
     }
+}
+
+/// Posts mono 16-bit PCM wrapped as WAV to an OpenAI-compatible or whisper.cpp STT endpoint.
+pub async fn transcribe_pcm16_wav(
+    endpoint: &str,
+    model: &str,
+    api_key: Option<&ResolvedSecret>,
+    headers: &BTreeMap<String, String>,
+    pcm16: &[i16],
+    sample_rate_hz: u32,
+    timeout: Duration,
+) -> Result<String, ModelError> {
+    let data_bytes = u32::try_from(pcm16.len().saturating_mul(2))
+        .map_err(|_| ModelError::Protocol("audio buffer exceeds WAV size limit".into()))?;
+    const B: &str = "deskdive-wav-boundary";
+    let mut body = Vec::with_capacity(300 + data_bytes as usize);
+    if !model.trim().is_empty() {
+        body.extend_from_slice(
+            format!("--{B}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{B}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"world.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(b"RIFF");
+    body.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+    body.extend_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+    body.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    body.extend_from_slice(&sample_rate_hz.saturating_mul(2).to_le_bytes());
+    body.extend_from_slice(b"\x02\x00\x10\x00data");
+    body.extend_from_slice(&data_bytes.to_le_bytes());
+    pcm16
+        .iter()
+        .for_each(|s| body.extend_from_slice(&s.to_le_bytes()));
+    body.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
+    let base = trimmed_endpoint(endpoint);
+    let url = if base.ends_with("/inference") || base.ends_with("/audio/transcriptions") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/audio/transcriptions")
+    } else {
+        format!("{base}/v1/audio/transcriptions")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| ModelError::Connection(e.to_string()))?;
+    let mut req = client
+        .post(&url)
+        .header("Content-Type", format!("multipart/form-data; boundary={B}"))
+        .body(body);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(s) = api_key
+        && !headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("authorization"))
+    {
+        req = req.bearer_auth(s.expose());
+    }
+    let refs: Vec<&ResolvedSecret> = api_key.into_iter().collect();
+    let vals: Vec<&str> = headers.values().map(String::as_str).collect();
+    let red = Redactor(&refs, &vals);
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ModelError::Connection(red.msg(&e.to_string())))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(map_http_status(status, None, &red.msg(&text)));
+    }
+    Ok(serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or(text)
+        .trim()
+        .to_string())
 }

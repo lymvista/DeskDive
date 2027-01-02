@@ -8,45 +8,12 @@ pub mod win32_ffi;
 
 use crate::vision::VisionPipeline;
 use deskdive_core::{
-    CaptureOutcome, CaptureRequest, DesktopInput, DesktopPerception, InputCommand, InputOutcome,
-    ReleaseOutcome, SemanticsOutcome, SemanticsRequest, SessionClock, TakeoverReceiver,
+    CaptureOutcome, CaptureRequest, DesktopPerception, SemanticsOutcome, SemanticsRequest,
+    SessionClock,
 };
 use std::sync::Mutex;
 
-/// Orthogonal Windows `DesktopInput` seam (`SendInput` + physical takeover monitor).
-pub struct WindowsDesktopInput {
-    inner: input::Win32Input,
-}
-
-impl WindowsDesktopInput {
-    pub fn new(clock: SessionClock) -> Self {
-        Self {
-            inner: input::Win32Input::new(clock),
-        }
-    }
-}
-
-impl DesktopInput for WindowsDesktopInput {
-    fn inject(&self, cmd: InputCommand) -> InputOutcome {
-        self.inner.inject(cmd)
-    }
-
-    fn emergency_release(&self) -> ReleaseOutcome {
-        self.inner.emergency_release()
-    }
-
-    fn release_owned_holds(&self) -> ReleaseOutcome {
-        self.inner.release_owned_holds()
-    }
-
-    fn subscribe_takeover(&self) -> TakeoverReceiver {
-        self.inner.subscribe_takeover()
-    }
-
-    fn set_takeover_armed(&self, armed: bool) {
-        self.inner.set_takeover_armed(armed);
-    }
-}
+pub use input::Win32Input as WindowsDesktopInput;
 
 /// Orthogonal Windows `DesktopPerception` seam (`windows-capture` WGC + GDI fallback + UIA).
 pub struct WindowsDesktopPerception {
@@ -82,5 +49,9 @@ impl DesktopPerception for WindowsDesktopPerception {
 
     fn semantics(&self, req: SemanticsRequest) -> SemanticsOutcome {
         self.uia.query(&req, &self.clock)
+    }
+
+    fn release_resources(&self) {
+        self.capture.release_resources();
     }
 }

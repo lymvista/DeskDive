@@ -1,12 +1,16 @@
 //! External model protocols, `ToolCodec`, concrete `Memory`, Stdio MCP,
 //! IPC, layered `version = 3` configuration, secret resolution, and recording.
 
+mod action_wire;
 pub mod config;
 pub mod connect;
 pub mod duplex_session;
+mod hold;
 pub mod ipc;
 pub mod mcp;
 pub mod memory;
+mod observation;
+mod owner_flow;
 pub mod recorder;
 pub mod secrets;
 pub mod telemetry;
@@ -27,6 +31,7 @@ pub use duplex_session::{
     DuplexSessionConfig, GeminiLiveAdapter, LocalDuplexBinaryAdapter, MiniCpmORealtimeAdapter,
     OpenAiRealtimeAdapter, QwenOmniRealtimeAdapter,
 };
+pub use hold::HoldExpiry;
 pub use ipc::{
     IpcCommand, IpcReply, IpcStopListener, default_ipc_endpoint, send_ipc_command,
     start_ipc_control_listener, start_ipc_stop_listener,
@@ -40,6 +45,8 @@ pub use memory::{
     WarmKeyframe, WarmTier, append_durable_memory, load_durable_memory, save_durable_memory,
     sha256_bytes, sha256_hex,
 };
+pub use observation::{Desktop, capture_for_owner};
+pub use owner_flow::{ExecStep, OwnerFlow};
 pub use recorder::{DesktopRecorder, FfmpegProbe, RecordResult, probe_system_ffmpeg};
 pub use secrets::{ResolvedSecret, SecretError, SecretResolver, SecretSource, redact_secrets};
 pub use telemetry::{
@@ -55,5 +62,5 @@ pub use tool_codec::{
 pub use turn_client::{
     ChatCompletionsAdapter, ChatCompletionsConfig, GenaiAdapter, GenaiConfig, GenaiProviderKind,
     ProviderAuthProbe, TurnEventStream, TurnStream, normalize_chat_completions_url,
-    normalize_trailing_slash, probe_provider_auth,
+    normalize_trailing_slash, probe_provider_auth, transcribe_pcm16_wav,
 };

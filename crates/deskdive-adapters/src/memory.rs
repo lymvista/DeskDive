@@ -5,11 +5,12 @@ use deskdive_core::{
     PromptBlock, PromptProjection, SessionClock, SummaryView,
 };
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use thiserror::Error;
@@ -34,100 +35,14 @@ pub enum MemoryError {
     ChecksumMismatch { expected: String, actual: String },
 }
 
-/// Computes standard FIPS 180-4 SHA-256 digest bytes without external crypto crate dependencies.
+/// Computes standard FIPS 180-4 SHA-256 digest bytes.
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, slot) in w.iter_mut().enumerate().take(16) {
-            let j = i * 4;
-            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (idx, word) in h.iter().enumerate() {
-        out[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
+    Sha256::digest(data).into()
 }
 
 /// Computes lowercase hex SHA-256 string.
 pub fn sha256_hex(data: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = sha256_bytes(data);
-    let mut s = String::with_capacity(64);
-    for byte in digest {
-        s.push(HEX[(byte >> 4) as usize] as char);
-        s.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    s
+    hex::encode(sha256_bytes(data))
 }
 
 /// Raw frame retained in the bounded [`HotTier`].
@@ -147,13 +62,18 @@ pub struct HotAudioChunk {
     pub samples: Vec<i16>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct AudioWindow {
+    chunks: VecDeque<HotAudioChunk>,
+    pcm_us: u64,
+}
+
 /// Bounded short-lived Hot Tier (`<= 3` raw frames, `<= 96 MiB` stride*height, `<= 3 s` PCM/source,
 /// `1` latest `Observation` per duplex route).
 #[derive(Clone, Debug, Default)]
 pub struct HotTier {
     frames: VecDeque<HotRawFrame>,
-    total_frame_bytes: usize,
-    audio_by_origin: HashMap<AudioOrigin, VecDeque<HotAudioChunk>>,
+    audio_by_origin: HashMap<AudioOrigin, AudioWindow>,
     latest_observations: HashMap<String, Observation>,
 }
 
@@ -163,70 +83,56 @@ impl HotTier {
     }
 
     /// Pushes a raw frame and evicts oldest frames to enforce `<= 3` frames and `<= 96 MiB`
-    /// measured by `row_stride * height`. Returns metadata of any evicted/unretained frames.
+    /// charging at least `row_stride * height` per allocation. Returns evicted frame metadata.
     pub fn push_raw_frame(&mut self, frame: HotRawFrame) -> Vec<HotFrameMeta> {
         let mut evicted = Vec::new();
-        let frame_bytes = frame.meta.byte_len();
-        if frame_bytes > HOT_MAX_RAW_BYTES {
-            while let Some(old) = self.frames.pop_front() {
-                self.total_frame_bytes = self.total_frame_bytes.saturating_sub(old.meta.byte_len());
-                evicted.push(old.meta);
-            }
-            evicted.push(frame.meta);
-            return evicted;
-        }
-
-        self.total_frame_bytes = self.total_frame_bytes.saturating_add(frame_bytes);
         self.frames.push_back(frame);
-
-        while self.frames.len() > HOT_MAX_RAW_FRAMES || self.total_frame_bytes > HOT_MAX_RAW_BYTES {
-            if let Some(old) = self.frames.pop_front() {
-                self.total_frame_bytes = self.total_frame_bytes.saturating_sub(old.meta.byte_len());
-                evicted.push(old.meta);
-            } else {
-                break;
-            }
+        while (self.frames.len() > HOT_MAX_RAW_FRAMES
+            || self.total_frame_bytes() > HOT_MAX_RAW_BYTES)
+            && let Some(old) = self.frames.pop_front()
+        {
+            evicted.push(old.meta);
         }
         evicted
     }
 
-    /// Pushes PCM16 audio for a single [`AudioOrigin`] source, enforcing `<= 3 s` per source
-    /// without mixing or dropping [`AudioOrigin`] attribution.
+    /// Bound both the time span and PCM duration independently for each origin.
     pub fn push_audio(&mut self, mut chunk: HotAudioChunk) {
-        let max_us = HOT_MAX_AUDIO_SECS.saturating_mul(1_000_000);
-        if chunk.sample_rate_hz > 0 {
-            let max_samples =
-                (HOT_MAX_AUDIO_SECS as usize).saturating_mul(chunk.sample_rate_hz as usize);
-            if chunk.samples.len() > max_samples {
-                let drop_count = chunk.samples.len() - max_samples;
-                chunk.samples.drain(..drop_count);
-                let kept_us = ((max_samples as u64).saturating_mul(1_000_000))
-                    / u64::from(chunk.sample_rate_hz);
-                chunk.start_mono_us = chunk.end_mono_us.saturating_sub(kept_us);
-            }
+        if chunk.sample_rate_hz == 0
+            || chunk.samples.is_empty()
+            || chunk.start_mono_us > chunk.end_mono_us
+        {
+            return;
         }
-
-        let origin = chunk.origin;
-        let queue = self.audio_by_origin.entry(origin).or_default();
-        queue.push_back(chunk);
-
-        while let Some(newest_end) = queue.back().map(|c| c.end_mono_us) {
-            let Some(oldest_start) = queue.front().map(|c| c.start_mono_us) else {
-                break;
-            };
-            let span_us = newest_end.saturating_sub(oldest_start);
-            let total_samples: usize = queue.iter().map(|c| c.samples.len()).sum();
-            let sample_rate = queue.back().map_or(0, |c| c.sample_rate_hz);
-            let max_samples = if sample_rate > 0 {
-                (HOT_MAX_AUDIO_SECS as usize).saturating_mul(sample_rate as usize)
-            } else {
-                usize::MAX
-            };
-            if (span_us > max_us || total_samples > max_samples) && queue.len() > 1 {
-                queue.pop_front();
-            } else {
-                break;
-            }
+        let max_us = HOT_MAX_AUDIO_SECS * 1_000_000;
+        let max_samples =
+            (HOT_MAX_AUDIO_SECS as usize).saturating_mul(chunk.sample_rate_hz as usize);
+        let cutoff = chunk.end_mono_us.saturating_sub(max_us);
+        if chunk.samples.len() > max_samples {
+            chunk.samples = chunk.samples.split_off(chunk.samples.len() - max_samples);
+            chunk.start_mono_us = cutoff;
+        }
+        chunk.start_mono_us = chunk.start_mono_us.max(cutoff);
+        let AudioWindow { chunks, pcm_us } = self.audio_by_origin.entry(chunk.origin).or_default();
+        if chunks
+            .back()
+            .is_some_and(|last| last.end_mono_us > chunk.end_mono_us)
+        {
+            return;
+        }
+        let duration = |c: &HotAudioChunk| {
+            (c.samples.len() as u64 * 1_000_000).div_ceil(u64::from(c.sample_rate_hz))
+        };
+        // Keep start times ordered when a longer chunk subsumes earlier chunks.
+        while let Some(old) = chunks.pop_back_if(|old| old.start_mono_us > chunk.start_mono_us) {
+            *pcm_us -= duration(&old);
+        }
+        *pcm_us += duration(&chunk);
+        chunks.push_back(chunk);
+        while let Some(old) =
+            chunks.pop_front_if(|old| old.start_mono_us < cutoff || *pcm_us > max_us)
+        {
+            *pcm_us -= duration(&old);
         }
     }
 
@@ -248,21 +154,23 @@ impl HotTier {
     }
 
     pub fn total_frame_bytes(&self) -> usize {
-        self.total_frame_bytes
+        self.frames.iter().fold(0usize, |total, frame| {
+            total.saturating_add(frame.meta.byte_len().max(frame.pixels.capacity()))
+        })
     }
 
     pub fn audio_chunks(&self, origin: AudioOrigin) -> Vec<HotAudioChunk> {
         self.audio_by_origin
             .get(&origin)
-            .map(|q| q.iter().cloned().collect())
+            .map(|q| q.chunks.iter().cloned().collect())
             .unwrap_or_default()
     }
 
     pub fn audio_duration_us(&self, origin: AudioOrigin) -> u64 {
-        let Some(q) = self.audio_by_origin.get(&origin) else {
+        let Some(AudioWindow { chunks, .. }) = self.audio_by_origin.get(&origin) else {
             return 0;
         };
-        match (q.front(), q.back()) {
+        match (chunks.front(), chunks.back()) {
             (Some(first), Some(last)) => last.end_mono_us.saturating_sub(first.start_mono_us),
             _ => 0,
         }
@@ -545,6 +453,7 @@ enum DbCommand {
 pub struct ColdTier {
     media_dir: PathBuf,
     tx: mpsc::Sender<DbCommand>,
+    write_failed: AtomicBool,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -656,6 +565,7 @@ impl ColdTier {
             media_dir,
             tx,
             worker: Some(worker),
+            write_failed: AtomicBool::new(false),
         })
     }
 
@@ -667,15 +577,31 @@ impl ColdTier {
         self.media_dir.join(format!("{sha256}.jpg"))
     }
 
-    pub fn record_event(&self, record: &MemoryRecord) -> Result<i64, MemoryError> {
+    /// Stays set after a storage failure, even if a later write succeeds.
+    pub fn is_write_failed(&self) -> bool {
+        self.write_failed.load(Ordering::Relaxed)
+    }
+
+    fn track_write<T>(&self, result: Result<T, MemoryError>) -> Result<T, MemoryError> {
+        result.inspect_err(|_| self.write_failed.store(true, Ordering::Relaxed))
+    }
+
+    fn request<T>(
+        &self,
+        build: impl FnOnce(mpsc::Sender<Result<T, MemoryError>>) -> DbCommand,
+    ) -> Result<T, MemoryError> {
         let (reply, rx) = mpsc::channel();
         self.tx
-            .send(DbCommand::RecordEvent {
-                record: record.clone(),
-                reply,
-            })
+            .send(build(reply))
             .map_err(|_| MemoryError::WorkerStopped)?;
         rx.recv().map_err(|_| MemoryError::WorkerStopped)?
+    }
+
+    pub fn record_event(&self, record: &MemoryRecord) -> Result<i64, MemoryError> {
+        self.track_write(self.request(|reply| DbCommand::RecordEvent {
+            record: record.clone(),
+            reply,
+        }))
     }
 
     /// Persists `image.bytes` atomically to `media/<sha256>.jpg` BEFORE committing the SQLite
@@ -701,8 +627,8 @@ impl ColdTier {
 
         // Write-before-commit: flush media file atomically before SQLite transaction starts.
         let target_path = self.media_path(&actual_sha);
-        if !target_path.exists() {
-            write_file_atomic(&target_path, &image.bytes)?;
+        if !target_path.is_file() {
+            self.track_write(write_file_atomic(&target_path, &image.bytes))?;
         }
 
         let attachment = MemoryAttachment {
@@ -714,26 +640,18 @@ impl ColdTier {
             height: image.height,
             dhash,
         };
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(DbCommand::RecordEventWithAttachment {
-                record: record.clone(),
-                attachment,
-                reply,
-            })
-            .map_err(|_| MemoryError::WorkerStopped)?;
-        rx.recv().map_err(|_| MemoryError::WorkerStopped)?
+        self.track_write(self.request(|reply| DbCommand::RecordEventWithAttachment {
+            record: record.clone(),
+            attachment,
+            reply,
+        }))
     }
 
     pub fn search(&self, query: &MemorySearchQuery) -> Result<Vec<MemoryMatch>, MemoryError> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(DbCommand::Search {
-                query: query.clone(),
-                reply,
-            })
-            .map_err(|_| MemoryError::WorkerStopped)?;
-        rx.recv().map_err(|_| MemoryError::WorkerStopped)?
+        self.request(|reply| DbCommand::Search {
+            query: query.clone(),
+            reply,
+        })
     }
 
     pub fn search_by_dhash(
@@ -742,32 +660,20 @@ impl ColdTier {
         max_hamming: u32,
         limit: usize,
     ) -> Result<Vec<MemoryMatch>, MemoryError> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(DbCommand::SearchByDhash {
-                target_dhash,
-                max_hamming,
-                limit,
-                reply,
-            })
-            .map_err(|_| MemoryError::WorkerStopped)?;
-        rx.recv().map_err(|_| MemoryError::WorkerStopped)?
+        self.request(|reply| DbCommand::SearchByDhash {
+            target_dhash,
+            max_hamming,
+            limit,
+            reply,
+        })
     }
 
     pub fn schema_user_version(&self) -> Result<u32, MemoryError> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(DbCommand::UserVersion { reply })
-            .map_err(|_| MemoryError::WorkerStopped)?;
-        rx.recv().map_err(|_| MemoryError::WorkerStopped)?
+        self.request(|reply| DbCommand::UserVersion { reply })
     }
 
     pub fn table_names(&self) -> Result<Vec<String>, MemoryError> {
-        let (reply, rx) = mpsc::channel();
-        self.tx
-            .send(DbCommand::TableNames { reply })
-            .map_err(|_| MemoryError::WorkerStopped)?;
-        rx.recv().map_err(|_| MemoryError::WorkerStopped)?
+        self.request(|reply| DbCommand::TableNames { reply })
     }
 }
 
@@ -782,22 +688,35 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), MemoryError> {
         .and_then(|s| s.to_str())
         .unwrap_or("blob");
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(MemoryError::Io(err));
-    }
-    if let Err(err) = fs::rename(&tmp_path, target) {
+    let mut f = File::create_new(&tmp_path)?;
+    let write_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(err) = write_res.and_then(|()| fs::rename(&tmp_path, target)) {
         let _ = fs::remove_file(&tmp_path);
         return Err(MemoryError::Io(err));
     }
     Ok(())
 }
+
+const SCHEMA_SQL: &str = "
+    BEGIN;
+    CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, mono_us INTEGER NOT NULL, wall_ms INTEGER NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL, app_id TEXT, text TEXT NOT NULL, payload_json TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_events_mono ON events(mono_us); CREATE INDEX IF NOT EXISTS idx_events_origin ON events(origin); CREATE INDEX IF NOT EXISTS idx_events_app_id ON events(app_id);
+    CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(text, content='events', content_rowid='id', tokenize='trigram');
+    CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+        INSERT INTO events_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
+        INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END;
+    CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
+        INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', old.id, old.text);
+        INSERT INTO events_fts(rowid, text) VALUES (new.id, new.text);
+    END;
+    CREATE TABLE IF NOT EXISTS attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE, sha256 TEXT NOT NULL, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, dhash BLOB NOT NULL);
+    CREATE INDEX IF NOT EXISTS idx_attachments_event ON attachments(event_id); CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON attachments(sha256);
+    PRAGMA user_version = 1; COMMIT;
+";
 
 fn init_schema(conn: &Connection, file_backed: bool) -> Result<(), MemoryError> {
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -806,58 +725,7 @@ fn init_schema(conn: &Connection, file_backed: bool) -> Result<(), MemoryError> 
     }
     let user_version: u32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if user_version == 0 {
-        conn.execute_batch(
-            "
-            BEGIN;
-            CREATE TABLE IF NOT EXISTS events (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                session_id TEXT NOT NULL,
-                mono_us INTEGER NOT NULL,
-                wall_ms INTEGER NOT NULL,
-                kind TEXT NOT NULL,
-                origin TEXT NOT NULL,
-                app_id TEXT,
-                text TEXT NOT NULL,
-                payload_json TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_mono ON events(mono_us);
-            CREATE INDEX IF NOT EXISTS idx_events_origin ON events(origin);
-            CREATE INDEX IF NOT EXISTS idx_events_app_id ON events(app_id);
-
-            CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
-                text,
-                content='events',
-                content_rowid='id',
-                tokenize='trigram'
-            );
-
-            CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
-                INSERT INTO events_fts(rowid, text) VALUES (new.id, new.text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS events_ad AFTER DELETE ON events BEGIN
-                INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', old.id, old.text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS events_au AFTER UPDATE ON events BEGIN
-                INSERT INTO events_fts(events_fts, rowid, text) VALUES ('delete', old.id, old.text);
-                INSERT INTO events_fts(rowid, text) VALUES (new.id, new.text);
-            END;
-
-            CREATE TABLE IF NOT EXISTS attachments (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-                sha256 TEXT NOT NULL,
-                mime TEXT NOT NULL,
-                width INTEGER NOT NULL,
-                height INTEGER NOT NULL,
-                dhash BLOB NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_attachments_event ON attachments(event_id);
-            CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON attachments(sha256);
-
-            PRAGMA user_version = 1;
-            COMMIT;
-            ",
-        )?;
+        conn.execute_batch(SCHEMA_SQL)?;
     }
     Ok(())
 }
@@ -965,8 +833,8 @@ fn load_attachments(
             event_id: row.get(1)?,
             sha256: row.get(2)?,
             mime: row.get(3)?,
-            width: u32::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-            height: u32::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+            width: row_u32(row, 4)?,
+            height: row_u32(row, 5)?,
             dhash,
         })
     })?;
@@ -977,13 +845,20 @@ fn load_attachments(
     Ok(out)
 }
 
+fn row_u32(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u32> {
+    Ok(u32::try_from(row.get::<_, i64>(idx)?).unwrap_or(0))
+}
+
+fn row_u64(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
+    Ok(u64::try_from(row.get::<_, i64>(idx)?).unwrap_or(0))
+}
+
 fn read_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecord> {
     let origin_str: String = row.get(5)?;
-    let mono_i64: i64 = row.get(2)?;
     Ok(MemoryRecord {
         id: Some(row.get(0)?),
         session_id: row.get(1)?,
-        mono_us: u64::try_from(mono_i64).unwrap_or(0),
+        mono_us: row_u64(row, 2)?,
         wall_ms: row.get(3)?,
         kind: row.get(4)?,
         origin: str_to_origin(&origin_str),
@@ -1241,11 +1116,13 @@ impl Memory {
     }
 
     pub fn save_durable(&self, content: &str) -> Result<(), MemoryError> {
-        save_durable_memory(&self.durable_path, content)
+        self.cold
+            .track_write(save_durable_memory(&self.durable_path, content))
     }
 
     pub fn append_durable(&self, note: &str) -> Result<(), MemoryError> {
-        append_durable_memory(&self.durable_path, note)
+        self.cold
+            .track_write(append_durable_memory(&self.durable_path, note))
     }
 
     pub fn turn_projection(&self, route_suffix: Vec<PromptBlock>) -> PromptProjection {

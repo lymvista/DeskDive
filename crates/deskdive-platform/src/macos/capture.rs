@@ -1,5 +1,6 @@
 //! macOS ScreenCaptureKit (`cidre::sc`) capture + Accessibility (`cidre::ax`) semantics.
 
+use crate::IdleReleaser;
 use crate::vision::{RawFrame, RawPixelFormat};
 use cidre::{
     arc, ax, cf, cg, cm, cv, define_obj_type, dispatch, ns, objc, sc,
@@ -138,14 +139,43 @@ impl Drop for ActiveScStream {
 
 pub struct MacOsPerceptionBackend {
     clock: SessionClock,
-    stream: Mutex<Option<ActiveScStream>>,
+    stream: Arc<Mutex<Option<ActiveScStream>>>,
+    idle: IdleReleaser,
+}
+
+impl Drop for MacOsPerceptionBackend {
+    fn drop(&mut self) {
+        self.idle.disarm();
+        self.release_resources();
+    }
 }
 
 impl MacOsPerceptionBackend {
     pub fn new(clock: SessionClock) -> Self {
+        let stream: Arc<Mutex<Option<ActiveScStream>>> = Arc::new(Mutex::new(None));
+        let stream_bg = Arc::clone(&stream);
+        let idle = IdleReleaser::new(
+            "deskdive-sc-idle",
+            Duration::from_secs(5),
+            move |still_expired| {
+                if let Ok(mut guard) = stream_bg.lock()
+                    && still_expired()
+                {
+                    *guard = None;
+                }
+            },
+        );
         Self {
             clock,
-            stream: Mutex::new(None),
+            stream,
+            idle,
+        }
+    }
+
+    pub fn release_resources(&self) {
+        if let Ok(mut guard) = self.stream.lock() {
+            *guard = None;
+            self.idle.disarm();
         }
     }
 
@@ -164,6 +194,7 @@ impl MacOsPerceptionBackend {
                 let active = start_sc_stream(wanted, self.clock.clone())?;
                 *guard = Some(active);
             }
+            self.idle.touch();
             Arc::clone(&guard.as_ref().expect("just inserted").state)
         };
 
@@ -393,6 +424,7 @@ fn display_backing_metrics(
 }
 
 struct FrontmostWindow {
+    window_id: Option<u32>,
     pid: cidre::sys::Pid,
     owner_name: Option<String>,
     window_name: Option<String>,
@@ -449,7 +481,13 @@ fn frontmost_window_candidate() -> Option<FrontmostWindow> {
             .get(cg::window_keys::name())
             .and_then(|v| v.try_as_string())
             .map(|s| s.to_string());
+        let window_id = dict
+            .get(cg::window_keys::number())
+            .and_then(|v| v.try_as_number())
+            .and_then(|n| n.to_i32())
+            .and_then(|n| u32::try_from(n).ok());
         return Some(FrontmostWindow {
+            window_id,
             pid,
             owner_name,
             window_name,
@@ -524,7 +562,10 @@ fn active_window_from_ax(
     ActiveWindowInfo {
         app_id: app_title,
         title: win_title,
-        surface_id: Some("macos-ax".to_string()),
+        surface_id: Some(
+            cand.window_id
+                .map_or_else(|| "macos-ax".to_string(), |id| format!("cgwin:{id}")),
+        ),
         bounds,
     }
 }

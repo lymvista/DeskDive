@@ -7,6 +7,7 @@ use directories::BaseDirs;
 use figment::Figment;
 use figment::providers::{Env, Format, Toml};
 use figment::value::Value as FigmentValue;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -132,7 +133,7 @@ pub struct RoutingConfig {
     pub speech: Option<RouteTarget>,
 }
 
-/// `[control]` configuration governing execution mode and timeouts.
+/// `[control]` configuration governing execution mode, timeouts, and context budgets.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlConfig {
@@ -140,6 +141,16 @@ pub struct ControlConfig {
     pub task_kind: ExecutionMode,
     #[serde(default = "default_model_timeout_secs")]
     pub model_timeout_secs: u64,
+    #[serde(default = "default_context_fold_trigger")]
+    pub context_fold_trigger: usize,
+    #[serde(default = "default_context_retain_tail")]
+    pub context_retain_tail: usize,
+    #[serde(default)]
+    pub image_fold_trigger: Option<usize>,
+    #[serde(default = "default_image_keep_recent")]
+    pub image_keep_recent: usize,
+    #[serde(default = "default_decode_error_limit")]
+    pub decode_error_limit: usize,
 }
 
 impl Default for ControlConfig {
@@ -147,6 +158,11 @@ impl Default for ControlConfig {
         Self {
             task_kind: default_task_kind(),
             model_timeout_secs: default_model_timeout_secs(),
+            context_fold_trigger: default_context_fold_trigger(),
+            context_retain_tail: default_context_retain_tail(),
+            image_fold_trigger: None,
+            image_keep_recent: default_image_keep_recent(),
+            decode_error_limit: default_decode_error_limit(),
         }
     }
 }
@@ -157,6 +173,26 @@ fn default_task_kind() -> ExecutionMode {
 
 fn default_model_timeout_secs() -> u64 {
     60
+}
+
+fn default_context_fold_trigger() -> usize {
+    26
+}
+
+fn default_context_retain_tail() -> usize {
+    12
+}
+
+fn default_image_fold_trigger() -> usize {
+    6
+}
+
+fn default_image_keep_recent() -> usize {
+    2
+}
+
+fn default_decode_error_limit() -> usize {
+    4
 }
 
 /// `[boundaries]` explicit user boundary table (defaults to empty).
@@ -309,29 +345,14 @@ pub fn append_query_params(base_url: &str, params: &BTreeMap<String, String>) ->
     out
 }
 
-fn percent_encode_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            let hi = (byte >> 4) & 0x0f;
-            let lo = byte & 0x0f;
-            out.push(hex_upper(hi));
-            out.push(hex_upper(lo));
-        }
-    }
-    out
-}
+const COMPONENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
-const fn hex_upper(nibble: u8) -> char {
-    match nibble {
-        0..=9 => (b'0' + nibble) as char,
-        10..=15 => (b'A' + (nibble - 10)) as char,
-        _ => '0',
-    }
+fn percent_encode_component(input: &str) -> String {
+    utf8_percent_encode(input, COMPONENT_ENCODE_SET).to_string()
 }
 
 /// Resolved runtime configuration ready for `Owner`, `TurnClient`, and CLI consumers.
@@ -342,6 +363,11 @@ pub struct ResolvedConfig {
     pub providers: BTreeMap<String, ResolvedProvider>,
     pub task_kind: ExecutionMode,
     pub model_timeout_secs: u64,
+    pub context_fold_trigger: usize,
+    pub context_retain_tail: usize,
+    pub image_fold_trigger: usize,
+    pub image_keep_recent: usize,
+    pub decode_error_limit: usize,
     pub boundaries: UserBoundaries,
     pub hud_style: String,
     pub hud_anchor: String,
@@ -395,6 +421,7 @@ const IGNORED_RUNTIME_ENV_KEYS: &[&str] = &[
     "MCP_ARGS",
     "SESSION",
     "VERIFY_DIR",
+    "WORLD_AUDIO_SOURCE",
 ];
 
 /// Loads layered `version = 3` configuration from TOML + `DESKDIVE_` environment variables.
@@ -428,22 +455,7 @@ pub fn load_config(
             .split("__"),
     );
 
-    let raw_val: FigmentValue = figment
-        .extract()
-        .map_err(|e| ConfigError::Parse(e.to_string()))?;
-
-    validate_version_and_retired_keys(&raw_val)?;
-
-    let cfg: DeskdiveConfig = raw_val
-        .deserialize()
-        .map_err(|e| ConfigError::Parse(e.to_string()))?;
-
-    if cfg.version != CONFIG_SCHEMA_VERSION {
-        return Err(ConfigError::UnsupportedVersion {
-            found: Some(i128::from(cfg.version)),
-        });
-    }
-
+    let cfg = finalize_config(figment)?;
     Ok((cfg, resolved_path))
 }
 
@@ -454,7 +466,10 @@ pub fn load_config_from_str(toml_str: &str) -> Result<DeskdiveConfig, ConfigErro
             .ignore(IGNORED_RUNTIME_ENV_KEYS)
             .split("__"),
     );
+    finalize_config(figment)
+}
 
+fn finalize_config(figment: Figment) -> Result<DeskdiveConfig, ConfigError> {
     let raw_val: FigmentValue = figment
         .extract()
         .map_err(|e| ConfigError::Parse(e.to_string()))?;
@@ -470,7 +485,6 @@ pub fn load_config_from_str(toml_str: &str) -> Result<DeskdiveConfig, ConfigErro
             found: Some(i128::from(cfg.version)),
         });
     }
-
     Ok(cfg)
 }
 
@@ -557,6 +571,37 @@ pub fn resolve_config(
     if cfg.control.model_timeout_secs == 0 {
         return Err(ConfigError::InvalidControl(
             "control.model_timeout_secs must be > 0".to_string(),
+        ));
+    }
+    if cfg.control.context_fold_trigger < 3 {
+        return Err(ConfigError::InvalidControl(
+            "control.context_fold_trigger must be >= 3".to_string(),
+        ));
+    }
+    if cfg.control.context_retain_tail < 2
+        || cfg.control.context_retain_tail >= cfg.control.context_fold_trigger
+    {
+        return Err(ConfigError::InvalidControl(
+            "control.context_retain_tail must be >= 2 and < context_fold_trigger".to_string(),
+        ));
+    }
+    if cfg.control.image_keep_recent == 0 {
+        return Err(ConfigError::InvalidControl(
+            "control.image_keep_recent must be >= 1".to_string(),
+        ));
+    }
+    let image_fold_trigger = cfg
+        .control
+        .image_fold_trigger
+        .unwrap_or_else(|| default_image_fold_trigger().max(cfg.control.image_keep_recent));
+    if image_fold_trigger < cfg.control.image_keep_recent {
+        return Err(ConfigError::InvalidControl(
+            "control.image_fold_trigger must be >= image_keep_recent".to_string(),
+        ));
+    }
+    if cfg.control.decode_error_limit == 0 {
+        return Err(ConfigError::InvalidControl(
+            "control.decode_error_limit must be >= 1".to_string(),
         ));
     }
     if !cfg.ui.hud_scale.is_finite() || cfg.ui.hud_scale <= 0.0 {
@@ -802,6 +847,11 @@ pub fn resolve_config(
         providers: resolved_providers,
         task_kind: cfg.control.task_kind,
         model_timeout_secs: cfg.control.model_timeout_secs,
+        context_fold_trigger: cfg.control.context_fold_trigger,
+        context_retain_tail: cfg.control.context_retain_tail,
+        image_fold_trigger,
+        image_keep_recent: cfg.control.image_keep_recent,
+        decode_error_limit: cfg.control.decode_error_limit,
         boundaries,
         hud_style: cfg.ui.hud_style.clone(),
         hud_anchor: cfg.ui.hud_anchor.clone(),

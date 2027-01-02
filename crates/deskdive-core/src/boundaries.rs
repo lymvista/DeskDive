@@ -1,3 +1,4 @@
+use crate::{Observation, SemanticsOutcome};
 use serde::{Deserialize, Serialize};
 
 /// Normalized point in `0.0..=1.0` coordinates.
@@ -54,6 +55,14 @@ pub struct UserBoundaries {
     pub blocked_regions: Vec<NormalizedRect>,
 }
 
+/// Explicit privacy classification distinguishing a matched private app from missing identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivacyVerdict {
+    Clear,
+    MatchedPrivateApp,
+    UnverifiedForeground,
+}
+
 impl UserBoundaries {
     pub fn is_empty(&self) -> bool {
         self.private_apps.is_empty()
@@ -67,28 +76,63 @@ impl UserBoundaries {
             .any(|pattern| pattern.eq_ignore_ascii_case(app_id))
     }
 
-    /// Returns `true` when `private_apps` is non-empty and the window matches a private app
-    /// (by `app_id` or case-insensitive `title` substring), OR when `app_id` is unavailable
-    /// (fail-closed so unattributed multi-app/title-only captures cannot leak private apps).
-    pub fn is_window_private(&self, win: Option<&ActiveWindowInfo>) -> bool {
+    pub fn classify_window_privacy(&self, win: Option<&ActiveWindowInfo>) -> PrivacyVerdict {
         if self.private_apps.is_empty() {
-            return false;
+            return PrivacyVerdict::Clear;
         }
         let Some(w) = win else {
-            return true;
+            return PrivacyVerdict::UnverifiedForeground;
         };
         let Some(app) = w.app_id.as_deref().filter(|a| !a.trim().is_empty()) else {
-            return true;
+            return PrivacyVerdict::UnverifiedForeground;
         };
         if self.is_private_app(app) {
-            return true;
+            return PrivacyVerdict::MatchedPrivateApp;
         }
-        w.title.as_deref().is_some_and(|t| {
+        if w.title.as_deref().is_some_and(|t| {
             let lower = t.to_ascii_lowercase();
             self.private_apps
                 .iter()
                 .any(|p| !p.is_empty() && lower.contains(&p.to_ascii_lowercase()))
-        })
+        }) {
+            PrivacyVerdict::MatchedPrivateApp
+        } else {
+            PrivacyVerdict::Clear
+        }
+    }
+
+    /// Returns `true` when `private_apps` is non-empty and the window matches a private app
+    /// (by `app_id` or case-insensitive `title` substring), OR when `app_id` is unavailable
+    /// (fail-closed so unattributed multi-app/title-only captures cannot leak private apps).
+    pub fn is_window_private(&self, win: Option<&ActiveWindowInfo>) -> bool {
+        !matches!(self.classify_window_privacy(win), PrivacyVerdict::Clear)
+    }
+
+    fn mask_window(&self, win: &mut Option<ActiveWindowInfo>) -> bool {
+        if !self.is_window_private(win.as_ref()) {
+            return false;
+        }
+        if let Some(w) = win {
+            w.title = None;
+        }
+        true
+    }
+
+    pub fn mask_observation(&self, obs: &mut Observation) {
+        if self.mask_window(&mut obs.active_window) {
+            obs.encoded = None;
+            obs.changed_tiles.clear();
+            obs.dhash = 0;
+        }
+    }
+
+    pub fn mask_semantics(&self, sem: &mut SemanticsOutcome) -> bool {
+        let private = self.mask_window(&mut sem.active_window);
+        if private {
+            sem.nodes.clear();
+            sem.error = None;
+        }
+        private
     }
 
     pub fn is_blocked_app(&self, app_id: &str) -> bool {

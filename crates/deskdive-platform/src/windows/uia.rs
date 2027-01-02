@@ -1,9 +1,7 @@
 //! Windows UI Automation (`uiautomation 0.26.0`) on a dedicated MTA worker thread,
 //! bounded by `SemanticsRequest.timeout_ms` and `max_candidates` (`P4`).
 
-use deskdive_core::{
-    ActiveWindowInfo, PixelRect, SemanticsNode, SemanticsOutcome, SemanticsRequest, SessionClock,
-};
+use deskdive_core::{PixelRect, SemanticsNode, SemanticsOutcome, SemanticsRequest, SessionClock};
 use std::sync::{Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -124,44 +122,60 @@ fn run_query(auto: &UIAutomation, req: &UiaQuery) -> SemanticsOutcome {
     let mut next_id = 1u64;
     let mut partial = false;
 
-    let (fg_title, fg_pid) = crate::windows::win32_ffi::foreground_window_title_pid();
-    let app_id = crate::windows::win32_ffi::process_basename_from_pid(fg_pid);
-    let focused_title = auto
-        .get_focused_element()
-        .ok()
-        .and_then(|el| el.get_name().ok())
-        .filter(|t| !t.is_empty())
-        .or_else(|| (!fg_title.is_empty()).then_some(fg_title));
-    let active_window = (app_id.is_some() || focused_title.is_some()).then(|| ActiveWindowInfo {
-        app_id,
-        title: focused_title,
-        surface_id: Some("win32-uia".to_string()),
-        bounds: None,
-    });
+    let Some((fg_hwnd, fg_pid, mut active_window)) =
+        crate::windows::win32_ffi::foreground_window_identity()
+    else {
+        return SemanticsOutcome {
+            sampled_mono_us: req.sampled_mono_us,
+            active_window: None,
+            nodes,
+            partial: true,
+            error: None,
+        };
+    };
 
-    let root = auto
-        .get_focused_element()
-        .or_else(|_| auto.get_root_element());
-    let walker = auto.create_tree_walker();
-    if let (Ok(root_el), Ok(walker)) = (root, walker) {
-        walk_tree(
-            &walker,
-            &root_el,
-            filter_lower.as_deref(),
-            req.max_candidates,
-            deadline,
-            0,
-            &mut next_id,
-            &mut nodes,
-            &mut partial,
-        );
-    } else {
-        partial = true;
+    // Never fall back to the desktop root element (which crosses privacy boundaries).
+    let focused_pid_ok = |el: &UIElement| -> bool {
+        fg_pid != 0 && el.get_process_id().ok().is_some_and(|p| p == fg_pid)
+    };
+    match (auto.get_focused_element(), auto.create_tree_walker()) {
+        (Ok(root_el), Ok(walker)) if focused_pid_ok(&root_el) => {
+            if active_window.title.is_none() {
+                active_window.title = root_el.get_name().ok().filter(|t| !t.is_empty());
+            }
+            walk_tree(
+                &walker,
+                &root_el,
+                filter_lower.as_deref(),
+                req.max_candidates,
+                deadline,
+                0,
+                &mut next_id,
+                &mut nodes,
+                &mut partial,
+            );
+            // Discard nodes if the foreground HWND changed during traversal.
+            let cur = crate::windows::win32_ffi::foreground_window_identity();
+            if cur.as_ref().map(|(h, _, _)| *h) != Some(fg_hwnd) {
+                nodes.clear();
+                partial = true;
+                return SemanticsOutcome {
+                    sampled_mono_us: req.sampled_mono_us,
+                    active_window: cur.map(|(_, _, w)| w),
+                    nodes,
+                    partial,
+                    error: None,
+                };
+            }
+        }
+        _ => {
+            partial = true;
+        }
     }
 
     SemanticsOutcome {
         sampled_mono_us: req.sampled_mono_us,
-        active_window,
+        active_window: Some(active_window),
         nodes,
         partial,
         error: None,

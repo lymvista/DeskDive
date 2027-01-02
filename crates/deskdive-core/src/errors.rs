@@ -42,6 +42,8 @@ pub enum OwnerReject {
     ReservationBusy,
     #[error("proposal is not dispatchable in current state")]
     NotDispatchable,
+    #[error("stale_session")]
+    StaleSession,
     #[error("stale proposal basis")]
     StaleBasis,
     #[error("proposal route is not active")]
@@ -56,8 +58,8 @@ pub enum OwnerReject {
     ClosedSession,
     #[error("session is paused")]
     PausedSession,
-    #[error("workflow foreground pinning is unsupported on native Wayland")]
-    UnsupportedWaylandWorkflow,
+    #[error("workflow requires foreground pinning")]
+    UnsupportedForegroundPin,
     #[error("{0}")]
     Other(String),
 }

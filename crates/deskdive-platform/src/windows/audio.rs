@@ -7,12 +7,10 @@
 //! - Zero allocations, locks, or logs inside WASAPI packet read/write hot loops.
 
 use crate::audio::AudioPipelineController;
-use deskdive_core::{
-    AudioConfig, AudioDevice, AudioError, AudioHandles, EchoCancellation, PositionSource,
-};
+use deskdive_core::{AudioConfig, AudioError, AudioHandles, EchoCancellation, PositionSource};
 use ringbuf::traits::{Consumer, Producer};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use wasapi::{
@@ -20,43 +18,19 @@ use wasapi::{
     StreamOption, WaveFormat,
 };
 
-pub struct WindowsAudioDevice {
-    active: Mutex<Option<ActiveWasapiAudio>>,
-}
+pub use crate::audio::NativeAudioDevice as WindowsAudioDevice;
 
-struct ActiveWasapiAudio {
+pub(crate) struct ActiveAudio {
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
-    controller: Arc<AudioPipelineController>,
 }
 
-impl Drop for ActiveWasapiAudio {
+impl Drop for ActiveAudio {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         for h in self.threads.drain(..) {
             let _ = h.join();
         }
-    }
-}
-
-impl Default for WindowsAudioDevice {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WindowsAudioDevice {
-    pub fn new() -> Self {
-        Self {
-            active: Mutex::new(None),
-        }
-    }
-
-    pub fn controller(&self) -> Option<Arc<AudioPipelineController>> {
-        self.active
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| Arc::clone(&a.controller)))
     }
 }
 
@@ -147,13 +121,10 @@ fn encode_mono_f32_to_device(mono: &[f32], info: FormatInfo, out_bytes: &mut [u8
     }
 }
 
-impl AudioDevice for WindowsAudioDevice {
-    fn open_duplex(&self, cfg: AudioConfig) -> Result<AudioHandles, AudioError> {
-        let mut active_guard = self.active.lock().map_err(|_| {
-            AudioError::StreamFailed("WindowsAudioDevice lock poisoned".to_string())
-        })?;
-        *active_guard = None;
-
+impl ActiveAudio {
+    pub(crate) fn open(
+        cfg: AudioConfig,
+    ) -> Result<(AudioHandles, Self, Arc<AudioPipelineController>), AudioError> {
         // Probe mix formats and native AEC capability on a short-lived COM MTA thread.
         let probe_res = thread::Builder::new()
             .name("deskdive-wasapi-probe".to_string())
@@ -511,24 +482,16 @@ impl AudioDevice for WindowsAudioDevice {
             threads.push(world_thread);
         }
 
-        *active_guard = Some(ActiveWasapiAudio {
-            stop,
-            threads,
+        let streams = Self { stop, threads };
+        Ok((
+            AudioHandles {
+                echo_cancellation,
+                mic_rate_hz: cap_info.sample_rate,
+                speaker_rate_hz: ren_info.sample_rate,
+                has_world_loopback,
+            },
+            streams,
             controller,
-        });
-        Ok(AudioHandles {
-            echo_cancellation,
-            mic_rate_hz: cap_info.sample_rate,
-            speaker_rate_hz: ren_info.sample_rate,
-            has_world_loopback,
-        })
-    }
-
-    fn echo_cancellation(&self) -> EchoCancellation {
-        self.active
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|a| a.controller.echo_cancellation))
-            .unwrap_or(EchoCancellation::Software)
+        ))
     }
 }

@@ -23,6 +23,16 @@ const LUMA_GRID_W: usize = 64;
 const LUMA_GRID_H: usize = 36;
 const TILE_COLS: usize = 16;
 const TILE_ROWS: usize = 9;
+const MAX_FRAME_AGE_US: u64 = 5_000_000;
+const INVALID_LAYOUT: &str = "invalid raw frame dimensions, stride or buffer length";
+
+/// Apply a caller's session clock without weakening the post-action barrier.
+pub fn with_frame_age_limit(mut req: CaptureRequest, now_us: u64) -> CaptureRequest {
+    req.min_acquired_at_us = req
+        .min_acquired_at_us
+        .max(now_us.checked_sub(MAX_FRAME_AGE_US));
+    req
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawPixelFormat {
@@ -41,6 +51,20 @@ pub struct RawFrame {
     pub acquired: CaptureTimestamp,
     pub transform: ViewportTransform,
     pub active_window: Option<ActiveWindowInfo>,
+}
+
+impl RawFrame {
+    fn valid_layout(&self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && (self.width as usize)
+                .checked_mul(4)
+                .is_some_and(|row| self.stride_bytes >= row)
+            && self
+                .stride_bytes
+                .checked_mul(self.height as usize)
+                .is_some_and(|bytes| self.data.len() >= bytes)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,11 +103,6 @@ impl VisionPipeline {
     }
 
     pub fn process_frame(&mut self, frame: &RawFrame, req: &CaptureRequest) -> CaptureOutcome {
-        if frame.width == 0 || frame.height == 0 || frame.data.is_empty() {
-            return CaptureOutcome::Failed {
-                reason: "empty raw frame".to_string(),
-            };
-        }
         if let Some(min_us) = req.min_acquired_at_us
             && frame.acquired.mono_us < min_us
         {
@@ -96,6 +115,11 @@ impl VisionPipeline {
         }
 
         let luma_grid = sample_luma_grid(frame);
+        if luma_grid.is_empty() {
+            return CaptureOutcome::Failed {
+                reason: INVALID_LAYOUT.into(),
+            };
+        }
         let dhash = compute_dhash(&luma_grid);
         let changed_tiles = match &self.prev_luma_grid {
             Some(prev) => diff_luma_tiles(prev, &luma_grid, frame.width, frame.height),
@@ -107,12 +131,25 @@ impl VisionPipeline {
             }],
         };
 
+        let virtual_bounds = PixelRect {
+            x: frame.transform.virtual_x,
+            y: frame.transform.virtual_y,
+            width: frame.width,
+            height: frame.height,
+        };
+        let effective_roi = match req.roi {
+            Some(r) => match clamp_roi(Some(r), virtual_bounds) {
+                Ok(clipped) => Some(clipped),
+                Err(reason) => return CaptureOutcome::Failed { reason },
+            },
+            None => None,
+        };
         let is_unchanged = self.prev_obs_id.is_some()
             && req.min_acquired_at_us.is_none()
             && changed_tiles.is_empty()
             && self.prev_dhash == Some(dhash);
 
-        if is_unchanged && !req.include_image {
+        if is_unchanged && !req.include_image && effective_roi.is_none() {
             return CaptureOutcome::Unchanged {
                 observation_id: self.prev_obs_id.unwrap_or(0),
             };
@@ -120,6 +157,17 @@ impl VisionPipeline {
 
         let base_observation_id = self.prev_obs_id;
         let obs_id = self.next_obs_id;
+        let encoded = if req.include_image {
+            let roi_rect = effective_roi.unwrap_or(virtual_bounds);
+            let cache_roi = (roi_rect != virtual_bounds).then_some(roi_rect);
+            match self.encode_roi_image(obs_id, frame, roi_rect, cache_roi, req.max_size) {
+                Ok(img) => Some(img),
+                Err(reason) => return CaptureOutcome::Failed { reason },
+            }
+        } else {
+            None
+        };
+
         self.next_obs_id = self.next_obs_id.saturating_add(1);
         if !changed_tiles.is_empty() || self.prev_dhash != Some(dhash) {
             self.scene_revision = self.scene_revision.saturating_add(1);
@@ -128,25 +176,12 @@ impl VisionPipeline {
         self.prev_dhash = Some(dhash);
         self.prev_obs_id = Some(obs_id);
 
-        if self.encode_cache.len() > 24 {
-            self.encode_cache.clear();
-        }
-
-        let encoded = if req.include_image {
-            match self.encode_observation_image(obs_id, frame, req.roi, req.max_size) {
-                Ok(img) => Some(img),
-                Err(reason) => return CaptureOutcome::Failed { reason },
-            }
-        } else {
-            None
-        };
-
         CaptureOutcome::Ok(Observation {
             id: obs_id,
             surface_id: self.surface_id,
             acquired: frame.acquired,
             transform: frame.transform.clone(),
-            roi: req.roi,
+            roi: effective_roi,
             base_observation_id,
             changed_tiles,
             dhash,
@@ -163,15 +198,36 @@ impl VisionPipeline {
         roi: Option<PixelRect>,
         max_size: Option<[u32; 2]>,
     ) -> Result<Arc<EncodedImage>, String> {
-        let roi_rect = clamp_roi(roi, frame.width, frame.height)?;
+        if !frame.valid_layout() {
+            return Err(INVALID_LAYOUT.into());
+        }
+        let virtual_bounds = PixelRect {
+            x: frame.transform.virtual_x,
+            y: frame.transform.virtual_y,
+            width: frame.width,
+            height: frame.height,
+        };
+        let roi_rect = clamp_roi(roi, virtual_bounds)?;
+        let cache_roi = (roi_rect != virtual_bounds).then_some(roi_rect);
+        self.encode_roi_image(frame_id, frame, roi_rect, cache_roi, max_size)
+    }
+
+    fn encode_roi_image(
+        &mut self,
+        frame_id: u64,
+        frame: &RawFrame,
+        roi_rect: PixelRect,
+        cache_roi: Option<PixelRect>,
+        max_size: Option<[u32; 2]>,
+    ) -> Result<Arc<EncodedImage>, String> {
         let (target_w, target_h) = fit_max_size(roi_rect.width, roi_rect.height, max_size);
-        let is_small_roi = roi.is_some() && (roi_rect.width <= 900 || roi_rect.height <= 600);
+        let is_small_roi = cache_roi.is_some() && (roi_rect.width <= 900 || roi_rect.height <= 600);
         let default_quality = if is_small_roi { 85 } else { 80 };
         let use_444 = is_small_roi && default_quality < 90;
 
         let key = EncodeCacheKey {
             frame_id,
-            roi,
+            roi: cache_roi,
             max_size,
             quality: default_quality,
             chroma_444: use_444,
@@ -181,7 +237,13 @@ impl VisionPipeline {
         }
 
         let started = Instant::now();
-        let mut src_rgba = pack_roi_rgba(frame, roi_rect)?;
+        let local_roi = PixelRect {
+            x: roi_rect.x - frame.transform.virtual_x,
+            y: roi_rect.y - frame.transform.virtual_y,
+            width: roi_rect.width,
+            height: roi_rect.height,
+        };
+        let mut src_rgba = pack_roi_rgba(frame, local_roi);
         let resized_rgba = if target_w == roi_rect.width && target_h == roi_rect.height {
             src_rgba
         } else {
@@ -226,36 +288,36 @@ impl VisionPipeline {
             height: target_h,
             sha256,
         });
+        if self.encode_cache.len() > 24 {
+            self.encode_cache.clear();
+        }
         self.encode_cache.insert(key, Arc::clone(&artifact));
         Ok(artifact)
     }
 }
 
 /// Samples a `64x36` luma grid directly via strided pixel coordinates (`< 1 ms`, never scans 33 MB).
+/// An invalid frame layout yields an empty grid.
 pub fn sample_luma_grid(frame: &RawFrame) -> Vec<u8> {
+    if !frame.valid_layout() {
+        return Vec::new();
+    }
     let mut grid = Vec::with_capacity(LUMA_GRID_W * LUMA_GRID_H);
-    let w = frame.width.max(1) as usize;
-    let h = frame.height.max(1) as usize;
+    let center = |i: usize, size: u32, count: usize| {
+        ((2 * i + 1) as u64 * u64::from(size) / (2 * count) as u64) as usize
+    };
     for gy in 0..LUMA_GRID_H {
-        let py = (gy * h + h / 2) / LUMA_GRID_H;
-        let row_start = py.min(h - 1) * frame.stride_bytes;
+        let row_start = center(gy, frame.height, LUMA_GRID_H) * frame.stride_bytes;
         for gx in 0..LUMA_GRID_W {
-            let px = (gx * w + w / 2) / LUMA_GRID_W;
-            let off = row_start + px.min(w - 1) * 4;
-            let luma = if off + 3 < frame.data.len() {
-                let (r, g, b) = match frame.pixel_format {
-                    RawPixelFormat::Rgba8 => {
-                        (frame.data[off], frame.data[off + 1], frame.data[off + 2])
-                    }
-                    RawPixelFormat::Bgra8 => {
-                        (frame.data[off + 2], frame.data[off + 1], frame.data[off])
-                    }
-                };
-                ((77u32 * u32::from(r) + 150u32 * u32::from(g) + 29u32 * u32::from(b)) >> 8) as u8
-            } else {
-                0
+            let off = row_start + center(gx, frame.width, LUMA_GRID_W) * 4;
+            let px = &frame.data[off..off + 4];
+            let (r, b) = match frame.pixel_format {
+                RawPixelFormat::Rgba8 => (px[0], px[2]),
+                RawPixelFormat::Bgra8 => (px[2], px[0]),
             };
-            grid.push(luma);
+            grid.push(
+                ((77 * u32::from(r) + 150 * u32::from(px[1]) + 29 * u32::from(b)) >> 8) as u8,
+            );
         }
     }
     grid
@@ -314,10 +376,13 @@ pub fn diff_luma_tiles(prev: &[u8], curr: &[u8], width: u32, height: u32) -> Vec
                 }
             }
             if max_delta >= 6 {
-                let x0 = (tc as u32 * width) / TILE_COLS as u32;
-                let y0 = (tr as u32 * height) / TILE_ROWS as u32;
-                let x1 = (((tc + 1) as u32 * width) / TILE_COLS as u32).max(x0 + 1);
-                let y1 = (((tr + 1) as u32 * height) / TILE_ROWS as u32).max(y0 + 1);
+                let edge = |i: usize, size: u32, count: usize| {
+                    (i as u64 * u64::from(size) / count as u64) as u32
+                };
+                let x0 = edge(tc, width, TILE_COLS);
+                let y0 = edge(tr, height, TILE_ROWS);
+                let x1 = edge(tc + 1, width, TILE_COLS).max(x0 + 1);
+                let y1 = edge(tr + 1, height, TILE_ROWS).max(y0 + 1);
                 tiles.push(ChangedTile {
                     x: u16::try_from(x0).unwrap_or(u16::MAX),
                     y: u16::try_from(y0).unwrap_or(u16::MAX),
@@ -330,26 +395,12 @@ pub fn diff_luma_tiles(prev: &[u8], curr: &[u8], width: u32, height: u32) -> Vec
     tiles
 }
 
-fn clamp_roi(roi: Option<PixelRect>, width: u32, height: u32) -> Result<PixelRect, String> {
+fn clamp_roi(roi: Option<PixelRect>, bounds: PixelRect) -> Result<PixelRect, String> {
     let Some(r) = roi else {
-        return Ok(PixelRect {
-            x: 0,
-            y: 0,
-            width,
-            height,
-        });
+        return Ok(bounds);
     };
-    let x0 = r.x.max(0) as u32;
-    let y0 = r.y.max(0) as u32;
-    if x0 >= width || y0 >= height || r.width == 0 || r.height == 0 {
-        return Err("roi lies outside frame bounds".to_string());
-    }
-    Ok(PixelRect {
-        x: x0 as i32,
-        y: y0 as i32,
-        width: r.width.min(width - x0),
-        height: r.height.min(height - y0),
-    })
+    deskdive_core::intersect_roi(bounds, r)
+        .ok_or_else(|| "roi lies outside frame bounds".to_string())
 }
 
 fn fit_max_size(width: u32, height: u32, max_size: Option<[u32; 2]>) -> (u32, u32) {
@@ -368,17 +419,12 @@ fn fit_max_size(width: u32, height: u32, max_size: Option<[u32; 2]>) -> (u32, u3
     )
 }
 
-fn pack_roi_rgba(frame: &RawFrame, roi: PixelRect) -> Result<Vec<u8>, String> {
-    let x0 = roi.x.max(0) as usize;
-    let y0 = roi.y.max(0) as usize;
+// The validated layout and in-bounds ROI bound every offset and the packed size by data.len().
+fn pack_roi_rgba(frame: &RawFrame, roi: PixelRect) -> Vec<u8> {
+    let x0 = roi.x as usize;
+    let y0 = roi.y as usize;
     let w = roi.width as usize;
     let h = roi.height as usize;
-    let min_stride = (x0 + w) * 4;
-    if frame.stride_bytes < min_stride
-        || frame.data.len() < (y0 + h - 1) * frame.stride_bytes + min_stride
-    {
-        return Err("raw frame buffer smaller than declared dimensions/stride".to_string());
-    }
     let mut out = Vec::with_capacity(w * h * 4);
     for row in 0..h {
         let row_off = (y0 + row) * frame.stride_bytes + x0 * 4;
@@ -392,7 +438,7 @@ fn pack_roi_rgba(frame: &RawFrame, roi: PixelRect) -> Result<Vec<u8>, String> {
             }
         }
     }
-    Ok(out)
+    out
 }
 
 fn encode_jpeg_rgba(

@@ -18,6 +18,15 @@ pub const MAX_WORKFLOW_CLICK_COUNT: u8 = 3;
 pub const WORKFLOW_DEADLINE_SECS: u64 = 12;
 pub const MAX_RENEWABLE_HOLD_MS: u64 = 10_000;
 
+/// Ability to keep a workflow pinned to its original foreground surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForegroundPin {
+    #[default]
+    Supported,
+    Unsupported,
+}
+
 /// Orthogonal execution mode applied after proposal decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,13 +222,29 @@ impl Action {
             Self::Key { chord } => {
                 if chord.is_empty()
                     || chord.len() > MAX_WORKFLOW_CHORD_KEYS
-                    || chord.iter().any(|k| k.trim().is_empty())
+                    || chord
+                        .iter()
+                        .any(|k| k.trim().is_empty() || k.chars().any(char::is_control))
                 {
                     return Err(OwnerReject::NotDispatchable);
                 }
             }
-            Self::Hold { duration_ms, .. } => {
+            Self::Hold {
+                duration_ms,
+                inputs,
+            } => {
                 if *duration_ms == 0 || *duration_ms > MAX_RENEWABLE_HOLD_MS {
+                    return Err(OwnerReject::NotDispatchable);
+                }
+                if let HoldInputs::Keys { keys, modifier } = inputs
+                    && (keys.is_empty()
+                        || modifier.as_deref().is_some_and(|m| {
+                            m.trim().is_empty() || m.chars().any(char::is_control)
+                        })
+                        || keys
+                            .iter()
+                            .any(|k| k.trim().is_empty() || k.chars().any(char::is_control)))
+                {
                     return Err(OwnerReject::NotDispatchable);
                 }
             }
@@ -234,8 +259,12 @@ impl Action {
                 validate_target(from)?;
                 validate_target(to)?;
             }
-            Self::Text { .. }
-            | Self::Release
+            Self::Text { value } => {
+                if has_disallowed_control_char(value) {
+                    return Err(OwnerReject::NotDispatchable);
+                }
+            }
+            Self::Release
             | Self::ReleaseAll
             | Self::Wait { .. }
             | Self::Inspect { target: None }
@@ -243,6 +272,12 @@ impl Action {
         }
         Ok(())
     }
+}
+
+pub fn has_disallowed_control_char(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
 }
 
 fn validate_target(target: &Target) -> Result<(), OwnerReject> {
@@ -258,10 +293,10 @@ fn validate_target(target: &Target) -> Result<(), OwnerReject> {
 }
 
 impl ActionSequence {
-    pub fn validate(&self, native_wayland: bool) -> Result<(), OwnerReject> {
+    pub fn validate(&self, foreground_pin: ForegroundPin) -> Result<(), OwnerReject> {
         if self.foreground_pin {
-            if native_wayland {
-                return Err(OwnerReject::UnsupportedWaylandWorkflow);
+            if foreground_pin == ForegroundPin::Unsupported {
+                return Err(OwnerReject::UnsupportedForegroundPin);
             }
             if self.steps.is_empty() || self.steps.len() > MAX_WORKFLOW_STEPS {
                 return Err(OwnerReject::NotDispatchable);
@@ -350,6 +385,63 @@ impl ActionSequence {
 }
 
 impl SemanticAction {
+    /// Dispatch-time validation shared by native and imported desktops. Preview stays inert.
+    pub fn valid_target(&self) -> bool {
+        let text = self.target.as_str();
+        if text.trim().is_empty()
+            || text.chars().any(|c| {
+                c.is_control()
+                    && !(self.intent == SemanticIntent::ClipboardPaste
+                        && matches!(c, '\n' | '\r' | '\t'))
+            })
+        {
+            return false;
+        }
+        if self.intent != SemanticIntent::OpenUrl {
+            return true;
+        }
+        let Some(rest) = text
+            .strip_prefix("https://")
+            .or_else(|| text.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if text.contains(char::is_whitespace) || authority.contains('\\') {
+            return false;
+        }
+        let host = authority
+            .split_once('@')
+            .map_or(authority, |(_, host)| host);
+        let suffix = if let Some(addr) = host.strip_prefix('[') {
+            let Some((ip, suffix)) = addr.split_once(']') else {
+                return false;
+            };
+            if ip.parse::<std::net::Ipv6Addr>().is_err() {
+                return false;
+            }
+            suffix
+        } else {
+            let (name, suffix) = host.split_at(host.find(':').unwrap_or(host.len()));
+            if !name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
+                return false;
+            }
+            suffix
+        };
+        suffix.is_empty()
+            || suffix.strip_prefix(':').is_some_and(|port| {
+                port.bytes().all(|b| b.is_ascii_digit())
+                    && port.parse::<u16>().is_ok_and(|n| n != 0)
+            })
+    }
+
     pub fn validate(&self) -> Result<(), OwnerReject> {
         if self.target.trim().is_empty() || self.expected_effect.trim().is_empty() {
             return Err(OwnerReject::NotDispatchable);

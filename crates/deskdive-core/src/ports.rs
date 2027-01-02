@@ -1,4 +1,4 @@
-use crate::action::{Action, Target};
+use crate::action::{Action, ForegroundPin, SemanticAction, Target};
 use crate::boundaries::{ActiveWindowInfo, PixelRect};
 use crate::errors::{AudioError, ModelError};
 use crate::request_id::{EffectDisposition, LogicalEffectId};
@@ -9,12 +9,16 @@ use crate::timeline::{
 use crate::topology::DraftKey;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fmt::Display;
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::task::{Context, Poll, Waker};
+use std::time::Instant;
 use tokio::sync::{broadcast, mpsc};
 
 /// Lightweight cooperative cancellation token without OS or runtime-scheduler dependencies.
@@ -385,6 +389,7 @@ pub struct InputCommand {
     pub effect_id: LogicalEffectId,
     pub action: Action,
     pub transform: Option<ViewportTransform>,
+    pub observation_mono_us: Option<u64>,
     pub foreground_pin: bool,
 }
 
@@ -406,7 +411,12 @@ pub enum InputOutcome {
     Rejected {
         reason: String,
     },
-    UnsupportedWayland {
+    CancelledBeforeSubmit,
+    /// Independent evidence of a wrong destination overrides a negative submit report.
+    WrongTarget {
+        submitted: bool,
+    },
+    UnsupportedForegroundPin {
         reason: String,
     },
 }
@@ -420,6 +430,28 @@ pub struct ReleaseOutcome {
 }
 
 impl ReleaseOutcome {
+    pub const FIXTURE_OK: Self = Self {
+        held_after: 0,
+        elapsed_ms: 0,
+        error: None,
+    };
+
+    pub fn elapsed_since(started: Instant, held_after: u32, error: Option<String>) -> Self {
+        Self {
+            held_after,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            error,
+        }
+    }
+
+    pub fn join_failed(tag: &str, detail: impl Display) -> Self {
+        Self {
+            held_after: 1,
+            elapsed_ms: 0,
+            error: Some(format!("{tag} join failed: {detail}")),
+        }
+    }
+
     pub fn into_input_outcome(self) -> InputOutcome {
         if self.held_after == 0 && self.error.is_none() {
             InputOutcome::Applied {
@@ -430,6 +462,40 @@ impl ReleaseOutcome {
                 reason: self.error.unwrap_or_else(|| "release failed".to_string()),
             }
         }
+    }
+}
+
+/// Synthetic holds. Transfer ownership out of the lock before native release calls.
+#[derive(Debug)]
+pub struct HeldSet<T>(Mutex<HashSet<T>>);
+
+impl<T> Default for HeldSet<T> {
+    fn default() -> Self {
+        Self(Mutex::new(HashSet::new()))
+    }
+}
+
+impl<T: Eq + Hash> HeldSet<T> {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashSet<T>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn insert(&self, input: T) -> bool {
+        self.held().insert(input)
+    }
+
+    pub fn drain(&self) -> impl Iterator<Item = T> + use<T> {
+        std::mem::take(&mut *self.held()).into_iter()
+    }
+
+    pub fn len(&self) -> u32 {
+        u32::try_from(self.held().len()).unwrap_or(u32::MAX)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held().is_empty()
     }
 }
 
@@ -449,28 +515,90 @@ pub struct TakeoverEvent {
     pub source: TakeoverSource,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeEvent {
+    Down,
+    Repeat,
+    Up,
+    Tick,
+    Malformed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EscapeClassifier {
+    epochs: (u64, u64),
+    last_trusted_us: u64,
+    first: Option<u64>,
+    held: bool,
+    stopped: bool,
+}
+
+impl EscapeClassifier {
+    pub const fn new(device_epoch: u64, clock_epoch: u64) -> Self {
+        Self {
+            epochs: (device_epoch, clock_epoch),
+            last_trusted_us: 0,
+            first: None,
+            held: false,
+            stopped: false,
+        }
+    }
+
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Returns true only on the second distinct press of a pair.
+    pub fn step(&mut self, event: EscapeEvent, us: u64, trusted: bool, epochs: (u64, u64)) -> bool {
+        use EscapeEvent::*;
+        if !trusted
+            || epochs != self.epochs
+            || event == Malformed
+            || us < self.last_trusted_us
+            || self.stopped
+        {
+            return false;
+        }
+        self.last_trusted_us = us;
+        let within = self.first.is_some_and(|start| us - start <= 600_000);
+        match event {
+            Down if !self.held => {
+                self.held = true;
+                if within {
+                    self.first = None;
+                    self.stopped = true;
+                    return true;
+                }
+                self.first = Some(us);
+            }
+            Up => self.held = false,
+            Tick if !within => self.first = None,
+            Repeat | Down | Tick | Malformed => {}
+        }
+        false
+    }
+}
+
 /// Pure deadband, touchpad contact-reset, and double-Escape detector (P6).
 #[derive(Clone, Debug)]
 pub struct TakeoverDeadbandFilter {
     threshold: i64,
-    double_escape_window_us: u64,
+    escape: EscapeClassifier,
     acc_x: i64,
     acc_y: i64,
     last_abs: Option<(i32, i32)>,
     contact_count: u8,
-    last_esc_us: Option<u64>,
 }
 
 impl TakeoverDeadbandFilter {
     pub const fn new(threshold: i64) -> Self {
         Self {
             threshold: if threshold > 0 { threshold } else { 1 },
-            double_escape_window_us: 600_000,
+            escape: EscapeClassifier::new(0, 0),
             acc_x: 0,
             acc_y: 0,
             last_abs: None,
             contact_count: 0,
-            last_esc_us: None,
         }
     }
 
@@ -519,16 +647,11 @@ impl TakeoverDeadbandFilter {
         self.last_abs = None;
     }
 
+    /// Compatibility entry point for producers of discrete press edges.
     pub fn on_escape_press(&mut self, mono_us: u64) -> bool {
-        if let Some(prev) = self.last_esc_us
-            && mono_us.saturating_sub(prev) <= self.double_escape_window_us
-        {
-            self.last_esc_us = None;
-            true
-        } else {
-            self.last_esc_us = Some(mono_us);
-            false
-        }
+        let stop = self.escape.step(EscapeEvent::Down, mono_us, true, (0, 0));
+        self.escape.step(EscapeEvent::Up, mono_us, true, (0, 0));
+        stop
     }
 }
 
@@ -573,7 +696,15 @@ impl TakeoverReceiver {
 
 /// Real seam #4: Native desktop input injection + lock-independent takeover monitoring.
 pub trait DesktopInput: Send + Sync {
+    fn foreground_pin(&self) -> ForegroundPin {
+        ForegroundPin::Supported
+    }
     fn inject(&self, cmd: InputCommand) -> InputOutcome;
+    fn execute_semantic(&self, _action: &SemanticAction) -> InputOutcome {
+        InputOutcome::Rejected {
+            reason: "semantic action unavailable on this backend".into(),
+        }
+    }
     fn emergency_release(&self) -> ReleaseOutcome;
     /// Releases only inputs synthetically held by DeskDive (for normal Hold expiry / Release),
     /// leaving user-preheld OS keys/buttons untouched (P1).
@@ -585,6 +716,11 @@ pub trait DesktopInput: Send + Sync {
     fn set_takeover_armed(&self, _armed: bool) {}
 }
 
+/// OS-agnostic 31-bit non-zero marker tagging synthetic DeskDive input events.
+/// Fits cleanly in unsigned 32-bit fields without sign-extension to 64 bits.
+pub const SYNTHETIC_INPUT_MARKER: u32 = 0x4449_5645;
+const _: () = assert!(SYNTHETIC_INPUT_MARKER != 0 && SYNTHETIC_INPUT_MARKER <= i32::MAX as u32);
+
 /// Capture parameters for [`DesktopPerception::capture`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRequest {
@@ -593,6 +729,22 @@ pub struct CaptureRequest {
     pub max_size: Option<[u32; 2]>,
     pub min_acquired_at_us: Option<u64>,
     pub include_image: bool,
+}
+
+impl CaptureRequest {
+    pub fn full(monitor_id: Option<String>, include_image: bool) -> Self {
+        Self {
+            monitor_id,
+            roi: None,
+            max_size: None,
+            min_acquired_at_us: None,
+            include_image,
+        }
+    }
+
+    pub fn current(monitor_id: Option<String>) -> Self {
+        Self::full(monitor_id, true)
+    }
 }
 
 /// Result of a capture request.
@@ -637,6 +789,8 @@ pub struct SemanticsOutcome {
 pub trait DesktopPerception: Send + Sync {
     fn capture(&self, req: CaptureRequest) -> CaptureOutcome;
     fn semantics(&self, req: SemanticsRequest) -> SemanticsOutcome;
+    /// Releases active capture resources on pause, stop, or session close.
+    fn release_resources(&self) {}
 }
 
 /// Configuration for opening a full-duplex native audio device session.

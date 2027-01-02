@@ -8,20 +8,15 @@ pub mod x11;
 
 use crate::vision::VisionPipeline;
 use deskdive_core::{
-    CaptureOutcome, CaptureRequest, DesktopInput, DesktopPerception, InputCommand, InputOutcome,
-    ReleaseOutcome, SemanticsOutcome, SemanticsRequest, SessionClock, TakeoverReceiver,
+    CaptureOutcome, CaptureRequest, DesktopInput, DesktopPerception, ForegroundPin, InputCommand,
+    InputOutcome, ReleaseOutcome, SemanticsOutcome, SemanticsRequest, SessionClock,
+    TakeoverReceiver,
 };
 use std::sync::{Arc, Mutex};
 
-enum InputBackend {
-    X11(Box<x11::X11Input>),
-    Wayland(Arc<wayland::WaylandBackend>),
-    Headless,
-}
-
-/// Orthogonal Linux `DesktopInput` seam.
+/// Delegate to the active backend. A headless session keeps a live, idle takeover channel.
 pub struct LinuxDesktopInput {
-    backend: InputBackend,
+    backend: Option<Arc<dyn DesktopInput>>,
     takeover_tx: deskdive_core::TakeoverSender,
 }
 
@@ -31,80 +26,71 @@ impl LinuxDesktopInput {
         clock: SessionClock,
         wayland_shared: Option<Arc<wayland::WaylandBackend>>,
     ) -> Self {
-        let (takeover_tx, _rx) = TakeoverReceiver::channel(64);
-        let backend = if native_wayland {
-            let wl =
-                wayland_shared.unwrap_or_else(|| Arc::new(wayland::WaylandBackend::new(clock)));
-            InputBackend::Wayland(wl)
-        } else if let Ok(x11_in) = x11::X11Input::new(clock) {
-            InputBackend::X11(Box::new(x11_in))
+        let backend: Option<Arc<dyn DesktopInput>> = if native_wayland {
+            Some(wayland_shared.unwrap_or_else(|| Arc::new(wayland::WaylandBackend::new(clock))))
         } else {
-            InputBackend::Headless
+            x11::X11Input::new(clock)
+                .ok()
+                .map(|x| Arc::new(x) as Arc<dyn DesktopInput>)
         };
         Self {
             backend,
-            takeover_tx,
+            takeover_tx: TakeoverReceiver::channel(64).0,
         }
     }
 }
 
 impl DesktopInput for LinuxDesktopInput {
+    fn foreground_pin(&self) -> ForegroundPin {
+        self.backend
+            .as_deref()
+            .map_or(ForegroundPin::Unsupported, DesktopInput::foreground_pin)
+    }
+
+    fn execute_semantic(&self, action: &deskdive_core::SemanticAction) -> InputOutcome {
+        match &self.backend {
+            Some(input) => input.execute_semantic(action),
+            None => InputOutcome::Rejected {
+                reason: "no active Linux desktop".into(),
+            },
+        }
+    }
+
     fn inject(&self, cmd: InputCommand) -> InputOutcome {
         match &self.backend {
-            InputBackend::X11(x) => x.inject(cmd),
-            InputBackend::Wayland(w) => w.inject(cmd),
-            InputBackend::Headless => {
-                if cmd.foreground_pin {
-                    InputOutcome::UnsupportedWayland {
-                        reason: "headless backend cannot guarantee foreground window pinning"
-                            .to_string(),
-                    }
-                } else {
-                    InputOutcome::Rejected {
-                        reason: "no active Linux X11 or Wayland display server".to_string(),
-                    }
-                }
-            }
+            Some(input) => input.inject(cmd),
+            None if cmd.foreground_pin => InputOutcome::UnsupportedForegroundPin {
+                reason: "headless backend cannot guarantee foreground window pinning".into(),
+            },
+            None => InputOutcome::Rejected {
+                reason: "no active Linux X11 or Wayland display server".into(),
+            },
         }
     }
 
     fn emergency_release(&self) -> ReleaseOutcome {
-        match &self.backend {
-            InputBackend::X11(x) => x.emergency_release(),
-            InputBackend::Wayland(w) => w.emergency_release(),
-            InputBackend::Headless => ReleaseOutcome {
-                held_after: 0,
-                elapsed_ms: 0,
-                error: None,
-            },
-        }
+        self.backend
+            .as_deref()
+            .map_or(ReleaseOutcome::FIXTURE_OK, DesktopInput::emergency_release)
     }
 
     fn release_owned_holds(&self) -> ReleaseOutcome {
-        match &self.backend {
-            InputBackend::X11(x) => x.release_owned_holds(),
-            InputBackend::Wayland(w) => w.release_owned_holds(),
-            InputBackend::Headless => ReleaseOutcome {
-                held_after: 0,
-                elapsed_ms: 0,
-                error: None,
-            },
-        }
+        self.backend.as_deref().map_or(
+            ReleaseOutcome::FIXTURE_OK,
+            DesktopInput::release_owned_holds,
+        )
     }
 
     fn subscribe_takeover(&self) -> TakeoverReceiver {
-        match &self.backend {
-            InputBackend::X11(x) => x.subscribe_takeover(),
-            InputBackend::Wayland(w) => w.subscribe_takeover(),
-            InputBackend::Headless => self.takeover_tx.subscribe(),
-        }
+        self.backend.as_deref().map_or_else(
+            || self.takeover_tx.subscribe(),
+            DesktopInput::subscribe_takeover,
+        )
     }
 
     fn set_takeover_armed(&self, armed: bool) {
-        match &self.backend {
-            InputBackend::X11(x) => x.set_takeover_armed(armed),
-            InputBackend::Wayland(w) => w.set_takeover_armed(armed),
-            InputBackend::Headless => {}
+        if let Some(input) = &self.backend {
+            input.set_takeover_armed(armed);
         }
     }
 }
@@ -165,6 +151,30 @@ impl DesktopPerception for LinuxDesktopPerception {
     }
 
     fn semantics(&self, req: SemanticsRequest) -> SemanticsOutcome {
-        atspi_ax::query_semantics(&req, &self.clock)
+        let (foreground, expected_pid) = match &self.backend {
+            CaptureBackend::X11(x) => match x.active_window_with_pid() {
+                Some((info, pid)) => (Some(info), pid),
+                None => (None, None),
+            },
+            CaptureBackend::Wayland(_) | CaptureBackend::Unavailable(_) => (None, None),
+        };
+        let before_surface = foreground.as_ref().and_then(|w| w.surface_id.clone());
+        let mut outcome = atspi_ax::query_semantics(&req, foreground, expected_pid, &self.clock);
+        if let CaptureBackend::X11(x) = &self.backend {
+            let after = x.active_window_with_pid().map(|(info, _)| info);
+            let after_surface = after.as_ref().and_then(|w| w.surface_id.clone());
+            if before_surface != after_surface {
+                outcome.nodes.clear();
+                outcome.partial = true;
+                outcome.active_window = after;
+            }
+        }
+        outcome
+    }
+
+    fn release_resources(&self) {
+        if let CaptureBackend::Wayland(w) = &self.backend {
+            w.release_capture_session();
+        }
     }
 }

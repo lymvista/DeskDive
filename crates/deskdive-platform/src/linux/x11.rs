@@ -6,17 +6,17 @@
 //! - Takeover: `xinput` `XIAllMasterDevices` `RawKeyPress`/`RawButtonPress`/`RawMotion` listener thread
 //!   filtering out our own synthetic XTest actions (`B1 <= 100 ms & held_after = 0`).
 
+use crate::keys::{Plan, char_to_keysym, keysym, plan, x11_button};
+use crate::takeover::{APPLIED, Holds, Press, Takeover, TakeoverGate, dispatch};
 use crate::vision::{RawFrame, RawPixelFormat};
 use deskdive_core::{
-    Action, ActiveWindowInfo, CaptureRequest, CaptureTimestamp, HoldInputs, InputCommand,
-    InputOutcome, MouseButton, PixelRect, PositionSource, ReleaseOutcome, SessionClock,
-    TakeoverDeadbandFilter, TakeoverEvent, TakeoverReceiver, TakeoverSender, TakeoverSource,
-    Target, ViewportTransform,
+    ActiveWindowInfo, CaptureRequest, CaptureTimestamp, DesktopInput, EscapeEvent,
+    HOT_MAX_RAW_BYTES, InputCommand, InputOutcome, PixelRect, PositionSource, ReleaseOutcome,
+    SemanticAction, SessionClock, TakeoverReceiver, ViewportTransform,
 };
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -100,6 +100,7 @@ struct CaptureConn {
     screen_num: usize,
     has_shm: bool,
     shm: Option<ShmSegment>,
+    hud_atom: Option<xproto::Atom>,
 }
 
 impl CaptureConn {
@@ -111,12 +112,67 @@ impl CaptureConn {
             .ok()
             .and_then(|c| c.reply().ok())
             .is_some();
+        let hud_atom = intern_atom(&conn, crate::overlay::X11_HUD_ATOM_NAME);
         Ok(Self {
             conn,
             screen_num,
             has_shm,
             shm: None,
+            hud_atom,
         })
+    }
+}
+
+struct HudHideGuard<'a> {
+    conn: &'a RustConnection,
+    hidden: Vec<xproto::Window>,
+}
+
+impl<'a> HudHideGuard<'a> {
+    fn acquire(conn: &'a RustConnection, root: xproto::Window, atom: Option<xproto::Atom>) -> Self {
+        let Some(hud_atom) = atom else {
+            return Self {
+                conn,
+                hidden: Vec::new(),
+            };
+        };
+        let mut hidden = Vec::new();
+        if let Ok(cookie) = conn.query_tree(root)
+            && let Ok(tree) = cookie.reply()
+        {
+            for win in tree.children {
+                let marked = window_property(conn, win, hud_atom)
+                    .and_then(|p| p.value32().and_then(|mut it| it.next()))
+                    == Some(1);
+                if marked
+                    && conn
+                        .get_window_attributes(win)
+                        .ok()
+                        .and_then(|c| c.reply().ok())
+                        .is_some_and(|a| a.map_state == xproto::MapState::VIEWABLE)
+                    && conn.unmap_window(win).is_ok()
+                {
+                    hidden.push(win);
+                }
+            }
+        }
+        if !hidden.is_empty() {
+            let _ = conn.get_input_focus().ok().and_then(|c| c.reply().ok());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        Self { conn, hidden }
+    }
+}
+
+impl Drop for HudHideGuard<'_> {
+    fn drop(&mut self) {
+        if self.hidden.is_empty() {
+            return;
+        }
+        for &win in &self.hidden {
+            let _ = self.conn.map_window(win);
+        }
+        let _ = self.conn.flush();
     }
 }
 
@@ -136,6 +192,19 @@ impl X11Capture {
         })
     }
 
+    pub(crate) fn active_window_with_pid(&self) -> Option<(ActiveWindowInfo, Option<u32>)> {
+        let guard = self.state.lock().ok()?;
+        let root = guard.conn.setup().roots.get(guard.screen_num)?.root;
+        let win = active_window(
+            &guard.conn,
+            root,
+            intern_atom(&guard.conn, b"_NET_ACTIVE_WINDOW")?,
+        )?;
+        let info = query_active_window_for(&guard.conn, root, win)?;
+        let pid = window_pid(&guard.conn, win);
+        Some((info, pid))
+    }
+
     pub fn capture_raw(&self, req: &CaptureRequest) -> Result<RawFrame, String> {
         let mut guard = self
             .state
@@ -151,16 +220,24 @@ impl X11Capture {
         let root_w = u32::from(screen.width_in_pixels);
         let root_h = u32::from(screen.height_in_pixels);
 
-        let transform =
-            resolve_monitor_transform(&guard.conn, root, root_w, root_h, req.monitor_id.as_deref());
+        let transform = resolve_monitor_transform(
+            &guard.conn,
+            root,
+            root_w,
+            root_h,
+            req.monitor_id.as_deref(),
+        )?;
         let cap_x = i16::try_from(transform.virtual_x).unwrap_or(0);
         let cap_y = i16::try_from(transform.virtual_y).unwrap_or(0);
         let cap_w = u16::try_from(transform.width.min(u32::from(u16::MAX))).unwrap_or(1920);
         let cap_h = u16::try_from(transform.height.min(u32::from(u16::MAX))).unwrap_or(1080);
 
+        let stride_bytes = usize::from(cap_w) * 4;
+        let needed_bytes = stride_bytes
+            .checked_mul(usize::from(cap_h))
+            .filter(|&n| n <= HOT_MAX_RAW_BYTES)
+            .ok_or("X11 capture exceeds the raw frame byte limit")?;
         let active_window = query_active_window(&guard.conn, root);
-
-        let needed_bytes = (cap_w as usize) * (cap_h as usize) * 4;
         if guard.has_shm {
             let need_realloc = guard.shm.as_ref().is_none_or(|s| s.len < needed_bytes);
             if need_realloc {
@@ -175,6 +252,8 @@ impl X11Capture {
         }
 
         // Wrap X11 image acquisition with monotonic pre/post bracket timestamps (`Estimated`).
+        // Unmap any live DeskDive HUD windows across processes for the capture instant only.
+        let _hud_hide = HudHideGuard::acquire(&guard.conn, root, guard.hud_atom);
         let pre_us = self.clock.now_us();
         let mut pixels = if guard.has_shm
             && let Some(seg) = guard.shm.as_ref()
@@ -215,7 +294,7 @@ impl X11Capture {
         Ok(RawFrame {
             width: u32::from(cap_w),
             height: u32::from(cap_h),
-            stride_bytes: (cap_w as usize) * 4,
+            stride_bytes,
             pixel_format: RawPixelFormat::Bgra8,
             data: pixels,
             acquired: CaptureTimestamp {
@@ -251,9 +330,45 @@ fn resolve_monitor_transform(
     root_w: u32,
     root_h: u32,
     requested_monitor: Option<&str>,
-) -> ViewportTransform {
-    let mut best: Option<ViewportTransform> = None;
+) -> Result<ViewportTransform, String> {
     let mut primary: Option<ViewportTransform> = None;
+
+    if let Ok(cookie) = conn.randr_get_monitors(root, true)
+        && let Ok(reply) = cookie.reply()
+    {
+        for mon in &reply.monitors {
+            if mon.width == 0 || mon.height == 0 {
+                continue;
+            }
+            let Ok(cookie) = conn.get_atom_name(mon.name) else {
+                continue;
+            };
+            let Ok(name_reply) = cookie.reply() else {
+                continue;
+            };
+            let vt = ViewportTransform {
+                monitor_id: String::from_utf8_lossy(&name_reply.name).into_owned(),
+                virtual_x: i32::from(mon.x),
+                virtual_y: i32::from(mon.y),
+                width: u32::from(mon.width),
+                height: u32::from(mon.height),
+                scale_factor: 1.0,
+            };
+            if let Some(req_id) = requested_monitor
+                && vt.monitor_id.eq_ignore_ascii_case(req_id)
+            {
+                return Ok(vt);
+            }
+            if mon.primary || primary.is_none() {
+                primary = Some(vt);
+            }
+        }
+        if requested_monitor.is_none()
+            && let Some(vt) = primary.clone()
+        {
+            return Ok(vt);
+        }
+    }
 
     if let Ok(cookie) = conn.randr_get_screen_resources_current(root)
         && let Ok(res) = cookie.reply()
@@ -273,36 +388,37 @@ fn resolve_monitor_transform(
                 && crtc.width > 0
                 && crtc.height > 0
             {
-                let name = String::from_utf8_lossy(&out_info.name).into_owned();
                 let vt = ViewportTransform {
-                    monitor_id: name.clone(),
+                    monitor_id: String::from_utf8_lossy(&out_info.name).into_owned(),
                     virtual_x: i32::from(crtc.x),
                     virtual_y: i32::from(crtc.y),
                     width: u32::from(crtc.width),
                     height: u32::from(crtc.height),
                     scale_factor: 1.0,
                 };
-                if primary_out == Some(output) || primary.is_none() {
-                    primary = Some(vt.clone());
-                }
                 if let Some(req_id) = requested_monitor
-                    && name.eq_ignore_ascii_case(req_id)
+                    && vt.monitor_id.eq_ignore_ascii_case(req_id)
                 {
-                    best = Some(vt);
-                    break;
+                    return Ok(vt);
+                }
+                if primary_out == Some(output) || primary.is_none() {
+                    primary = Some(vt);
                 }
             }
         }
     }
 
-    best.or(primary).unwrap_or(ViewportTransform {
-        monitor_id: requested_monitor.unwrap_or("x11-root").to_string(),
+    if let Some(req_id) = requested_monitor {
+        return Err(format!("monitor `{req_id}` not found"));
+    }
+    Ok(primary.unwrap_or_else(|| ViewportTransform {
+        monitor_id: "x11-root".into(),
         virtual_x: 0,
         virtual_y: 0,
         width: root_w.max(1),
         height: root_h.max(1),
         scale_factor: 1.0,
-    })
+    }))
 }
 
 fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<xproto::Atom> {
@@ -313,88 +429,122 @@ fn intern_atom(conn: &RustConnection, name: &[u8]) -> Option<xproto::Atom> {
         .filter(|&a| a != 0)
 }
 
-fn query_active_window(conn: &RustConnection, root: xproto::Window) -> Option<ActiveWindowInfo> {
-    let active_atom = intern_atom(conn, b"_NET_ACTIVE_WINDOW")?;
-    let prop = conn
-        .get_property(false, root, active_atom, xproto::AtomEnum::WINDOW, 0, 1)
+fn window_property(conn: &RustConnection, win: u32, atom: u32) -> Option<xproto::GetPropertyReply> {
+    conn.get_property(false, win, atom, xproto::AtomEnum::ANY, 0, 4096)
         .ok()?
         .reply()
-        .ok()?;
-    let win_id = prop.value32()?.next().filter(|&w| w != 0)?;
-
-    let title = intern_atom(conn, b"_NET_WM_NAME")
-        .and_then(|atom| {
-            let utf8 =
-                intern_atom(conn, b"UTF8_STRING").unwrap_or(u32::from(xproto::AtomEnum::STRING));
-            conn.get_property(false, win_id, atom, utf8, 0, 512)
-                .ok()?
-                .reply()
-                .ok()
-        })
-        .or_else(|| {
-            conn.get_property(
-                false,
-                win_id,
-                xproto::AtomEnum::WM_NAME,
-                xproto::AtomEnum::STRING,
-                0,
-                512,
-            )
-            .ok()?
-            .reply()
-            .ok()
-        })
-        .and_then(|r| {
-            let s = String::from_utf8_lossy(&r.value).trim().to_string();
-            (!s.is_empty()).then_some(s)
-        });
-
-    let app_id = conn
-        .get_property(
-            false,
-            win_id,
-            xproto::AtomEnum::WM_CLASS,
-            xproto::AtomEnum::STRING,
-            0,
-            256,
-        )
         .ok()
-        .and_then(|c| c.reply().ok())
-        .and_then(|r| {
-            let parts: Vec<&str> = r
-                .value
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| std::str::from_utf8(s).unwrap_or(""))
-                .filter(|s| !s.is_empty())
-                .collect();
-            parts.last().map(|s| (*s).to_string())
-        });
+}
 
+fn window_title(conn: &RustConnection, win: u32) -> Option<String> {
+    [
+        intern_atom(conn, b"_NET_WM_NAME"),
+        Some(xproto::AtomEnum::WM_NAME.into()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|atom| {
+        let prop = window_property(conn, win, atom)?;
+        let title = String::from_utf8_lossy(&prop.value).trim().to_owned();
+        (!title.is_empty()).then_some(title)
+    })
+}
+
+fn active_window(conn: &RustConnection, root: u32, atom: u32) -> Option<u32> {
+    window_property(conn, root, atom)?
+        .value32()?
+        .next()
+        .filter(|&w| w != 0)
+}
+
+fn window_pid(conn: &RustConnection, win: u32) -> Option<u32> {
+    let atom = intern_atom(conn, b"_NET_WM_PID")?;
+    window_property(conn, win, atom)?
+        .value32()?
+        .next()
+        .filter(|&p| p != 0)
+}
+
+fn query_active_window(conn: &RustConnection, root: u32) -> Option<ActiveWindowInfo> {
+    let win = active_window(conn, root, intern_atom(conn, b"_NET_ACTIVE_WINDOW")?)?;
+    query_active_window_for(conn, root, win)
+}
+
+fn query_active_window_for(conn: &RustConnection, root: u32, win: u32) -> Option<ActiveWindowInfo> {
+    let app_id = window_property(conn, win, xproto::AtomEnum::WM_CLASS.into()).and_then(|r| {
+        r.value
+            .rsplit(|&b| b == 0)
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .find(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
     let bounds = conn
-        .get_geometry(win_id)
+        .get_geometry(win)
         .ok()
         .and_then(|c| c.reply().ok())
         .and_then(|geom| {
             let tr = conn
-                .translate_coordinates(win_id, root, 0, 0)
+                .translate_coordinates(win, root, 0, 0)
                 .ok()?
                 .reply()
                 .ok()?;
             Some(PixelRect {
-                x: i32::from(tr.dst_x),
-                y: i32::from(tr.dst_y),
-                width: u32::from(geom.width),
-                height: u32::from(geom.height),
+                x: tr.dst_x.into(),
+                y: tr.dst_y.into(),
+                width: geom.width.into(),
+                height: geom.height.into(),
             })
         });
-
     Some(ActiveWindowInfo {
         app_id,
-        title,
-        surface_id: Some("x11".to_string()),
+        title: window_title(conn, win),
+        surface_id: Some(format!("x11:{win:#x}")),
         bounds,
     })
+}
+
+fn focus_window(target: &str) -> Result<InputOutcome, String> {
+    use xproto::{ClientMessageEvent, EventMask, InputFocus};
+    let (conn, screen) = RustConnection::connect(None).map_err(|e| e.to_string())?;
+    let root = conn.setup().roots[screen].root;
+    let atom = |name| intern_atom(&conn, name).ok_or("X11 window manager atom unavailable");
+    let clients = window_property(&conn, root, atom(b"_NET_CLIENT_LIST")?)
+        .ok_or("X11 client list unavailable")?;
+    let target = target.to_lowercase();
+    let win = clients
+        .value32()
+        .ok_or("invalid X11 client list")?
+        .find(|&win| window_title(&conn, win).is_some_and(|s| s.to_lowercase().contains(&target)))
+        .ok_or("no matching X11 window")?;
+    let active = atom(b"_NET_ACTIVE_WINDOW")?;
+    let event = ClientMessageEvent::new(32, win, active, [2, x11rb::CURRENT_TIME, 0, 0, 0]);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(|e| e.to_string())?
+    .check()
+    .map_err(|e| e.to_string())?;
+    // A WM may still be mapping the target. Its active-window property is authoritative.
+    let _ = conn
+        .set_input_focus(InputFocus::PARENT, win, x11rb::CURRENT_TIME)
+        .map_err(|e| e.to_string())?
+        .check();
+    conn.flush().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        if active_window(&conn, root, active) == Some(win) {
+            return Ok(APPLIED);
+        }
+        if Instant::now() >= deadline {
+            return Ok(InputOutcome::Uncertain {
+                reason: "X11 activation unconfirmed".into(),
+            });
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Lock-independent X11 input injector + `xinput` physical takeover monitor.
@@ -403,459 +553,261 @@ fn query_active_window(conn: &RustConnection, root: xproto::Window) -> Option<Ac
 pub struct X11Input {
     inject_conn: Mutex<RustConnection>,
     release_conn: Mutex<RustConnection>,
-    held_keycodes: Mutex<HashSet<u8>>,
-    held_buttons: Mutex<HashSet<u8>>,
-    synthetic_until_us: Arc<AtomicU64>,
-    synthetic_esc_until_us: Arc<AtomicU64>,
-    armed: Arc<AtomicBool>,
-    disarm_gen: Arc<AtomicU64>,
-    takeover_tx: TakeoverSender,
-    stop: Arc<AtomicBool>,
+    held: Holds<Press<u8, u8>>,
+    monitor: Arc<Takeover>,
     monitor_thread: Option<JoinHandle<()>>,
-    clock: SessionClock,
 }
 
 impl X11Input {
     pub fn new(clock: SessionClock) -> Result<Self, String> {
-        let (inject_conn, _) =
-            RustConnection::connect(None).map_err(|e| format!("X11 inject connect: {e}"))?;
-        let (release_conn, _) =
-            RustConnection::connect(None).map_err(|e| format!("X11 release connect: {e}"))?;
-
-        let (takeover_tx, _) = TakeoverReceiver::channel(64);
-        let synthetic_until_us = Arc::new(AtomicU64::new(0));
-        let synthetic_esc_until_us = Arc::new(AtomicU64::new(0));
-        let armed = Arc::new(AtomicBool::new(true));
-        let disarm_gen = Arc::new(AtomicU64::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let monitor_thread = spawn_xinput_monitor(
-            clock.clone(),
-            Arc::clone(&synthetic_until_us),
-            Arc::clone(&synthetic_esc_until_us),
-            Arc::clone(&armed),
-            Arc::clone(&disarm_gen),
-            takeover_tx.clone(),
-            Arc::clone(&stop),
-        );
-
+        let connect = || {
+            RustConnection::connect(None)
+                .map(|(c, _)| Mutex::new(c))
+                .map_err(|e| format!("X11 input connect: {e}"))
+        };
+        let monitor = Takeover::new(clock);
         Ok(Self {
-            inject_conn: Mutex::new(inject_conn),
-            release_conn: Mutex::new(release_conn),
-            held_keycodes: Mutex::new(HashSet::new()),
-            held_buttons: Mutex::new(HashSet::new()),
-            synthetic_until_us,
-            synthetic_esc_until_us,
-            armed,
-            disarm_gen,
-            takeover_tx,
-            stop,
-            monitor_thread,
-            clock,
+            inject_conn: connect()?,
+            release_conn: connect()?,
+            held: Holds::default(),
+            monitor_thread: spawn_xinput_monitor(monitor.clone()),
+            monitor,
         })
     }
 
-    pub fn set_takeover_armed(&self, armed: bool) {
-        self.armed.store(armed, Ordering::Release);
-        if !armed {
-            self.disarm_gen.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    fn mark_synthetic_window(&self, duration_us: u64) {
-        let until = self.clock.now_us().saturating_add(duration_us);
-        self.synthetic_until_us.store(until, Ordering::Release);
-    }
-
-    pub fn inject(&self, cmd: InputCommand) -> InputOutcome {
-        let Ok(conn) = self.inject_conn.lock() else {
-            return InputOutcome::Rejected {
-                reason: "X11 input connection lock poisoned".to_string(),
-            };
-        };
-        let screen = match conn.setup().roots.first() {
-            Some(s) => s,
-            None => {
-                return InputOutcome::Rejected {
-                    reason: "missing X11 root screen".to_string(),
-                };
-            }
-        };
+    fn submit(&self, cmd: InputCommand) -> Result<InputOutcome, String> {
+        let conn = self
+            .inject_conn
+            .lock()
+            .map_err(|_| "X11 input connection lock poisoned")?;
+        let screen = conn
+            .setup()
+            .roots
+            .first()
+            .ok_or("missing X11 root screen")?;
         let root = screen.root;
         let vt = cmd.transform.unwrap_or_else(|| ViewportTransform {
-            monitor_id: "x11-root".to_string(),
+            monitor_id: "x11-root".into(),
             virtual_x: 0,
             virtual_y: 0,
-            width: u32::from(screen.width_in_pixels),
-            height: u32::from(screen.height_in_pixels),
+            width: screen.width_in_pixels.into(),
+            height: screen.height_in_pixels.into(),
             scale_factor: 1.0,
         });
-
-        let to_screen_xy = |target: &Target| -> Result<(i16, i16), InputOutcome> {
-            match target {
-                Target::Point(pt) => {
-                    let (px, py) = vt.project_physical_point(*pt);
-                    Ok((
-                        i16::try_from(px).unwrap_or(0),
-                        i16::try_from(py).unwrap_or(0),
-                    ))
-                }
-                Target::Query(_) | Target::Node(_) => Err(InputOutcome::Rejected {
-                    reason: "X11 backend requires resolved normalized point coordinates"
-                        .to_string(),
-                }),
+        let project = |pt| {
+            let (x, y) = vt.checked_project_physical_point(pt)?;
+            if !(0..i32::from(screen.width_in_pixels)).contains(&x)
+                || !(0..i32::from(screen.height_in_pixels)).contains(&y)
+            {
+                return None;
             }
+            Some((i16::try_from(x).ok()?, i16::try_from(y).ok()?))
         };
-
-        self.mark_synthetic_window(45_000);
-
-        match &cmd.action {
-            Action::Move { target } => {
-                let (x, y) = match to_screen_xy(target) {
-                    Ok(xy) => xy,
-                    Err(e) => return e,
-                };
-                if let Err(e) = xtest_motion(&conn, root, x, y) {
-                    return InputOutcome::Rejected { reason: e };
+        let action = plan(&cmd.action, project, |name| {
+            lookup_keycode(&conn, keysym(name)?)
+        })?;
+        let motion = |(x, y)| xtest_motion(&conn, root, x, y);
+        let button = |btn, down| {
+            if down {
+                let pointer = conn
+                    .query_pointer(root)
+                    .map_err(|e| e.to_string())?
+                    .reply()
+                    .map_err(|e| e.to_string())?;
+                if u16::from(pointer.mask) & (1u16 << (7 + btn)) != 0 {
+                    return Err("X11 button already held".into());
                 }
             }
-            Action::Click {
-                target,
-                button,
-                count,
-            } => {
-                let (x, y) = match to_screen_xy(target) {
-                    Ok(xy) => xy,
-                    Err(e) => return e,
-                };
-                let btn = x11_button(*button);
-                if let Err(e) = xtest_motion(&conn, root, x, y) {
-                    return InputOutcome::Rejected { reason: e };
-                }
-                for _ in 0..(*count).max(1) {
-                    if let Err(e) = xtest_button(&conn, root, btn, true)
-                        .and_then(|()| xtest_button(&conn, root, btn, false))
-                    {
-                        return InputOutcome::Rejected { reason: e };
-                    }
+            self.edge(&conn, root, Press::Button(btn), down)
+        };
+        self.monitor.synthetic.arm(self.monitor.clock.now_us());
+        match action {
+            Plan::Move(p) => motion(p)?,
+            Plan::Click(p, b, n) => {
+                motion(p)?;
+                for _ in 0..n {
+                    button(x11_button(b), true)?;
+                    button(x11_button(b), false)?;
                 }
             }
-            Action::Drag { from, to } => {
-                let (x0, y0) = match to_screen_xy(from) {
-                    Ok(xy) => xy,
-                    Err(e) => return e,
-                };
-                let (x1, y1) = match to_screen_xy(to) {
-                    Ok(xy) => xy,
-                    Err(e) => return e,
-                };
-                if let Err(e) = xtest_motion(&conn, root, x0, y0) {
-                    return InputOutcome::Rejected { reason: e };
-                }
-                if let Ok(mut held) = self.held_buttons.lock() {
-                    held.insert(1);
-                }
-                if let Err(e) = xtest_button(&conn, root, 1, true)
-                    .and_then(|()| xtest_motion(&conn, root, x1, y1))
-                    .and_then(|()| xtest_button(&conn, root, 1, false))
-                {
-                    return InputOutcome::Rejected { reason: e };
-                }
-                if let Ok(mut held) = self.held_buttons.lock() {
-                    held.remove(&1);
-                }
+            Plan::Drag(from, to) => {
+                motion(from)?;
+                button(1, true)?;
+                let moved = motion(to);
+                button(1, false)?;
+                moved?;
             }
-            Action::Scroll { target, delta } => {
-                let (x, y) = match to_screen_xy(target) {
-                    Ok(xy) => xy,
-                    Err(e) => return e,
-                };
-                if let Err(e) = xtest_motion(&conn, root, x, y) {
-                    return InputOutcome::Rejected { reason: e };
-                }
-                let btn = if *delta < 0 { 4 } else { 5 };
+            Plan::Scroll(p, delta) => {
+                motion(p)?;
+                let btn = if delta < 0 { 4 } else { 5 };
                 for _ in 0..delta.unsigned_abs().min(20) {
-                    if let Err(e) = xtest_button(&conn, root, btn, true)
-                        .and_then(|()| xtest_button(&conn, root, btn, false))
-                    {
-                        return InputOutcome::Rejected { reason: e };
-                    }
+                    button(btn, true)?;
+                    button(btn, false)?;
                 }
             }
-            Action::Key { chord } => {
-                let keycodes = resolve_chord_keycodes(&conn, chord);
-                if keycodes.is_empty() {
-                    return InputOutcome::Rejected {
-                        reason: format!("unmapped X11 key chord: {chord:?}"),
-                    };
-                }
-                if lookup_keycode(&conn, 0xFF1B).is_some_and(|esc| keycodes.contains(&esc)) {
-                    self.synthetic_esc_until_us.store(
-                        self.clock.now_us().saturating_add(45_000),
-                        Ordering::Release,
-                    );
-                }
-                for &kc in &keycodes {
-                    if let Ok(mut held) = self.held_keycodes.lock() {
-                        held.insert(kc);
-                    }
-                    if let Err(e) = xtest_key(&conn, root, kc, true) {
-                        return InputOutcome::Rejected { reason: e };
-                    }
-                }
-                for &kc in keycodes.iter().rev() {
-                    let _ = xtest_key(&conn, root, kc, false);
-                    if let Ok(mut held) = self.held_keycodes.lock() {
-                        held.remove(&kc);
-                    }
-                }
+            Plan::Keys(codes, hold) => self.chord(&conn, root, &codes, hold)?,
+            Plan::Text(text) => {
+                return xtest_type_text(&conn, text, |codes| self.chord(&conn, root, codes, false));
             }
-            Action::Text { value } => {
-                if let Err(e) = xtest_type_text(&conn, root, value) {
-                    return InputOutcome::Rejected { reason: e };
-                }
+            Plan::Hold(b, p) => {
+                motion(p)?;
+                button(x11_button(b), true)?;
             }
-            Action::Hold { inputs, .. } => match inputs {
-                HoldInputs::Keys { keys, modifier } => {
-                    let mut chord = Vec::new();
-                    if let Some(m) = modifier {
-                        chord.push(m.clone());
-                    }
-                    chord.extend(keys.iter().cloned());
-                    let keycodes = resolve_chord_keycodes(&conn, &chord);
-                    if lookup_keycode(&conn, 0xFF1B).is_some_and(|esc| keycodes.contains(&esc)) {
-                        self.synthetic_esc_until_us.store(
-                            self.clock.now_us().saturating_add(45_000),
-                            Ordering::Release,
-                        );
-                    }
-                    for kc in keycodes {
-                        if let Ok(mut held) = self.held_keycodes.lock() {
-                            held.insert(kc);
-                        }
-                        if let Err(e) = xtest_key(&conn, root, kc, true) {
-                            return InputOutcome::Rejected { reason: e };
-                        }
-                    }
-                }
-                HoldInputs::Button { button, anchor } => {
-                    let (px, py) = vt.project_physical_point(*anchor);
-                    let _ = xtest_motion(
-                        &conn,
-                        root,
-                        i16::try_from(px).unwrap_or(0),
-                        i16::try_from(py).unwrap_or(0),
-                    );
-                    let btn = x11_button(*button);
-                    if let Ok(mut held) = self.held_buttons.lock() {
-                        held.insert(btn);
-                    }
-                    if let Err(e) = xtest_button(&conn, root, btn, true) {
-                        return InputOutcome::Rejected { reason: e };
-                    }
-                }
-            },
-            Action::Release | Action::ReleaseAll => {
-                drop(conn);
-                let rel = if matches!(cmd.action, Action::Release) {
-                    self.release_owned_holds()
-                } else {
-                    self.emergency_release()
-                };
-                return rel.into_input_outcome();
-            }
-            Action::Wait { duration } => {
-                std::thread::sleep(*duration);
-            }
-            Action::Inspect { .. } | Action::Annotate { .. } => {}
         }
-
-        let _ = conn.flush();
-        InputOutcome::Applied {
-            partial_count: None,
-        }
+        Ok(APPLIED)
     }
 
-    fn release_inputs(&self, sweep_modifiers: bool) -> ReleaseOutcome {
+    fn edge(
+        &self,
+        conn: &RustConnection,
+        root: u32,
+        input: Press<u8, u8>,
+        down: bool,
+    ) -> Result<(), String> {
+        self.held
+            .edge(input, down, |press| xtest_edge(conn, root, input, press))
+    }
+
+    fn chord(
+        &self,
+        conn: &RustConnection,
+        root: u32,
+        codes: &[u8],
+        hold: bool,
+    ) -> Result<(), String> {
+        // An existing physical modifier can participate without becoming our property.
+        let mut keys = pressed_keys(conn)?;
+        let mut owned = Vec::new();
+        for &code in codes {
+            let byte = &mut keys[usize::from(code / 8)];
+            let bit = 1 << (code % 8);
+            if *byte & bit == 0 {
+                self.edge(conn, root, Press::Key(code), true)?;
+                *byte |= bit;
+                owned.push(code);
+            }
+        }
+        if !hold {
+            for code in owned.into_iter().rev() {
+                self.edge(conn, root, Press::Key(code), false)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DesktopInput for X11Input {
+    fn execute_semantic(&self, action: &SemanticAction) -> InputOutcome {
+        crate::semantic(self, &self.monitor, action, focus_window, |text| {
+            crate::copy_verified(
+                text,
+                ("xclip", &["-selection", "clipboard"]),
+                ("xclip", &["-o", "-selection", "clipboard"]),
+            )?;
+            Ok(None)
+        })
+    }
+
+    fn inject(&self, cmd: InputCommand) -> InputOutcome {
+        dispatch(self, cmd, |cmd| self.submit(cmd))
+    }
+
+    fn emergency_release(&self) -> ReleaseOutcome {
+        self.monitor.interrupts.fetch_add(1, Ordering::AcqRel);
         let started = Instant::now();
-        let conn_guard = self.release_conn.lock();
-        let Ok(conn) = conn_guard else {
-            return ReleaseOutcome {
-                held_after: 1,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                error: Some("release connection lock poisoned".to_string()),
-            };
-        };
-        let Some(root) = conn.setup().roots.first().map(|s| s.root) else {
-            return ReleaseOutcome {
-                held_after: 1,
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                error: Some("missing X11 root window".to_string()),
-            };
-        };
-
-        self.mark_synthetic_window(30_000);
-        if let Ok(mut btns) = self.held_buttons.lock() {
-            for btn in btns.drain() {
-                let _ = xtest_button(&conn, root, btn, false);
-            }
-        }
-        if let Ok(mut keys) = self.held_keycodes.lock() {
-            for kc in keys.drain() {
-                let _ = xtest_key(&conn, root, kc, false);
-            }
-        }
-        if sweep_modifiers {
-            // Defensive release of common modifier keycodes if held.
-            for sym in [0xFFE1u32, 0xFFE2, 0xFFE3, 0xFFE4, 0xFFE9, 0xFFEA, 0xFFEB] {
-                if let Some(kc) = lookup_keycode(&conn, sym) {
-                    let _ = xtest_key(&conn, root, kc, false);
-                }
-            }
-        }
-        let flush_err = conn.flush().err().map(|e| e.to_string());
-        ReleaseOutcome {
-            held_after: 0,
-            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            error: flush_err,
-        }
+        let conn = self
+            .release_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.monitor.synthetic.arm(self.monitor.clock.now_us());
+        self.held.release(started, |input| {
+            let root = conn.setup().roots.first().ok_or("missing X11 root")?.root;
+            xtest_edge(&conn, root, input, false)
+        })
     }
 
-    pub fn release_owned_holds(&self) -> ReleaseOutcome {
-        self.release_inputs(false)
+    fn subscribe_takeover(&self) -> TakeoverReceiver {
+        self.monitor.tx.subscribe()
     }
-
-    /// Releases every synthetically held key and mouse button over an independent X11
-    /// connection — never waits on capture, AX, or UI locks (`B1 <= 100 ms & held_after = 0`).
-    pub fn emergency_release(&self) -> ReleaseOutcome {
-        self.release_inputs(true)
-    }
-
-    pub fn subscribe_takeover(&self) -> TakeoverReceiver {
-        self.takeover_tx.subscribe()
+    fn set_takeover_armed(&self, armed: bool) {
+        self.monitor.arm(armed);
     }
 }
 
 impl Drop for X11Input {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.monitor.stop.store(true, Ordering::Release);
         if let Some(h) = self.monitor_thread.take() {
             let _ = h.join();
         }
     }
 }
 
-fn spawn_xinput_monitor(
-    clock: SessionClock,
-    synthetic_until_us: Arc<AtomicU64>,
-    synthetic_esc_until_us: Arc<AtomicU64>,
-    armed: Arc<AtomicBool>,
-    disarm_gen: Arc<AtomicU64>,
-    tx: TakeoverSender,
-    stop: Arc<AtomicBool>,
-) -> Option<JoinHandle<()>> {
+fn spawn_xinput_monitor(monitor: Arc<Takeover>) -> Option<JoinHandle<()>> {
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let root = conn.setup().roots.get(screen_num)?.root;
-    let _ = conn.xinput_xi_query_version(2, 0).ok()?.reply().ok()?;
+    conn.xinput_xi_query_version(2, 1).ok()?.reply().ok()?;
+    let xtest = conn
+        .xinput_xi_query_device(xinput::Device::ALL)
+        .ok()?
+        .reply()
+        .ok()?
+        .infos
+        .into_iter()
+        .filter(|dev| dev.name.windows(5).any(|s| s == b"XTEST"))
+        .map(|dev| dev.deviceid)
+        .collect::<Vec<_>>();
     let masks = [xinput::EventMask {
         deviceid: xinput::Device::ALL_MASTER.into(),
         mask: vec![
             xinput::XIEventMask::RAW_KEY_PRESS
+                | xinput::XIEventMask::RAW_KEY_RELEASE
                 | xinput::XIEventMask::RAW_BUTTON_PRESS
                 | xinput::XIEventMask::RAW_MOTION,
         ],
     }];
-    let esc_keycode = lookup_keycode(&conn, 0xFF1B);
-    conn.xinput_xi_select_events(root, &masks).ok()?;
-    conn.flush().ok()?;
-
+    let escape = lookup_keycode(&conn, 0xFF1B).map(u32::from);
+    conn.xinput_xi_select_events(root, &masks)
+        .ok()?
+        .check()
+        .ok()?;
     thread::Builder::new()
-        .name("deskdive-x11-takeover".to_string())
+        .name("deskdive-x11-takeover".into())
         .spawn(move || {
-            let mut filter = TakeoverDeadbandFilter::new(12);
-            let mut seen_disarm_gen = disarm_gen.load(Ordering::Acquire);
-            let query_ptr = || {
-                conn.query_pointer(root)
-                    .ok()
-                    .and_then(|c| c.reply().ok())
-                    .map(|r| (i32::from(r.root_x), i32::from(r.root_y)))
+            let mut gate = TakeoverGate::new(monitor.clone(), 0);
+            // Prefer the XI2 source. Only legacy servers with no source need a time window.
+            let synthetic = |source| {
+                xtest.contains(&source)
+                    || (source == 0 && monitor.synthetic.active(monitor.clock.now_us()))
             };
-            while !stop.load(Ordering::Acquire) {
-                let is_armed = armed.load(Ordering::Acquire);
-                let cur_gen = disarm_gen.load(Ordering::Acquire);
-                if cur_gen != seen_disarm_gen {
-                    seen_disarm_gen = cur_gen;
-                    filter.reset();
-                }
+            while !monitor.stop.load(Ordering::Acquire) {
                 match conn.poll_for_event() {
-                    Ok(Some(ev)) => {
-                        let now = clock.now_us();
-                        let is_synthetic = now <= synthetic_until_us.load(Ordering::Acquire);
-                        let source = match ev {
-                            Event::XinputRawKeyPress(kp) => {
-                                let is_esc =
-                                    esc_keycode.is_some_and(|kc| kp.detail == u32::from(kc));
-                                if is_esc {
-                                    let synth_esc =
-                                        now <= synthetic_esc_until_us.load(Ordering::Acquire);
-                                    if !synth_esc && filter.on_escape_press(now) {
-                                        Some(TakeoverSource::Hotkey)
-                                    } else if !is_armed {
-                                        filter.reset();
-                                        None
-                                    } else {
-                                        (!synth_esc).then_some(TakeoverSource::Keyboard)
-                                    }
-                                } else if !is_armed {
-                                    filter.reset();
-                                    None
-                                } else {
-                                    (!is_synthetic).then_some(TakeoverSource::Keyboard)
-                                }
-                            }
-                            Event::XinputRawMotion(_) => {
-                                if !is_armed {
-                                    filter.reset();
-                                    None
-                                } else if let Some((rx, ry)) = query_ptr() {
-                                    if is_synthetic {
-                                        filter.reseed_abs_origin(rx, ry);
-                                        None
-                                    } else {
-                                        filter
-                                            .on_abs_position(rx, ry)
-                                            .then_some(TakeoverSource::Mouse)
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                            Event::XinputRawButtonPress(_) => {
-                                if !is_armed {
-                                    filter.reset();
-                                    None
-                                } else {
-                                    (!is_synthetic).then_some(TakeoverSource::Mouse)
-                                }
-                            }
-                            _ => None,
-                        };
-                        if let Some(source) = source {
-                            let _ = tx.send(TakeoverEvent {
-                                mono_us: now,
-                                source,
-                            });
-                        }
+                    Ok(Some(Event::XinputRawKeyPress(k))) if !synthetic(k.sourceid) => {
+                        let repeat =
+                            u32::from(k.flags) & u32::from(xinput::KeyEventFlags::KEY_REPEAT) != 0;
+                        gate.key(
+                            Some(k.detail) == escape,
+                            if repeat {
+                                EscapeEvent::Repeat
+                            } else {
+                                EscapeEvent::Down
+                            },
+                        );
                     }
-                    Ok(None) => {
-                        if !is_armed {
-                            filter.reset();
-                        } else if clock.now_us() <= synthetic_until_us.load(Ordering::Acquire)
-                            && let Some((rx, ry)) = query_ptr()
+                    Ok(Some(Event::XinputRawKeyRelease(k))) if !synthetic(k.sourceid) => {
+                        gate.key(Some(k.detail) == escape, EscapeEvent::Up)
+                    }
+                    Ok(Some(Event::XinputRawButtonPress(b))) if !synthetic(b.sourceid) => {
+                        gate.button()
+                    }
+                    Ok(Some(Event::XinputRawMotion(m))) => {
+                        if let Some(p) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok())
                         {
-                            filter.reseed_abs_origin(rx, ry);
+                            gate.absolute(p.root_x.into(), p.root_y.into(), synthetic(m.sourceid));
                         }
-                        thread::sleep(Duration::from_millis(8));
                     }
+                    Ok(Some(_)) => (),
+                    Ok(None) => thread::sleep(Duration::from_millis(8)),
                     Err(_) => break,
                 }
             }
@@ -863,65 +815,32 @@ fn spawn_xinput_monitor(
         .ok()
 }
 
-fn x11_button(btn: MouseButton) -> u8 {
-    match btn {
-        MouseButton::Left => 1,
-        MouseButton::Middle => 2,
-        MouseButton::Right => 3,
-    }
-}
-
-fn xtest_motion(conn: &RustConnection, root: xproto::Window, x: i16, y: i16) -> Result<(), String> {
+fn xtest_motion(conn: &RustConnection, root: u32, x: i16, y: i16) -> Result<(), String> {
     conn.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0)
-        .map_err(|e| format!("xtest motion: {e}"))?;
-    Ok(())
+        .map_err(|e| format!("xtest motion: {e}"))?
+        .check()
+        .map_err(|e| format!("xtest motion: {e}"))
 }
 
-fn xtest_button(
+fn xtest_edge(
     conn: &RustConnection,
-    root: xproto::Window,
-    button: u8,
-    press: bool,
+    root: u32,
+    input: Press<u8, u8>,
+    down: bool,
 ) -> Result<(), String> {
-    let ev_type = if press {
-        xproto::BUTTON_PRESS_EVENT
-    } else {
-        xproto::BUTTON_RELEASE_EVENT
+    let (kind, code) = match (input, down) {
+        (Press::Key(k), true) => (xproto::KEY_PRESS_EVENT, k),
+        (Press::Key(k), false) => (xproto::KEY_RELEASE_EVENT, k),
+        (Press::Button(b), true) => (xproto::BUTTON_PRESS_EVENT, b),
+        (Press::Button(b), false) => (xproto::BUTTON_RELEASE_EVENT, b),
     };
-    conn.xtest_fake_input(ev_type, button, 0, root, 0, 0, 0)
-        .map_err(|e| format!("xtest button: {e}"))?;
-    Ok(())
+    conn.xtest_fake_input(kind, code, 0, root, 0, 0, 0)
+        .map_err(|e| format!("xtest input: {e}"))?
+        .check()
+        .map_err(|e| format!("xtest input: {e}"))
 }
 
-fn xtest_key(
-    conn: &RustConnection,
-    root: xproto::Window,
-    keycode: u8,
-    press: bool,
-) -> Result<(), String> {
-    let ev_type = if press {
-        xproto::KEY_PRESS_EVENT
-    } else {
-        xproto::KEY_RELEASE_EVENT
-    };
-    conn.xtest_fake_input(ev_type, keycode, 0, root, 0, 0, 0)
-        .map_err(|e| format!("xtest key: {e}"))?;
-    Ok(())
-}
-
-fn resolve_chord_keycodes(conn: &RustConnection, chord: &[String]) -> Vec<u8> {
-    let mut codes = Vec::with_capacity(chord.len());
-    for name in chord {
-        if let Some(sym) = key_name_to_keysym(name)
-            && let Some(kc) = lookup_keycode(conn, sym)
-        {
-            codes.push(kc);
-        }
-    }
-    codes
-}
-
-fn xtest_type_text(conn: &RustConnection, root: xproto::Window, text: &str) -> Result<(), String> {
+fn keyboard_mapping(conn: &RustConnection) -> Result<xproto::GetKeyboardMappingReply, String> {
     let min_kc = conn.setup().min_keycode;
     let max_kc = conn.setup().max_keycode;
     let count = max_kc.saturating_sub(min_kc).saturating_add(1);
@@ -930,104 +849,106 @@ fn xtest_type_text(conn: &RustConnection, root: xproto::Window, text: &str) -> R
         .map_err(|e| format!("get_keyboard_mapping: {e}"))?
         .reply()
         .map_err(|e| format!("get_keyboard_mapping reply: {e}"))?;
-    let syms_per = mapping.keysyms_per_keycode as usize;
-    if syms_per == 0 {
-        return Ok(());
+    if mapping.keysyms_per_keycode == 0 {
+        return Err("empty X11 key map".into());
     }
-    let shift_kc = lookup_keycode(conn, 0xFFE1);
+    Ok(mapping)
+}
 
+fn pressed_keys(conn: &RustConnection) -> Result<[u8; 32], String> {
+    conn.query_keymap()
+        .map_err(|e| e.to_string())?
+        .reply()
+        .map(|reply| reply.keys)
+        .map_err(|e| e.to_string())
+}
+
+fn xtest_type_text(
+    conn: &RustConnection,
+    text: &str,
+    mut send: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<InputOutcome, String> {
+    let mapping = keyboard_mapping(conn)?;
+    let rows = mapping
+        .keysyms
+        .chunks_exact(mapping.keysyms_per_keycode.into());
+    let layout = (conn.setup().min_keycode..=conn.setup().max_keycode).zip(rows);
+    let mut keys: Vec<(u8, bool, bool)> = Vec::new();
     for ch in text.chars() {
         let sym = char_to_keysym(ch);
-        let mut found: Option<(u8, bool)> = None;
-        for (idx, chunk) in mapping.keysyms.chunks_exact(syms_per).enumerate() {
-            let kc = min_kc.saturating_add(idx as u8);
-            if chunk[0] == sym {
-                found = Some((kc, false));
-                break;
-            }
-            if syms_per > 1 && chunk[1] == sym {
-                found = Some((kc, true));
-                break;
-            }
+        let key = layout
+            .clone()
+            .find_map(|(kc, row)| {
+                row.iter()
+                    .take(2)
+                    .position(|&s| s == sym)
+                    .map(|level| (kc, level == 1, false))
+            })
+            .or_else(|| {
+                layout.clone().find_map(|(kc, row)| {
+                    (4..6)
+                        .find(|&col| row.get(col) == Some(&sym))
+                        .map(|col| (kc, col == 5, true))
+                })
+            });
+        keys.push(key.ok_or("character unavailable in X11 key map")?);
+    }
+    let shift_kc = layout
+        .clone()
+        .find_map(|(kc, row)| matches!(row[0], 0xFFE1 | 0xFFE2).then_some(kc));
+    let altgr_kc = layout
+        .clone()
+        .find_map(|(kc, row)| (row[0] == 0xFE03).then_some(kc));
+    if shift_kc.is_none() && keys.iter().any(|&(_, shift, _)| shift) {
+        return Err("X11 Shift unavailable".into());
+    }
+    if altgr_kc.is_none() && keys.iter().any(|&(_, _, altgr)| altgr) {
+        return Err("X11 AltGr unavailable".into());
+    }
+    let keymap = pressed_keys(conn)?;
+    if keys
+        .iter()
+        .any(|&(kc, _, _)| keymap[usize::from(kc / 8)] & (1 << (kc % 8)) != 0)
+    {
+        return Err("text key already physically held".into());
+    }
+
+    let expected = u32::try_from(keys.len()).map_err(|_| "X11 text too long")?;
+    for (sent, (kc, need_shift, need_altgr)) in (0..expected).zip(keys) {
+        let mut chord = [0u8; 3];
+        let mut n = 0usize;
+        if need_altgr && let Some(altgr) = altgr_kc {
+            chord[n] = altgr;
+            n += 1;
         }
-        if let Some((kc, need_shift)) = found {
-            if need_shift && let Some(skc) = shift_kc {
-                xtest_key(conn, root, skc, true)?;
-            }
-            xtest_key(conn, root, kc, true)?;
-            xtest_key(conn, root, kc, false)?;
-            if need_shift && let Some(skc) = shift_kc {
-                xtest_key(conn, root, skc, false)?;
-            }
+        if need_shift && let Some(shift) = shift_kc {
+            chord[n] = shift;
+            n += 1;
+        }
+        chord[n] = kc;
+        n += 1;
+        if let Err(reason) = send(&chord[..n]) {
+            // Even the first chord may have failed after a successful DOWN.
+            return Ok(if sent == 0 {
+                InputOutcome::Uncertain { reason }
+            } else {
+                InputOutcome::Partial {
+                    submitted: sent,
+                    expected,
+                    reason,
+                }
+            });
         }
     }
-    Ok(())
+    Ok(APPLIED)
 }
 
 fn lookup_keycode(conn: &RustConnection, keysym: u32) -> Option<u8> {
-    let min_kc = conn.setup().min_keycode;
-    let max_kc = conn.setup().max_keycode;
-    let count = max_kc.saturating_sub(min_kc).saturating_add(1);
-    let mapping = conn
-        .get_keyboard_mapping(min_kc, count)
-        .ok()?
-        .reply()
-        .ok()?;
-    let syms_per = mapping.keysyms_per_keycode as usize;
-    if syms_per == 0 {
-        return None;
-    }
-    for (idx, chunk) in mapping.keysyms.chunks_exact(syms_per).enumerate() {
-        if chunk.first().copied() == Some(keysym) {
-            return Some(min_kc.saturating_add(idx as u8));
-        }
-    }
-    None
-}
-
-fn char_to_keysym(ch: char) -> u32 {
-    match ch {
-        '\n' | '\r' => 0xFF0D,
-        '\t' => 0xFF09,
-        c if (c as u32) >= 0x20 && (c as u32) <= 0x7E => c as u32,
-        c => 0x0100_0000 | (c as u32),
-    }
-}
-
-fn key_name_to_keysym(name: &str) -> Option<u32> {
-    let lower = name.trim().to_ascii_lowercase();
-    match lower.as_str() {
-        "enter" | "return" => Some(0xFF0D),
-        "tab" => Some(0xFF09),
-        "esc" | "escape" => Some(0xFF1B),
-        "backspace" => Some(0xFF08),
-        "delete" | "del" => Some(0xFFFF),
-        "space" => Some(0x0020),
-        "left" => Some(0xFF51),
-        "up" => Some(0xFF52),
-        "right" => Some(0xFF53),
-        "down" => Some(0xFF54),
-        "home" => Some(0xFF50),
-        "end" => Some(0xFF57),
-        "pageup" | "page_up" => Some(0xFF55),
-        "pagedown" | "page_down" => Some(0xFF56),
-        "shift" | "lshift" => Some(0xFFE1),
-        "ctrl" | "control" | "lctrl" => Some(0xFFE3),
-        "alt" | "lalt" => Some(0xFFE9),
-        "super" | "meta" | "win" => Some(0xFFEB),
-        "f1" => Some(0xFFBE),
-        "f2" => Some(0xFFBF),
-        "f3" => Some(0xFFC0),
-        "f4" => Some(0xFFC1),
-        "f5" => Some(0xFFC2),
-        "f6" => Some(0xFFC3),
-        "f7" => Some(0xFFC4),
-        "f8" => Some(0xFFC5),
-        "f9" => Some(0xFFC6),
-        "f10" => Some(0xFFC7),
-        "f11" => Some(0xFFC8),
-        "f12" => Some(0xFFC9),
-        s if s.chars().count() == 1 => s.chars().next().map(char_to_keysym),
-        _ => None,
-    }
+    let mapping = keyboard_mapping(conn).ok()?;
+    let rows = mapping
+        .keysyms
+        .chunks_exact(mapping.keysyms_per_keycode.into());
+    (conn.setup().min_keycode..=conn.setup().max_keycode)
+        .zip(rows)
+        .find_map(|(kc, row)| (row[0] == keysym).then_some(kc))
 }

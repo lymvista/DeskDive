@@ -645,6 +645,80 @@ brain = {{ provider = "p" }}
 }
 
 #[test]
+fn integer_one_is_the_far_edge_not_a_thousandth() {
+    // JavaScript writes 1.0 as `1`, so integer 0 and 1 are the edges of the 0..=1 range.
+    // (1, 500) is still a point of the 0..=1000 grid.
+    let server = FakeHttpServer::start(|turn_idx, _req| match turn_idx {
+        0 => FakeResponse::sse(concat!(
+            "data: {\"id\":\"edge-1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"index\":0,\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"move\\\",\\\"x\\\":1,\\\"y\\\":1}}\"}},",
+            "{\"index\":1,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"move\\\",\\\"x\\\":0,\\\"y\\\":1}}\"}},",
+            "{\"index\":2,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"desktop_act\",\"arguments\":\"{\\\"action\\\":{\\\"kind\\\":\\\"move\\\",\\\"x\\\":1,\\\"y\\\":500}}\"}}",
+            "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )),
+        _ => FakeResponse::sse(
+            "data: {\"id\":\"edge-2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ),
+    });
+
+    let sb = TempSandbox::new("integer_edge");
+    let obs_path = sb.write("obs.json", &sample_observation_json("null", false));
+    let cfg_path = sb.write(
+        "deskdive.toml",
+        &format!(
+            r#"
+version = 3
+[providers.p]
+kind = "openai-compat"
+endpoint = "{}/v1"
+model = "edge-test"
+[routing]
+topology = "brain_only"
+brain = {{ provider = "p" }}
+"#,
+            server.base_url()
+        ),
+    );
+    let mut cmd = sb.command();
+    cmd.arg("--config")
+        .arg(&cfg_path)
+        .arg("--json")
+        .arg("run")
+        .arg("--dev")
+        .arg("--observation-json")
+        .arg(&obs_path)
+        .arg("--task")
+        .arg("Move to the edges");
+    let out = run_cmd(cmd);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "deskdive failed: stdout={stdout}\nstderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let report = JsonVal::parse(&stdout).expect("valid RunReport JSON");
+    let points: Vec<(f64, f64)> = report
+        .get("effects")
+        .and_then(JsonVal::as_array)
+        .expect("effects array")
+        .iter()
+        .map(|effect| {
+            let pt = ["action", "move", "target", "point"]
+                .iter()
+                .try_fold(effect, |v, key| v.get(key))
+                .expect("move target point");
+            (
+                pt.get("x").and_then(JsonVal::as_f64).expect("x"),
+                pt.get("y").and_then(JsonVal::as_f64).expect("y"),
+            )
+        })
+        .collect();
+    assert_eq!(points, [(1.0, 1.0), (0.0, 1.0), (0.001, 0.5)]);
+}
+
+#[test]
 #[ignore = "pending Memory CLI / MCP task_reference query path"]
 fn memory_sqlite_cjk_trigram_and_short_like() {
     // Covers: SQLite FTS5 `tokenize='trigram'` for >= 3 CJK chars and bounded `LIKE`

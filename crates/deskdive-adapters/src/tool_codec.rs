@@ -209,6 +209,10 @@ pub fn normalize_point(
         1.0
     };
 
+    // Integers are on the 0..=1000 grid only when one of them is above 1. JavaScript clients write
+    // 1.0 as `1`, and the far edge must not become 1/1000.
+    let thousand_pair = is_int_pair && (raw_x > 1.0 || raw_y > 1.0);
+
     let (nx, ny) = match space {
         CoordinateSpace::SourceNormalized => {
             // Ignore `view.roi` completely; always normalize against full source bounds.
@@ -223,7 +227,9 @@ pub fn normalize_point(
                     ((raw_x * scale) / width, (raw_y * scale) / height)
                 }
                 CoordinateUnit::Auto => {
-                    if !is_int_pair && (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y)
+                    if !thousand_pair
+                        && (0.0..=1.0).contains(&raw_x)
+                        && (0.0..=1.0).contains(&raw_y)
                     {
                         (raw_x, raw_y)
                     } else if (0.0..=1000.0).contains(&raw_x) && (0.0..=1000.0).contains(&raw_y) {
@@ -254,7 +260,9 @@ pub fn normalize_point(
                     ((raw_x * scale) / view_w, (raw_y * scale) / view_h)
                 }
                 CoordinateUnit::Auto => {
-                    if !is_int_pair && (0.0..=1.0).contains(&raw_x) && (0.0..=1.0).contains(&raw_y)
+                    if !thousand_pair
+                        && (0.0..=1.0).contains(&raw_x)
+                        && (0.0..=1.0).contains(&raw_y)
                     {
                         (raw_x, raw_y)
                     } else if (0.0..=1000.0).contains(&raw_x) && (0.0..=1000.0).contains(&raw_y) {

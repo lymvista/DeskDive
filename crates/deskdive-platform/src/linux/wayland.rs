@@ -378,12 +378,10 @@ impl WaylandBackend {
                 ops.push(WaylandOp::Scroll { steps: *delta });
             }
             Action::Key { chord } => {
-                let syms: Vec<i32> = chord.iter().filter_map(|k| key_name_to_xkb(k)).collect();
-                if syms.is_empty() {
-                    return InputOutcome::Rejected {
-                        reason: format!("unmapped Wayland key chord: {chord:?}"),
-                    };
-                }
+                let syms = match resolve_chord_keysyms(chord) {
+                    Ok(syms) => syms,
+                    Err(reason) => return InputOutcome::Rejected { reason },
+                };
                 for &sym in &syms {
                     ops.push(WaylandOp::KeySym {
                         keysym: sym,
@@ -412,16 +410,11 @@ impl WaylandBackend {
             }
             Action::Hold { inputs, .. } => match inputs {
                 HoldInputs::Keys { keys, modifier } => {
-                    let syms: Vec<i32> = modifier
-                        .iter()
-                        .chain(keys.iter())
-                        .filter_map(|n| key_name_to_xkb(n))
-                        .collect();
-                    if syms.is_empty() {
-                        return InputOutcome::Rejected {
-                            reason: "unmapped Wayland hold keys".to_string(),
-                        };
-                    }
+                    let chord: Vec<String> = modifier.iter().chain(keys).cloned().collect();
+                    let syms = match resolve_chord_keysyms(&chord) {
+                        Ok(syms) => syms,
+                        Err(reason) => return InputOutcome::Rejected { reason },
+                    };
                     for sym in syms {
                         ops.push(WaylandOp::KeySym {
                             keysym: sym,
@@ -1849,6 +1842,21 @@ fn char_to_xkb(ch: char) -> i32 {
         '\u{153}' => 0x13BD,  // oe
         c => (0x0100_0000 | (c as u32)) as i32,
     }
+}
+
+/// Resolves the whole chord before anything is pressed: a chord without one of its keys is a
+/// different shortcut.
+fn resolve_chord_keysyms(chord: &[String]) -> Result<Vec<i32>, String> {
+    if chord.is_empty() {
+        return Err("empty Wayland key chord".to_string());
+    }
+    chord
+        .iter()
+        .map(|name| {
+            key_name_to_xkb(name)
+                .ok_or_else(|| format!("unmapped Wayland key '{name}' in chord {chord:?}"))
+        })
+        .collect()
 }
 
 fn key_name_to_xkb(name: &str) -> Option<i32> {

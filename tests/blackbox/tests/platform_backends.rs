@@ -649,3 +649,66 @@ fn text_and_shifted_symbol_wire_parsing() {
     assert_eq!(chord.len(), 1);
     assert_eq!(chord[0].as_str(), Some("*"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_keys_and_text_that_cannot_be_pressed_are_refused_and_named() {
+    use common::{McpClient, mcp_result_json};
+
+    // Needs a real X11 server: CI provides one through `xvfb-run`, with the default `us` layout.
+    let Some(display) = std::env::var_os("DISPLAY") else {
+        eprintln!("skipped: no DISPLAY");
+        return;
+    };
+    let sb = TempSandbox::new("x11_unmapped_keys");
+    let mut cmd = sb.command();
+    cmd.env("DISPLAY", display)
+        .arg("--session")
+        .arg("x11")
+        .arg("mcp");
+    let mut client = McpClient::spawn(cmd);
+    let _ = client.initialize();
+    let mut act = |action: &str| {
+        let args = format!(r#"{{"action":{action}}}"#);
+        mcp_result_json(&client.call_tool("desktop_act", &args))
+    };
+
+    for (action, named) in [
+        (r#"{"key":{"chord":["ctrl","nosuchkey"]}}"#, "'nosuchkey'"),
+        (
+            r#"{"hold":{"duration_ms":50,"inputs":{"keys":{"keys":["nosuchkey"],"modifier":"ctrl"}}}}"#,
+            "'nosuchkey'",
+        ),
+        (
+            r#"{"hold":{"duration_ms":50,"inputs":{"keys":{"keys":["a"],"modifier":"nosuchkey"}}}}"#,
+            "'nosuchkey'",
+        ),
+        (r#"{"text":"aЖbЖ語"}"#, r#"2 character(s): "Ж語""#),
+    ] {
+        let res = act(action);
+        assert_eq!(
+            res.get("status").and_then(JsonVal::as_str),
+            Some("failed"),
+            "{action}: {res:?}"
+        );
+        assert!(
+            res.get("reason")
+                .and_then(JsonVal::as_str)
+                .is_some_and(|reason| reason.contains(named)),
+            "{action}: {res:?}"
+        );
+    }
+
+    for action in [
+        r#"{"key":{"chord":["ctrl","a"]}}"#,
+        r#"{"text":"Hi, 5!"}"#,
+        r#"{"hold":{"duration_ms":50,"inputs":{"keys":{"keys":["a"],"modifier":"ctrl"}}}}"#,
+    ] {
+        let res = act(action);
+        assert_eq!(
+            res.get("status").and_then(JsonVal::as_str),
+            Some("executed"),
+            "{action}: {res:?}"
+        );
+    }
+}

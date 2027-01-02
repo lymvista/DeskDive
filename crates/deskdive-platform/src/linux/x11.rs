@@ -582,12 +582,10 @@ impl X11Input {
                 }
             }
             Action::Key { chord } => {
-                let keycodes = resolve_chord_keycodes(&conn, chord);
-                if keycodes.is_empty() {
-                    return InputOutcome::Rejected {
-                        reason: format!("unmapped X11 key chord: {chord:?}"),
-                    };
-                }
+                let keycodes = match resolve_chord_keycodes(&conn, chord) {
+                    Ok(codes) => codes,
+                    Err(reason) => return InputOutcome::Rejected { reason },
+                };
                 if lookup_keycode(&conn, 0xFF1B).is_some_and(|esc| keycodes.contains(&esc)) {
                     self.synthetic_esc_until_us.store(
                         self.clock.now_us().saturating_add(45_000),
@@ -621,7 +619,10 @@ impl X11Input {
                         chord.push(m.clone());
                     }
                     chord.extend(keys.iter().cloned());
-                    let keycodes = resolve_chord_keycodes(&conn, &chord);
+                    let keycodes = match resolve_chord_keycodes(&conn, &chord) {
+                        Ok(codes) => codes,
+                        Err(reason) => return InputOutcome::Rejected { reason },
+                    };
                     if lookup_keycode(&conn, 0xFF1B).is_some_and(|esc| keycodes.contains(&esc)) {
                         self.synthetic_esc_until_us.store(
                             self.clock.now_us().saturating_add(45_000),
@@ -909,16 +910,20 @@ fn xtest_key(
     Ok(())
 }
 
-fn resolve_chord_keycodes(conn: &RustConnection, chord: &[String]) -> Vec<u8> {
-    let mut codes = Vec::with_capacity(chord.len());
-    for name in chord {
-        if let Some(sym) = key_name_to_keysym(name)
-            && let Some(kc) = lookup_keycode(conn, sym)
-        {
-            codes.push(kc);
-        }
+/// Resolves the whole chord before anything is pressed: a chord without one of its keys is a
+/// different shortcut.
+fn resolve_chord_keycodes(conn: &RustConnection, chord: &[String]) -> Result<Vec<u8>, String> {
+    if chord.is_empty() {
+        return Err("empty X11 key chord".to_string());
     }
-    codes
+    chord
+        .iter()
+        .map(|name| {
+            key_name_to_keysym(name)
+                .and_then(|sym| lookup_keycode(conn, sym))
+                .ok_or_else(|| format!("unmapped X11 key '{name}' in chord {chord:?}"))
+        })
+        .collect()
 }
 
 fn xtest_type_text(conn: &RustConnection, root: xproto::Window, text: &str) -> Result<(), String> {
@@ -936,6 +941,10 @@ fn xtest_type_text(conn: &RustConnection, root: xproto::Window, text: &str) -> R
     }
     let shift_kc = lookup_keycode(conn, 0xFFE1);
 
+    // Resolve the whole text before typing: a character without a key must be reported, not
+    // dropped from the middle of a word.
+    let mut keys: Vec<(u8, bool)> = Vec::new();
+    let mut missing: Vec<char> = Vec::new();
     for ch in text.chars() {
         let sym = char_to_keysym(ch);
         let mut found: Option<(u8, bool)> = None;
@@ -950,15 +959,28 @@ fn xtest_type_text(conn: &RustConnection, root: xproto::Window, text: &str) -> R
                 break;
             }
         }
-        if let Some((kc, need_shift)) = found {
-            if need_shift && let Some(skc) = shift_kc {
-                xtest_key(conn, root, skc, true)?;
-            }
-            xtest_key(conn, root, kc, true)?;
-            xtest_key(conn, root, kc, false)?;
-            if need_shift && let Some(skc) = shift_kc {
-                xtest_key(conn, root, skc, false)?;
-            }
+        match found {
+            Some(key) => keys.push(key),
+            None if !missing.contains(&ch) => missing.push(ch),
+            None => {}
+        }
+    }
+    if !missing.is_empty() {
+        let shown: String = missing.iter().take(20).collect();
+        return Err(format!(
+            "nothing typed: the X11 keyboard layout has no key for {} character(s): {shown:?}",
+            missing.len()
+        ));
+    }
+
+    for (kc, need_shift) in keys {
+        if need_shift && let Some(skc) = shift_kc {
+            xtest_key(conn, root, skc, true)?;
+        }
+        xtest_key(conn, root, kc, true)?;
+        xtest_key(conn, root, kc, false)?;
+        if need_shift && let Some(skc) = shift_kc {
+            xtest_key(conn, root, skc, false)?;
         }
     }
     Ok(())
@@ -989,7 +1011,8 @@ fn char_to_keysym(ch: char) -> u32 {
     match ch {
         '\n' | '\r' => 0xFF0D,
         '\t' => 0xFF09,
-        c if (c as u32) >= 0x20 && (c as u32) <= 0x7E => c as u32,
+        // ASCII and Latin-1 characters have their own keysyms, equal to the character code.
+        ' '..='~' | '\u{A0}'..='\u{FF}' => ch as u32,
         c => 0x0100_0000 | (c as u32),
     }
 }
